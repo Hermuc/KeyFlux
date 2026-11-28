@@ -54,6 +54,18 @@ impl Decision {
     }
 }
 
+/// 鼠标按钮。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+    /// 侧键 1（后退）
+    X1,
+    /// 侧键 2（前进）
+    X2,
+}
+
 /// 判定器：持有模式栈与引导键状态机。
 pub struct Gate {
     pub registry: ModeRegistry,
@@ -62,6 +74,12 @@ pub struct Gate {
     ///
     /// 缓存成字段是为了让钩子回调少一次栈访问。
     in_mode: bool,
+    /// 模式内是否配置了「按任意键退出并转发」（AHK `ExitAndSendThisKey`）。
+    ///
+    /// 语义见 `KeymapManager.ahk:613-619`：先 `clearOrUnlock` 退出模式，
+    /// 再 `Send("{blind}{" 该键 "}")` 把这次按键原样发出去。
+    /// 动机（`KeymapManager.ahk:493`）：鼠标模式里用户经常忘记按退出键。
+    pub exit_and_forward: bool,
 }
 
 impl Gate {
@@ -70,6 +88,7 @@ impl Gate {
             registry: ModeRegistry::new(),
             leader: LeaderMachine::new(),
             in_mode: false,
+            exit_and_forward: false,
         }
     }
 
@@ -117,7 +136,44 @@ impl Gate {
                     }
                 }
             }
+            // 鼠标模式：按任意键退出模式，并把这次按键原样转发
+            None if self.exit_and_forward && self.in_mode => {
+                self.registry.exit();
+                self.in_mode = self.registry.depth() > 1;
+                // 先退出，再放行 —— 放行让这个键照常到达前台程序
+                Decision::Pass
+            }
             // 🔴 未命中必须放行
+            None => Decision::Pass,
+        }
+    }
+
+    /// 处理鼠标按键（`WH_MOUSE_LL` 送来的是按钮事件，不是移动）。
+    ///
+    /// 只处理**按下**：AHK 的 `MouseKeymap` 里 `LButtonDown`/`RButton` 等
+    /// 都按「按下」触发，抬起交给系统。
+    pub fn decide_mouse(&mut self, button: MouseButton, mods: Mods) -> Decision {
+        // 鼠标动作只在模式内生效（全局表里没有鼠标绑定，见 BindingPlan 的 MouseKey)
+        if !self.in_mode {
+            return Decision::Pass;
+        }
+        let vk = match button {
+            MouseButton::Left => 0x01,
+            MouseButton::Right => 0x02,
+            MouseButton::Middle => 0x04,
+            MouseButton::X1 => 0x05,
+            MouseButton::X2 => 0x06,
+        };
+        match self.registry.lookup(vk, mods) {
+            Some(b) if !b.action_id.is_empty() => Decision::SwallowAndRun {
+                action_id: b.action_id.clone(),
+            },
+            Some(_) => Decision::Swallow,
+            None if self.exit_and_forward => {
+                self.registry.exit();
+                self.in_mode = self.registry.depth() > 1;
+                Decision::Pass
+            }
             None => Decision::Pass,
         }
     }
@@ -271,5 +327,158 @@ mod tests {
             g.decide(down(VK_I, 100), Mods::default()),
             Decision::Swallow
         );
+    }
+
+    #[test]
+    fn wildcard_hotkey_fires_with_modifiers_held() {
+        // 🔴 实测生产配置里**所有**子热键都是 `*` 开头（`*i`/`*c`/`*z`…）。
+        //    AHK 的 `*` 语义是「忽略修饰符」：按住 Shift 再按 i 仍然触发。
+        //    若这里失效，用户一旦按住 Shift 就再也用不了任何热键。
+        let mut g = gate_with_mode();
+        g.decide(down(VK_CAPS, 0), Mods::default());
+        for mods in [
+            Mods {
+                shift: true,
+                ..Default::default()
+            },
+            Mods {
+                ctrl: true,
+                ..Default::default()
+            },
+            Mods {
+                alt: true,
+                ..Default::default()
+            },
+            Mods {
+                win: true,
+                ..Default::default()
+            },
+            Mods {
+                shift: true,
+                ctrl: true,
+                alt: true,
+                win: true,
+            },
+        ] {
+            assert_eq!(
+                g.decide(down(VK_I, 100), mods),
+                Decision::SwallowAndRun {
+                    action_id: "CapsLock:*i".into()
+                },
+                "按住 {mods:?} 时 *i 仍应命中"
+            );
+        }
+    }
+
+    #[test]
+    fn mouse_passes_outside_mode() {
+        // 鼠标钩子全局都在跑，模式外绝不能吞 —— 否则鼠标就废了
+        let mut g = Gate::new();
+        for b in [
+            MouseButton::Left,
+            MouseButton::Right,
+            MouseButton::Middle,
+            MouseButton::X1,
+            MouseButton::X2,
+        ] {
+            assert_eq!(g.decide_mouse(b, Mods::default()), Decision::Pass, "{b:?}");
+        }
+    }
+
+    #[test]
+    fn mouse_bound_in_mode_swallows_and_runs() {
+        let mut g = Gate::new();
+        let m = g.registry.add_mode();
+        g.leader.bind_leader(VK_CAPS, m);
+        g.registry
+            .table_mut(m)
+            .insert(0x02, binding("鼠标右键:singlePress"));
+        g.decide(down(VK_CAPS, 0), Mods::default());
+        assert_eq!(
+            g.decide_mouse(MouseButton::Right, Mods::default()),
+            Decision::SwallowAndRun {
+                action_id: "鼠标右键:singlePress".into()
+            }
+        );
+    }
+
+    #[test]
+    fn mouse_unbound_in_mode_passes() {
+        let mut g = Gate::new();
+        let m = g.registry.add_mode();
+        g.leader.bind_leader(VK_CAPS, m);
+        g.registry.table_mut(m).insert(0x02, binding("x"));
+        g.decide(down(VK_CAPS, 0), Mods::default());
+        assert_eq!(
+            g.decide_mouse(MouseButton::Left, Mods::default()),
+            Decision::Pass
+        );
+    }
+
+    #[test]
+    fn exit_and_forward_leaves_mode_and_passes() {
+        // AHK KeymapManager.ahk:613-619：鼠标模式内按任意键 → 退出 + 转发该键
+        let mut g = Gate::new();
+        let m = g.registry.add_mode();
+        g.leader.bind_leader(VK_CAPS, m);
+        g.exit_and_forward = true;
+        g.decide(down(VK_CAPS, 0), Mods::default());
+        assert!(g.in_mode());
+        // 按一个没绑定的键：应退出模式并放行
+        assert_eq!(g.decide(down(VK_X, 100), Mods::default()), Decision::Pass);
+        assert!(!g.in_mode(), "应已退出模式");
+    }
+
+    #[test]
+    fn exit_and_forward_does_not_override_bound_keys() {
+        // 有绑定的键仍然执行自己的动作，不该被「转发」逻辑抢走
+        let mut g = Gate::new();
+        let m = g.registry.add_mode();
+        g.leader.bind_leader(VK_CAPS, m);
+        g.registry.table_mut(m).insert(VK_I, binding("CapsLock:*i"));
+        g.exit_and_forward = true;
+        g.decide(down(VK_CAPS, 0), Mods::default());
+        assert_eq!(
+            g.decide(down(VK_I, 100), Mods::default()),
+            Decision::SwallowAndRun {
+                action_id: "CapsLock:*i".into()
+            }
+        );
+        assert!(g.in_mode(), "有绑定的键不该退出模式");
+    }
+
+    #[test]
+    fn mouse_passes_outside_mode_even_if_global_table_has_binding() {
+        // 设计：鼠标动作**只在模式内**生效。
+        // 所以即使全局表（table 0）里塞了鼠标绑定，模式外也必须放行。
+        // 这条能抓住「去掉 !self.in_mode 守卫」的变异。
+        let mut g = Gate::new();
+        g.registry.table_mut(0).insert(0x02, binding("不该触发"));
+        assert_eq!(
+            g.decide_mouse(MouseButton::Right, Mods::default()),
+            Decision::Pass
+        );
+    }
+
+    #[test]
+    fn exit_and_forward_does_not_override_bound_mouse_button() {
+        // 键盘路径有同名测试，但**鼠标**路径是另一段代码，必须单独测。
+        // 变异测试发现：只测键盘时，把鼠标分支的守卫改坏不会红。
+        let mut g = Gate::new();
+        let m = g.registry.add_mode();
+        g.leader.bind_leader(VK_CAPS, m);
+        g.registry
+            .table_mut(m)
+            .insert(0x02, binding("鼠标右键:singlePress"));
+        g.exit_and_forward = true;
+        g.decide(down(VK_CAPS, 0), Mods::default());
+        assert_eq!(
+            g.decide_mouse(MouseButton::Right, Mods::default()),
+            Decision::SwallowAndRun {
+                action_id: "鼠标右键:singlePress".into()
+            },
+            "已绑定的鼠标键应执行自己的动作，不该被转发逻辑抢走"
+        );
+        assert!(g.in_mode(), "有绑定的鼠标键不该退出模式");
     }
 }

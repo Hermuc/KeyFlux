@@ -55,8 +55,9 @@ mod win_impl {
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, PeekMessageW, SetWindowsHookExW, TranslateMessage,
-        UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, PM_REMOVE, WH_KEYBOARD_LL, WM_KEYDOWN,
-        WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_REMOVE,
+        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
+        WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
     };
 
     /// 🔴 拦截判定器。钩子回调里同步访问，所以必须是全局的。
@@ -212,6 +213,60 @@ mod win_impl {
                 alt: down(VK_MENU.0 as i32),
                 win: down(VK_LWIN.0 as i32) || down(VK_RWIN.0 as i32),
             }
+        }
+    }
+
+    /// 低级鼠标钩子回调。
+    ///
+    /// 🔴 与键盘钩子同一套铁律：绝不阻塞、绝不 panic、未命中必须放行。
+    ///
+    /// 只处理**按下**：AHK 的 `MouseKeymap` 里鼠标绑定都在按下时触发。
+    unsafe extern "system" fn ms_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        unsafe {
+            if ncode >= 0 && INTERCEPT.load(Ordering::Relaxed) {
+                if super::winexec::is_injecting() {
+                    return CallNextHookEx(None, ncode, wparam, lparam);
+                }
+                let button = match wparam.0 as u32 {
+                    WM_LBUTTONDOWN => Some(kf_core::gate::MouseButton::Left),
+                    WM_RBUTTONDOWN => Some(kf_core::gate::MouseButton::Right),
+                    WM_MBUTTONDOWN => Some(kf_core::gate::MouseButton::Middle),
+                    WM_XBUTTONDOWN => {
+                        // MSLLHOOKSTRUCT.mouseData 高字 = XBUTTON1(1)/XBUTTON2(2)
+                        let data = &*(lparam.0 as *const MSLLHOOKSTRUCT);
+                        let which = (data.mouseData >> 16) & 0xFFFF;
+                        Some(if which == 1 {
+                            kf_core::gate::MouseButton::X1
+                        } else {
+                            kf_core::gate::MouseButton::X2
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(b) = button {
+                    if let Some(gate) = (&raw mut GATE).as_mut().and_then(|g| g.as_mut()) {
+                        let d = gate.decide_mouse(b, current_mods());
+                        if d.blocks() {
+                            if let Some(action) = d.action_id() {
+                                if let Some(q) = ACTIONS.get() {
+                                    let _ = q.send(action.to_string());
+                                }
+                            }
+                            return LRESULT(1);
+                        }
+                    }
+                }
+            }
+            CallNextHookEx(None, ncode, wparam, lparam)
+        }
+    }
+
+    /// 安装鼠标钩子。
+    pub fn install_mouse() -> Result<HHOOK, String> {
+        unsafe {
+            let hmod = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
+            SetWindowsHookExW(WH_MOUSE_LL, Some(ms_proc), Some(hmod.into()), 0)
+                .map_err(|e| format!("SetWindowsHookExW(mouse): {e}"))
         }
     }
 
@@ -388,6 +443,22 @@ fn main() {
             eprintln!("安装钩子失败: {e}");
             std::process::exit(3);
         }
+    };
+
+    // 鼠标钩子只在拦截模式下装 —— 阶段 1 的影子记录器不需要它
+    let _mouse_hook = if intercept {
+        match win_impl::install_mouse() {
+            Ok(h) => {
+                println!("  鼠标钩子已安装。");
+                Some(h)
+            }
+            Err(e) => {
+                eprintln!("  安装鼠标钩子失败: {e}（鼠标动作将不可用）");
+                None
+            }
+        }
+    } else {
+        None
     };
     if intercept {
         println!("钩子已安装（**拦截模式**）。命中的键会被吞掉；未命中的键正常放行。");

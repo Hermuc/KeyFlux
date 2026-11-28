@@ -54,7 +54,7 @@ pub use chord::{parse_ahk_hotkey, Device, ParsedHotkey};
 pub use config::migrate::WinMatch;
 pub use executor::{ExecError, Executor};
 pub use expr::{eval, lex, parse, Expr, Host, Value};
-pub use gate::{Decision, Gate};
+pub use gate::{Decision, Gate, MouseButton};
 pub use hotkey::{
     Binding, KeyEvent, KeyOutcome, LeaderMachine, ModeRegistry, ModeTable, Mods, StackChange,
 };
