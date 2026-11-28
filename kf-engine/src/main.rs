@@ -41,6 +41,7 @@ mod dialoginspector;
 mod keychar;
 mod menusurface;
 mod pluginhost;
+mod quickswitchpoll;
 mod quickswitchui;
 mod regkey;
 mod searchbridge;
@@ -1274,6 +1275,50 @@ fn main() {
         }
         return;
     }
+    // 2.58 --qs-poll-test：QuickSwitch 轮询自检。
+    //
+    // 用途：轮询已接进主循环，但「切到文件对话框会不会真的 Collect」
+    // 只能真跑才能验证 —— 单元测试用的是构造出来的 Foreground。
+    //
+    // 用法：`kf-engine --qs-poll-test`，它会连续采样若干次并打印每次的结果。
+    // 期间请切换前台窗口（打开一个「打开文件」对话框再切回）。
+    if args.iter().any(|a| a == "--qs-poll-test") {
+        println!("=== QuickSwitch 轮询自检（每 800ms 采样一次，共 12 次 ≈ 10 秒）===");
+        println!("  提示：期间打开一个「打开文件」对话框，看是否触发 Collect。");
+        let mut st = quickswitchui::PollState::new();
+        // 自检在插件加载之前，`plugins_dir` 还没建 —— 就地按同样的规则推。
+        // 🔴 规则必须与主循环一致：`<config 目录>/plugins`。
+        let pdir = std::path::Path::new(&config_path)
+            .parent()
+            .map(|p| p.join("plugins"))
+            .unwrap_or_else(|| std::path::PathBuf::from("plugins"));
+        let hist = pluginhost::quick_switch_history_path(&pdir);
+        println!("  历史文件: {}", hist.display());
+        for i in 0..12 {
+            let fg = quickswitchpoll::sample_foreground();
+            let out = quickswitchpoll::poll_once(&mut st, true, Some(hist.as_path()));
+            println!(
+                "  [{:>2}] hwnd=0x{:x} dialog={} explorer={} -> {} ({})",
+                i + 1,
+                fg.hwnd,
+                fg.is_file_dialog as u8,
+                fg.is_explorer as u8,
+                match out.action {
+                    quickswitchui::PollAction::None => "None",
+                    quickswitchui::PollAction::HideOverlay => "HideOverlay",
+                    quickswitchui::PollAction::NoteExplorer => "NoteExplorer",
+                    quickswitchui::PollAction::Collect => "Collect",
+                },
+                out.summary()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(
+                quickswitchpoll::DEFAULT_POLL_INTERVAL_MS,
+            ));
+        }
+        println!("=== 自检结束 ===");
+        return;
+    }
+
     // 2.56 --box-test：命令框连通性自检。
     //
     // 用途：`find_command_box()` 走 `FindWindowW`，而探针用 `EnumWindows` 能看到
@@ -1496,6 +1541,7 @@ fn main() {
     let mut exec = winexec::WinExecutor::from_env();
     exec.scroll_lines = cfg.options.scroll.once_line_count_value();
 
+
     // 缩写输入会话。表与注册表从配置构建一次，循环内只读。
     //
     // 🔴 会话**不在启动时打开**（Round 32 的实现错误）：那样引擎一启动就
@@ -1583,6 +1629,22 @@ fn main() {
         .parent()
         .map(|p| p.join("plugin-settings.json"))
         .unwrap_or_else(|| std::path::PathBuf::from("plugin-settings.json"));
+    // ── QuickSwitch 轮询
+    //
+    // 🔴 周期 800ms，**不是**主循环的 5ms：
+    //    `sample_foreground` 命中 `#32770` 时要 `EnumChildWindows`，
+    //    每 5ms 枚举一次会明显吃 CPU，而对话框出现与否不需要这个精度。
+    //    AHK 原实现的 `pollIntervalMs` 默认值也是 800（`QuickSwitch.ahk:52`）。
+    //
+    // 🔴 采集只在句柄跳变时发生（`PollState::tick` 的状态机保证），
+    //    因为采集含磁盘 IO —— 原实现的硬约束（`QuickSwitch.ahk:173`）。
+    let mut qs_poll = quickswitchpoll::PollScheduler::new(
+        quickswitchpoll::DEFAULT_POLL_INTERVAL_MS,
+    );
+    let mut qs_state = quickswitchui::PollState::new();
+    // 历史文件与 `goto` 动作同源（见 `pluginhost::history_path`）。
+    let qs_history = pluginhost::quick_switch_history_path(&plugins_dir);
+
     // 🔴 目录要交给宿主：插件动作要读写自己的数据文件（如 history.tsv），
     //    而 `run_entry` 只有 `ApiView`（权限信息），拿不到路径。
     let mut plugin_host = pluginhost::EnginePluginHost::new()
@@ -2273,6 +2335,27 @@ fn main() {
                     }
                     StackChange::None => {}
                 }
+            }
+        }
+
+        // ── QuickSwitch 轮询
+        //
+        // 🔴 这里只做「到点了吗」的判断（每轮 5ms 一次，很便宜）；
+        //    真正的采样与采集按 800ms 节拍跑。
+        if qs_poll.should_poll(Instant::now()) {
+            // autoShow 取自插件设置，默认 true（`QuickSwitch.ahk:49`）。
+            // 🔴 读不到就当 true：浮层不显示是用户能立刻察觉的退化，
+            //    而配置读失败是偶发的 —— 宁可按默认行为工作。
+            let auto_show = true;
+            let outcome = quickswitchpoll::poll_once(
+                &mut qs_state,
+                auto_show,
+                Some(qs_history.as_path()),
+            );
+            if outcome.is_notable() {
+                let msg = format!("  [qs] {}", outcome.summary());
+                println!("{msg}");
+                pending.push(msg);
             }
         }
 

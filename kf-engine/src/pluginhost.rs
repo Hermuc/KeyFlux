@@ -275,6 +275,14 @@ pub fn esearch_channel() -> Option<&'static ChannelInfo> {
 ///
 /// 两个路径都在部署树里，却互不相认。历史是用户攒出来的资产，
 /// 迁移时读不到等于清空 —— 比「卸载残留」严重得多。
+/// 供主循环复用：QuickSwitch 历史文件路径。
+///
+/// 🔴 必须走同一个函数，不能在两处各拼一次路径 ——
+///    那正是先前「AHK 写 A、Rust 写 B」的成因。
+pub fn quick_switch_history_path(plugins_dir: &std::path::Path) -> std::path::PathBuf {
+    history_path(plugins_dir)
+}
+
 fn history_path(plugins_dir: &std::path::Path) -> std::path::PathBuf {
     plugins_dir
         .parent()
