@@ -81,10 +81,16 @@ mod imp {
 
     /// 找并加载托盘图标。
     ///
-    /// 查找顺序（与部署形态一致）：
-    ///   1. `<exe 目录>/../bin/icons/logo.ico`  —— 开发态（target/release/）
-    ///   2. `<exe 目录>/icons/logo.ico`        —— 部署态（exe 与 icons 同级）
-    ///   3. `<exe 目录>/../icons/logo.ico`
+    /// 查找顺序，覆盖两种部署形态：
+    ///
+    /// | 形态 | exe 在哪 | 图标在哪 | 相对路径 |
+    /// |---|---|---|---|
+    /// | 部署 | `KeyFlux-compiled/bin/` | 同目录 `icons/` | `icons/` |
+    /// | 开发 | `kf-engine/target/release/` | `<仓库>/bin/icons/` | `../../../bin/icons/` |
+    ///
+    /// 🔴 第一版写的是 `../bin/icons/` —— 从 `target/release/` 往上**两级**是
+    ///    `target/`，不是仓库根，三个候选全落空，图标照样空白。
+    ///    实测：`target/release/../bin` = `target/bin`（不存在）。
     ///
     /// 都找不到就返回 None，调用方打印警告 —— 空白图标比「假装成功」诚实。
     fn load_tray_icon() -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
@@ -93,12 +99,17 @@ mod imp {
 
         let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
         let candidates = [
+            // 部署态：exe 与 icons 同级（KeyFlux-compiled/bin/）
+            exe_dir.join("icons").join("logo.ico"),
+            // 开发态：kf-engine/target/release/ -> 仓库根 -> bin/icons/
             exe_dir
+                .join("..")
+                .join("..")
                 .join("..")
                 .join("bin")
                 .join("icons")
                 .join("logo.ico"),
-            exe_dir.join("icons").join("logo.ico"),
+            // 兜底：上一级
             exe_dir.join("..").join("icons").join("logo.ico"),
         ];
         for path in candidates {
