@@ -1,4 +1,4 @@
-﻿# 把计划任务 KeyFlux 从 AHK 版切到 Rust 版，或切回。
+# 把计划任务 KeyFlux 从 AHK 版切到 Rust 版，或切回。
 #
 # 用法（切换需要管理员，Status 不需要）：
 #   .\switch-engine.ps1 -To Rust
@@ -119,7 +119,20 @@ function Set-TaskToRust {
 
   # 与 AHK 版同样的形态：cmd.exe /c if exist <exe> start "" <exe> <args>
   # 这样任务属性里能直接看到完整命令行，便于回滚时比对。
-  $inner = 'if exist "{0}" start "" "{0}" --config "{1}" --log "{2}" --intercept' -f $RustExe, $Config, $Log
+  #
+  # 🔴 必须显式设 KF_ALLOW_INPUT=1 和 KF_EXEC_DRY=0（Round 89c）。
+  #
+  #    `WinExecutor::from_env()`（winexec.rs:717-731）默认是
+  #    `allow_input=false` + `dry_run=true` —— 那是开发期防误注入的开关，
+  #    **AHK 版没有对应物**。
+  #
+  #    漏掉它的后果不是「某个键不灵」，而是**所有动作都不执行**：
+  #    热键、缩写命令、插件动作全部返回
+  #    `input injection disabled (set KF_ALLOW_INPUT=1 to enable)`。
+  #    而控制台仍会打印「▶ 执行 [...] 完成」—— 那只是流程跑完，不是真的发出去了。
+  #
+  #    实测：不设变量时 `--exec-test F 模式:singlePress` 直接失败。
+  $inner = 'if exist "{0}" set "KF_ALLOW_INPUT=1" && set "KF_EXEC_DRY=0" && start "" "{0}" --config "{1}" --log "{2}" --intercept' -f $RustExe, $Config, $Log
   $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument ("/c $inner") `
     -WorkingDirectory 'D:\PortableApps\KeyFlux-compiled'
 
