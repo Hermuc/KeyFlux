@@ -41,6 +41,7 @@ mod dialoginspector;
 mod keychar;
 mod menusurface;
 mod pluginhost;
+mod quickswitchoverlay;
 mod quickswitchpoll;
 mod quickswitchui;
 mod regkey;
@@ -1308,6 +1309,159 @@ fn main() {
         }
         return;
     }
+    // 2.59 --qs-overlay-test：浮层渲染自检。
+    //
+    // 用途：浮层窗口层已实现，但「真的画出来了没有」只能真跑才知道。
+    // 单元测试能验证几何与命中，验证不了「窗口里有没有像素」。
+    //
+    // 做法：在屏幕左上角造一个假的对话框矩形，显示浮层，
+    // 然后回读窗口像素，报告非背景色的像素数。
+    if args.iter().any(|a| a == "--qs-overlay-test") {
+        println!("=== QuickSwitch 浮层自检 ===");
+        let mut ow = quickswitchoverlay::OverlayWindow::new();
+        // 造一个 800x600 的假对话框，放在 (200,150)。
+        let dlg = quickswitchui::Rect {
+            x: 200,
+            y: 150,
+            w: 800,
+            h: 600,
+        };
+        // 1920x1040 的工作区（1920x1080 减 40px 任务栏）。
+        let work = quickswitchui::Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1040,
+        };
+        let rows: Vec<String> = vec![
+            "D:\\UserData\\Downloads\t30 次 · 刚刚".to_string(),
+            "D:\\PortableApps\\optics-report\t2 次 · 3 天前".to_string(),
+            "D:\\Repos\\KeyFlux-source\t1 次 · 11-20".to_string(),
+            "C:\\Users\\An1\t5 次 · 昨天".to_string(),
+        ];
+        match ow.show(dlg, work, &rows) {
+            Some(p) => {
+                println!(
+                    "  面板: ({},{}) {}x{} 行={} 放置={}",
+                    p.x,
+                    p.y,
+                    p.w,
+                    p.h,
+                    p.rows,
+                    p.placement.name()
+                );
+                // 🔴 必须自己跑消息泵，否则 `WM_PAINT` 永远到不了 wndproc。
+                //
+                //    `WM_PAINT` 是投递到**线程消息队列**的，只有 `PeekMessage`
+                //    + `DispatchMessage` 才会把它分发给窗口过程。
+                //    早先这里只 `sleep`，结果窗口可见、矩形正确、内容却是
+                //    终端窗口的残影 —— 因为 paint 从未被调用过。
+                //
+                //    主循环本身有消息泵（`pump_once`），所以生产路径没这个问题；
+                //    只有这条自检路径需要显式泵。
+                for _ in 0..20 {
+                    pump_messages_for(20);
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                if let Some((cw, ch)) = ow.client_size() {
+                    println!("  客户区: {cw}x{ch}");
+                }
+                match ow.debug_state() {
+                    Some((vis, r, ws)) => println!(
+                        "  诊断: IsWindowVisible={vis} WS_VISIBLE={ws} 实际矩形=({},{}) {}x{}",
+                        r.x, r.y, r.w, r.h
+                    ),
+                    None => println!("  诊断: 无窗口句柄"),
+                }
+                // 命中自检。
+                let s = quickswitchui::LayoutSpec::default();
+                for (name, px, py) in [
+                    ("标题区", 10, 5),
+                    ("第0行", 10, s.chrome_h + 5),
+                    ("第1行", 10, s.chrome_h + s.row_h + 5),
+                    ("空白行", 10, s.chrome_h + 6 * s.row_h + 5),
+                    ("窗口外", -5, 5),
+                ] {
+                    println!("  命中[{name}] -> {:?}", ow.hit(px, py));
+                }
+                // ── 像素回读：证明真的画了东西
+                //
+                // 只看「窗口创建成功」不够 —— 空窗口也是创建成功。
+                // 必须确认客户区里有非背景色的像素（文字/高亮）。
+                match ow.read_back_pixels() {
+                    Some(hist) => {
+                        let total: usize = hist.values().sum();
+                        let mut sorted: Vec<_> = hist.iter().collect();
+                        sorted.sort_by(|a, b| b.1.cmp(a.1));
+                        println!("  像素回读: 采样={total} 不同颜色={}", hist.len());
+                        for (c, n) in sorted.iter().take(5) {
+                            let c = **c;
+                            let n = *n;
+                            // COLORREF = 0x00BBGGRR
+                            let b = (c >> 16) & 0xFF;
+                            let g = (c >> 8) & 0xFF;
+                            let r = c & 0xFF;
+                            println!("    0x{c:06X} (R{r:02X} G{g:02X} B{b:02X}): {n}");
+                        }
+                        let bg = quickswitchoverlay::OverlayWindow::bg_colorref();
+                        let bg_n = hist.get(&bg).copied().unwrap_or(0);
+                        let non_bg = total.saturating_sub(bg_n);
+                        println!("  背景色命中: {bg_n} / {total}，非背景: {non_bg}");
+                        if total == 0 {
+                            println!("  ✗ 失败：一个像素都没读到");
+                        } else if bg_n == 0 {
+                            println!("  ✗ 失败：背景色一像素未命中 —— 绘制没生效");
+                        } else if non_bg == 0 {
+                            println!("  ✗ 失败：只有背景色，文字没画出来");
+                        } else {
+                            println!("  ✓ 通过：底色 {bg_n} px + 内容 {non_bg} px");
+                        }
+                    }
+                    None => println!("  ✗ 失败：回读返回空"),
+                }
+
+                // ── 点击链路自检：模拟点第 1 行，确认能取回行号与路径
+                //
+                // 不真的发鼠标事件（那需要屏幕坐标且会受 DPI 影响），
+                // 而是直接投递 `WM_LBUTTONUP` 到浮层窗口 ——
+                // 走的正是真实点击会走的那条 wndproc 分支。
+                {
+                    use windows::Win32::Foundation::{LPARAM, WPARAM};
+                    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_LBUTTONUP};
+                    let s = quickswitchui::LayoutSpec::default();
+                    let click_y = s.chrome_h + s.row_h + 5; // 第 1 行
+                    let lp = ((click_y as isize) << 16) | 10isize;
+                    if let Some(h) = ow.raw_hwnd() {
+                        let posted = unsafe { PostMessageW(Some(h), WM_LBUTTONUP, WPARAM(0), LPARAM(lp)) };
+                        println!("  投递 WM_LBUTTONUP(第1行) -> {posted:?}");
+                        pump_messages_for(20);
+                        match ow.take_click() {
+                            Some(Some(row)) => {
+                                let text = ow.row_text(row).unwrap_or_default();
+                                let path = text.split('\t').next().unwrap_or("");
+                                println!("  ✓ 点击命中第 {row} 行，路径={path}");
+                            }
+                            Some(None) => println!("  ✗ 点击未命中任何行"),
+                            None => println!("  ✗ 没取到点击记录"),
+                        }
+                    }
+                }
+
+                // 🔴 写标记文件供外部抓屏同步：
+                //    单纯 sleep 无法与外部脚本对齐（谁先谁后不确定），
+                //    标记文件出现 = 浮层已经在屏幕上。
+                let _ = std::fs::write("D:\\PortableApps\\_Temp\\qs_overlay_ready.flag", format!("{} {} {} {}", p.x, p.y, p.w, p.h));
+                println!("  浮层保持显示 6 秒供截图...");
+                std::thread::sleep(std::time::Duration::from_millis(6000));
+                let _ = std::fs::remove_file("D:\\PortableApps\\_Temp\\qs_overlay_ready.flag");
+                ow.hide();
+                println!("=== 自检结束 ===");
+            }
+            None => println!("  ✗ 浮层创建失败"),
+        }
+        return;
+    }
+
     // 2.58 --qs-poll-test：QuickSwitch 轮询自检。
     //
     // 用途：轮询已接进主循环，但「切到文件对话框会不会真的 Collect」
@@ -1676,6 +1830,8 @@ fn main() {
         quickswitchpoll::DEFAULT_POLL_INTERVAL_MS,
     );
     let mut qs_state = quickswitchui::PollState::new();
+    // 浮层窗口：懒创建（首次 ShowOverlay 才建窗），复用同一个 HWND。
+    let mut qs_overlay = quickswitchoverlay::OverlayWindow::new();
     // 历史文件与 `goto` 动作同源（见 `pluginhost::history_path`）。
     let qs_history = pluginhost::quick_switch_history_path(&plugins_dir);
     // `autoShow`：默认 true（`QuickSwitch.ahk:49`）。
@@ -2377,6 +2533,28 @@ fn main() {
             }
         }
 
+        // ── QuickSwitch 浮层点击处理
+        //
+        // 浮层的鼠标消息由它自己的 wndproc 收（`WS_EX_NOACTIVATE` 只挡激活，
+        // 不挡鼠标），这里每轮取走结果。取走式而非只读，避免重复跳转。
+        if let Some(clicked) = qs_overlay.take_click() {
+            match clicked {
+                Some(row) => {
+                    if let Some(text) = qs_overlay.row_text(row) {
+                        // 行文本是 `<path>\t<附加信息>`，切出路径部分。
+                        let path = text.split('\t').next().unwrap_or("").to_string();
+                        let msg = handle_qs_pick(&path, &qs_history, &mut qs_overlay);
+                        println!("{msg}");
+                        pending.push(msg);
+                    }
+                }
+                None => {
+                    // 点了标题区或空白行：不跳转，但要留痕便于排查。
+                    pending.push("  [qs] 点击未命中有效行".to_string());
+                }
+            }
+        }
+
         // ── QuickSwitch 轮询
         //
         // 🔴 这里只做「到点了吗」的判断（每轮 5ms 一次，很便宜）；
@@ -2390,6 +2568,21 @@ fn main() {
                 qs_auto_show,
                 Some(qs_history.as_path()),
             );
+            // ── 落副作用：显示/隐藏浮层
+            //
+            // 🔴 这里才真正建窗。`poll_once` 只判断「该做什么」，
+            //    不碰窗口 —— 那样它才能脱离 GUI 测试。
+            match outcome.action {
+                quickswitchui::PollAction::ShowOverlay => {
+                    show_qs_overlay(&mut qs_overlay, &qs_state, &outcome.candidates, &mut pending);
+                }
+                quickswitchui::PollAction::HideOverlay if qs_overlay.is_created() => {
+                    qs_overlay.hide();
+                    pending.push("  [qs] 浮层已隐藏".to_string());
+                }
+                _ => {}
+            }
+
             if outcome.is_notable() {
                 let msg = format!("  [qs] {}", outcome.summary());
                 println!("{msg}");
@@ -2901,6 +3094,138 @@ fn run_action_by_id(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
         }
     }
     Err(format!("找不动作: {action_id}"))
+}
+
+/// 处理浮层点选：在对话框内跳转，成功后关闭浮层。
+///
+/// 返回一行日志。
+///
+/// # 为什么失败时不关浮层
+///
+/// 跳转可能因为「对话框已不在前台」「路径没了」等原因失败。
+/// 这时关掉浮层等于把用户刚点的东西收走，还没告诉他为什么 ——
+/// 保留浮层，让用户能重试或换个候选。
+///
+/// # 成功后立刻关
+///
+/// 对应 AHK 的 `_QuickSwitchOnPick`：跳转成功即 `HideOverlay`。
+/// 留着不关会挡住对话框里刚跳过去的内容。
+fn handle_qs_pick(
+    path: &str,
+    history: &std::path::Path,
+    overlay: &mut quickswitchoverlay::OverlayWindow,
+) -> String {
+    if path.is_empty() {
+        return "  [qs] 点选失败：路径为空".to_string();
+    }
+
+    // 找当前文件对话框。
+    let Some(hwnd) = pluginhost::current_file_dialog() else {
+        return "  [qs] 点选失败：当前前台不是文件对话框".to_string();
+    };
+
+    match pluginhost::jump_in_dialog(hwnd, path) {
+        Ok(()) => {
+            overlay.hide();
+            // 跳转成功 = 一次访问，记进历史（与 goto 一致）。
+            let now = pluginhost::now_unix();
+            let (mut store, _) = kf_core::quickswitch::history::load(history);
+            kf_core::quickswitch::history::record(&mut store, path, now);
+            let _ = kf_core::quickswitch::history::save(history, &store, 100);
+            format!("  [qs] 已跳转到 {path}，浮层关闭")
+        }
+        Err(e) => format!("  [qs] 跳转失败（浮层保留）: {e}"),
+    }
+}
+
+/// 泵若干条线程消息（自检用）。
+///
+/// 返回本轮分发的消息数。
+///
+/// # 为什么需要它
+///
+/// `WM_PAINT` / `WM_LBUTTONUP` 都是投递到线程消息队列的，
+/// 没有 `PeekMessage`+`DispatchMessage` 就不会到达窗口过程。
+/// 自检路径没有主循环，必须自己泵。
+fn pump_messages_for(budget: usize) -> usize {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    };
+
+    let mut n = 0;
+    for _ in 0..budget {
+        let mut msg = MSG::default();
+        // SAFETY: msg 是本栈结构；PM_REMOVE 表示取走。
+        let got = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) };
+        if !got.as_bool() {
+            break;
+        }
+        unsafe {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        n += 1;
+    }
+    n
+}
+
+/// 显示 QuickSwitch 浮层。
+///
+/// # 为什么候选文本要带「访问次数」后缀
+///
+/// 浮层只有一列，没有标题栏（C16 定的范围）。用户看到一串目录名时，
+/// 很难判断为什么第一个排在最前 —— 带上次数能直接解释排序。
+///
+/// 同时保留完整路径：点选时要从这一行还原出目标目录，
+/// 所以文本必须是 `路径` 在前、附加信息在后，且用固定分隔符。
+fn show_qs_overlay(
+    overlay: &mut quickswitchoverlay::OverlayWindow,
+    state: &quickswitchui::PollState,
+    candidates: &[kf_core::quickswitch::rank::Candidate],
+    pending: &mut Vec<String>,
+) {
+    use windows::Win32::Foundation::HWND;
+
+    // 需要对话框句柄来算锚点与工作区。
+    let hwnd = HWND(state.dialog_hwnd() as *mut std::ffi::c_void);
+    if hwnd.0.is_null() {
+        pending.push("  [qs] 浮层跳过：没有对话框句柄".to_string());
+        return;
+    }
+
+    let Some(dlg) = quickswitchoverlay::window_rect(hwnd) else {
+        pending.push("  [qs] 浮层跳过：读不到对话框矩形".to_string());
+        return;
+    };
+    let Some(work) = quickswitchoverlay::work_area(hwnd) else {
+        pending.push("  [qs] 浮层跳过：读不到工作区".to_string());
+        return;
+    };
+
+    if candidates.is_empty() {
+        pending.push("  [qs] 浮层跳过：没有候选".to_string());
+        return;
+    }
+
+    // 行文本：`<path>` 在前，后面跟次数与相对时间。
+    // 🔴 点选时按第一个 `\t` 切出路径 —— 路径本身不会含制表符。
+    let rows: Vec<String> = candidates
+        .iter()
+        .map(|c| format!("{}\t{} 次 · {}", c.path, c.count, c.relative_time))
+        .collect();
+
+    match overlay.show(dlg, work, &rows) {
+        Some(p) => pending.push(format!(
+            "  [qs] 浮层显示于 ({},{}) {}x{} 行={} 放置={}",
+            p.x,
+            p.y,
+            p.w,
+            p.h,
+            p.rows,
+            p.placement.name()
+        )),
+        None => pending.push("  [qs] 浮层创建失败".to_string()),
+    }
 }
 
 /// 模板含占位符时展开，否则原样返回（避免无谓的剪贴板操作）。

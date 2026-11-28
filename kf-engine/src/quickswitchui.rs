@@ -186,6 +186,62 @@ pub fn anchor_rect(dlg: Rect, work: Rect, spec: LayoutSpec) -> PanelRect {
     }
 }
 
+// ── 命中测试（纯逻辑，可脱离窗口测试）──────────────────────
+//
+// 浮层是自绘的，没有子控件，所以「点到了哪一行」必须自己算。
+// 这一层只做算术，不碰 Win32 —— 因此能用单元测试穷举边界。
+
+/// 点击落在第几行。
+///
+/// # 为什么返回 `Option` 而不是用 -1 表示「没点中」
+///
+/// 负数哨兵在 Rust 里是反模式：调用方很容易忘了检查而直接下标，
+/// 于是 `rows[-1]` 变成 panic 或（在有符号转换处）一个巨大的 usize。
+/// `Option` 让「没点中」在类型层面必须被处理。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HitResult {
+    /// 点在某一行上（0 基）。
+    Row(usize),
+    /// 点在窗口内但不在任何行上（标题区、行间空隙、超出候选数）。
+    Inside,
+    /// 点在窗口外。
+    Outside,
+}
+
+/// 判定一个窗口内坐标落在哪一行。
+///
+/// `panel` 是 [`anchor_rect`] 算出的矩形，`px`/`py` 是**窗口内**坐标
+/// （左上角为 0,0），不是屏幕坐标 —— 转换由调用方做，本函数保持纯算术。
+///
+/// `candidate_count` 是实际候选数：行高固定，但最后几行可能没有内容。
+/// 点在空白行上要算 [`HitResult::Inside`]，不能算命中 ——
+/// 否则用户点空白处会跳到某个不相干的目录。
+pub fn hit_test(panel: PanelRect, spec: LayoutSpec, px: i32, py: i32, candidate_count: usize) -> HitResult {
+    if px < 0 || py < 0 || px >= panel.w || py >= panel.h {
+        return HitResult::Outside;
+    }
+    // 标题区（chrome）不算行。
+    let rel = py - spec.chrome_h;
+    if rel < 0 {
+        return HitResult::Inside;
+    }
+    let row = (rel / spec.row_h) as usize;
+    if row >= candidate_count {
+        return HitResult::Inside;
+    }
+    HitResult::Row(row)
+}
+
+/// 一行在窗口内的矩形（用于绘制与命中高亮）。
+pub fn row_rect(panel: PanelRect, spec: LayoutSpec, row: usize) -> Rect {
+    Rect {
+        x: 0,
+        y: spec.chrome_h + row as i32 * spec.row_h,
+        w: panel.w,
+        h: spec.row_h,
+    }
+}
+
 // ── 轮询状态机 ─────────────────────────────────────────────
 //
 // 对应 `QuickSwitch.ahk:166-217` 的 `_QuickSwitchPoll`。
@@ -600,6 +656,91 @@ mod tests {
             PollAction::Collect,
             "对话框重新出现要重新采集"
         );
+    }
+
+    /// 点在窗口外 → `Outside`。
+    #[test]
+    fn hit_test_outside_panel() {
+        let p = anchor_rect(dlg(), work(), LayoutSpec::default());
+        let s = LayoutSpec::default();
+        assert_eq!(hit_test(p, s, -1, 10, 8), HitResult::Outside, "左侧越界");
+        assert_eq!(hit_test(p, s, 10, -1, 8), HitResult::Outside, "上方越界");
+        assert_eq!(hit_test(p, s, p.w, 10, 8), HitResult::Outside, "右侧越界");
+        assert_eq!(hit_test(p, s, 10, p.h, 8), HitResult::Outside, "下方越界");
+    }
+
+    /// 标题区不算行。
+    ///
+    /// 🔴 缺了这条，用户点标题会跳到第一行 —— 看起来像「点空白就跳转」。
+    #[test]
+    fn hit_test_header_is_not_a_row() {
+        let p = anchor_rect(dlg(), work(), LayoutSpec::default());
+        let s = LayoutSpec::default();
+        assert_eq!(hit_test(p, s, 10, 0, 8), HitResult::Inside);
+        assert_eq!(
+            hit_test(p, s, 10, s.chrome_h - 1, 8),
+            HitResult::Inside,
+            "标题区最后 1px 仍是标题"
+        );
+    }
+
+    /// 每一行的上下边界都要精确。
+    #[test]
+    fn hit_test_row_boundaries() {
+        let p = anchor_rect(dlg(), work(), LayoutSpec::default());
+        let s = LayoutSpec::default();
+        // 第 0 行从 chrome_h 开始。
+        assert_eq!(hit_test(p, s, 10, s.chrome_h, 8), HitResult::Row(0));
+        assert_eq!(
+            hit_test(p, s, 10, s.chrome_h + s.row_h - 1, 8),
+            HitResult::Row(0),
+            "第 0 行最后一 px 仍是第 0 行"
+        );
+        assert_eq!(
+            hit_test(p, s, 10, s.chrome_h + s.row_h, 8),
+            HitResult::Row(1),
+            "下一 px 就是第 1 行"
+        );
+    }
+
+    /// 🔴 点在超出候选数的空白行 → `Inside`，不能算命中。
+    ///
+    /// 否则用户点浮层下方的空白会跳到某个不相干的目录。
+    #[test]
+    fn hit_test_blank_row_beyond_candidates_is_inside() {
+        let p = anchor_rect(dlg(), work(), LayoutSpec::default());
+        let s = LayoutSpec::default();
+        // 只有 2 个候选，但面板有 8 行高。
+        let y = s.chrome_h + 5 * s.row_h;
+        assert_eq!(hit_test(p, s, 10, y, 2), HitResult::Inside);
+        // 第 1 行仍在范围内。
+        assert_eq!(hit_test(p, s, 10, s.chrome_h + s.row_h, 2), HitResult::Row(1));
+    }
+
+    /// 零候选时任何点击都不命中。
+    #[test]
+    fn hit_test_with_no_candidates() {
+        let p = anchor_rect(dlg(), work(), LayoutSpec::default());
+        let s = LayoutSpec::default();
+        assert_eq!(hit_test(p, s, 10, s.chrome_h, 0), HitResult::Inside);
+    }
+
+    /// `row_rect` 与 `hit_test` 必须一致 —— 画在哪就该点到哪。
+    ///
+    /// 这两个函数各算一次行位置，算错一个就会出现「看到的和点到的不是同一行」。
+    #[test]
+    fn row_rect_agrees_with_hit_test() {
+        let p = anchor_rect(dlg(), work(), LayoutSpec::default());
+        let s = LayoutSpec::default();
+        for row in 0..4usize {
+            let r = row_rect(p, s, row);
+            let mid = r.y + r.h / 2;
+            assert_eq!(
+                hit_test(p, s, r.x + 5, mid, 8),
+                HitResult::Row(row),
+                "第 {row} 行的矩形中点必须命中第 {row} 行"
+            );
+        }
     }
 
     /// 🔴 浮层该显示时必须**返回动作**，不能只改状态。

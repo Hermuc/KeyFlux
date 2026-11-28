@@ -489,7 +489,7 @@ pub fn month_day(ts: i64) -> String {
 /// 在那种窗口上发 `Alt+D` 会把地址栏输入打到别处，甚至触发意外操作。
 /// `classify_window` 做的是**签名控件**判别（`Edit id=1148` 等），
 /// 正是为了排除这类误判（见 `dialoginspector` 的模块文档）。
-fn current_file_dialog() -> Option<windows::Win32::Foundation::HWND> {
+pub fn current_file_dialog() -> Option<windows::Win32::Foundation::HWND> {
     use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
 
     // SAFETY: GetForegroundWindow 无入参、无副作用。
@@ -528,7 +528,7 @@ fn current_file_dialog() -> Option<windows::Win32::Foundation::HWND> {
 ///
 /// 糊成一句「跳转失败」等于没报。AHK 也按 `reason` 分类
 /// （`QuickSwitch.ahk:414-417` 只对 `dir_missing` 弹提示）。
-fn jump_in_dialog(hwnd: windows::Win32::Foundation::HWND, path: &str) -> Result<(), String> {
+pub fn jump_in_dialog(hwnd: windows::Win32::Foundation::HWND, path: &str) -> Result<(), String> {
     match crate::dialoginspector::jump_to(hwnd, path) {
         Ok(()) => Ok(()),
         Err(e) => {
