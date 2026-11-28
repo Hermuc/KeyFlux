@@ -25,9 +25,7 @@
 
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{
-    EnumChildWindows, GetClassNameW, GetDlgCtrlID, GetWindowLongW, GWL_STYLE, WS_VISIBLE,
-};
+use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, GetClassNameW, GetDlgCtrlID};
 
 /// 对话框分类。
 ///
@@ -204,12 +202,16 @@ fn scan_children(hwnd: HWND) -> ChildStats {
 unsafe extern "system" fn enum_child_proc(child: HWND, lparam: LPARAM) -> BOOL {
     let stats = &mut *(lparam.0 as *mut ChildStats);
 
-    // 只统计可见控件。
-    let style = GetWindowLongW(child, GWL_STYLE) as u32;
-    if style & WS_VISIBLE.0 == 0 {
-        return BOOL(1); // 继续枚举
-    }
-
+    // 🔴 **不过滤可见性** —— 与原实现（`DialogInspector.ahk:54-77`）保持一致。
+    //
+    //    Round 101 我自作主张加了 `WS_VISIBLE` 过滤，理由是「收紧更安全」。
+    //    那是错的：文件对话框里存在**故意隐藏**的签名控件 ——
+    //    例如保存框会带一个隐藏的 `Edit id=1152`（文件夹选择器的显示框）。
+    //    过滤后 1152 就看不到了，`FolderPicker` 判别会失效。
+    //
+    //    更根本的问题：我无法在当前环境验证哪种行为正确（见
+    //    `REFACTOR-STATUS.md` 的 2.6 节），所以**必须**跟原实现一致，
+    //    而不是凭「收紧更安全」的直觉改。
     let class = read_class(child);
     let ctrl_id = GetDlgCtrlID(child);
     stats.observe(&class, ctrl_id);
@@ -351,7 +353,10 @@ unsafe extern "system" fn read_dir_proc(child: HWND, lparam: LPARAM) -> BOOL {
     }
 
     if res.ok() {
-        return BOOL(1); // 已有结果，继续枚举但不覆盖
+        // 先到先得：已有结果就**不再覆盖**（原实现 `if (res.ok) continue;`）。
+        // 返回 BOOL(1) 表示继续枚举剩余子窗口 —— 这里继续是为了让
+        // 后续 ToolbarWindow32 也走一遍计数（w_fail/a_fail 是诊断用的）。
+        return BOOL(1);
     }
 
     // 优先 ANSI：原实现就是这个顺序（`DialogInspector.ahk:134-142`），
