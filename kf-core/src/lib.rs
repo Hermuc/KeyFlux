@@ -90,6 +90,7 @@ pub mod mouse;
 pub mod mouserepeat;
 pub mod planexpand;
 pub mod platform;
+pub mod pluginaction;
 pub mod pluginconfig;
 pub mod pluginload;
 pub mod pluginmgr;

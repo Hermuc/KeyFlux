@@ -60,6 +60,22 @@ use kf_core::platform::{FolderResolver, KnownFolder};
 /// 与 `ACTIONS` 同款理由：回调阻塞会被系统卸载钩子。
 static SESSION_CHAR: OnceLock<Sender<char>> = OnceLock::new();
 
+/// 插件动作调用请求 `(plugin_id, action_id)`。
+///
+/// # 为什么走通道而不是直接调用
+///
+/// `run_action_by_id` 是自由函数，拿不到主循环里的 `plugin_mgr`。
+/// 而 `plugin_mgr` 不能全局化：它含 `Box<dyn FnMut>`，
+/// 既不 `Send` 也没有可用的静态生命周期。
+///
+/// 与 `SESSION_CHAR` 同款做法：动作线程发请求，主循环执行。
+///
+/// 🔴 为什么发完立即返回 `Ok(())` 而不是等结果：
+///    同步等待需要双向通道 + 超时，复杂度远超收益。
+///    插件动作失败会经 `record_error` 记日志并发 `plugin_error` 事件，
+///    用户看得到，不必让调用方等。
+static PLUGIN_CALL: OnceLock<Sender<(String, String)>> = OnceLock::new();
+
 /// 动作线程请求开启缩写会话。
 ///
 /// 🔴 钩子回调与动作线程都不能直接动命令框：前者不能阻塞，后者的
@@ -1062,7 +1078,7 @@ fn main() {
     //     这是第一次让 Rust 真的操作系统，所以整条路径默认 dry-run：
     //       必须 KF_EXEC_DRY=0 才真正执行；输入注入还需 KF_ALLOW_INPUT=1。
     if let Some(action_id) = arg_value(&args, "--exec-test") {
-        match run_exec_test(&action_id, &cfg) {
+        match run_exec_test(&action_id, &cfg, &config_path) {
             Ok(()) => println!("  exec-test 完成"),
             Err(e) => {
                 eprintln!("  exec-test 失败: {e}");
@@ -1283,13 +1299,19 @@ fn main() {
     //
     // 插件目录与配置同源：`<config 所在目录>/plugins`。
     // 找不到目录不是错误 —— 用户可能没装任何插件。
+    // 🔴 `plugin_mgr` 必须在**块外**：它持有已注册的动作表，
+    //    出块即销毁 —— 之前就是这样，动作注册了但注册表立刻消失，
+    //    `invoke_action` 永远拿不到任何动作。
+    let mut plugin_mgr = kf_core::pluginmgr::PluginManager::new();
+    let mut plugin_host = pluginhost::EnginePluginHost::new();
+    // 插件动作调用通道：`run_action_by_id` 发请求，主循环执行。
+    let (pc_tx, pc_rx) = mpsc::channel::<(String, String)>();
+    let _ = PLUGIN_CALL.set(pc_tx);
     {
         let plugins_dir = std::path::Path::new(&config_path)
             .parent()
             .map(|p| p.join("plugins"))
             .unwrap_or_else(|| std::path::PathBuf::from("plugins"));
-        let mut plugin_mgr = kf_core::pluginmgr::PluginManager::new();
-        let mut plugin_host = pluginhost::EnginePluginHost::new();
         let report =
             pluginhost::load_all(&plugins_dir, &mut plugin_mgr, &mut plugin_host, &mut events);
         println!("  {}", report.summary());
@@ -1424,6 +1446,29 @@ fn main() {
         //
         //    为什么要等动作跑完：`EnterCapslockAbbr` 在动作里 `begin()` 会话，
         //    提前退出模式会让会话刚开就失去上下文（Round 84 实测）。
+        // ── 插件动作调用
+        //
+        // `run_action_by_id` 只发请求（它拿不到 `plugin_mgr`），在这里执行。
+        // 上限与动作队列一致：防止插件动作自己又触发动作造成单轮无限循环。
+        {
+            const MAX_PLUGIN_CALLS: usize = 8;
+            let mut pn = 0;
+            while pn < MAX_PLUGIN_CALLS {
+                let Ok((pid, aid)) = pc_rx.try_recv() else {
+                    break;
+                };
+                pn += 1;
+                // `invoke_action` 内部已处理失败：记错误 + 发 plugin_error 事件。
+                // 这里只补一行可读日志，不重复报错。
+                let ok = plugin_mgr.invoke_action(&pid, &aid, &mut plugin_host, &mut events);
+                if ok {
+                    println!("  ▶ 插件动作 [{pid}:{aid}] 完成");
+                } else {
+                    println!("  ✗ 插件动作 [{pid}:{aid}] 失败（详见 plugin_error）");
+                }
+            }
+        }
+
         // ── 缩写会话的开启/关闭请求
         //
         // EnterCapslockAbbr / EnterSemicolonAbbr 动作只置标志，真正动命令框
@@ -2218,6 +2263,25 @@ fn run_action_by_id(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
     if action_id == SELECTED_ACTION_ID {
         return run_selected_action(cfg);
     }
+
+    // ── 插件动作：`plugin:<plugin_id>:<action_id>`
+    //
+    // 只发请求，不在这里执行 —— `plugin_mgr` 在主循环作用域内，
+    // 这里拿不到（理由见 `PLUGIN_CALL` 的文档）。
+    //
+    // 🔴 格式错要**报错**而不是当作「找不到动作」：
+    //    两者对用户的意义完全不同 —— 前者是配置写错，后者是插件没加载。
+    if kf_core::pluginaction::is_plugin_action(action_id) {
+        let parsed = kf_core::pluginaction::parse(action_id).ok_or_else(|| {
+            format!("插件动作 id 格式错: {action_id}（应为 plugin:<插件>:<动作>）")
+        })?;
+        let tx = PLUGIN_CALL
+            .get()
+            .ok_or_else(|| "插件通道未初始化".to_string())?;
+        tx.send((parsed.plugin_id.to_string(), parsed.action_id.to_string()))
+            .map_err(|_| "插件通道已关闭".to_string())?;
+        return Ok(());
+    }
     let mut ex = winexec::WinExecutor::from_env();
     ex.scroll_lines = cfg.options.scroll.once_line_count_value();
     let host = RealHost::new();
@@ -2251,13 +2315,65 @@ fn expand_if_needed(plan: ActionPlan) -> Result<ActionPlan, String> {
     kf_core::planexpand::expand_plan(&plan, &ctx).map_err(|e| format!("展开模板失败: {e}"))
 }
 
-fn run_exec_test(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
+fn run_exec_test(action_id: &str, cfg: &LegacyConfig, config_path: &str) -> Result<(), String> {
     let mut ex = winexec::WinExecutor::from_env();
     ex.scroll_lines = cfg.options.scroll.once_line_count_value();
     println!(
         "  exec-test {action_id}  (allow_input={} dry_run={})",
         ex.allow_input, ex.dry_run
     );
+
+    // ── 插件动作：在 exec-test 里**直接**执行，不走 PLUGIN_CALL 通道
+    //
+    // 🔴 exec-test 跑在主循环之前，通道还没建；而且这里就是验证入口，
+    //    同步执行才能把结果报给用户（通道是「发完不等」的）。
+    //
+    // 插件动作在主线程执行是安全的：exec-test 本来就没有钩子。
+    if kf_core::pluginaction::is_plugin_action(action_id) {
+        let parsed = kf_core::pluginaction::parse(action_id).ok_or_else(|| {
+            format!("插件动作 id 格式错: {action_id}（应为 plugin:<插件>:<动作>）")
+        })?;
+        // 插件目录与配置同源：`<config 所在目录>/plugins`（与主循环一致）。
+        let plugins_dir = std::path::Path::new(config_path)
+            .parent()
+            .map(|p| p.join("plugins"))
+            .unwrap_or_else(|| std::path::PathBuf::from("plugins"));
+        let mut mgr = kf_core::pluginmgr::PluginManager::new();
+        let mut ph = pluginhost::EnginePluginHost::new();
+        let mut bus = kf_core::eventbus::EventBus::new();
+        let report = pluginhost::load_all(&plugins_dir, &mut mgr, &mut ph, &mut bus);
+        println!("  {}", report.summary());
+        let ok = mgr.invoke_action(parsed.plugin_id, parsed.action_id, &mut ph, &mut bus);
+        if ok {
+            println!(
+                "  ▶ 插件动作 [{}:{}] 完成",
+                parsed.plugin_id, parsed.action_id
+            );
+            return Ok(());
+        }
+        // 🔴 失败原因必须打出来。
+        //
+        // `invoke_action` 把细节交给 `record_error` → `plugin_error` 事件，
+        // 而 exec-test 的 bus 没有订阅者 —— 事件发出去就消失了。
+        // 只报「详见上方日志」而上方什么都没有，等于没报。
+        for w in ph.take_warnings() {
+            println!("    · {w}");
+        }
+        // 先收集再打印：`errors()` 借用 `mgr`，与后面的 `Err(...)` 无冲突，
+        // 但直接遍历会让借用跨度跨越 `format!`，写起来更绕。
+        let msgs: Vec<String> = mgr
+            .errors()
+            .iter()
+            .map(|e| format!("[{}] {}", e.plugin_id, e.message))
+            .collect();
+        for m in &msgs {
+            println!("    ✗ {m}");
+        }
+        return Err(format!(
+            "插件动作失败: {}:{}",
+            parsed.plugin_id, parsed.action_id
+        ));
+    }
     let host = RealHost::new();
     for (km, key, act) in cfg.all_actions() {
         if format!("{}:{}", km.name, key) == action_id {
