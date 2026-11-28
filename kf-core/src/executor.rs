@@ -61,6 +61,14 @@ pub trait Executor {
     ///
     /// 🔴 不能用「激活失败就 Run」的简化版：微信/QQ 关主窗后驻留托盘，
     /// 简化版会拉起第二个实例。
+    /// 中英文之间插入空格（`type7_text_features.ahk:32-36`）。
+    ///
+    /// 需要读当前选区，见 [`crate::selection`]。
+    fn insert_space_zh_en(&mut self) -> Result<(), ExecError>;
+
+    /// 把鼠标移到文本插入点（`MouseAction::MoveToCaret`）。
+    fn move_to_caret(&mut self) -> Result<(), ExecError>;
+
     fn activate_or_run(
         &mut self,
         win_match: &crate::WinMatch,
@@ -137,10 +145,8 @@ impl ActionPlan {
                         func.modifier_vk()
                             .ok_or(ExecError::NotImplemented("hold_modifier vk"))?,
                     ),
-                    // 唯一真正需要选中文本的
-                    TextFeatureFunc::InsertSpaceZhEn => Err(ExecError::NotImplemented(
-                        "InsertSpaceBetweenZHAndEn (needs SelectionContext)",
-                    )),
+                    // 唯一真正需要选中文本的：读选区 → 插空格 → 写回
+                    TextFeatureFunc::InsertSpaceZhEn => ex.insert_space_zh_en(),
                 }
             }
             ActionPlan::BuiltinCode { code } => match code {
@@ -233,6 +239,17 @@ pub mod mock {
                 .push(Call::Run(target.to_string(), args.map(|s| s.to_string())));
             Ok(())
         }
+        fn insert_space_zh_en(&mut self) -> Result<(), ExecError> {
+            self.calls
+                .push(Call::SendKeys("<insert_space_zh_en>".into()));
+            Ok(())
+        }
+
+        fn move_to_caret(&mut self) -> Result<(), ExecError> {
+            self.calls.push(Call::SendKeys("<move_to_caret>".into()));
+            Ok(())
+        }
+
         fn activate_or_run(
             &mut self,
             win_match: &WinMatch,
@@ -490,26 +507,29 @@ mod tests {
     }
 
     #[test]
-    fn insert_space_reports_not_implemented() {
+    fn insert_space_dispatches_to_executor() {
+        // 行为已改：InsertSpaceZhEn 现在走 Executor::insert_space_zh_en，
+        // 不再报 NotImplemented。真实实现见 kf-engine 的 winexec.rs。
         let p = ActionPlan::TextFeature {
             func: crate::textfeature::TextFeatureFunc::InsertSpaceZhEn,
         };
-        let (_, r) = run_plan(&p, false);
-        assert!(matches!(r, Err(ExecError::NotImplemented(_))));
+        let (calls, r) = run_plan(&p, false);
+        assert!(r.is_ok(), "{r:?}");
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0], Call::SendKeys("<insert_space_zh_en>".into()));
     }
 
     #[test]
-    fn unimplemented_variants_report_explicitly() {
+    fn unrecognized_builtin_reports_platform_error() {
         // 宁可显式报错，也不要静默什么都不做。
-        // 注意：BuiltinCode 现在**可执行**了，只有 Unrecognized 才报错，
-        // 且报的是 Platform（带原文），不再是 NotImplemented。
+        // BuiltinCode 已全部可执行，只有 Unrecognized 会报错（Platform，带原文）。
         let (_, r1) = run_plan(
-            &ActionPlan::TextFeature {
-                func: crate::textfeature::TextFeatureFunc::InsertSpaceZhEn,
+            &ActionPlan::BuiltinCode {
+                code: crate::builtincode::BuiltinCode::Unrecognized("NoSuchFn()".into()),
             },
             false,
         );
-        assert!(matches!(r1, Err(ExecError::NotImplemented(_))));
+        assert!(matches!(r1, Err(ExecError::Platform(_))), "{r1:?}");
     }
 
     #[test]

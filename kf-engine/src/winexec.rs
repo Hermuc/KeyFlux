@@ -189,6 +189,15 @@ fn clear_clipboard() {
     }
 }
 
+/// 剪贴板里是否有指定格式（Win32 的 `IsClipboardFormatAvailable`）。
+///
+/// CF_HDROP = 15 表示「文件列表」，用于区分选中文件还是选中文本。
+fn is_clipboard_format_available(format: u32) -> bool {
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    // SAFETY: 无指针参数。
+    unsafe { IsClipboardFormatAvailable(format) }.is_ok()
+}
+
 /// 读剪贴板纯文本（无内容返回 None）。
 fn read_clipboard_text() -> Option<String> {
     use windows::Win32::Foundation::HGLOBAL;
@@ -1027,6 +1036,126 @@ impl WinExecutor {
         }
         Ok(())
     }
+
+    /// 读当前选区（AHK `SelectionContext.Get`，`SelectionContext.ahk:16-35`）。
+    ///
+    /// 走剪贴板绕道：快照 → 清空 → Ctrl+C → 等 → 读回 → 还原。
+    /// 见 `kf_core::selection` 的模块文档说明为什么没有别的办法。
+    fn get_selection(&mut self) -> Result<kf_core::selection::Selection, ExecError> {
+        use kf_core::selection::{Selection, SelectionKind};
+
+        if !self.allow_input {
+            return Err(ExecError::Platform(
+                "input injection disabled (set KF_ALLOW_INPUT=1 to enable)".into(),
+            ));
+        }
+
+        // AHK 用 ClipboardAll 快照**所有**格式（保住文件类内容）。
+        // 这里只保存纯文本：完整快照需要枚举全部剪贴板格式并逐块复制，
+        // 代价大且易错；只恢复文本是**有意的简化**，已在文档标注。
+        let saved = read_clipboard_text();
+
+        clear_clipboard();
+        // Ctrl+C
+        self.inject(&[InputOp::KeyDown(0x11), InputOp::KeyDown(0x43)])?;
+        self.inject(&[InputOp::KeyUp(0x43), InputOp::KeyUp(0x11)])?;
+
+        // ClipWait(0.4)
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
+        let mut got: Option<String> = None;
+        while std::time::Instant::now() < deadline {
+            if let Some(t) = read_clipboard_text() {
+                got = Some(t);
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // CF_HDROP = 15：剪贴板里是文件列表
+        let is_file = is_clipboard_format_available(15);
+
+        // 还原剪贴板
+        if let Some(ref t) = saved {
+            write_clipboard_text(t);
+        } else {
+            clear_clipboard();
+        }
+
+        match got {
+            Some(content) => Ok(Selection {
+                kind: if is_file {
+                    SelectionKind::File
+                } else {
+                    SelectionKind::Text
+                },
+                // AHK: RTrim(content, "`r`n")
+                content: content.trim_end_matches(['\r', '\n']).to_string(),
+            }),
+            None => Ok(Selection {
+                kind: SelectionKind::Text,
+                content: String::new(),
+            }),
+        }
+    }
+
+    /// 把光标移到文本插入点（`MouseAction::MoveToCaret`）。
+    ///
+    /// 用 `GetGUIThreadInfo` 取目标线程的 `hCaret` / `rcCaret`。
+    ///
+    /// 🔴 **已知限制**：`GetGUIThreadInfo` 只对**本进程**或**同权限**的
+    /// 前台线程可靠。很多现代应用（Chrome、VS Code、Electron 系）
+    /// 用自绘光标，`hCaret` 为 NULL —— 这时返回错误，**不猜位置**。
+    fn move_to_caret_impl(&mut self) -> Result<(), ExecError> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, GUITHREADINFO,
+        };
+
+        // SAFETY: GetForegroundWindow 无入参。
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.0.is_null() {
+            return Err(ExecError::WindowNotFound("<foreground>".into()));
+        }
+
+        let mut pid = 0u32;
+        // SAFETY: hwnd 有效，pid 可写。
+        let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        if tid == 0 {
+            return Err(ExecError::Platform("取不到前台线程".into()));
+        }
+
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: info.cbSize 已按文档填写。
+        unsafe { GetGUIThreadInfo(tid, &mut info) }
+            .map_err(|e| ExecError::Platform(format!("GetGUIThreadInfo: {e}")))?;
+
+        // 没有真实插入符（自绘光标）—— 明确报错，不猜
+        if info.hwndCaret.0.is_null() {
+            return Err(ExecError::NotImplemented(
+                "move_to_caret (应用使用自绘光标，GetGUIThreadInfo 无 hwndCaret)",
+            ));
+        }
+
+        // rcCaret 是相对 hwndCaret 客户区的坐标，需转屏幕坐标
+        use windows::Win32::Foundation::POINT;
+        use windows::Win32::Graphics::Gdi::ClientToScreen;
+        let mut pt = POINT {
+            x: info.rcCaret.left,
+            y: info.rcCaret.bottom,
+        };
+        // SAFETY: pt 可写，hwndCaret 已校验非空。
+        // ClientToScreen 返回 BOOL（不是 Result），失败说明 hwndCaret 已失效
+        if !unsafe { ClientToScreen(info.hwndCaret, &mut pt) }.as_bool() {
+            return Err(ExecError::Platform("ClientToScreen 失败".into()));
+        }
+
+        // SAFETY: 无指针参数。
+        use windows::Win32::UI::WindowsAndMessaging::SetCursorPos;
+        unsafe { SetCursorPos(pt.x, pt.y) }
+            .map_err(|e| ExecError::Platform(format!("SetCursorPos: {e}")))
+    }
 }
 
 impl Default for WinExecutor {
@@ -1152,6 +1281,33 @@ impl Executor for WinExecutor {
         process_exists_by_name(name)
     }
 
+    fn insert_space_zh_en(&mut self) -> Result<(), ExecError> {
+        let sel = self.get_selection()?;
+        if sel.is_empty() {
+            // AHK 里 GetSelectedText 返回空就直接返回，不提示
+            return Ok(());
+        }
+        let fixed = kf_core::selection::insert_space_between_zh_and_en(&sel.content);
+        if fixed == sel.content {
+            // 没有需要补的地方：不写回，避免无谓地覆盖剪贴板
+            return Ok(());
+        }
+        // AHK: A_Clipboard := text; Send("{LShift down}{Insert down}{Insert up}{LShift up}")
+        // 即 Shift+Insert = 粘贴。用 Ctrl+V 语义相同但会绕过部分终端的
+        // 粘贴处理，所以沿用 Shift+Insert。
+        write_clipboard_text(&fixed);
+        self.inject(&[
+            InputOp::KeyDown(0xA0),
+            InputOp::KeyDown(0x2D),
+            InputOp::KeyUp(0x2D),
+            InputOp::KeyUp(0xA0),
+        ])
+    }
+
+    fn move_to_caret(&mut self) -> Result<(), ExecError> {
+        self.move_to_caret_impl()
+    }
+
     fn activate_or_run(
         &mut self,
         win_match: &kf_core::WinMatch,
@@ -1248,6 +1404,11 @@ impl Executor for WinExecutor {
         // 单次移动像素：来自实测 options.mouse（fast 档 110/70）
         let step = MouseSpeed::FAST.single_px;
 
+        // MoveToCaret 不走「位移」路径：它要读插入符位置再 SetCursorPos。
+        if matches!(action, MouseAction::MoveToCaret) {
+            return self.move_to_caret_impl();
+        }
+
         let (flags, data) = match action {
             MouseAction::MoveUp => (MOUSEEVENTF_MOVE, -step),
             MouseAction::MoveDown => (MOUSEEVENTF_MOVE, step),
@@ -1262,12 +1423,10 @@ impl Executor for WinExecutor {
             MouseAction::RightClick => (MOUSEEVENTF_RIGHTDOWN, 0),
             MouseAction::MiddleClick => (MOUSEEVENTF_MIDDLEDOWN, 0),
             MouseAction::LeftButtonDown => (MOUSEEVENTF_LEFTDOWN, 0),
-            MouseAction::MoveToCaret => {
-                return Err(ExecError::NotImplemented("MoveToCaret (needs GetCaretPos)"));
-            }
+            // 已在函数开头提前 return，这里不可达；写出来只为让 match 穷尽
+            MouseAction::MoveToCaret => unreachable!("MoveToCaret 已提前处理"),
         };
 
-        // 移动类用相对位移（dx/dy），其余用 mouseData
         let is_move = matches!(
             action,
             MouseAction::MoveUp

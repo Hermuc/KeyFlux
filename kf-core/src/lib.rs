@@ -43,6 +43,7 @@ pub mod mouse;
 pub mod mouserepeat;
 pub mod platform;
 pub mod runpolicy;
+pub mod selection;
 pub mod sendseq;
 pub mod sysaction;
 pub mod textfeature;
