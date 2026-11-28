@@ -33,9 +33,11 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+mod actionhost;
 mod audio;
 mod brightness;
 mod commandbox;
+mod regkey;
 mod runenv;
 mod tipwin;
 mod winexec;
@@ -588,7 +590,12 @@ fn run_tip_test(hold_ms: u64) -> i32 {
     let mut renderer = tipwin::WinTipRenderer::with_defaults();
 
     println!("提示窗测试：在鼠标旁显示 3 行文本，持续 {hold_ms}ms");
-    show_tip(&mut state, &mut renderer, "cw  中文输入\nmd  新建文档\nbili  打开B站", false);
+    show_tip(
+        &mut state,
+        &mut renderer,
+        "cw  中文输入\nmd  新建文档\nbili  打开B站",
+        false,
+    );
 
     // 让消息泵转起来 —— 不泵消息就不会收到 WM_PAINT，窗口是白的。
     let deadline = Instant::now() + std::time::Duration::from_millis(hold_ms);
@@ -870,6 +877,24 @@ fn main() {
                 leader.bind_leader(l.vk, *idx);
             }
         }
+    }
+
+    // ── 选中动作的主热键注册进全局表
+    //
+    // 🔴 与模式内绑定走**同一张表**（index 0 = GlobalKeymap），
+    //    因为 AHK 的 SelectedActionInit 就是 KeymapManager.GlobalKeymap.Map(...)。
+    //    Round 71 修的「进模式后全局热键失效」正是为了这条能生效。
+    //
+    // 热键名 → vk 的解析由 kf_core::hotkey 完成；解析失败就跳过（AHK 也是 try/catch）。
+    match kf_core::selectedaction::parse_hotkey(&cfg.selected_action) {
+        Some(hk) => match kf_core::hotkey::parse_hotkey_name(&hk) {
+            Some((vk, b)) => {
+                registry.table_mut(0).insert(vk, b);
+                println!("  选中动作主热键 [{hk}] → vk 0x{vk:02X}");
+            }
+            None => println!("  ✗ 选中动作主热键 [{hk}] 无法解析，已跳过"),
+        },
+        None => println!("  选中动作未启用或热键为空，不注册"),
     }
 
     println!(
@@ -1691,7 +1716,84 @@ fn hold_kind_of(action_id: &str, cfg: &LegacyConfig) -> Option<kf_core::mouserep
 ///
 /// 🔴 但**未定义的变量名仍然报错**（见 `execctx`），只有 `selected` 这一项
 /// 被容错。两者不同：`selected` 取不到是正常状态，`{nmae}` 拼错是配置错误。
+/// 选中动作的保留 action_id。
+///
+/// # 为什么用保留名而不是另一条通道
+///
+/// 钩子只往 `arx` 通道发 `String`（action_id）。再加一条通道意味着钩子回调里
+/// 要做两件事，而钩子回调必须尽量短。用保留名让执行路径保持单一入口，
+/// `run_action_by_id` 一处分派即可。
+///
+/// # 🔴 定义在 kf-core 而不是这里
+///
+/// `kf_core::hotkey::parse_hotkey_name` 要把它写进 `Binding.action_id`，
+/// 而 kf-core 不能依赖 kf-engine。两处各写一个字符串会漂移 ——
+/// 一旦不一致，钩子发出的 id 和这里比较的 id 不同，**功能静默失效**。
+const SELECTED_ACTION_ID: &str = kf_core::hotkey::SELECTED_ACTION_ACTION_ID;
+
+/// 执行一次选中动作：取选中内容 → 决定 → 执行。
+///
+/// # 对应 AHK
+///
+/// `SelectedAction.Trigger(hotkeyName, entries)`（`Dispatch.ahk`）→
+/// `SelectionContext.Get()` → `_Dispatch` → `_Execute`。
+///
+/// # 取不到选中内容时静默返回
+///
+/// AHK 的 `SelectionContext.Get()` 失败时也是直接返回，不弹提示 ——
+/// 用户在空选区上按热键不该看到报错。
+fn run_selected_action(cfg: &LegacyConfig) -> Result<(), String> {
+    let mappings = kf_core::selectedaction::parse_mappings(&cfg.selected_action);
+    let rules = kf_core::selectedaction::expand_rules(&mappings);
+    if rules.is_empty() {
+        return Err("选中动作未配置".to_string());
+    }
+
+    let selection = match kf_core::selection_platform::get_selection() {
+        Ok(o) => o.selection,
+        Err(e) => return Err(format!("取选中内容失败: {e:?}")),
+    };
+    if selection.content.trim().is_empty() {
+        // 空选区：什么也不做（AHK 同款）
+        return Ok(());
+    }
+
+    let decision = kf_core::selectedaction::decide(&rules, selection.kind, &selection.content);
+    let mut host = actionhost::WinActionHost::new();
+    match decision {
+        kf_core::selectedaction::Decision::NoMatch => {
+            // AHK 是 Tip("未识别的类型")，这里先打日志。
+            println!("  · 选中动作：未识别的类型");
+            Ok(())
+        }
+        kf_core::selectedaction::Decision::Run(rule) => {
+            match kf_core::selectedaction::execute(&rule, &selection.content, &mut host) {
+                kf_core::selectedaction::Executed::Done => {
+                    println!("  ▶ 选中动作 [{}] 完成", rule.action);
+                    Ok(())
+                }
+                kf_core::selectedaction::Executed::UnknownAction(a) => {
+                    Err(format!("未知动作: {a}"))
+                }
+                kf_core::selectedaction::Executed::Failed(e) => Err(e),
+            }
+        }
+        kf_core::selectedaction::Decision::Menu(group) => {
+            // 🔴 菜单还没接（samenu 已实现，缺显示层）。
+            //    生产配置每组只有 1 条 ⇒ 走不到这里。显式报错而不是静默取第一条。
+            Err(format!(
+                "需要菜单选择 {} 项，但菜单显示尚未接线",
+                group.len()
+            ))
+        }
+    }
+}
+
 fn run_action_by_id(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
+    // 选中动作走独立路径：它不看 action_id 对应的配置条目，而是查 selectedAction。
+    if action_id == SELECTED_ACTION_ID {
+        return run_selected_action(cfg);
+    }
     let mut ex = winexec::WinExecutor::from_env();
     ex.scroll_lines = cfg.options.scroll.once_line_count_value();
     let host = RealHost::new();

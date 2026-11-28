@@ -12,6 +12,99 @@ use std::collections::HashMap;
 
 // ═══════════════ 缺陷 2：O(1) 热键表 ═══════════════
 
+/// 把配置里的热键名（如 `"RShift"` / `"*CapsLock"` / `"^j"`）解析成
+/// `(vk, Binding)`，供注册进全局表。
+///
+/// # 与 `BindingPlan` 的关系
+///
+/// `BindingPlan` 解析的是**模式内子热键**（配置里的 `key` 字段，形如 `"f"`）。
+/// 本函数解析的是**主热键**（引导键 / `selectedAction.hotkey`），语法更宽：
+/// 允许修饰符前缀、允许 `*` 通配。
+///
+/// # 语法（对照 AHK）
+///
+/// | 前缀 | 含义 |
+/// |---|---|
+/// | `*` | 通配：无论修饰符状态都触发（AHK 的 `*`） |
+/// | `^` | 需要 Ctrl |
+/// | `!` | 需要 Alt |
+/// | `+` | 需要 Shift |
+/// | `#` | 需要 Win |
+///
+/// 前缀可以组合，顺序任意（AHK 允许 `^!a` 与 `!^a`）。
+///
+/// # 🔴 `RShift` 这种「修饰键本身当热键」的情形
+///
+/// `RShift` 是键名，不是前缀。按下它时 `Mods.shift` 会是 `true`，
+/// 而 `Binding.require_shift` 为 `false` —— 两者不匹配会导致**永远不触发**。
+///
+/// 所以这里对「修饰键自身」自动置 `wildcard = true`，与 AHK 的
+/// `*RShift` 行为一致（AHK 对单修饰键热键内部就是这么处理的）。
+pub fn parse_hotkey_name(name: &str) -> Option<(u16, Binding)> {
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let mut wildcard = false;
+    let mut require_ctrl = false;
+    let mut require_alt = false;
+    let mut require_shift = false;
+    let mut require_win = false;
+
+    // 逐个剥离修饰符前缀。`*` 不是修饰符，是通配标记。
+    let mut rest = trimmed;
+    loop {
+        let c = rest.chars().next()?;
+        match c {
+            '*' => wildcard = true,
+            '^' => require_ctrl = true,
+            '!' => require_alt = true,
+            '+' => require_shift = true,
+            '#' => require_win = true,
+            _ => break,
+        }
+        rest = &rest[1..];
+    }
+    if rest.is_empty() {
+        return None;
+    }
+
+    let vk = crate::chord::key_name_to_vk_pub(rest)?;
+
+    // 修饰键自身当热键时，它按下时必然带对应修饰状态。
+    // 不置 wildcard 会让 require_* 全为 false 的 Binding 永远匹配不上。
+    const MODIFIER_VKS: [u16; 10] = [
+        0xA0, 0xA1, // LShift / RShift
+        0xA2, 0xA3, // LCtrl / RCtrl
+        0xA4, 0xA5, // LAlt / RAlt
+        0x5B, 0x5C, // LWin / RWin
+        0x10, 0x11, // 通用 Shift / Ctrl
+    ];
+    if MODIFIER_VKS.contains(&vk) {
+        wildcard = true;
+    }
+
+    Some((
+        vk,
+        Binding {
+            action_id: SELECTED_ACTION_ACTION_ID.to_string(),
+            wildcard,
+            require_shift,
+            require_ctrl,
+            require_alt,
+            require_win,
+        },
+    ))
+}
+
+/// 选中动作在热键表里使用的 action_id。
+///
+/// 与 `kf-engine` 的 `SELECTED_ACTION_ID` 必须是同一个串 —— 钩子发出它，
+/// `run_action_by_id` 认出它。定义在这里是因为 `parse_hotkey_name` 要写进
+/// `Binding.action_id`，而 `kf-core` 不能依赖 `kf-engine`。
+pub const SELECTED_ACTION_ACTION_ID: &str = "@selected-action";
+
 /// 单个按键绑定。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Binding {
@@ -519,6 +612,70 @@ mod tests {
             reg.lookup(0x46, no_mods).map(|b| b.action_id.as_str()),
             Some("mode_action")
         );
+    }
+
+    // ---- 主热键名解析（Round 74）----
+
+    /// 🔴 `RShift` 这种「修饰键自身当热键」必须自动通配。
+    ///
+    /// 按下 RShift 时 `Mods.shift` 为 true，而 require_shift 为 false。
+    /// 不置 wildcard 就**永远匹配不上** —— 用户按 RShift 什么都不会发生。
+    #[test]
+    fn modifier_key_as_hotkey_is_automatically_wildcard() {
+        let (vk, b) = parse_hotkey_name("RShift").unwrap();
+        assert_eq!(vk, 0xA1);
+        assert!(
+            b.wildcard,
+            "修饰键自身必须通配，否则按下时的 shift 状态会挡住它"
+        );
+        assert!(
+            !b.require_shift,
+            "不该要求 shift —— 那会变成「Shift+Shift」"
+        );
+        assert_eq!(b.action_id, SELECTED_ACTION_ACTION_ID);
+    }
+
+    #[test]
+    fn all_modifier_keys_are_wildcard() {
+        for name in ["LShift", "RShift", "LCtrl", "RCtrl", "LAlt", "RAlt"] {
+            let (_, b) = parse_hotkey_name(name).unwrap();
+            assert!(b.wildcard, "{name} 应当通配");
+        }
+    }
+
+    #[test]
+    fn ordinary_key_is_not_wildcard() {
+        let (vk, b) = parse_hotkey_name("F").unwrap();
+        assert_eq!(vk, 0x46);
+        assert!(!b.wildcard, "普通字母不该通配");
+        assert!(!b.require_shift && !b.require_ctrl);
+    }
+
+    #[test]
+    fn parses_modifier_prefixes() {
+        let (vk, b) = parse_hotkey_name("^!j").unwrap();
+        assert_eq!(vk, 0x4A);
+        assert!(b.require_ctrl && b.require_alt);
+        assert!(!b.require_shift && !b.require_win);
+    }
+
+    #[test]
+    fn parses_wildcard_prefix() {
+        let (_, b) = parse_hotkey_name("*CapsLock").unwrap();
+        assert!(b.wildcard);
+    }
+
+    #[test]
+    fn empty_or_prefix_only_is_rejected() {
+        assert!(parse_hotkey_name("").is_none());
+        assert!(parse_hotkey_name("   ").is_none());
+        assert!(parse_hotkey_name("^!").is_none(), "只有前缀没有键名应拒绝");
+        assert!(parse_hotkey_name("*").is_none());
+    }
+
+    #[test]
+    fn unknown_key_name_is_rejected() {
+        assert!(parse_hotkey_name("NoSuchKey").is_none());
     }
 
     /// 模式内同名键优先于全局键（局部覆盖全局）。

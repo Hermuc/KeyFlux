@@ -382,6 +382,109 @@ pub fn shell_execute(target: &str, args: Option<&str>) -> Result<(), String> {
     Ok(())
 }
 
+/// 按映像名结束进程，并最多等待 `timeout_ms` 毫秒。
+///
+/// 对应 AHK 的 `ProcessClose(name)` + `ProcessWaitClose(name, timeout)`。
+///
+/// # 返回值
+///
+/// 是否在超时前**确实退出了**。调用方**可以忽略** ——
+/// `sahandlers.rs:413-414` 明确记录 AHK 也不看 `ProcessWaitClose` 的结果，
+/// 因为无论它是否及时退出，下一步都要启动目标程序。
+///
+/// # 🔴 结束的是**所有**同名进程
+///
+/// AHK 的 `ProcessClose` 也只作用于第一个匹配的进程，但 `sahandlers` 的用法是
+/// 「重启 regedit」—— 用户可能开了多个窗口。这里逐个结束，更符合意图。
+///
+/// # 为什么不用 `taskkill`
+///
+/// 会闪黑框（控制台窗口），且要处理引号与本地化输出。
+pub fn close_process_and_wait(name: &str, timeout_ms: u64) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+    let Some(pids) = pids_by_name(name) else {
+        // 枚举失败时保守返回 true：当作「已经不在运行」，
+        // 让调用方继续走启动分支。这与 AHK 的 ProcessWaitClose 超时返回 0 不同，
+        // 但调用方忽略返回值，所以不影响行为。
+        return true;
+    };
+    if pids.is_empty() {
+        return true;
+    }
+    for pid in &pids {
+        // SAFETY: pid 来自系统枚举；句柄必须关闭。
+        if let Ok(h) = unsafe { OpenProcess(PROCESS_TERMINATE, false, *pid) } {
+            unsafe {
+                let _ = TerminateProcess(h, 1);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+    // 等所有目标进程消失
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    loop {
+        match pids_by_name(name) {
+            Some(now) => {
+                if now.is_empty() {
+                    return true;
+                }
+                // 只等原来那批 —— 新启动的同名进程不该被计入
+                if !now.iter().any(|p| pids.contains(p)) {
+                    return true;
+                }
+            }
+            None => return true,
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// 按映像名枚举进程 PID。
+///
+/// 返回 `None` 表示枚举本身失败（拿不到快照），与「没有匹配进程」（`Some(vec![])`）
+/// 区分开。
+fn pids_by_name(name: &str) -> Option<Vec<u32>> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    // SAFETY: 快照句柄由系统创建，必须关闭。
+    let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }.ok()?;
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    let want = name.to_ascii_lowercase();
+    // SAFETY: entry 的 dwSize 已正确设置。
+    let mut ok = unsafe { Process32FirstW(snap, &mut entry) }.is_ok();
+    while ok {
+        let exe = String::from_utf16_lossy(
+            &entry.szExeFile[..entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len())],
+        );
+        if exe.eq_ignore_ascii_case(&want) {
+            out.push(entry.th32ProcessID);
+        }
+        // SAFETY: 同上。
+        ok = unsafe { Process32NextW(snap, &mut entry) }.is_ok();
+    }
+    // SAFETY: snap 由 CreateToolhelp32Snapshot 创建。
+    unsafe {
+        let _ = CloseHandle(snap);
+    }
+    Some(out)
+}
+
 // ───────────────────────── 窗口查找 ─────────────────────────
 
 /// 枚举所有顶层窗口，返回第一个满足条件的。

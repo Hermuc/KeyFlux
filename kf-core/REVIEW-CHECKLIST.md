@@ -106,6 +106,37 @@ cargo test --offline --test real_config
 KF_TEST_CONFIG=D:/PortableApps/KeyFlux-compiled/data/config.json cargo test --offline --test real_config
 ```
 
+### 8. 脚本改代码的锚点纪律（新增，2026-11-28）
+
+**用脚本按 `#[test]` / `fn xxx` 定位插入点时，不能只匹配标记本身。**
+
+这一项来自 Round 72–73 的三次同类事故，全部由 `clippy` 抓到，测试全绿：
+
+```
+error: empty line after doc comment
+  --> src/selectedaction.rs:525
+```
+
+| 轮次 | 现象 | 后果 |
+|---|---|---|
+| R72 第一次 | 新测试插到 `/// 说明` 与 `#[test]` 之间 | 文档注释被割裂，clippy 拒绝构建 |
+| R73 | 同上，又犯一次 | 同上 |
+| R73 修复时 | 写脚本自动搬注释 | **搬错位置，还丢了两条注释**，只能手工重写 |
+
+**判据：插入点必须是「下一个完整测试项」，而不是「下一个 `#[test]`」。**
+
+测试项 = 连续的 `///` 行 + 可选属性（`#[test]` / `#[should_panic]`）+ `fn`。
+
+脚本定位时要么先回退到注释块首行，要么直接手工用 `edit` 工具插入。
+
+**脚本适合「全局替换」，不适合「在结构体里插一段」。**
+
+**为什么 clippy 比测试更早发现：** `empty line after doc comment` 是 **rustdoc 的语义错误**，
+不是格式问题 —— 被割裂的文档注释会挂到下一个 item 上，产生错误的文档。
+`cargo test` 不跑 rustdoc，`cargo clippy` 跑。
+
+**所以验收必须包含 clippy，不能只看 test。**
+
 ## 已知的「不能自动验证」清单
 
 诚实记录，避免下一轮误判：

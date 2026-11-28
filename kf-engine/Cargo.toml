@@ -28,6 +28,8 @@ windows = { version = "=0.62.2", features = [
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Power",
+    # 选中动作的 open_path 分支要读 LastKey 并启动 regedit（sahandlers.rs）。
+    "Win32_System_Registry",
     "Win32_System_Shutdown",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

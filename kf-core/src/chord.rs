@@ -144,8 +144,12 @@ fn key_name_to_vk_inner(name: &str) -> Option<(u16, Device)> {
         "LEFT" => (0x25, Device::Keyboard),
         "RIGHT" => (0x27, Device::Keyboard),
         // 修饰符（作为独立键时）
-        "LCONTROL" => (0xA2, Device::Keyboard),
-        "RCONTROL" => (0xA3, Device::Keyboard),
+        //
+        // 🔴 AHK 同时接受 `LControl` 与 `LCtrl` 两种写法（Round 74 补）。
+        //    只认长名会让配置里写 `LCtrl` 的热键**静默失效** ——
+        //    `parse_hotkey_name` 返回 None，注册时被跳过，用户按了没反应。
+        "LCONTROL" | "LCTRL" => (0xA2, Device::Keyboard),
+        "RCONTROL" | "RCTRL" => (0xA3, Device::Keyboard),
         "LSHIFT" => (0xA0, Device::Keyboard),
         "RSHIFT" => (0xA1, Device::Keyboard),
         "LALT" => (0xA4, Device::Keyboard),

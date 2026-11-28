@@ -1,0 +1,176 @@
+//! 选中动作的 Win32 宿主：实现 `kf_core::selectedaction::ActionHost`。
+//!
+//! # 为什么放在 kf-engine 而不是 kf-core
+//!
+//! `kf-core` 的红线是「纯逻辑模块可在任何平台单测」。本模块全是 Win32 调用：
+//! `ShellExecute`、注册表读写、`OpenProcess`。放在 core 会让非 Windows 构建失败。
+//!
+//! `kf-core` 侧定义 trait（[`kf_core::selectedaction::ActionHost`]），
+//! 本模块给实现。这样**分派逻辑**能用假宿主测，**真实副作用**隔离在这里。
+
+use kf_core::sahandlers::HandlerHost;
+use kf_core::selectedaction::ActionHost;
+
+/// 真实的 Win32 宿主。
+///
+/// 无状态 —— 所有操作都是「调一次 API 就完」，不需要缓存。
+#[derive(Debug, Default)]
+pub struct WinActionHost;
+
+impl WinActionHost {
+    pub fn new() -> Self {
+        Self
+    }
+}
+
+impl HandlerHost for WinActionHost {
+    /// 读注册表字符串值（REG_SZ）。
+    ///
+    /// # 🔴 键不存在、值不存在、权限不足一律 `None`
+    ///
+    /// `sahandlers.rs:122-123` 明确要求不区分「不存在」与「读不到」：
+    /// 未注册 `magnet:` 是**正常状态**，不是故障。
+    fn read_registry_string(&mut self, key_path: &str, value_name: Option<&str>) -> Option<String> {
+        crate::regkey::read_string(key_path, value_name)
+            .ok()
+            .flatten()
+    }
+
+    /// 写注册表字符串值（REG_SZ）。
+    ///
+    /// # 🔴 必须自动创建缺失的键
+    ///
+    /// AHK 的 `RegWrite` 就是这么做的（`Handlers.ahk:55`），而
+    /// `Applets\Regedit` 这个键在从未打开过注册表编辑器的机器上**不存在**。
+    /// 少了这一步，首次使用必定失败。
+    fn write_registry_string(
+        &mut self,
+        key_path: &str,
+        value_name: &str,
+        value: &str,
+    ) -> Result<(), String> {
+        crate::regkey::write_string(key_path, value_name, value)
+    }
+
+    fn process_exists(&mut self, name: &str) -> bool {
+        crate::winexec::process_exists_by_name(name)
+    }
+
+    /// 结束进程并最多等待 `timeout_ms`。
+    ///
+    /// 返回值刻意保留「是否在超时前退出」，但**调用方可以忽略** ——
+    /// AHK 也不看 `ProcessWaitClose` 的结果（`sahandlers.rs:413-414`）。
+    fn close_process_and_wait(&mut self, name: &str, timeout_ms: u64) -> bool {
+        crate::winexec::close_process_and_wait(name, timeout_ms)
+    }
+
+    /// 运行程序 / URL / 完整命令行（AHK 的 `Run(target, working_dir)`）。
+    ///
+    /// # 工作目录
+    ///
+    /// `ShellExecuteW` 的工作目录参数是 `lpDirectory`。传 `None` 表示继承。
+    /// 注意：`shell_execute` 当前签名只接 `(target, args)`，工作目录走**参数形式**
+    /// 无法直接表达 —— 这里在 `working_dir` 非空时改用 `cmd /c start` 不好，
+    /// 会多一层 shell。**实际做法：用 `SetCurrentDirectory` 临时切换再还原**，
+    /// 见 [`run_with_dir`]。
+    fn run(&mut self, target: &str, working_dir: Option<&str>) -> Result<(), String> {
+        match working_dir {
+            None => crate::winexec::shell_execute(target, None),
+            Some(dir) => run_with_dir(target, dir),
+        }
+    }
+
+    fn write_text_file(&mut self, path: &str, content: &str) -> Result<(), String> {
+        std::fs::write(path, content).map_err(|e| format!("写 {path} 失败: {e}"))
+    }
+}
+
+impl ActionHost for WinActionHost {
+    /// 用系统默认程序打开 URL。
+    ///
+    /// 与 [`HandlerHost::run`] 是同一个 `ShellExecuteW` 调用 —— 语义差别只在
+    /// 「有没有工作目录」。分开命名是为了让调用点意图可读。
+    fn open_url(&mut self, url: &str) -> Result<(), String> {
+        crate::winexec::shell_execute(url, None)
+    }
+}
+
+/// 在指定工作目录下启动程序。
+///
+/// # 为什么用 `SetCurrentDirectory` 而不是给 `ShellExecuteW` 传 `lpDirectory`
+///
+/// `shell_execute` 的签名是 `(target, args)`，没有工作目录参数。
+/// 改它的签名会影响已有调用方；而 `lpDirectory` 对**非 exe 目标**（URL、文件夹）
+/// 也无意义。
+///
+/// 这里用「临时切目录 → 启动 → 还原」，与 AHK 的 `Run(target, working_dir)`
+/// 行为一致（AHK 内部也是 `SetCurrentDirectory` + `CreateProcess`）。
+///
+/// # 🔴 进程级全局状态
+///
+/// `SetCurrentDirectory` 改的是**整个进程**的 cwd，不是线程的。
+/// 本引擎是单线程主循环 + 钩子回调不碰文件系统，所以可接受。
+/// 但如果将来有多线程读写相对路径，这里会冲突 —— 那时应改为直接调
+/// `CreateProcessW` 并传 `lpCurrentDirectory`。
+fn run_with_dir(target: &str, dir: &str) -> Result<(), String> {
+    // 空串等同「不指定工作目录」—— 配置里 workingDir 缺省会解析成空串。
+    // 不特判会让 `set_current_dir("")` 失败，整个动作报错。
+    if dir.is_empty() {
+        return crate::winexec::shell_execute(target, None);
+    }
+    let old = std::env::current_dir().ok();
+    if let Err(e) = std::env::set_current_dir(dir) {
+        return Err(format!("切换工作目录到 {dir} 失败: {e}"));
+    }
+    let result = crate::winexec::shell_execute(target, None);
+    // 无论启动成败都要还原 —— 失败时留在错误的 cwd 会让后续所有相对路径出错。
+    if let Some(old) = old {
+        let _ = std::env::set_current_dir(old);
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn new_constructs_without_side_effects() {
+        // 构造不该碰任何系统资源
+        let _h = WinActionHost::new();
+    }
+
+    /// 🔴 不存在的键必须返回 `None`，不能 panic。
+    ///
+    /// `sahandlers.rs:122-123` 要求不区分「不存在」与「读不到」。
+    #[test]
+    fn reading_a_missing_key_returns_none() {
+        let mut h = WinActionHost::new();
+        let got = h.read_registry_string(
+            r"HKCU\Software\KeyFlux-NoSuchKey-😀-test",
+            Some("NoSuchValue"),
+        );
+        assert_eq!(got, None);
+    }
+
+    #[test]
+    fn process_exists_finds_a_running_process() {
+        // 用**当前测试进程自己**的映像名 —— 它一定在运行。
+        //
+        // 🔴 第一版写死 `kf-engine.exe` 并断言「自己应当在运行」，但测试跑在
+        //    `kf-engine-<hash>.exe` 这样的临时映像里，名字不匹配 ⇒ 断言失败。
+        //    这是测试假设错了，不是代码错。
+        let me = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().to_string()))
+            .expect("能取到自己的映像名");
+        let mut h = WinActionHost::new();
+        assert!(h.process_exists(&me), "{me} 应当在运行");
+    }
+
+    #[test]
+    fn process_exists_is_false_for_nonsense_name() {
+        let mut h = WinActionHost::new();
+        assert!(!h.process_exists("no-such-process-😀.exe"));
+    }
+}

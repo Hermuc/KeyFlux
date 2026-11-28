@@ -1,0 +1,261 @@
+//! 注册表字符串读写（REG_SZ），对应 AHK 的 `RegRead` / `RegWrite`。
+//!
+//! # 为什么自己写而不是引 winreg crate
+//!
+//! 只需要两个操作，`windows` crate 已经带了 `Win32_System_Registry`。
+//! 多引一个 crate 只为了两个函数不值得。
+//!
+//! # 🔴 `RegWrite` 会自动建键，`RegSetValueEx` 不会
+//!
+//! AHK 的 `RegWrite` 在键不存在时会**自动创建**（`Handlers.ahk:55` 依赖这一点）。
+//! 原生 API 要分两步：`RegCreateKeyExW`（键不存在则建）+ `RegSetValueExW`。
+//! 少写第一步，`Applets\Regedit` 这种「从未打开过注册表编辑器就不存在」的键
+//! 会让首次使用**必定失败**。
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{ERROR_SUCCESS, WIN32_ERROR};
+use windows::Win32::System::Registry::{
+    RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
+    HKEY_CLASSES_ROOT, HKEY_CURRENT_CONFIG, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS,
+    KEY_READ, KEY_WRITE, REG_CREATE_KEY_DISPOSITION, REG_OPTION_NON_VOLATILE, REG_SZ,
+    REG_VALUE_TYPE,
+};
+
+/// 把宽字符串转成以 NUL 结尾的 `Vec<u16>`。
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// 把 `HKEY_CURRENT_USER\Software\X` 拆成 (根键句柄, 子路径)。
+///
+/// # 支持的根键
+///
+/// 长名与短名都支持（AHK 两种都认）：
+///
+/// | 长名 | 短名 |
+/// |---|---|
+/// | `HKEY_CLASSES_ROOT` | `HKCR` |
+/// | `HKEY_CURRENT_USER` | `HKCU` |
+/// | `HKEY_LOCAL_MACHINE` | `HKLM` |
+/// | `HKEY_USERS` | `HKU` |
+/// | `HKEY_CURRENT_CONFIG` | `HKCC` |
+///
+/// 无法识别的根键返回 `None`。
+fn split_root(path: &str) -> Option<(HKEY, String)> {
+    const ROOTS: [(&str, HKEY); 10] = [
+        ("HKEY_CLASSES_ROOT", HKEY_CLASSES_ROOT),
+        ("HKEY_CURRENT_USER", HKEY_CURRENT_USER),
+        ("HKEY_LOCAL_MACHINE", HKEY_LOCAL_MACHINE),
+        ("HKEY_USERS", HKEY_USERS),
+        ("HKEY_CURRENT_CONFIG", HKEY_CURRENT_CONFIG),
+        ("HKCR", HKEY_CLASSES_ROOT),
+        ("HKCU", HKEY_CURRENT_USER),
+        ("HKLM", HKEY_LOCAL_MACHINE),
+        ("HKU", HKEY_USERS),
+        ("HKCC", HKEY_CURRENT_CONFIG),
+    ];
+    // 长名必须先匹配：HKCR 是 HKEY_CLASSES_ROOT 的前缀，反过来会错。
+    // 但这里两边都是完整比较，所以顺序只影响「HKCR\x」被 HKEY_ 匹配的可能 ——
+    // 长度检查已排除。
+    for (name, key) in ROOTS {
+        if path.len() < name.len() || !path[..name.len()].eq_ignore_ascii_case(name) {
+            continue;
+        }
+        let rest = &path[name.len()..];
+        if rest.is_empty() {
+            return Some((key, String::new()));
+        }
+        // 根键后必须是反斜杠
+        if let Some(sub) = rest.strip_prefix('\\') {
+            return Some((key, sub.to_string()));
+        }
+    }
+    None
+}
+
+/// 读 REG_SZ 值。
+///
+/// # 返回值
+///
+/// - `Ok(Some(s))`：读到了
+/// - `Ok(None)`：键或值不存在（**正常状态**，不是错误）
+/// - `Err(msg)`：真正的错误（权限等）
+///
+/// `value_name` 为 `None` 表示读**键的默认值** —— AHK 的
+/// `RegRead("HKCR\magnet\shell\open\command")` 不带值名，读的正是默认值。
+///
+/// # 🔴 不存在与读不到都归 `Ok(None)`
+///
+/// 调用方（`sahandlers.rs:122-123`）明确要求不区分这两者：
+/// 未注册 `magnet:` 是正常状态，不该当故障处理。
+pub fn read_string(key_path: &str, value_name: Option<&str>) -> Result<Option<String>, String> {
+    let (root, sub) = match split_root(key_path) {
+        Some(v) => v,
+        None => return Ok(None),
+    };
+    let sub_w = wide(&sub);
+    let mut hkey = HKEY::default();
+    // SAFETY: 宽字符串在调用期间存活；hkey 由系统写入。
+    let rc = unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), None, KEY_READ, &mut hkey) };
+    if rc != ERROR_SUCCESS {
+        return Ok(None);
+    }
+    let value_w = value_name.map(wide);
+    let name_ptr = value_w
+        .as_ref()
+        .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
+    // 先查大小，再分配缓冲区 —— 固定大小会在长值上截断。
+    let mut size: u32 = 0;
+    let mut ty = REG_VALUE_TYPE::default();
+    // SAFETY: 同上；传 None 只查大小。
+    let rc =
+        unsafe { RegQueryValueExW(hkey, name_ptr, None, Some(&mut ty), None, Some(&mut size)) };
+    if rc != ERROR_SUCCESS || size == 0 {
+        unsafe {
+            let _ = RegCloseKey(hkey);
+        }
+        return Ok(None);
+    }
+    let mut buf = vec![0u8; size as usize];
+    let mut size2 = size;
+    // SAFETY: buf 有 size 字节；size2 传回实际写入量。
+    let rc = unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_ptr,
+            None,
+            Some(&mut ty),
+            Some(buf.as_mut_ptr()),
+            Some(&mut size2),
+        )
+    };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if rc != ERROR_SUCCESS {
+        return Ok(None);
+    }
+    // REG_SZ 是 UTF-16LE，末尾带 NUL。按 u16 解读再转 String。
+    let units: Vec<u16> = buf
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .take_while(|&u| u != 0)
+        .collect();
+    Ok(Some(String::from_utf16_lossy(&units)))
+}
+
+/// 写 REG_SZ 值，**键不存在则自动创建**。
+///
+/// 对应 AHK 的 `RegWrite(value, type, key, value_name)`。
+///
+/// # 🔴 两步：CreateKey + SetValue
+///
+/// 只调 `RegSetValueExW` 在键不存在时会返回 `ERROR_FILE_NOT_FOUND`。
+/// `RegCreateKeyExW` 的语义是「存在就打开，不存在就建」—— 正好是 AHK `RegWrite` 的行为。
+pub fn write_string(key_path: &str, value_name: &str, value: &str) -> Result<(), String> {
+    let (root, sub) = match split_root(key_path) {
+        Some(v) => v,
+        None => return Err(format!("无法识别的注册表根键: {key_path}")),
+    };
+    let sub_w = wide(&sub);
+    let mut hkey = HKEY::default();
+    let mut disposition = REG_CREATE_KEY_DISPOSITION::default();
+    // SAFETY: 宽字符串存活；hkey 由系统写入。
+    let rc = unsafe {
+        RegCreateKeyExW(
+            root,
+            PCWSTR(sub_w.as_ptr()),
+            None,
+            PCWSTR::null(),
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            Some(&mut disposition),
+        )
+    };
+    if rc != ERROR_SUCCESS {
+        return Err(format!("创建/打开键失败: {key_path} (code {})", rc.0));
+    }
+    let name_w = wide(value_name);
+    let data_w = wide(value);
+    // REG_SZ 的字节数**包含**结尾 NUL。少算这一个字节，读回来会少一个字符。
+    let bytes: Vec<u8> = data_w.iter().flat_map(|u| u.to_le_bytes()).collect();
+    // SAFETY: bytes 长度与传入的 cbData 一致。
+    let rc = unsafe { RegSetValueExW(hkey, PCWSTR(name_w.as_ptr()), None, REG_SZ, Some(&bytes)) };
+    unsafe {
+        let _ = RegCloseKey(hkey);
+    }
+    if rc != ERROR_SUCCESS {
+        return Err(format!(
+            "写入值失败: {key_path}\\{value_name} (code {})",
+            rc.0
+        ));
+    }
+    Ok(())
+}
+
+/// 把 `WIN32_ERROR` 转成可读名字（仅日志用）。
+#[allow(dead_code)]
+pub fn error_name(rc: WIN32_ERROR) -> &'static str {
+    match rc {
+        ERROR_SUCCESS => "ERROR_SUCCESS",
+        _ => "其他错误",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn splits_long_root_names() {
+        let (k, sub) = split_root(r"HKEY_CURRENT_USER\Software\X").unwrap();
+        assert_eq!(k, HKEY_CURRENT_USER);
+        assert_eq!(sub, r"Software\X");
+    }
+
+    #[test]
+    fn splits_short_root_names() {
+        let (k, sub) = split_root(r"HKCU\Software\X").unwrap();
+        assert_eq!(k, HKEY_CURRENT_USER);
+        assert_eq!(sub, r"Software\X");
+    }
+
+    /// 🔴 长名与短名的映射必须一致。
+    ///
+    /// `HKCR` 是 `HKEY_CLASSES_ROOT` 的前缀 —— 先匹配短名会让长名全部落到 HKCR。
+    #[test]
+    fn all_roots_map_to_the_same_handle_in_both_forms() {
+        for (long, short) in [
+            ("HKEY_CLASSES_ROOT", "HKCR"),
+            ("HKEY_CURRENT_USER", "HKCU"),
+            ("HKEY_LOCAL_MACHINE", "HKLM"),
+            ("HKEY_USERS", "HKU"),
+            ("HKEY_CURRENT_CONFIG", "HKCC"),
+        ] {
+            let a = split_root(&format!(r"{long}\X")).unwrap();
+            let b = split_root(&format!(r"{short}\X")).unwrap();
+            assert_eq!(a.0, b.0, "{long} 与 {short} 应映射到同一个根键");
+            assert_eq!(a.1, b.1);
+        }
+    }
+
+    #[test]
+    fn root_alone_has_empty_subpath() {
+        let (k, sub) = split_root("HKCU").unwrap();
+        assert_eq!(k, HKEY_CURRENT_USER);
+        assert!(sub.is_empty());
+    }
+
+    #[test]
+    fn unknown_root_is_rejected() {
+        assert!(split_root(r"HKFAKE\X").is_none());
+        assert!(split_root(r"HKCUX\X").is_none(), "HKCUX 不是根键");
+    }
+
+    #[test]
+    fn root_match_is_case_insensitive() {
+        assert!(split_root(r"hkcu\X").is_some());
+    }
+}
