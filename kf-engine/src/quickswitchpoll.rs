@@ -140,14 +140,21 @@ fn class_of(hwnd: HWND) -> String {
 ///
 /// 单独返回而不是在 [`poll_once`] 里直接 `println!`：
 /// 主循环有自己的日志缓冲与节流，直接打印会绕过它。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct PollOutcome {
     /// 状态机给出的动作。
     pub action: PollAction,
     /// `Collect` 时读到对话框目录（读不到为 `None`）。
     pub dialog_dir: Option<String>,
-    /// `Collect` 时的候选条数（历史 + 资源管理器目录）。
+    /// `Collect` 时的候选条数（= `candidates.len()`）。
+    ///
+    /// 🔴 与 `candidates` 并存不是冗余：摘要/日志只要条数，
+    ///    而浮层要完整列表；分开写让调用方一眼看出该用哪个。
     pub candidate_count: usize,
+    /// `Collect` 时排好序的候选（浮层要渲染的内容）。
+    ///
+    /// 空 = 历史为空，或本层没有历史文件路径。
+    pub candidates: Vec<kf_core::quickswitch::rank::Candidate>,
 }
 
 impl PollOutcome {
@@ -189,16 +196,17 @@ pub fn poll_once(
         PollAction::Collect => {
             let hwnd = HWND(fg.hwnd as *mut std::ffi::c_void);
             let rd = dialoginspector::read_dir(hwnd);
-            let count = history_file
-                .map(|p| {
-                    let (store, _) = kf_core::quickswitch::history::load(p);
-                    store.len()
-                })
-                .unwrap_or(0);
+            // 🔴 候选要**真的排出来**，不只是数历史条数。
+            //
+            //    早先这里返回 `store.len()`，那是「历史里有几条」，
+            //    不是「浮层该显示哪几条、按什么顺序」。浮层要渲染的是后者。
+            //    两者在历史很长时完全不同（浮层只显示前 N 条）。
+            let cands = history_file.map(build_candidates).unwrap_or_default();
             PollOutcome {
                 action,
                 dialog_dir: rd.path,
-                candidate_count: count,
+                candidate_count: cands.len(),
+                candidates: cands,
             }
         }
         PollAction::NoteExplorer => PollOutcome {
@@ -206,6 +214,7 @@ pub fn poll_once(
             dialog_dir: None,
             // 资源管理器目录要靠 Shell COM 枚举，本层不做 —— 见模块文档。
             candidate_count: 0,
+            candidates: Vec::new(),
         },
         // 🔴 浮层渲染层（G3）尚未落地。这里**不能**假装成功：
         //    返回动作让调用方看得见「该显示了」，而不是静默吞掉。
@@ -214,13 +223,48 @@ pub fn poll_once(
             action,
             dialog_dir: None,
             candidate_count: 0,
+            candidates: Vec::new(),
         },
         PollAction::HideOverlay | PollAction::None => PollOutcome {
             action,
             dialog_dir: None,
             candidate_count: 0,
+            candidates: Vec::new(),
         },
     }
+}
+
+/// 读历史并排出候选（推荐序）。
+///
+/// 对应 AHK 的 `_QuickSwitchCollect`（`QuickSwitch.ahk:200-229`）里
+/// 「载历史 → 排序」那一段。**不含**资源管理器目录注入
+/// （那需要 Shell COM 枚举，见模块文档的已知缺口）。
+///
+/// # 为什么读失败返回空而不是报错
+///
+/// 轮询跑在定时路径上，一次读失败不该中断轮询链
+/// （原实现的 `catch` 也只留痕，`QuickSwitch.ahk:192-195`）。
+/// 历史读不到 = 候选为空 = 浮层不显示，这是可接受的降级。
+fn build_candidates(hist: &std::path::Path) -> Vec<kf_core::quickswitch::rank::Candidate> {
+    use kf_core::quickswitch::{history, rank};
+
+    let (store, diag) = history::load(hist);
+    if diag.bad_lines > 0 {
+        // 留痕但继续：坏行只是被跳过，好行仍然有用。
+        println!("    · 历史文件有 {} 行损坏，已跳过", diag.bad_lines);
+    }
+    if store.is_empty() {
+        return Vec::new();
+    }
+    // 时间文案：`MM-dd` 的最后一级。
+    // 🔴 与 `pluginhost` 用同一个 `month_day`，避免两处各算一套日期。
+    rank::rank_recent(
+        &store,
+        None,
+        crate::pluginhost::now_unix(),
+        &rank::ZhText,
+        crate::pluginhost::month_day,
+    )
 }
 
 #[cfg(test)]
@@ -296,8 +340,56 @@ mod tests {
             action: PollAction::None,
             dialog_dir: None,
             candidate_count: 0,
+            candidates: Vec::new(),
         };
         assert!(!o.is_notable());
+    }
+
+    /// 🔴 候选必须**真的排好序**，不只是「历史有几条」。
+    ///
+    /// 早先 `Collect` 返回 `store.len()`，那只是条数。浮层要的是
+    /// 「哪几条、什么顺序」—— 两者在历史很长时完全不同。
+    /// 这里用一份手写历史验证：访问次数多、最近访问的必须排前面。
+    #[test]
+    fn build_candidates_ranks_by_recommendation() {
+        let dir = std::env::temp_dir().join("kf_qs_cands_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("history.tsv");
+        let now = crate::pluginhost::now_unix();
+        // 三条：一条很久没访问、一条频繁访问、一条刚访问过。
+        std::fs::write(
+            &p,
+            format!(
+                "D:\\old\t1\t{}\nD:\\hot\t100\t{}\nD:\\recent\t1\t{}",
+                now - 90 * 86400,
+                now - 30 * 86400,
+                now - 60
+            ),
+        )
+        .unwrap();
+
+        let c = build_candidates(&p);
+        assert_eq!(c.len(), 3, "三条历史都应成为候选");
+        assert_eq!(
+            c[0].path, r"D:\recent",
+            "刚访问过的应排第一（recency 权重最高），实际 {:?}",
+            c.iter().map(|x| &x.path).collect::<Vec<_>>()
+        );
+        assert_eq!(c[2].path, r"D:\old", "很久没访问的应排最后");
+        // 每条都要有可显示的时间文案，否则浮层会显示空白。
+        assert!(!c[0].relative_time.is_empty(), "相对时间不能为空");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 历史文件不存在时返回空，而不是 panic 或报错。
+    ///
+    /// 轮询跑在定时路径上，一次读失败不该中断轮询链。
+    #[test]
+    fn build_candidates_is_empty_when_history_is_missing() {
+        let p = std::path::Path::new("__no_such_history_file__.tsv");
+        assert!(build_candidates(p).is_empty());
     }
 
     /// `Collect` 的摘要要带上目录与条数 —— 否则排查时看不出采集到了什么。
@@ -307,6 +399,7 @@ mod tests {
             action: PollAction::Collect,
             dialog_dir: Some(r"D:\x".to_string()),
             candidate_count: 7,
+            candidates: Vec::new(),
         };
         let s = o.summary();
         assert!(s.contains(r"D:\x"), "摘要要带目录: {s}");
@@ -320,6 +413,7 @@ mod tests {
             action: PollAction::Collect,
             dialog_dir: None,
             candidate_count: 0,
+            candidates: Vec::new(),
         };
         assert!(
             o.summary().contains("读不到"),

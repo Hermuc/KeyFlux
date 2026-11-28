@@ -447,7 +447,7 @@ fn max_history(settings: &std::path::Path, scope_id: &str) -> usize {
 }
 
 /// 当前本地 Unix 秒。
-fn now_unix() -> i64 {
+pub fn now_unix() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
@@ -466,7 +466,7 @@ fn now_unix() -> i64 {
 /// 于是打印出 `13-20418` 这种荒谬的「月-日」（实测就是这样）。
 ///
 /// 正确做法：先对年取余得到「年内第几天」，再逐月扣。
-fn month_day(ts: i64) -> String {
+pub fn month_day(ts: i64) -> String {
     // 1970-01-01 起的天数 → 月日。用简单的累加，不追求闰年精确到日。
     const DAYS: [i64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
     const YEAR: i64 = 365;
