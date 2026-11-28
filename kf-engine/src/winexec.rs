@@ -356,11 +356,18 @@ pub fn shell_execute(target: &str, args: Option<&str>) -> Result<(), String> {
 ///
 /// # 为什么需要它
 ///
-/// `KeyFlux.Settings.exe` 以**相对路径**找同级的 `settings.exe` 作后端
-/// （AHK 侧 `Functions.ahk:126` 也是这么调的：`Run(exe, A_ScriptDir)`）。
-/// 工作目录留空时，ShellExecute 用调用者自己的 cwd —— 引擎是从计划任务
-/// 起的，cwd 是 `D:\PortableApps\KeyFlux-compiled`，不是 `bin`，
-/// 于是 GUI 找不到后端。
+/// 与 AHK 的调用形态对齐：`Functions.ahk:126` 是 `Run(exe, A_ScriptDir)`，
+/// 两个参数都在。少传工作目录时行为取决于被启动程序自己怎么找资源，
+/// 不取决于这里 —— 那是**不可控**的，显式传过去才是确定的。
+///
+/// # 🔴 但不要据此以为「不传就会坏」
+///
+/// 我曾在这里写过「`KeyFlux.Settings.exe` 靠 cwd 找后端 `settings.exe`，
+/// 不传就找不到」。**实测否证**：`config-ui-reactor/src/app/glue.rs:101`
+/// 用的是 `std::env::current_exe()`，不是 cwd ——
+/// 把工作目录设成 `C:\` 与设成 `bin\` 都能正常拉起后端（两个 PID 都在）。
+///
+/// 保留这个函数是因为「显式优于隐式」，不是因为它修了什么 bug。
 pub fn shell_execute_in(target: &str, args: Option<&str>, workdir: &str) -> Result<(), String> {
     use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::ShellExecuteW;
