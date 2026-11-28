@@ -41,6 +41,7 @@ pub mod config;
 pub mod enginehost;
 pub mod executor;
 pub mod expr;
+pub mod fuzzy;
 pub mod gate;
 pub mod hotkey;
 pub mod mouse;
