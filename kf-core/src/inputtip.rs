@@ -872,10 +872,7 @@ mod tests {
         let c = TipConfig::from_ahk_defaults();
         let a = c.estimate_window_size("a");
         let triple = c.estimate_window_size("a\na\na");
-        assert_eq!(
-            a.w, triple.w,
-            "三行各 1 字符，宽度应与单行 1 字符相同"
-        );
+        assert_eq!(a.w, triple.w, "三行各 1 字符，宽度应与单行 1 字符相同");
     }
 
     /// 最长行决定宽度（不是第一行，也不是最后一行）。
@@ -905,10 +902,7 @@ mod tests {
         let c = TipConfig::from_ahk_defaults();
         let one = c.estimate_window_size("a");
         let twelve = c.estimate_window_size("a\nbbbbbbbbbbbb\na");
-        assert_eq!(
-            one.w, twelve.w,
-            "12 字符仍在最小宽度内，两者应等宽"
-        );
+        assert_eq!(one.w, twelve.w, "12 字符仍在最小宽度内，两者应等宽");
     }
 
     /// 空文本算 1 行，高度不能是 0。
@@ -975,7 +969,10 @@ mod tests {
         // 🔴 `COLORREF` 是 0x00BBGGRR，AHK 的 "ffffe0" 是 RGB 串。
         //    直接写 0x00FF_FFE0 会得到 #E0FFFF（浅青）而不是 #FFFFE0（浅黄）。
         //    原测试固化的是错误字节序，Round 68 靠截图发现并改正。
-        assert_eq!(c.back_color, 0x00E0_FFFF, ":12 BackColor := ffffe0 (RGB→COLORREF)");
+        assert_eq!(
+            c.back_color, 0x00E0_FFFF,
+            ":12 BackColor := ffffe0 (RGB→COLORREF)"
+        );
         assert_eq!(FONT_FAMILY, "Microsoft YaHei UI", ":19");
         assert!(c.dwm_composition_required);
     }
