@@ -1,0 +1,212 @@
+//! 从 `data/plugins/<id>/plugin.json` 解析插件清单。
+//!
+//! # 职责边界
+//!
+//! 本模块**只做解析**：读文件 → 得到 [`PluginManifest`] + 原始入口字段。
+//! 不注册、不执行、不碰 `PluginManager`。
+//!
+//! # 🔴 `entry` 的形态在 Rust 版里必然改变
+//!
+//! 真实配置里 `entry` 长这样：
+//!
+//! ```json
+//! {"kind": "script", "file": "main.ahk", "func": "EverythingSearchMain"}
+//! {"kind": "script", "file": "main.ahk", "func": "QuickSwitchMain", "late": "InitQuickSwitch"}
+//! ```
+//!
+//! `kind = "script"` 意味着入口是**一个 AHK 脚本文件**。
+//! 而 C6 要求「AHK 必须完全退场」，所以这个形态不可能原样保留。
+//!
+//! 本模块把 `kind` / `file` / `late` **如实解析出来**，不硬塞进
+//! [`PluginEntry`]（那个类型只有 `func`）。调用方拿到完整信息后自行决定
+//! 怎么映射 —— 那是架构决策，不是解析层该猜的。
+
+use serde_json::Value;
+
+use crate::pluginmgr::{PluginEntry, PluginManifest};
+
+/// 一个插件的完整解析结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedPlugin {
+    /// 交给 `PluginManager::register` 的清单。
+    pub manifest: PluginManifest,
+    /// 入口的 `kind`（`"script"` / 其它）。缺失为空串。
+    pub entry_kind: String,
+    /// 入口文件（相对插件目录）。缺失为空串。
+    pub entry_file: String,
+    /// 延迟初始化函数名。缺失为空串。
+    ///
+    /// `quick_switch` 用了这个字段：`"late": "InitQuickSwitch"`。
+    /// 它与会 `func` 的区别是**执行时机**，不是内容。
+    pub entry_late: String,
+    /// 插件目录的绝对路径。
+    pub dir: String,
+}
+
+/// 解析失败的原因。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ParseError {
+    /// `plugin.json` 不是合法 JSON。
+    BadJson(String),
+    /// 缺 `id` 或它为空串。
+    MissingId,
+    /// 缺 `entry`。
+    MissingEntry,
+}
+
+/// 从 JSON 文本解析一个插件清单。
+///
+/// # 🔴 `id` 与 `entry` 的严格性
+///
+/// 两者任一缺失都**直接报错**，不做兜底。理由：
+///
+/// - `id` 为空 → `PluginManager::register` 会拒绝（`pluginmgr.rs:293`），
+///   提前报错能给出「哪个目录」这个它拿不到的信息
+/// - `entry` 缺失 → 同上（`:299`）
+///
+/// 解析层报错能带上目录路径，注册层报错只能带 id。
+pub fn parse_manifest(text: &str, dir: &str) -> Result<ParsedPlugin, ParseError> {
+    let v: Value = serde_json::from_str(text).map_err(|e| ParseError::BadJson(e.to_string()))?;
+
+    let id = v
+        .get("id")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or(ParseError::MissingId)?;
+
+    let entry = v.get("entry").ok_or(ParseError::MissingEntry)?;
+
+    let func = entry
+        .get("func")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let entry_kind = entry
+        .get("kind")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let entry_file = entry
+        .get("file")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+    let entry_late = entry
+        .get("late")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    // permissions 保留**原始字符串**：词表外的名字要能被报出来。
+    let permissions: Vec<String> = v
+        .get("permissions")
+        .and_then(|x| x.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .map(|s| s.to_string())
+                .collect()
+        })
+        .unwrap_or_default();
+
+    Ok(ParsedPlugin {
+        manifest: PluginManifest {
+            id: id.to_string(),
+            entry: Some(PluginEntry { func }),
+            permissions,
+        },
+        entry_kind,
+        entry_file,
+        entry_late,
+        dir: dir.to_string(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 用**真实生产清单**的形态测（`everything_search`）。
+    #[test]
+    fn parses_the_everything_search_manifest() {
+        let json = r#"
+        {
+          "id": "everything_search",
+          "name": "Everything 搜索",
+          "version": "1.0.1",
+          "specVersion": 1,
+          "entry": {"kind": "script", "file": "main.ahk", "func": "EverythingSearchMain"},
+          "permissions": ["selection", "run", "settings"]
+        }
+        "#;
+        let p = parse_manifest(json, r"D:\plugins\everything_search").unwrap();
+        assert_eq!(p.manifest.id, "everything_search");
+        assert_eq!(
+            p.manifest.entry.as_ref().unwrap().func,
+            "EverythingSearchMain"
+        );
+        assert_eq!(p.entry_kind, "script");
+        assert_eq!(p.entry_file, "main.ahk");
+        assert_eq!(p.entry_late, "", "该插件没有 late 字段");
+        assert_eq!(p.manifest.permissions, vec!["selection", "run", "settings"]);
+    }
+
+    /// `quick_switch` 有 `late` 字段 —— 必须解析出来。
+    #[test]
+    fn parses_the_late_field() {
+        let json = r#"
+        {"id": "quick_switch",
+         "entry": {"kind": "script", "file": "main.ahk",
+                   "func": "QuickSwitchMain", "late": "InitQuickSwitch"},
+         "permissions": ["window", "settings"]}
+        "#;
+        let p = parse_manifest(json, r"D:\plugins\quick_switch").unwrap();
+        assert_eq!(p.entry_late, "InitQuickSwitch");
+    }
+
+    #[test]
+    fn missing_id_is_rejected() {
+        let json = r#"{"entry": {"func": "X"}}"#;
+        assert_eq!(parse_manifest(json, "d"), Err(ParseError::MissingId));
+    }
+
+    #[test]
+    fn empty_id_is_rejected() {
+        // 空串等同缺失 —— pluginmgr 也会拒绝，但这里要带上目录信息
+        let json = r#"{"id": "", "entry": {"func": "X"}}"#;
+        assert_eq!(parse_manifest(json, "d"), Err(ParseError::MissingId));
+    }
+
+    #[test]
+    fn missing_entry_is_rejected() {
+        let json = r#"{"id": "x"}"#;
+        assert_eq!(parse_manifest(json, "d"), Err(ParseError::MissingEntry));
+    }
+
+    #[test]
+    fn bad_json_is_rejected() {
+        assert!(matches!(
+            parse_manifest("not json", "d"),
+            Err(ParseError::BadJson(_))
+        ));
+    }
+
+    /// 🔴 词表外的权限**不在这里拒绝**，原样保留。
+    ///
+    /// 拒绝是 `PluginManager::register` 的职责（它要发 `plugin_error` 事件）。
+    /// 解析层提前拒绝会让那条事件发不出来。
+    #[test]
+    fn unknown_permission_is_preserved_not_rejected() {
+        let json = r#"{"id": "x", "entry": {"func": "F"},
+                       "permissions": ["nonsense"]}"#;
+        let p = parse_manifest(json, "d").unwrap();
+        assert_eq!(p.manifest.permissions, vec!["nonsense"]);
+    }
+
+    #[test]
+    fn missing_permissions_yields_empty() {
+        let json = r#"{"id": "x", "entry": {"func": "F"}}"#;
+        let p = parse_manifest(json, "d").unwrap();
+        assert!(p.manifest.permissions.is_empty());
+    }
+}

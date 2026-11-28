@@ -1,0 +1,117 @@
+//! 用**真实生产插件目录**验证清单解析。
+//!
+//! # 为什么要有这个测试
+//!
+//! 单元测试里的 JSON 是我照着 `plugin.json` 抄的。
+//! **抄错一个字段名，测试照样绿** —— Round 69 的 `action`/`behavior` 就是这么错的。
+//!
+//! 这个测试读真文件。
+//!
+//! # 跳过条件
+//!
+//! 生产树不存在时跳过，并 `eprintln!` 说明原因，不静默通过。
+
+#![cfg(windows)]
+
+use kf_core::pluginload::{parse_manifest, ParseError};
+
+const PLUGINS_DIR: &str = r"D:\PortableApps\KeyFlux-compiled\data\plugins";
+
+fn read_plugin(id: &str) -> Option<(String, String)> {
+    let dir = format!(r"{PLUGINS_DIR}\{id}");
+    let path = format!(r"{dir}\plugin.json");
+    match std::fs::read_to_string(&path) {
+        Ok(t) => Some((t, dir)),
+        Err(e) => {
+            eprintln!("跳过：读不到 {path}（{e}）");
+            None
+        }
+    }
+}
+
+#[test]
+fn everything_search_parses_from_the_real_file() {
+    let Some((text, dir)) = read_plugin("everything_search") else {
+        return;
+    };
+    let p = parse_manifest(&text, &dir).expect("真实清单应能解析");
+
+    assert_eq!(p.manifest.id, "everything_search");
+    assert_eq!(p.entry_kind, "script", "真实清单的 kind 是 script");
+    assert_eq!(p.entry_file, "main.ahk");
+    assert_eq!(
+        p.manifest.entry.as_ref().unwrap().func,
+        "EverythingSearchMain"
+    );
+    assert_eq!(p.entry_late, "", "该插件没有 late");
+    // 真实权限列表
+    assert_eq!(p.manifest.permissions, vec!["selection", "run", "settings"]);
+}
+
+#[test]
+fn quick_switch_parses_from_the_real_file() {
+    let Some((text, dir)) = read_plugin("quick_switch") else {
+        return;
+    };
+    let p = parse_manifest(&text, &dir).expect("真实清单应能解析");
+
+    assert_eq!(p.manifest.id, "quick_switch");
+    assert_eq!(p.manifest.entry.as_ref().unwrap().func, "QuickSwitchMain");
+    assert_eq!(
+        p.entry_late, "InitQuickSwitch",
+        "quick_switch 有 late 字段，必须解析出来"
+    );
+    assert_eq!(p.manifest.permissions, vec!["window", "settings"]);
+}
+
+/// 🔴 两个真实插件的权限必须都能通过 `Permission::parse`。
+///
+/// 任何一项在词表外，`PluginManager::register` 会**整包拒绝** ——
+/// 插件静默不加载，用户看到的是「插件不见了」。
+#[test]
+fn all_real_permissions_are_in_the_vocabulary() {
+    use kf_core::apibridge::Permission;
+
+    for id in ["everything_search", "quick_switch"] {
+        let Some((text, dir)) = read_plugin(id) else {
+            continue;
+        };
+        let p = parse_manifest(&text, &dir).unwrap();
+        for perm in &p.manifest.permissions {
+            assert!(
+                Permission::parse(perm).is_some(),
+                "插件 {id} 的权限 {perm:?} 不在词表内 —— 注册会被整包拒绝"
+            );
+        }
+    }
+}
+
+/// 目录里每个子目录都应有可解析的 `plugin.json`（或明确报告缺失）。
+#[test]
+fn every_plugin_directory_has_a_parsable_manifest() {
+    let Ok(entries) = std::fs::read_dir(PLUGINS_DIR) else {
+        eprintln!("跳过：读不到 {PLUGINS_DIR}");
+        return;
+    };
+    let mut checked = 0;
+    for e in entries.flatten() {
+        if !e.path().is_dir() {
+            continue;
+        }
+        let dir = e.path().to_string_lossy().to_string();
+        let path = e.path().join("plugin.json");
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            eprintln!("  注意：{dir} 没有 plugin.json，跳过");
+            continue;
+        };
+        match parse_manifest(&text, &dir) {
+            Ok(p) => {
+                checked += 1;
+                assert!(!p.manifest.id.is_empty());
+            }
+            Err(ParseError::BadJson(e)) => panic!("{path:?} 不是合法 JSON: {e}"),
+            Err(e) => panic!("{path:?} 解析失败: {e:?}"),
+        }
+    }
+    assert!(checked > 0, "至少应解析到一个插件");
+}

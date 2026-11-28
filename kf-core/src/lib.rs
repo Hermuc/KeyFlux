@@ -91,6 +91,7 @@ pub mod mouserepeat;
 pub mod planexpand;
 pub mod platform;
 pub mod pluginconfig;
+pub mod pluginload;
 pub mod pluginmgr;
 pub mod resultpayload;
 pub mod runpolicy;
