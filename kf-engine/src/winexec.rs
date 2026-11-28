@@ -624,39 +624,7 @@ impl Executor for WinExecutor {
     }
 
     fn process_exists(&mut self, name: &str) -> bool {
-        use windows::Win32::Foundation::CloseHandle;
-        use windows::Win32::System::Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
-            TH32CS_SNAPPROCESS,
-        };
-
-        // SAFETY: 快照句柄在函数末尾关闭；PROCESSENTRY32W 的 dwSize 必须先填。
-        unsafe {
-            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
-                return false;
-            };
-            let mut entry = PROCESSENTRY32W {
-                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-                ..Default::default()
-            };
-            let mut ok = Process32FirstW(snap, &mut entry).is_ok();
-            let target = name.to_lowercase();
-            while ok {
-                let end = entry
-                    .szExeFile
-                    .iter()
-                    .position(|&c| c == 0)
-                    .unwrap_or(entry.szExeFile.len());
-                let exe = String::from_utf16_lossy(&entry.szExeFile[..end]).to_lowercase();
-                if exe == target {
-                    let _ = CloseHandle(snap);
-                    return true;
-                }
-                ok = Process32NextW(snap, &mut entry).is_ok();
-            }
-            let _ = CloseHandle(snap);
-        }
-        false
+        process_exists_by_name(name)
     }
 
     fn window_action(&mut self, action: WindowActionId) -> Result<(), ExecError> {
@@ -905,6 +873,46 @@ impl Executor for WinExecutor {
             _ => Err(ExecError::NotImplemented("keyflux (needs engine state)")),
         }
     }
+}
+
+/// 指定 exe 名是否在运行（大小写不敏感）。
+///
+/// 独立函数而非 trait 方法：启动期的冲突检查（`--intercept` vs KeyFlux）
+/// 在构造 `WinExecutor` 之前就要用，不能依赖实例。
+pub fn process_exists_by_name(name: &str) -> bool {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+
+    // SAFETY: 快照句柄在所有返回路径上关闭；PROCESSENTRY32W 的 dwSize 必须先填。
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return false;
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut ok = Process32FirstW(snap, &mut entry).is_ok();
+        let target = name.to_lowercase();
+        while ok {
+            let end = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let exe = String::from_utf16_lossy(&entry.szExeFile[..end]).to_lowercase();
+            if exe == target {
+                let _ = CloseHandle(snap);
+                return true;
+            }
+            ok = Process32NextW(snap, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+    false
 }
 
 #[cfg(test)]

@@ -303,6 +303,13 @@ mod win_impl {
         }
     }
 
+    /// 指定 exe 名是否在运行（不含路径）。
+    ///
+    /// 用 Toolhelp 快照，不依赖 `tasklist` 之类的外部进程。
+    pub fn process_running(name: &str) -> bool {
+        super::winexec::process_exists_by_name(name)
+    }
+
     /// 移交拦截判定器并打开拦截开关。
     ///
     /// # Safety 前提
@@ -456,6 +463,22 @@ fn main() {
     //     🔴 一旦打开，未命中的键仍然放行，但命中的键会被吞掉。
     //     逃生通道：连续按住 Esc 2 秒 → 进程退出 → 系统自动卸载钩子。
     let intercept = args.iter().any(|a| a == "--intercept");
+
+    // 🔴 实测结论（kf-core/HOOK-CHAIN.md）：两个拦截型低级钩子**不能共存**。
+    //    后装先进链，且吞键会截断链 —— 后装的一旦拦截，先装的完全收不到。
+    //
+    //    所以拦截模式下若 KeyFlux 还在跑，两者必然互相踩踏：
+    //      - 我们后装 → KeyFlux 的热键全失效，但它仍以为自己工作
+    //      - 它后装 → 我们收不到任何键，`--intercept` 形同虚设
+    //
+    //    这种情况必须显式拒绝，而不是让用户面对「一半热键有效」的诡异状态。
+    if intercept && win_impl::process_running("KeyFlux.exe") {
+        eprintln!("错误: --intercept 与正在运行的 KeyFlux 冲突。");
+        eprintln!("      两个拦截型键盘钩子不能共存（后装先进链，吞键会截断链）。");
+        eprintln!("      详见 kf-core/HOOK-CHAIN.md。");
+        eprintln!("      请先停 KeyFlux：Stop-Process -Name KeyFlux");
+        std::process::exit(5);
+    }
     // 拦截模式下 registry/leader 的所有权移交给 GATE，主循环改用另一条路径
     let mut shadow: Option<(ModeRegistry, LeaderMachine)> = None;
     if intercept {
