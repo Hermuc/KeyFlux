@@ -38,6 +38,14 @@
 //! | `rules/SelectedAction/Matching.ahk` | [`textmatch`] |
 //! | `actions/builtins/type1~9` | [`actionplan`] |
 //! | `Monitor.ahk` | [`brightness`] + [`audiosession`] |
+//! | `plugins/APIBridge.ahk` | [`apibridge`] |
+//! | `plugins/PluginManager.ahk` | [`pluginmgr`] |
+//! | `plugins/ConfigProvider.ahk` | [`pluginconfig`] |
+//! | `plugins/ScriptHost.ahk` | **无需移植**，见 [`scripthost`] |
+//! | `plugins/Plugins.ahk` | 纯 `#Include` 聚合，无代码 |
+//! | `rules/SelectedAction/*` | [`sadispatch`] + [`samenu`] + [`sahandlers`] |
+//! | `core/InputTipWindow.ahk` | [`inputtip`] |
+//! | `core/CommandImeGuard.ahk` | [`imeguard`] |
 //!
 //! ## 设计红线
 //!
@@ -88,6 +96,7 @@ pub mod runpolicy;
 pub mod sadispatch;
 pub mod sahandlers;
 pub mod samenu;
+pub mod scripthost;
 pub mod selection;
 pub mod selection_get;
 pub mod selection_platform;
