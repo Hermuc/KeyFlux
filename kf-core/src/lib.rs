@@ -48,6 +48,7 @@ pub mod hotkey;
 pub mod mouse;
 pub mod mouserepeat;
 pub mod platform;
+pub mod resultpayload;
 pub mod runpolicy;
 pub mod selection;
 pub mod sendseq;

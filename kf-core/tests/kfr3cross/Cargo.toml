@@ -1,0 +1,9 @@
+[package]
+name = "kfr3cross"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+kf-core = { path = "../.." }
+cmdinput = { path = "../../../command-input" }
