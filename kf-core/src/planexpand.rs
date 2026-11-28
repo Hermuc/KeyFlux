@@ -109,6 +109,43 @@ pub fn expand_plan(plan: &ActionPlan, ctx: &ExecContext) -> Result<ActionPlan, E
     }
 }
 
+/// 这个计划里是否含任何占位符（`{name}` 或 `%name%`）。
+///
+/// # 为什么需要它
+///
+/// 展开的**前置代价**很高：要动剪贴板取选中内容（快照 → 清空 → Ctrl+C →
+/// 等待 → 读回 → 还原）。实测 5MB 往返 266ms，而且会覆盖用户的剪贴板。
+///
+/// 生产配置里只有一处热键动作带占位符（`keymaps[13].hotkeys.wt[0]`，
+/// `args: "-d \"{selected}\""`）。其余几十个动作（发送按键、窗口操作、
+/// 鼠标移动）完全不需要剪贴板。
+///
+/// 所以先扫一遍，没占位符就直接跳过。
+///
+/// # 判定口径
+///
+/// 只看**会被展开的字段**（与 [`expand_plan`] 的处理范围一致）。
+/// `SystemAction` 之类的枚举参数即使字符串里含 `{`，也不会被展开，
+/// 所以不算。
+///
+/// 🔴 `{text}`（AHK Send 字面量前缀）**也算占位符** —— 它虽然原样透传，
+/// 但 `expand_plan` 仍需走一遍才能正确处理 `{{` 转义。更重要的是：
+/// 含 `{text}` 的动作多半同时也含 `{selected}`，提前返回反而更省。
+pub fn plan_has_placeholder(plan: &ActionPlan) -> bool {
+    fn has(s: &str) -> bool {
+        s.contains('{') || s.contains('%')
+    }
+    match plan {
+        ActionPlan::ActivateOrRun { target, args, .. } => {
+            has(target) || args.as_deref().is_some_and(has)
+        }
+        ActionPlan::SendKeys { keys } => has(keys),
+        ActionPlan::RemapKey { target } => has(target),
+        // 其余变体的参数是枚举/固定值，不含模板
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,6 +244,50 @@ mod tests {
             action: crate::sysaction::SystemAction::LockScreen,
         };
         assert_eq!(expand_plan(&p, &ctx()).unwrap(), p);
+    }
+
+    #[test]
+    fn detects_placeholder_in_target() {
+        assert!(plan_has_placeholder(&activate("{selected}", None)));
+        assert!(plan_has_placeholder(&activate("%selected%", None)));
+    }
+
+    #[test]
+    fn detects_placeholder_in_args() {
+        // 生产配置的唯一形态：target 无占位符，args 有
+        assert!(plan_has_placeholder(&activate(
+            "wt.exe",
+            Some("-d \"{selected}\"")
+        )));
+    }
+
+    #[test]
+    fn plain_plans_have_no_placeholder() {
+        assert!(!plan_has_placeholder(&activate("notepad.exe", None)));
+        assert!(!plan_has_placeholder(&ActionPlan::SendKeys {
+            keys: "^c".into()
+        }));
+        assert!(!plan_has_placeholder(&ActionPlan::SystemAction {
+            action: crate::sysaction::SystemAction::LockScreen,
+        }));
+    }
+
+    #[test]
+    fn detects_placeholder_in_send_keys() {
+        assert!(plan_has_placeholder(&ActionPlan::SendKeys {
+            keys: "{text}{selected}".into()
+        }));
+    }
+
+    #[test]
+    fn detects_placeholder_in_remap_key() {
+        // 🔴 这条是补的：忽略 RemapKey 的变异最初**存活**过
+        assert!(plan_has_placeholder(&ActionPlan::RemapKey {
+            target: "{selected}".into()
+        }));
+        assert!(!plan_has_placeholder(&ActionPlan::RemapKey {
+            target: "a".into()
+        }));
     }
 
     #[test]

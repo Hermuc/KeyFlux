@@ -1517,6 +1517,36 @@ fn hold_kind_of(action_id: &str, cfg: &LegacyConfig) -> Option<kf_core::mouserep
 }
 
 /// 按 id 找到动作并执行。**不含任何打印**（钩子热路径上调用）。
+///
+/// # 模板展开（`{selected}` 等）
+///
+/// 实测生产配置里只有**一处**热键动作带占位符：
+///
+/// ```json
+/// "target": "wt.exe", "args": "-d \"{selected}\""
+/// ```
+///
+/// （`data/config.json` 的 `keymaps[13].hotkeys.wt[0]`，注释是
+/// 「用 Windows Terminal 打开选中的文件夹」）
+///
+/// # 为什么按需取选中内容，而不是每次都取
+///
+/// 取选中内容要**动剪贴板**：快照 → 清空 → 发 Ctrl+C → 等 → 读回 → 还原。
+/// 实测 5MB 内容往返 266ms，而且会**覆盖用户剪贴板**。
+///
+/// 所以先扫一遍模板，确认真的含占位符才去取。绝大多数热键动作（发送按键、
+/// 窗口操作、鼠标移动）不含占位符，不该为此付出剪贴板代价。
+///
+/// # 取不到选中内容时怎么办
+///
+/// `{selected}` 绑定为空字符串，动作照常执行。
+///
+/// 理由：用户可能只是想「打开终端」，`-d ""` 让终端在当前目录打开，
+/// 这是合理结果；而不是因为没选中东西就整条动作失败。
+/// 这与 AHK 侧 `SelectionContext.Normalize` 的行为一致（未取到就替换成空）。
+///
+/// 🔴 但**未定义的变量名仍然报错**（见 `execctx`），只有 `selected` 这一项
+/// 被容错。两者不同：`selected` 取不到是正常状态，`{nmae}` 拼错是配置错误。
 fn run_action_by_id(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
     let mut ex = winexec::WinExecutor::from_env();
     ex.scroll_lines = cfg.options.scroll.once_line_count_value();
@@ -1524,10 +1554,31 @@ fn run_action_by_id(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
     for (km, key, act) in cfg.all_actions() {
         if format!("{}:{}", km.name, key) == action_id {
             let plan = ActionPlan::from_legacy(act, &host).map_err(|e| e.to_string())?;
+            let plan = expand_if_needed(plan)?;
             return plan.execute(&mut ex).map_err(|e| e.to_string());
         }
     }
     Err(format!("找不动作: {action_id}"))
+}
+
+/// 模板含占位符时展开，否则原样返回（避免无谓的剪贴板操作）。
+fn expand_if_needed(plan: ActionPlan) -> Result<ActionPlan, String> {
+    use kf_core::execctx::{ExecContext, Value};
+
+    if !kf_core::planexpand::plan_has_placeholder(&plan) {
+        return Ok(plan);
+    }
+
+    // 取不到就绑空串 —— 理由见 run_action_by_id 的文档
+    let content = match kf_core::selection_platform::get_selection() {
+        Ok(o) => o.selection.content,
+        Err(_) => String::new(),
+    };
+
+    let mut ctx = ExecContext::new();
+    ctx.set("selected", Value::Text(content));
+
+    kf_core::planexpand::expand_plan(&plan, &ctx).map_err(|e| format!("展开模板失败: {e}"))
 }
 
 fn run_exec_test(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
