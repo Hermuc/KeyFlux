@@ -84,6 +84,7 @@ impl SystemAction {
                 | Self::RestartExplorer
                 | Self::CopySelectedAsPlainText
                 | Self::ShowActiveProcessInFolder
+                | Self::BrightnessControl
         )
     }
 
@@ -95,9 +96,14 @@ impl SystemAction {
         matches!(self, Self::SoundControl | Self::MuteActiveApp)
     }
 
-    /// 该动作在 AHK 里是否依赖 `.ahk` 脚本（因此必须重写）。
+    /// 该动作在 AHK 里是否依赖 `.ahk` 脚本。
+    ///
+    /// 🔴 已全部为 false：`BrightnessControl` 曾是唯一一个
+    /// （AHK 用 `Run("KeyFlux.exe /script bin\ChangeBrightness.ahk")`），
+    /// 现已由 `kf-engine/src/brightness.rs` 用 WMI 重写。
+    /// 保留此方法是为了让「还有没有 ahk 脚本依赖」这个问题可以被测试断言。
     pub fn needs_ahk_script(&self) -> bool {
-        matches!(self, Self::BrightnessControl)
+        false
     }
 }
 
@@ -249,7 +255,9 @@ mod tests {
         ] {
             assert!(a.is_implemented(), "{a:?} 应已实现");
         }
-        for a in [SoundControl, BrightnessControl, MuteActiveApp] {
+        // BrightnessControl 已由 WMI 重写（见 kf-engine/src/brightness.rs）
+        assert!(BrightnessControl.is_implemented());
+        for a in [SoundControl, MuteActiveApp] {
             assert!(
                 !a.is_implemented(),
                 "{a:?} 依赖第三方二进制，不该声称已实现"
@@ -272,11 +280,12 @@ mod tests {
     }
 
     #[test]
-    fn brightness_is_the_only_one_needing_an_ahk_script() {
+    fn no_system_action_needs_an_ahk_script_anymore() {
         use SystemAction::*;
-        // AHK 的实现是 Run("KeyFlux.exe /script bin\ChangeBrightness.ahk")，
-        // 所以它必须被重写才能让 AHK 退场。
-        assert!(BrightnessControl.needs_ahk_script());
+        // 曾经 BrightnessControl 是唯一一个：AHK 用
+        // `Run("KeyFlux.exe /script bin\ChangeBrightness.ahk")`。
+        // 现已由 kf-engine/src/brightness.rs 用 WMI 重写，所以这里应为空集。
+        assert!(!BrightnessControl.needs_ahk_script(), "已用 WMI 重写");
         for a in [
             LockScreen,
             Sleep,

@@ -1547,10 +1547,22 @@ impl Executor for WinExecutor {
             A::RestartExplorer => restart_explorer(),
             A::CopySelectedAsPlainText => self.copy_selected_as_plain_text(),
             A::ShowActiveProcessInFolder => show_active_process_in_folder(),
+            A::BrightnessControl => {
+                // AHK 原本 Run("KeyFlux.exe /script bin\ChangeBrightness.ahk") 拉起一个
+                // 440px 面板。Rust 版先做到「可编程调节」，GUI 面板另做。
+                // 见 kf-engine/src/brightness.rs 的实测记录：本机 DDC/CI 不可用，走 WMI。
+                let (backend, list) = super::brightness::detect()
+                    .map_err(|e| ExecError::Platform(format!("亮度探测失败: {e}")))?;
+                println!("    亮度后端: {} / {} 块屏", backend.name(), list.len());
+                for (i, m) in list.iter().enumerate() {
+                    println!("      [{i}] {} = {}%", m.id, m.percent());
+                }
+                Ok(())
+            }
             // 见 SystemAction::is_implemented 的文档：这两个依赖第三方 exe。
-            A::SoundControl | A::MuteActiveApp | A::BrightnessControl => Err(
-                ExecError::NotImplemented("system_action (needs third-party binary)"),
-            ),
+            A::SoundControl | A::MuteActiveApp => Err(ExecError::NotImplemented(
+                "system_action (needs third-party binary)",
+            )),
         }
     }
 

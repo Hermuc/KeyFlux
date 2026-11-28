@@ -33,6 +33,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+mod brightness;
 mod runenv;
 mod winexec;
 
@@ -408,6 +409,75 @@ fn now_stamp() -> String {
     )
 }
 
+/// `--brightness` 子命令。返回进程退出码。
+fn run_brightness(spec: &str) -> i32 {
+    let (backend, list) = match brightness::detect() {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("亮度探测失败: {e}");
+            return 3;
+        }
+    };
+    println!("后端: {}", backend.name());
+    for (i, m) in list.iter().enumerate() {
+        println!("  [{i}] {} = {}%", m.id, m.percent());
+    }
+
+    if spec == "list" {
+        return 0;
+    }
+
+    // 第一块屏作为「当前屏」。多屏选择留给 GUI 面板。
+    let Some(cur) = list.first() else {
+        eprintln!("没有可调的显示器");
+        return 3;
+    };
+    let now = cur.percent();
+    let target = if let Some(rest) = spec.strip_prefix('+') {
+        match rest.parse::<i32>() {
+            Ok(step) => kf_core::brightness::inc(now, step),
+            Err(_) => {
+                eprintln!("无法解析增量: {rest}");
+                return 2;
+            }
+        }
+    } else if let Some(rest) = spec.strip_prefix('-') {
+        match rest.parse::<i32>() {
+            Ok(step) => kf_core::brightness::dec(now, step),
+            Err(_) => {
+                eprintln!("无法解析减量: {rest}");
+                return 2;
+            }
+        }
+    } else {
+        match spec.parse::<i32>() {
+            Ok(v) => v.clamp(0, 100),
+            Err(_) => {
+                eprintln!("用法: --brightness <list|+N|-N|N>");
+                return 2;
+            }
+        }
+    };
+
+    // 只有 WMI 后端实现了写入；DDC/CI 是已知缺口（见 brightness.rs）。
+    match backend {
+        brightness::Backend::Wmi => match brightness::wmi_set(0, target) {
+            Ok(()) => {
+                println!("亮度: {now}% -> {target}%");
+                0
+            }
+            Err(e) => {
+                eprintln!("设置亮度失败: {e}");
+                3
+            }
+        },
+        brightness::Backend::DdcCi => {
+            eprintln!("DDC/CI 写入尚未实现");
+            3
+        }
+    }
+}
+
 fn acquire_single_instance() -> Option<windows::Win32::Foundation::HANDLE> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
@@ -466,6 +536,15 @@ fn main() {
 
     println!("kf-engine (shadow recorder) —— 只记录，不拦截");
     println!("config: {config_path}");
+
+    // 🔴 亮度调节必须放在**加载配置之前**：它不需要 config.json。
+    //    之前放在配置加载之后，导致 --brightness 先去读配置、
+    //    在 exe 旁边没有 data/config.json 时直接报 os error 3 退出。
+    //
+    // 用法：--brightness <list|+N|-N|N>
+    if let Some(spec) = arg_value(&args, "--brightness") {
+        std::process::exit(run_brightness(&spec));
+    }
 
     // 1. 加载配置
     let text = match std::fs::read_to_string(&config_path) {

@@ -31,6 +31,7 @@
 pub mod action;
 pub mod actionplan;
 pub mod binding;
+pub mod brightness;
 pub mod builtincode;
 pub mod chord;
 pub mod config;
