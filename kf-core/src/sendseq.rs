@@ -394,4 +394,89 @@ mod tests {
             Err(SendParseError::BadSleep(_))
         ));
     }
+
+    /// 🔴 生产配置里**每一条** `keysToSend` 都必须能被解析。
+    ///
+    /// # 为什么是全量而不是挑几条
+    ///
+    /// Round 85 的教训：展开器把 `{home}` / `{tab}` 当变量报错，
+    /// 而当时的测试只挑了几种「典型形态」，那 7 条配置全都没被覆盖。
+    ///
+    /// 每条配置的 `keysToSend` 内容都不同，**只有全量才能发现漏网的语法**。
+    ///
+    /// # 数据来源
+    ///
+    /// `KeyFlux-compiled/data/config.json` 实测 54 条，去重 52 条，
+    /// 排除 2 条 `ahk-expression:` 前缀（那是表达式，不是按键序列）后 50 条。
+    ///
+    /// 配置变更时这个测试不会自动更新 —— 但失败会明确告诉你是哪条。
+    #[test]
+    fn every_production_keys_to_send_parses() {
+        // 直接取自生产配置（去重、排除表达式）
+        const REAL: &[&str] = &[
+            "#d",
+            "#{tab}",
+            "();{left 2}",
+            "(){left}",
+            "[]{left}",
+            "^!{tab}",
+            "^+=\rsleep 500\rr{enter}",
+            "^+{esc}",
+            "{blind}$",
+            "{blind}%",
+            "{blind}&",
+            "{blind}*",
+            "{blind}-",
+            "{blind}.",
+            "{blind}/",
+            "{blind}:",
+            "{blind};",
+            "{blind}<",
+            "{blind}=",
+            "{blind}>",
+            "{blind}@",
+            "{blind}\\",
+            "{blind}_",
+            "{blind}`",
+            "{blind}ji",
+            "{blind}{!}",
+            "{blind}{#}",
+            "{blind}{+}",
+            "{blind}{.}",
+            "{blind}{3}",
+            "{blind}{;}",
+            "{blind}{^}",
+            "{blind}{f}",
+            "{blind}{j}",
+            "{blind}{space}",
+            "{blind}{tab}",
+            "{blind}{xbutton1}",
+            "{blind}|",
+            "{blind}~",
+            "{home}+{end}{backspace}\n{text}i love homura and hikari\nsleep 1000\n{enter}yes{enter}",
+            "{text} site:zhihu.com inurl:question",
+            "{text}git add -A; git commit -a -m \"\"; git push origin (git branch --show-current);\n{left 47}",
+            "{text}{}\n{left}",
+            "{text}➤ ",
+            "{text}我爱尼娅! \n{text}( 还 有 大 家 )",
+            "、",
+            "。",
+            "「  」\n{left 2}",
+            "，",
+            "🐶",
+        ];
+
+        let mut failed = Vec::new();
+        for s in REAL {
+            if let Err(e) = parse_keys_to_send(s) {
+                failed.push(format!("{s:?} -> {e:?}"));
+            }
+        }
+        assert!(
+            failed.is_empty(),
+            "{} 条解析失败:\n{}",
+            failed.len(),
+            failed.join("\n")
+        );
+    }
 }
