@@ -75,7 +75,7 @@ pub const TIMEOUT_MS: u64 = 800;
 /// 2. **超时判定用累计耗时**，不是尝试次数 —— 数次数会让改间隔时超时
 ///    跟着变
 /// 3. **超时后不再尝试**
-pub fn poll_until<F, T>(mut poll: F) -> Option<T>
+pub(crate) fn poll_until<F, T>(mut poll: F) -> Option<T>
 where
     F: FnMut() -> Option<T>,
 {
@@ -199,7 +199,7 @@ pub struct SelectionOutcome {
 /// 文件」误判成「一段路径文字」，后续行为完全不同。
 ///
 /// `SelectionContext.ahk:30-34` 正是先查 `IsClipboardFormatAvailable(15)`。
-pub fn extract(snapshot: &ClipboardSnapshot) -> Result<Selection, SelectionError> {
+pub(crate) fn extract(snapshot: &ClipboardSnapshot) -> Result<Selection, SelectionError> {
     // CF_HDROP = 15
     if let Some(data) = snapshot.get(15) {
         let files = parse_hdrop(data);
@@ -255,7 +255,7 @@ fn utf16_to_string(data: &[u8]) -> String {
 ///
 /// 🔴 `fWide` 在 32/64 位下都是 4 字节 `BOOL`，不是 `bool`。读错会导致
 /// 把 UTF-16 当 ANSI 解析，中文路径变乱码。
-pub fn parse_hdrop(data: &[u8]) -> Vec<String> {
+pub(crate) fn parse_hdrop(data: &[u8]) -> Vec<String> {
     if data.len() < 20 {
         return Vec::new();
     }
