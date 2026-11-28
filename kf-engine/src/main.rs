@@ -573,6 +573,33 @@ fn run_brightness(spec: &str) -> i32 {
 /// 现在只写一个常量而不是散落字面量，是为了让上面这处扩展有唯一定位点。
 const ABBR_SCOPE: &str = "capslock";
 
+/// 命令框会话结束时恢复 IME 守卫链。
+///
+/// # 为什么单独抽成函数
+///
+/// 会话结束有**两条路径**（显式关闭、缩写执行完毕），两条都必须恢复。
+/// 写两遍会让「只改了一处」成为可能 —— 那正是 ImeInputHost.ahk:80 与
+/// CommandImeGuard 复位逻辑分开写时留下的形态。
+///
+/// # 恢复顺序
+///
+/// 与开始相反：先 CommandImeGuard 后 ImeInputHost。但两者都只是清标志，
+/// 最终态一致，所以顺序在这里不敏感 —— 开始时的顺序才是敏感的。
+fn end_ime_session(
+    host: &mut kf_core::imehost::ImeInputHost,
+    guard: &mut kf_core::imeguard::CommandImeGuard,
+) {
+    // CommandImeGuard 的 on_session_end 只清标志，不返回 SessionEffect：
+    // SuppressKeycap 的复位由 ImeInputHost 负责（CommandImeGuard.ahk:24-26）。
+    // 这两个模块各自复位一半，所以两个都必须调 —— 漏一个会留下半开状态。
+    guard.on_session_end();
+    let effect = host.on_session_end();
+    match effect {
+        Some(e) => println!("  · IME: 会话结束，SuppressKeycap={}", e.suppress_keycap),
+        None => println!("  · IME: 会话结束（未启用，无效应）"),
+    }
+}
+
 fn build_abbr_tables(
     cfg: &LegacyConfig,
 ) -> (
@@ -939,6 +966,12 @@ fn main() {
     // 🔴 会话**不在启动时打开**（Round 32 的实现错误）：那样引擎一启动就
     //    弹出命令框。正确行为是按下 CapsLock 时由 EnterCapslockAbbr 动作触发。
     let mut abbr_session = kf_core::session::InputSession::new(ABBR_SCOPE);
+    // IME 守卫链：ImeInputHost 恒透传，CommandImeGuard 在非搜索会话覆盖为锁英文。
+    //
+    // 🔴 两者都只在主循环里被调用，绝不在钩子回调里：它们要写显示层标志，
+    //    而钩子回调必须零阻塞（LowLevelHooksTimeout 会卸载钩子）。
+    let mut ime_host = kf_core::imehost::ImeInputHost::new();
+    let mut ime_guard = kf_core::imeguard::CommandImeGuard::new();
     let (abbr_table, abbr_registry, abbr_actions) = build_abbr_tables(&cfg);
     println!("  缩写命令: {} 条", abbr_table.len());
     let mut pending_abbr: Option<(String, String, Instant)> = None;
@@ -983,6 +1016,17 @@ fn main() {
             match commandbox::foreground_hwnd() {
                 Some(h) => {
                     abbr_session.begin(h);
+                    // 🔴 注册顺序决定最终效果：ImeInputHost 先置「透传」，
+                    //    CommandImeGuard 后置「锁英文」覆盖它（CommandImeGuard.ahk:24-26）。
+                    //    反过来写会让命令框在中英文输入法下随机变成中文。
+                    let _host_effect = ime_host.on_session_begin();
+                    let guard_effect = ime_guard.on_session_begin();
+                    // `SuppressKeycap` 是**引擎内部**状态（控制 EchoChar 是否投递），
+                    // 不是命令框进程的状态 —— 没有消息可发。
+                    // 目前 kf-engine 还没有字符投递路径（见 CommandDisplay.ahk:85-89），
+                    // 所以这个值先只用于日志，等投递落地后再接上去。
+                    let suppress_keycap = guard_effect.suppress_keycap;
+                    println!("  · IME: 会话开始，SuppressKeycap={suppress_keycap}");
                     if let Err(e) = commandbox::show() {
                         println!("  ✗ 打开命令框失败: {e}");
                     }
@@ -993,6 +1037,7 @@ fn main() {
         if ABBR_CLOSE_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
             let _ = commandbox::hide();
             abbr_session.end();
+            end_ime_session(&mut ime_host, &mut ime_guard);
         }
 
         // ── 命令框输入会话
@@ -1056,6 +1101,7 @@ fn main() {
                     }
                     let _ = commandbox::hide();
                     abbr_session.end();
+                    end_ime_session(&mut ime_host, &mut ime_guard);
                 }
             }
         }
