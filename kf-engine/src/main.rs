@@ -1188,7 +1188,17 @@ fn main() {
             pluginhost::load_all(&plugins_dir, &mut plugin_mgr, &mut plugin_host, &mut events);
         println!("  {}", report.summary());
         for id in &report.loaded {
-            println!("    ✓ 插件 [{id}]");
+            let n = report.actions.iter().filter(|(p, _)| p == id).count();
+            if n == 0 {
+                println!("    ✓ 插件 [{id}]（无动作）");
+            } else {
+                println!("    ✓ 插件 [{id}]（{n} 个动作）");
+                for (p, a) in &report.actions {
+                    if p == id {
+                        println!("        · {a}");
+                    }
+                }
+            }
         }
         // 失败必须逐条打印 —— 静默失败的插件用户查不到原因
         for (id, why) in &report.failed {

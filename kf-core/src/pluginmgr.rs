@@ -120,7 +120,18 @@ pub trait PluginHost {
     ///
     /// 对应 AHK 的动态调用 `%fnName%(api)`（`PluginManager.ahk:121`）。
     /// Rust 没有运行时按名查函数，所以由宿主实现「名字 → 入口」的映射（编译期注册表即可）。
-    fn run_entry(&mut self, entry_func: &str, api: &ApiView) -> Result<(), String>;
+    ///
+    /// # 🔴 为什么返回动作列表而不是让入口自己注册
+    ///
+    /// AHK 里插件入口直接调 `api.RegisterAction(...)`，因为 AHK 没有借用检查。
+    /// Rust 里做不到：`run_entry` 是在 `load_entry` 内部调的，那一刻
+    /// `PluginManager` 已被 `&mut self` 借走 —— 入口若再拿 `&mut PluginManager`
+    /// 就是重复可变借用，编译不过；换成 `Arc<Mutex<PluginManager>>` 则是
+    /// 同一线程重复加锁，运行时死锁。
+    ///
+    /// 所以入口**产出**动作，由 `load_entry` 在借用结束后统一注册。
+    /// 插件仍然只知道 `ApiView`，不知道管理器存在。
+    fn run_entry(&mut self, entry_func: &str, api: &ApiView) -> Result<Vec<PendingAction>, String>;
 }
 
 /// 插件入口声明。
@@ -241,6 +252,29 @@ impl PluginRecord {
 /// 无参 —— 与 AHK 的 `fn.Call()` 一致。动作要拿上下文就自己经 API 视图取，
 /// 而不是由核心塞进来。
 type ActionFn = Box<dyn FnMut() -> Result<(), String>>;
+
+/// 插件入口产出的一个待注册动作。
+///
+/// 入口**返回**它，由 `load_entry` 代为注册 —— 理由见
+/// [`PluginHost::run_entry`] 的「为什么返回动作列表」。
+pub struct PendingAction {
+    /// 动作 id（插件内唯一）。
+    pub id: String,
+    /// 动作实现。无参 —— 与 AHK 的 `fn.Call()` 一致。
+    pub run: ActionFn,
+}
+
+// 🔴 手写 Debug 而不是 derive：`ActionFn` 是 `Box<dyn FnMut>`，没有 Debug。
+//
+// 测试里 `Result<Vec<PendingAction>, String>::unwrap_err()` 要求 Ok 侧可 Debug。
+// 只打 id —— 闭包本身没有可读表示。
+impl std::fmt::Debug for PendingAction {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PendingAction")
+            .field("id", &self.id)
+            .finish_non_exhaustive()
+    }
+}
 
 /// 插件生命周期管理器。
 ///
@@ -363,7 +397,17 @@ impl PluginManager {
         };
 
         match host.run_entry(&entry_func, &api) {
-            Ok(()) => true,
+            Ok(pending) => {
+                // 入口执行成功 → 注册它产出的动作。
+                //
+                // 🔴 动作注册失败**不回退入口结果**：插件已经跑起来了，
+                //    个别动作注册失败不该让它整体算失败（错误隔离）。
+                //    失败会经 `record_error` 留痕。
+                for p in pending {
+                    let _ = self.register_action(id, &p.id, p.run, host, bus);
+                }
+                true
+            }
             Err(message) => {
                 self.record_error(
                     id,
@@ -532,6 +576,23 @@ impl PluginManager {
             .count()
     }
 
+    /// 某插件已注册的动作 id（**按字典序**，供日志与对账）。
+    ///
+    /// # 为什么要排序
+    ///
+    /// `HashMap` 的遍历顺序不保证，同一份配置两次运行可能打印不同顺序，
+    /// 让日志对比失效。排序后输出稳定。
+    pub fn action_ids_for(&self, plugin_id: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .actions
+            .keys()
+            .filter(|(pid, _)| pid.as_str() == plugin_id)
+            .map(|(_, aid)| aid.clone())
+            .collect();
+        ids.sort();
+        ids
+    }
+
     // ---------------------------------------------------------------- 内部
 
     /// 记一条错误：入列表 → 写日志 → 发 `plugin_error`。
@@ -575,6 +636,8 @@ mod tests {
         fail_entry_with: Option<String>,
         /// 最近一次入口调用收到的授权命名空间（用于验证权限裁剪真的传到了入口）。
         last_granted: Vec<String>,
+        /// 入口要产出的动作。测试按需填，`run_entry` 取走后清空。
+        actions_to_register: Vec<PendingAction>,
     }
 
     impl PluginHost for FakeHost {
@@ -582,7 +645,11 @@ mod tests {
             self.logs.push(format!("{source}: {message}"));
         }
 
-        fn run_entry(&mut self, entry_func: &str, api: &ApiView) -> Result<(), String> {
+        fn run_entry(
+            &mut self,
+            entry_func: &str,
+            api: &ApiView,
+        ) -> Result<Vec<PendingAction>, String> {
             self.entry_calls
                 .push(format!("{}::{entry_func}", api.plugin_id()));
             self.last_granted = api
@@ -592,7 +659,9 @@ mod tests {
                 .collect();
             match &self.fail_entry_with {
                 Some(message) => Err(message.clone()),
-                None => Ok(()),
+                // 假宿主不产出动作 —— 动作注册由 `actions_to_register` 单独控制，
+                // 这样「入口成功但无动作」与「入口产出动作」两种情况都能测。
+                None => Ok(std::mem::take(&mut self.actions_to_register)),
             }
         }
     }
@@ -610,6 +679,48 @@ mod tests {
     }
 
     // ------------------------------------------------------------ 注册
+
+    /// 🔴 入口产出的动作必须被 `load_entry` 真正注册。
+    ///
+    /// 这条是 Round 82 加 `PendingAction` 之后补的：
+    /// 旧签名 `run_entry -> Result<(), String>` 根本没有「产出动作」这个通道，
+    /// 所以插件动作永远注册不上 —— 而所有测试仍然全绿。
+    #[test]
+    fn entry_actions_are_registered_by_load_entry() {
+        let mut mgr = PluginManager::new();
+        let mut host = FakeHost::default();
+        let mut bus = EventBus::new();
+
+        host.actions_to_register = vec![PendingAction {
+            id: "goto".to_string(),
+            run: Box::new(|| Ok(())),
+        }];
+
+        assert!(mgr.register(manifest("p"), &mut host, &mut bus));
+        assert_eq!(mgr.action_count(), 0, "入口执行前不该有动作");
+
+        assert!(mgr.load_entry("p", &mut host, &mut bus));
+        assert_eq!(mgr.action_count(), 1, "入口产出的动作必须被注册");
+        assert_eq!(mgr.action_ids_for("p"), vec!["goto"]);
+    }
+
+    /// 入口失败时**不注册任何动作**。
+    #[test]
+    fn failed_entry_registers_nothing() {
+        let mut mgr = PluginManager::new();
+        let mut host = FakeHost::default();
+        let mut bus = EventBus::new();
+
+        host.fail_entry_with = Some("boom".to_string());
+        host.actions_to_register = vec![PendingAction {
+            id: "x".to_string(),
+            run: Box::new(|| Ok(())),
+        }];
+
+        assert!(mgr.register(manifest("p"), &mut host, &mut bus));
+        assert!(!mgr.load_entry("p", &mut host, &mut bus));
+        assert_eq!(mgr.action_count(), 0, "入口失败不该留下动作");
+    }
 
     #[test]
     fn register_success_stores_plugin_and_publishes_plugin_loaded() {

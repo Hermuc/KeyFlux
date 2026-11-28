@@ -23,7 +23,7 @@
 //! 入口函数现在只做两件事：记录自己被执行了、注册它提供的动作。
 
 use kf_core::apibridge::ApiView;
-use kf_core::pluginmgr::{PluginHost, PluginManager};
+use kf_core::pluginmgr::{PendingAction, PluginHost, PluginManager};
 
 /// 引擎侧插件宿主。
 ///
@@ -63,7 +63,7 @@ impl PluginHost for EnginePluginHost {
     ///
     /// 新增插件 = 加一个分支 + 重新编译。
     /// Rust 没有运行时按名查函数，这是唯一安全的方式。
-    fn run_entry(&mut self, entry_func: &str, api: &ApiView) -> Result<(), String> {
+    fn run_entry(&mut self, entry_func: &str, api: &ApiView) -> Result<Vec<PendingAction>, String> {
         match entry_func {
             "EverythingSearchMain" => everything_search_main(api),
             "QuickSwitchMain" => quick_switch_main(api),
@@ -89,7 +89,7 @@ impl PluginHost for EnginePluginHost {
 ///
 /// 只校验权限并报告自己已加载。搜索逻辑需要 Everything 集成（0x40C 查询桥
 /// 或 `es.exe` 子进程），那是独立工作量。
-fn everything_search_main(api: &ApiView) -> Result<(), String> {
+fn everything_search_main(api: &ApiView) -> Result<Vec<PendingAction>, String> {
     use kf_core::apibridge::Namespace;
 
     // 权限校验：缺权限是**插件自身的问题**，返回 Err 让 PluginManager 记错。
@@ -100,7 +100,9 @@ fn everything_search_main(api: &ApiView) -> Result<(), String> {
     if !api.has(Namespace::Run) {
         return Err("缺少 run 权限".to_string());
     }
-    Ok(())
+    // 该插件**不提供动作**：它的功能是命令框内的搜索触发器，
+    // 不是可从动作列表调用的条目（`plugin.json` 里也没有 `provides`）。
+    Ok(Vec::new())
 }
 
 /// `quick_switch` 的入口。
@@ -114,13 +116,31 @@ fn everything_search_main(api: &ApiView) -> Result<(), String> {
 ///
 /// 只校验权限。动作注册需要 `PluginManager::register_action` 的 `&mut` 借用，
 /// 而 `run_entry` 只有 `&mut self`（宿主）—— 见下方「已知限制」。
-fn quick_switch_main(api: &ApiView) -> Result<(), String> {
+fn quick_switch_main(api: &ApiView) -> Result<Vec<PendingAction>, String> {
     use kf_core::apibridge::Namespace;
 
     if !api.has(Namespace::Window) {
         return Err("缺少 window 权限".to_string());
     }
-    Ok(())
+
+    // 两个动作 id 来自 `plugin.json` 的 `provides.actions`：
+    //   goto           快速切换
+    //   clear_history  清空切换历史
+    //
+    // 🔴 这里只建立**注册机制**，动作体是占位：
+    //    真实逻辑需要文件夹历史存储 + 对话框探测，是独立工作量。
+    //    占位动作返回 Err 而不是 Ok(()) —— 「假装成功」比「明确未实现」更糟：
+    //    用户点了动作看到「成功」但什么也没发生，会以为程序坏了。
+    Ok(vec![
+        PendingAction {
+            id: "goto".to_string(),
+            run: Box::new(|| Err("快速切换：尚未实现（需要文件夹历史存储）".to_string())),
+        },
+        PendingAction {
+            id: "clear_history".to_string(),
+            run: Box::new(|| Err("清空历史：尚未实现（需要文件夹历史存储）".to_string())),
+        },
+    ])
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -134,14 +154,20 @@ pub struct LoadReport {
     pub loaded: Vec<String>,
     /// 失败记录（插件 id + 原因）。
     pub failed: Vec<(String, String)>,
+    /// 注册成功的动作数（`(plugin_id, action_id)`）。
+    ///
+    /// 🔴 单独记录而不是从 `loaded` 推断：插件加载成功**不等于**动作注册成功。
+    /// 入口返回了动作但注册被拒（插件已卸载等）时，`loaded` 里有它、动作却没有。
+    pub actions: Vec<(String, String)>,
 }
 
 impl LoadReport {
     pub fn summary(&self) -> String {
         format!(
-            "插件 {} 个已加载，{} 个失败",
+            "插件 {} 个已加载，{} 个失败，动作 {} 个已注册",
             self.loaded.len(),
-            self.failed.len()
+            self.failed.len(),
+            self.actions.len()
         )
     }
 }
@@ -222,7 +248,14 @@ pub fn load_all(
         }
 
         // 拉起入口
+        let before = mgr.action_count();
         if mgr.load_entry(&id, host, bus) {
+            // 记下这次新增了哪些动作 —— 从 manager 反查，不信入口自报
+            let after = mgr.action_count();
+            for aid in mgr.action_ids_for(&id) {
+                report.actions.push((id.clone(), aid));
+            }
+            debug_assert!(after >= before);
             report.loaded.push(id);
         } else {
             // 入口失败**不注销插件**（pluginmgr 的约定）：动作仍可用
@@ -252,7 +285,38 @@ mod tests {
     #[test]
     fn granted_permission_lets_the_entry_succeed() {
         let api = ApiView::new(&[Permission::Selection, Permission::Run], "test_plugin");
-        assert!(everything_search_main(&api).is_ok());
+        let r = everything_search_main(&api).expect("权限齐全应成功");
+        assert!(r.is_empty(), "everything_search 不提供动作");
+    }
+
+    /// 🔴 `quick_switch` 必须真的产出 `plugin.json` 里声明的两个动作。
+    ///
+    /// 动作 id 写错一个字母，用户点菜单会看到「动作不存在」——
+    /// 而插件看起来加载正常。
+    #[test]
+    fn quick_switch_produces_the_two_declared_actions() {
+        let api = ApiView::new(&[Permission::Window], "quick_switch");
+        let acts = quick_switch_main(&api).expect("权限齐全应成功");
+        let ids: Vec<&str> = acts.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            vec!["goto", "clear_history"],
+            "必须与 plugin.json 的 provides 一致"
+        );
+    }
+
+    /// 占位动作必须返回 `Err`，不能假装成功。
+    ///
+    /// 「成功但什么也没发生」比「明确未实现」更糟：用户会以为程序坏了。
+    #[test]
+    fn placeholder_actions_report_not_implemented() {
+        let api = ApiView::new(&[Permission::Window], "quick_switch");
+        let mut acts = quick_switch_main(&api).unwrap();
+        for a in &mut acts {
+            let r = (a.run)();
+            assert!(r.is_err(), "占位动作 {} 必须返回 Err", a.id);
+            assert!(r.unwrap_err().contains("尚未实现"));
+        }
     }
 
     /// 未知入口返回 `Err` 而不是 panic —— 同样是为了隔离。
