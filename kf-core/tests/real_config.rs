@@ -255,3 +255,58 @@ fn action_plan_type_distribution_matches_measured() {
         );
     }
 }
+
+#[test]
+fn every_keys_to_send_parses() {
+    let Some(text) = load_real_config() else {
+        return;
+    };
+    let cfg = LegacyConfig::from_json(&text).expect("解析失败");
+    let host = FixedHost::new();
+
+    let mut ok = 0;
+    let mut failures = Vec::new();
+    for (km, key, act) in cfg.all_actions() {
+        if act.action_type_id != 6 {
+            continue;
+        }
+        match ActionPlan::from_legacy(act, &host) {
+            Ok(ActionPlan::SendKeys { keys }) => {
+                match kf_core::sendseq::parse_keys_to_send(&keys) {
+                    Ok(_) => ok += 1,
+                    Err(e) => failures.push(format!("{}:{} {keys:?} -> {e}", km.name, key)),
+                }
+            }
+            Ok(other) => failures.push(format!("{}:{} 期望 SendKeys 得到 {other:?}", km.name, key)),
+            Err(e) => failures.push(format!("{}:{} plan 失败: {e}", km.name, key)),
+        }
+    }
+    println!("keysToSend 解析: {ok} 成功");
+    assert!(failures.is_empty(), "解析失败:\n{}", failures.join("\n"));
+    assert!(ok >= 50, "实测应有 50+ 条 keysToSend，实际 {ok}");
+}
+
+#[test]
+fn every_remap_target_parses_as_key() {
+    let Some(text) = load_real_config() else {
+        return;
+    };
+    let cfg = LegacyConfig::from_json(&text).expect("解析失败");
+
+    let mut ok = 0;
+    let mut failures = Vec::new();
+    for (km, key, act) in cfg.all_actions() {
+        if act.action_type_id != 5 {
+            continue;
+        }
+        match &act.remap_to_key {
+            Some(t) => match kf_core::chord::parse_ahk_hotkey(t) {
+                Ok(_) => ok += 1,
+                Err(e) => failures.push(format!("{}:{} {t:?} -> {e}", km.name, key)),
+            },
+            None => failures.push(format!("{}:{} 缺 remapToKey", km.name, key)),
+        }
+    }
+    println!("remapToKey 解析: {ok} 成功");
+    assert!(failures.is_empty(), "失败:\n{}", failures.join("\n"));
+}

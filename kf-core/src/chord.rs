@@ -76,7 +76,16 @@ pub fn is_pseudo_hotkey(s: &str) -> bool {
 }
 
 /// 键名 → VK 码。只覆盖实测配置出现的键 + 常用键。
-fn key_name_to_vk(name: &str) -> Option<(u16, Device)> {
+pub(crate) fn key_name_to_vk(name: &str) -> Option<(u16, Device)> {
+    key_name_to_vk_inner(name)
+}
+
+/// 供 `sendseq` 使用的公开包装：只取 VK，不关心设备。
+pub(crate) fn key_name_to_vk_pub(name: &str) -> Option<u16> {
+    key_name_to_vk_inner(name).map(|(vk, _)| vk)
+}
+
+fn key_name_to_vk_inner(name: &str) -> Option<(u16, Device)> {
     let upper = name.to_ascii_uppercase();
 
     // 单字母 A-Z（'A' = 0x41）与数字 0-9（'0' = 0x30）
