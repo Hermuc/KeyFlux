@@ -99,6 +99,43 @@ mod win_impl {
     /// 主线程只读 `GATE_ACTIVE` 这个原子量。
     static mut GATE: Option<Gate> = None;
 
+    /// 安装钩子的线程 ID。
+    ///
+    /// # 为什么需要它
+    ///
+    /// `WH_KEYBOARD_LL` 的回调在**安装钩子的线程**上执行（该线程必须有
+    /// 消息泵，`pump_once` 就是）。`GATE` 的独占约定依赖这一点。
+    ///
+    /// 热重载要在运行期替换 `GATE` —— 那会与回调线程并发访问同一个
+    /// `static mut`。如果两者真的同线程，替换是安全的（主循环与回调
+    /// 不会同时跑）；如果不是，就是数据竞争。
+    ///
+    /// 🔴 所以替换前比对线程 ID：不一致就**拒绝重载**。
+    ///    宁可不能热重载，也不能 UB。
+    static HOOK_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+    /// 记录当前线程为钩子线程（安装钩子时调用）。
+    pub fn record_hook_thread() {
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        // SAFETY: GetCurrentThreadId 无参数、无副作用。
+        let tid = unsafe { GetCurrentThreadId() };
+        HOOK_THREAD.store(tid, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 当前线程是否就是钩子线程。
+    ///
+    /// 用于热重载的安全断言：只有同线程才能安全替换 `GATE`。
+    pub fn on_hook_thread() -> bool {
+        use windows::Win32::System::Threading::GetCurrentThreadId;
+        let recorded = HOOK_THREAD.load(std::sync::atomic::Ordering::SeqCst);
+        if recorded == 0 {
+            // 还没装钩子 —— 没有并发访问，安全。
+            return true;
+        }
+        // SAFETY: GetCurrentThreadId 无参数、无副作用。
+        unsafe { GetCurrentThreadId() == recorded }
+    }
+
     /// 是否启用拦截。默认 **false** —— 阶段 3 的门禁。
     ///
     /// 必须显式 `--intercept` 才打开；关掉时行为与阶段 1 完全一致（只记录不拦）。
@@ -738,6 +775,57 @@ fn end_ime_session(
     }
 }
 
+/// 从配置构建模式表、引导键机与模式名表。
+///
+/// # 为什么抽成函数
+///
+/// 启动与**热重载**要用同一套逻辑。原来这段内联在 `main` 里，
+/// 重载时若复制一份，两处必然漂移 —— 改了启动忘了重载，
+/// 热重载后的行为与重启后不一致，而这种不一致极难发现。
+///
+/// # 返回
+///
+/// - `ModeRegistry`：热键表（index 0 = 全局表）
+/// - `LeaderMachine`：引导键进出模式的判定机
+/// - 模式名表：`usize` 下标 → 模式名（`singlePress` 拼动作 id 要用）
+fn build_mode_tables(
+    cfg: &LegacyConfig,
+) -> (
+    ModeRegistry,
+    LeaderMachine,
+    std::collections::HashMap<usize, String>,
+) {
+    let plan = BindingPlan::from_config(cfg);
+    let mut registry = ModeRegistry::new();
+    let mut leader = LeaderMachine::new();
+    let mut mode_names: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+
+    let loaded = plan.load_into(&mut registry);
+    for (name, idx) in &loaded {
+        mode_names.insert(*idx, name.clone());
+        if let Some(m) = plan.modes.iter().find(|m| &m.name == name) {
+            if let Some(l) = m.leader {
+                leader.bind_leader(l.vk, *idx);
+            }
+        }
+    }
+
+    // 选中动作的主热键注册进全局表。
+    //
+    // 🔴 与模式内绑定走**同一张表**（index 0 = GlobalKeymap），
+    //    因为 AHK 的 SelectedActionInit 就是 KeymapManager.GlobalKeymap.Map(...)。
+    if let Some(hk) = kf_core::selectedaction::parse_hotkey(&cfg.selected_action) {
+        match kf_core::hotkey::parse_hotkey_name(&hk) {
+            Some((vk, b)) => {
+                registry.table_mut(0).insert(vk, b);
+            }
+            None => println!("  ✗ 选中动作主热键 [{hk}] 无法解析，已跳过"),
+        }
+    }
+
+    (registry, leader, mode_names)
+}
+
 fn build_abbr_tables(
     cfg: &LegacyConfig,
 ) -> (
@@ -925,7 +1013,8 @@ fn main() {
             std::process::exit(2);
         }
     };
-    let cfg = match LegacyConfig::from_json(&text) {
+    // mut：热重载会整体替换它（见主循环的重载分支）。
+    let mut cfg = match LegacyConfig::from_json(&text) {
         Ok(c) => c,
         Err(e) => {
             eprintln!("解析配置失败: {e}");
@@ -942,41 +1031,11 @@ fn main() {
     register_suspend_immune(&cfg);
     register_lock_immune(&cfg);
     let plan = BindingPlan::from_config(&cfg);
-    let mut registry = ModeRegistry::new();
-    let mut leader = LeaderMachine::new();
-    let mut mode_names: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+    let (registry, leader, mode_names) = build_mode_tables(&cfg);
 
     // 先打印被跳过的项 —— 这是审计入口，避免「为什么这个键没反应」无从查起
     for sk in &plan.skipped {
         println!("  跳过 [{}] {} : {:?}", sk.mode, sk.key, sk.reason);
-    }
-
-    let loaded = plan.load_into(&mut registry);
-    for (name, idx) in &loaded {
-        mode_names.insert(*idx, name.clone());
-        if let Some(m) = plan.modes.iter().find(|m| &m.name == name) {
-            if let Some(l) = m.leader {
-                leader.bind_leader(l.vk, *idx);
-            }
-        }
-    }
-
-    // ── 选中动作的主热键注册进全局表
-    //
-    // 🔴 与模式内绑定走**同一张表**（index 0 = GlobalKeymap），
-    //    因为 AHK 的 SelectedActionInit 就是 KeymapManager.GlobalKeymap.Map(...)。
-    //    Round 71 修的「进模式后全局热键失效」正是为了这条能生效。
-    //
-    // 热键名 → vk 的解析由 kf_core::hotkey 完成；解析失败就跳过（AHK 也是 try/catch）。
-    match kf_core::selectedaction::parse_hotkey(&cfg.selected_action) {
-        Some(hk) => match kf_core::hotkey::parse_hotkey_name(&hk) {
-            Some((vk, b)) => {
-                registry.table_mut(0).insert(vk, b);
-                println!("  选中动作主热键 [{hk}] → vk 0x{vk:02X}");
-            }
-            None => println!("  ✗ 选中动作主热键 [{hk}] 无法解析，已跳过"),
-        },
-        None => println!("  选中动作未启用或热键为空，不注册"),
     }
 
     println!(
@@ -985,7 +1044,11 @@ fn main() {
         plan.modes.len(),
         plan.total_bindings()
     );
-    for (name, idx) in &loaded {
+    // 打印每个模式的子热键数。`mode_names` 就是 `build_mode_tables` 的产出，
+    // 与原来的 `loaded` 内容一致（都是 index → name）。
+    let mut names_sorted: Vec<(&usize, &String)> = mode_names.iter().collect();
+    names_sorted.sort_by_key(|(i, _)| **i);
+    for (idx, name) in names_sorted {
         let n = plan
             .modes
             .iter()
@@ -1070,6 +1133,9 @@ fn main() {
     let (mtx, mrx) = mpsc::channel::<(u16, Option<String>)>(); // 命令框输入会话的字符通道
     let (stx, srx) = mpsc::channel::<char>();
     let _ = SESSION_CHAR.set(stx);
+    // 🔴 先记录钩子线程 —— 之后的热重载要靠它判断能否安全替换 GATE。
+    //    必须在 install 之前：install 之后回调随时可能触发。
+    win_impl::record_hook_thread();
     // 钩子 handle 必须存活到进程退出；进程结束时系统自动卸载，无需显式 Unhook
     let hook = match win_impl::install(tx, atx, mtx) {
         Ok(h) => h,
@@ -1207,7 +1273,7 @@ fn main() {
     // 惰性建窗：构造时不创建任何窗口，首次 show 才建。
     let mut tip = kf_core::inputtip::TipState::new();
     let mut tip_renderer = tipwin::WinTipRenderer::with_defaults();
-    let (abbr_table, abbr_registry, abbr_actions) = build_abbr_tables(&cfg);
+    let (mut abbr_table, mut abbr_registry, mut abbr_actions) = build_abbr_tables(&cfg);
     println!("  缩写命令: {} 条", abbr_table.len());
 
     // ── 插件加载（方案 A：编译进主程序）
@@ -1277,9 +1343,53 @@ fn main() {
             println!("  收到退出请求，正在收尾");
             win_impl::RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
         }
-        // 配置重载请求：目前只记录，重建模式表在后续阶段实现。
+        // ── 配置热重载
+        //
+        // 重建三样东西：模式表 + 缩写表 + GATE。
+        //
+        // 🔴 安全前提：GATE 是 `static mut`，钩子回调与主循环**必须同线程**。
+        //    `on_hook_thread()` 检查这一点；不一致就拒绝重载 ——
+        //    宁可不能热重载，也不能让 static mut 并发访问（UB）。
         if take_reload_request() {
-            println!("  ! 收到重载请求，但热重载尚未实现（需重启引擎）");
+            println!("  ⟳ 收到重载请求");
+            if !win_impl::on_hook_thread() {
+                println!("  ✗ 当前不在钩子线程，拒绝重载（替换 GATE 会与回调竞争）");
+            } else {
+                // 自己读文件再 from_json —— legacy 模块只暴露 from_json，
+                // 读盘失败与解析失败要分开报，否则用户不知道是路径错还是语法错。
+                let reloaded = std::fs::read_to_string(&config_path)
+                    .map_err(|e| format!("读配置失败: {e}"))
+                    .and_then(|t| {
+                        LegacyConfig::from_json(&t).map_err(|e| format!("解析配置失败: {e}"))
+                    });
+                match reloaded {
+                    Ok(new_cfg) => {
+                        // 1. 缩写表
+                        let (t, r, a) = build_abbr_tables(&new_cfg);
+                        abbr_table = t;
+                        abbr_registry = r;
+                        abbr_actions = a;
+                        // 2. 模式表 + GATE
+                        let (reg, lead, names) = build_mode_tables(&new_cfg);
+                        if intercept {
+                            let mut g = Gate::new();
+                            g.registry = reg;
+                            g.leader = lead;
+                            g.mode_names = names;
+                            win_impl::set_gate(g);
+                        } else {
+                            shadow = Some((reg, lead));
+                        }
+                        cfg = new_cfg;
+                        println!(
+                            "  ✓ 重载完成：{} 个模式，{} 条缩写",
+                            cfg.keymaps.len(),
+                            abbr_table.len()
+                        );
+                    }
+                    Err(e) => println!("  ✗ 重载失败，沿用旧配置: {e}"),
+                }
+            }
         }
         // 先泵消息 —— 钩子必须靠消息泵才能持续收到回调
         win_impl::pump_once();
