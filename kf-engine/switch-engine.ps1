@@ -93,6 +93,17 @@ function Set-TaskToRust {
   #   1. `KeyFlux-CommandInput.exe` —— 命令框。缺了它 `ensure_running()`
   #      失败，缩写会话（CapsLock 弹框、字符回显、候选）**全部空转**。
   #   2. `font\font.ttf` —— 命令框字体。缺了它命令框起不来或回落系统字体。
+  #   3. `sound\*.wav` —— 命令框音效（弹出/取消/按键）。缺了它**静默无声**。
+  #
+  # 🔴 `sound\` 是 Round 89f 补的。用户反馈「弹出命令框本来有音效，重构后没了」：
+  #
+  #    `command-input/src/win/resources.rs:36` 解析音效路径为
+  #    `exe_dir.join("sound").join(name)` —— 相对**命令框 exe 自己**的目录。
+  #    `audio.rs:3` 又用 `SND_NODEFAULT`，文件缺失时**静默失败**（不报错、不弹窗），
+  #    所以症状是「没声音」而不是「报错」。
+  #
+  #    实测：`target\release\sound\` 不存在，`KeyFlux-compiled\bin\sound\` 有 4 个 wav。
+  #    引擎从 target\release\ 启动命令框，命令框就在那里找 sound\，找不到。
   #
   # 实测：`target\release\` 里只有 kf-engine.exe，直接切过去会看到
   # `! 命令框不存在: ...\target\release\KeyFlux-CommandInput.exe`。
@@ -110,11 +121,13 @@ function Set-TaskToRust {
       }
     }
   }
-  $srcFont = Join-Path $srcBin 'font'
-  $dstFont = Join-Path $rustDir 'font'
-  if ((Test-Path $srcFont) -and -not (Test-Path $dstFont)) {
-    Copy-Item $srcFont $dstFont -Recurse -Force
-    Write-Host '  补齐依赖: font\'
+  foreach ($sub in @('font', 'sound')) {
+    $srcSub = Join-Path $srcBin $sub
+    $dstSub = Join-Path $rustDir $sub
+    if ((Test-Path $srcSub) -and -not (Test-Path $dstSub)) {
+      Copy-Item $srcSub $dstSub -Recurse -Force
+      Write-Host "  补齐依赖: $sub\"
+    }
   }
 
   # 与 AHK 版同样的形态：cmd.exe /c if exist <exe> start "" <exe> <args>
