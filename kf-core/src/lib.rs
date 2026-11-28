@@ -55,6 +55,7 @@ pub mod sendseq;
 pub mod session;
 pub mod sysaction;
 pub mod textfeature;
+pub mod textmatch;
 pub mod winaction;
 pub mod windowbind;
 
