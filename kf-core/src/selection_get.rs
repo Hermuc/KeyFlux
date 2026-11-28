@@ -37,12 +37,127 @@ use crate::selection::{Selection, SelectionKind};
 
 /// 轮询间隔（毫秒）。
 ///
-/// 5ms 是折中：比 1ms 少 5 倍空转，比 10ms 快一倍响应。
-/// 典型复制在 10-30ms 完成，5ms 间隔意味着最多 6 次轮询就能拿到。
+/// 5ms 是折中：典型复制在 10-30ms 完成，5ms 间隔意味着最多 6 次轮询拿到。
+/// 更密的 1ms 只增加空转，不会让用户感觉更快。
 pub const POLL_INTERVAL_MS: u64 = 5;
 
-/// 总超时（毫秒）。对应 AHK 的 `ClipWait(0.4)`。
-pub const TIMEOUT_MS: u64 = 400;
+/// 总超时（毫秒）。
+///
+/// # 为什么不是 AHK 的 400ms
+///
+/// 实测（`examples/clipboard_timing.rs`，debug 构建，5 次取平均）：
+///
+/// | 文本大小 | 写入 | 读回 | 合计 |
+/// |---|---|---|---|
+/// | 10 B | 0.23ms | 1.03ms | 1.26ms |
+/// | 1 KB | 0.25ms | 0.99ms | 1.23ms |
+/// | 10 KB | 1.11ms | 0.83ms | 1.94ms |
+/// | 100 KB | 6.47ms | 1.32ms | 7.79ms |
+/// | 1 MB | 52.13ms | 4.81ms | 56.94ms |
+/// | 5 MB | 256.77ms | 9.51ms | 266.28ms |
+///
+/// 5 MB 的剪贴板往返已吃掉 400ms 的三分之二，余量只剩 134ms。真实场景
+/// 还要加上目标程序响应 Ctrl+C 的时间（VS Code 处理大选区可能几十毫秒）。
+///
+/// 用 800ms：
+///
+/// - 成功路径**不受影响** —— 轮询一有内容立刻返回，典型 10-30ms
+/// - 只有「没选中任何东西」的失败路径多等 400ms
+/// - 选中整个日志文件（几 MB）时不会莫名失败
+pub const TIMEOUT_MS: u64 = 800;
+
+/// 轮询等待直到 `poll` 返回 `Some` 或超时。
+///
+/// # 三个容易写错的边界
+///
+/// 1. **第一次尝试必须立刻发生** —— 不能先 sleep 再 poll，否则最快路径
+///    也要等一个间隔
+/// 2. **超时判定用累计耗时**，不是尝试次数 —— 数次数会让改间隔时超时
+///    跟着变
+/// 3. **超时后不再尝试**
+pub fn poll_until<F, T>(mut poll: F) -> Option<T>
+where
+    F: FnMut() -> Option<T>,
+{
+    let start = std::time::Instant::now();
+    let timeout = std::time::Duration::from_millis(TIMEOUT_MS);
+    let interval = std::time::Duration::from_millis(POLL_INTERVAL_MS);
+
+    loop {
+        // 🔴 先尝试，后 sleep —— 内容可能已经在了（复制极快时）
+        if let Some(v) = poll() {
+            return Some(v);
+        }
+        // 用累计耗时判断超时，不数次数
+        if start.elapsed() >= timeout {
+            return None;
+        }
+        std::thread::sleep(interval);
+    }
+}
+
+/// 获取选中内容的完整流程，平台操作由调用方注入。
+///
+/// # 还原保证
+///
+/// 🔴 **无论成功还是失败，`restore` 都会被调用**（快照失败除外 —— 那时
+/// 还没动过剪贴板，没有东西可还原）。用户的剪贴板不能因为一次快捷键而
+/// 丢失。
+///
+/// 用显式调用而不是 `Drop`，是因为 `Drop` 里无法报告还原失败。
+/// # 为什么轮询的数据源也要注入
+///
+/// 最初版本里轮询直接调 `clipboard_win::snapshot()`，结果是测试会去读
+/// **真实系统剪贴板** —— 用户剪贴板里有内容时 poll 立刻返回，超时路径
+/// 永远测不到。实测踩到过：测试断言 `Err(NoContent)`，实际拿到的是
+/// 用户剪贴板里的一段笔记。
+///
+/// 所以 `poll_snapshot` 也作为参数传入。生产调用传 `clipboard_win::snapshot`，
+/// 测试传闭包。
+pub fn get_selection<S, C, K, P, R>(
+    snapshot: S,
+    clear: C,
+    send_copy: K,
+    mut poll_snapshot: P,
+    restore: R,
+) -> Result<(Selection, Option<RestoreReport>), SelectionError>
+where
+    S: FnOnce() -> Option<ClipboardSnapshot>,
+    C: FnOnce(),
+    K: FnOnce(),
+    P: FnMut() -> Option<ClipboardSnapshot>,
+    R: FnOnce(&ClipboardSnapshot) -> Option<RestoreReport>,
+{
+    // 1. 快照。失败 = 剪贴板被占用，此时还没动剪贴板，无需还原
+    let Some(saved) = snapshot() else {
+        return Err(SelectionError::ClipboardBusy);
+    };
+
+    // 2. 清空 + 发 Ctrl+C
+    clear();
+    send_copy();
+
+    // 3. 轮询等待内容出现
+    let found = poll_until(|| {
+        let snap = poll_snapshot()?;
+        if snap.is_empty() {
+            None
+        } else {
+            Some(snap)
+        }
+    });
+
+    // 4. 提取
+    let result = match found {
+        Some(snap) => extract(&snap),
+        None => Err(SelectionError::NoContent),
+    };
+
+    // 5. 🔴 无论成败都还原
+    let report = restore(&saved);
+
+    result.map(|sel| (sel, report))
+}
 
 /// 获取失败的原因。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -355,5 +470,107 @@ mod tests {
         // 同一份中文内容，wide=false 会解析成垃圾 —— 验证 fWide 真的被读了
         let wide = hdrop(&["D:\\测试.txt"], true);
         assert_eq!(parse_hdrop(&wide), vec!["D:\\测试.txt".to_string()]);
+    }
+
+    // ── poll_until ──
+
+    #[test]
+    fn poll_returns_first_success_immediately() {
+        // 🔴 第一次尝试就必须发生，不能先 sleep —— 否则最快路径也要等一个间隔
+        let calls = std::cell::Cell::new(0);
+        let r = poll_until(|| {
+            calls.set(calls.get() + 1);
+            Some(42)
+        });
+        assert_eq!(r, Some(42));
+        assert_eq!(calls.get(), 1, "应只尝试一次");
+    }
+
+    #[test]
+    fn poll_retries_then_succeeds() {
+        let calls = std::cell::Cell::new(0);
+        let r = poll_until(|| {
+            let n = calls.get() + 1;
+            calls.set(n);
+            if n >= 3 {
+                Some(n)
+            } else {
+                None
+            }
+        });
+        assert_eq!(r, Some(3));
+        assert_eq!(calls.get(), 3);
+    }
+
+    #[test]
+    fn poll_times_out() {
+        let start = std::time::Instant::now();
+        let r: Option<u8> = poll_until(|| None);
+        assert_eq!(r, None);
+        let elapsed = start.elapsed().as_millis() as u64;
+        assert!(elapsed >= TIMEOUT_MS, "实际 {elapsed}ms");
+        assert!(elapsed < TIMEOUT_MS + 200, "超时过长: {elapsed}ms");
+    }
+
+    #[test]
+    fn timeout_is_800ms_not_400() {
+        // 🔴 实测 5MB 剪贴板往返 266ms，AHK 的 400ms 余量不足。
+        //    这个断言防止有人「优化」回 400 而不看实测数据。
+        assert_eq!(TIMEOUT_MS, 800);
+        assert_eq!(POLL_INTERVAL_MS, 5);
+    }
+
+    // ── get_selection 的还原保证 ──
+
+    #[test]
+    fn restore_runs_on_timeout() {
+        let restored = std::cell::Cell::new(false);
+        let r = get_selection(
+            || Some(ClipboardSnapshot::default()),
+            || {},
+            || {},
+            // poll 永远返回空 → 一定走超时，不碰真实剪贴板
+            || Some(ClipboardSnapshot::default()),
+            |_| {
+                restored.set(true);
+                None
+            },
+        );
+        assert_eq!(r, Err(SelectionError::NoContent));
+        assert!(restored.get(), "🔴 失败路径也必须还原剪贴板");
+    }
+
+    #[test]
+    fn no_restore_when_snapshot_busy() {
+        // 快照失败时还没动过剪贴板，没有东西可还原
+        let restored = std::cell::Cell::new(false);
+        let r = get_selection(
+            || None,
+            || panic!("不应清空剪贴板"),
+            || panic!("不应发 Ctrl+C"),
+            || panic!("不应轮询"),
+            |_| {
+                restored.set(true);
+                None
+            },
+        );
+        assert_eq!(r, Err(SelectionError::ClipboardBusy));
+        assert!(!restored.get());
+    }
+
+    #[test]
+    fn clear_and_copy_are_called_in_order() {
+        let log = std::cell::RefCell::new(Vec::new());
+        let _ = get_selection(
+            || Some(ClipboardSnapshot::default()),
+            || log.borrow_mut().push("clear"),
+            || log.borrow_mut().push("copy"),
+            || Some(ClipboardSnapshot::default()),
+            |_| {
+                log.borrow_mut().push("restore");
+                None
+            },
+        );
+        assert_eq!(&*log.borrow(), &["clear", "copy", "restore"]);
     }
 }
