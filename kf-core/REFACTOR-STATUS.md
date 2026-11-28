@@ -440,6 +440,52 @@ ProcessExistSendKeyOrRun("Weixin.exe", "^!w", "shortcuts\\微信.lnk")
 
 **步骤 1-2 可以立即做**，风险接近零。步骤 3 之后需要用户确认。
 
+### 2.8 引擎验证方法（Round 111）
+
+## `--log` 只记按键，不是运行日志
+
+排查时踩到的坑：`kf-engine.log` 里**只有** `DOWN/UP vk=...` 和模式进出，
+看不到 `▶ 执行 [...]`、插件加载、Everything 就绪。
+
+这不是 bug。`main.rs` 里 `pending` 缓冲只在**按键事件处** push（行 2181 / 2200 / 2236 / 2243 / 2250 / 2271），
+动作执行的 `println!` 走 stdout，不写入日志文件。
+
+启动横幅、配置加载、插件加载同样只走 stdout —— 计划任务用 `start ""` 启动，
+那个控制台窗口用户看不到。
+
+**结论：日志只能用来判断「钩子收到哪些键、模式怎么变」，不能用来判断「动作有没有执行」。**
+
+## 用 `--exec-test` 验证动作执行
+
+```text
+kf-engine --config <config.json> --dry-run --exec-test "CapsLock:*q"
+```
+
+实测输出（Round 111）：
+
+```text
+已加载: 16 个模式, 1347 个叶子字段
+全局热键 3 条，模式 2 个，合计绑定 55 条（含引导键）
+  [1] CapsLock: 30 个子热键
+  [2] F 模式: 20 个子热键
+exec-test CapsLock:*q  (allow_input=false dry_run=true)
+plan = WindowAction { action: Maximize }
+  [dry-run] window_action Maximize
+exec-test 完成
+```
+
+`CapsLock:singlePress` → `Keyflux { EnterCapslockAbbr }`，同样正确。
+
+## 单实例保护会挡住自检
+
+引擎在跑时 `--exec-test` 直接拒绝：
+
+```text
+错误: 已有 kf-engine 实例在运行。
+```
+
+必须先 `Stop-Process -Name kf-engine`，跑完再 `Start-ScheduledTask -TaskName KeyFlux`。
+
 ### 2.5 自动拉起 Everything 未实现
 
 `ChannelInfo.everything_exe` 探到了但没用 —— `-startup` 静默拉起 + 轮询探活
