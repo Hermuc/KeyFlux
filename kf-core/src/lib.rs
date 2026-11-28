@@ -66,6 +66,7 @@ pub mod session;
 pub mod sysaction;
 pub mod textfeature;
 pub mod textmatch;
+pub mod translation;
 pub mod winaction;
 pub mod windowbind;
 
