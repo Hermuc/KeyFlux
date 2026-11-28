@@ -47,12 +47,10 @@ pub enum ActionPlan {
         /// 见 `bin/lib/actions/builtins/type2_system.ahk`
         value_id: i64,
     },
-    /// TypeID 3：窗口动作（最小化/最大化/居中/置顶等）。
+    /// TypeID 3：窗口动作。
     WindowAction {
-        value_id: i64,
-        /// 居中并调整大小时的宽高（`CenterAndResizeWindow(w, h)`）
-        width: Option<i32>,
-        height: Option<i32>,
+        /// 强类型动作（valueID 1..=16 全映射，见 [`crate::winaction::WindowActionId`]）
+        action: crate::winaction::WindowActionId,
     },
     /// TypeID 4：鼠标动作。
     MouseAction { action: MouseAction },
@@ -97,22 +95,6 @@ impl std::fmt::Display for PlanError {
 
 impl std::error::Error for PlanError {}
 
-/// `CenterAndResizeWindow(w, h)` 的参数提取。
-///
-/// 实测配置里 TypeID 8 的 `ahkCode` 只有三种形态，其中这一种带两个整数参数。
-/// 用简单扫描而不是跑表达式引擎，因为这是**构造计划**阶段，求值会在执行时做。
-fn parse_center_and_resize(code: &str) -> Option<(i32, i32)> {
-    let inner = code.trim().strip_prefix("CenterAndResizeWindow(")?;
-    let inner = inner.strip_suffix(')')?;
-    let mut it = inner.split(',');
-    let w = it.next()?.trim().parse().ok()?;
-    let h = it.next()?.trim().parse().ok()?;
-    if it.next().is_some() {
-        return None;
-    }
-    Some((w, h))
-}
-
 impl ActionPlan {
     /// 从配置动作构造执行计划。
     ///
@@ -144,21 +126,12 @@ impl ActionPlan {
                     .ok_or(PlanError::MissingField("actionValueID"))?,
             }),
             3 => {
-                // 实测有一处 ahkCode 是 CenterAndResizeWindow(1740, 1000)，但它的
-                // actionTypeID 是 8；TypeID 3 本身只带 valueID。宽高从 ahkCode 拿。
-                let (w, h) = action
-                    .ahk_code
-                    .as_deref()
-                    .and_then(parse_center_and_resize)
-                    .map(|(w, h)| (Some(w), Some(h)))
-                    .unwrap_or((None, None));
-                Ok(ActionPlan::WindowAction {
-                    value_id: action
-                        .action_value_id
-                        .ok_or(PlanError::MissingField("actionValueID"))?,
-                    width: w,
-                    height: h,
-                })
+                let vid = action
+                    .action_value_id
+                    .ok_or(PlanError::MissingField("actionValueID"))?;
+                let action_id = crate::winaction::WindowActionId::from_value_id(vid)
+                    .ok_or_else(|| PlanError::InvalidValue(format!("window valueID {vid}")))?;
+                Ok(ActionPlan::WindowAction { action: action_id })
             }
             4 => {
                 let vid = action
@@ -353,20 +326,6 @@ mod tests {
                 ahk_code: "CenterAndResizeWindow(1740, 1000)".into()
             }
         );
-    }
-
-    #[test]
-    fn center_and_resize_args_parse() {
-        assert_eq!(
-            parse_center_and_resize("CenterAndResizeWindow(1740, 1000)"),
-            Some((1740, 1000))
-        );
-        assert_eq!(
-            parse_center_and_resize("CenterAndResizeWindow(1,2,3)"),
-            None
-        );
-        assert_eq!(parse_center_and_resize("Other()"), None);
-        assert_eq!(parse_center_and_resize("CenterAndResizeWindow(a, b)"), None);
     }
 
     #[test]

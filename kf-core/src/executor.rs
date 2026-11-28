@@ -21,6 +21,7 @@
 use crate::actionplan::ActionPlan;
 use crate::config::migrate::WinMatch;
 use crate::mouse::MouseAction;
+use crate::winaction::WindowActionId;
 
 /// 执行错误。
 #[derive(Debug, PartialEq, Eq)]
@@ -57,12 +58,7 @@ pub trait Executor {
     fn run(&mut self, target: &str, args: Option<&str>) -> Result<(), ExecError>;
 
     /// 窗口动作（TypeID 3）。
-    fn window_action(
-        &mut self,
-        value_id: i64,
-        width: Option<i32>,
-        height: Option<i32>,
-    ) -> Result<(), ExecError>;
+    fn window_action(&mut self, action: WindowActionId) -> Result<(), ExecError>;
 
     /// 鼠标动作（TypeID 4）。
     fn mouse_action(&mut self, action: MouseAction) -> Result<(), ExecError>;
@@ -103,11 +99,7 @@ impl ActionPlan {
             ActionPlan::SendKeys { keys } => ex.send_keys(keys),
             ActionPlan::RemapKey { target } => ex.send_keys(&format!("{{blind}}{{{target}}}")),
             ActionPlan::MouseAction { action } => ex.mouse_action(*action),
-            ActionPlan::WindowAction {
-                value_id,
-                width,
-                height,
-            } => ex.window_action(*value_id, *width, *height),
+            ActionPlan::WindowAction { action } => ex.window_action(*action),
             ActionPlan::SystemAction { value_id } => ex.system_action(*value_id),
             ActionPlan::Keyflux { value_id } => ex.keyflux(*value_id),
             ActionPlan::TextFeature { .. } => {
@@ -142,7 +134,7 @@ pub mod mock {
         /// 运行程序
         Run(String, Option<String>),
         /// 窗口动作
-        WindowAction(i64, Option<i32>, Option<i32>),
+        WindowAction(WindowActionId),
         /// 鼠标动作
         MouseAction(MouseAction),
         /// 系统动作
@@ -181,13 +173,8 @@ pub mod mock {
                 .push(Call::Run(target.to_string(), args.map(|s| s.to_string())));
             Ok(())
         }
-        fn window_action(
-            &mut self,
-            value_id: i64,
-            width: Option<i32>,
-            height: Option<i32>,
-        ) -> Result<(), ExecError> {
-            self.calls.push(Call::WindowAction(value_id, width, height));
+        fn window_action(&mut self, action: WindowActionId) -> Result<(), ExecError> {
+            self.calls.push(Call::WindowAction(action));
             Ok(())
         }
         fn mouse_action(&mut self, action: MouseAction) -> Result<(), ExecError> {
@@ -287,14 +274,15 @@ mod tests {
     }
 
     #[test]
-    fn window_action_carries_dimensions() {
+    fn window_action_dispatches_typed_id() {
         let p = ActionPlan::WindowAction {
-            value_id: 3,
-            width: Some(1740),
-            height: Some(1000),
+            action: WindowActionId::Center1370x930,
         };
         let (calls, _) = run_plan(&p, false);
-        assert_eq!(calls, vec![Call::WindowAction(3, Some(1740), Some(1000))]);
+        assert_eq!(
+            calls,
+            vec![Call::WindowAction(WindowActionId::Center1370x930)]
+        );
     }
 
     #[test]
@@ -329,9 +317,7 @@ mod tests {
             },
             ActionPlan::SystemAction { value_id: 1 },
             ActionPlan::WindowAction {
-                value_id: 1,
-                width: None,
-                height: None,
+                action: WindowActionId::Minimize,
             },
             ActionPlan::MouseAction {
                 action: MouseAction::LeftClick,

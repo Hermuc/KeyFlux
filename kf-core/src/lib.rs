@@ -39,6 +39,7 @@ pub mod hotkey;
 pub mod mouse;
 pub mod platform;
 pub mod sendseq;
+pub mod winaction;
 
 pub use action::{Action, ActionContext, ActionError, ActionRegistry, ActionSource};
 pub use actionplan::{ActionPlan, PlanError};
@@ -53,3 +54,4 @@ pub use hotkey::{
 pub use mouse::{MouseAction, MouseSpeed};
 pub use platform::{FolderResolver, KnownFolder};
 pub use sendseq::{parse_keys_to_send, parse_send_string, InputOp, SendParseError, SendStep};
+pub use winaction::{WindowActionId, WindowInfo};
