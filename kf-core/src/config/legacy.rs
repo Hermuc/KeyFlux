@@ -239,6 +239,19 @@ impl Default for ScrollOptions {
 }
 
 impl ScrollOptions {
+    /// 首次重复前等待毫秒（`"0.2"` → 200）。
+    ///
+    /// 🔴 AHK 里是 `"T0.2"`，单位**秒**；`KeyWait` 的 T 选项按秒解释。
+    /// 解析失败回落 200ms（与默认值一致）。
+    pub fn delay1_ms(&self) -> u64 {
+        (self.delay1.parse::<f64>().unwrap_or(0.2) * 1000.0).round() as u64
+    }
+
+    /// 后续重复间隔毫秒（`"0.03"` → 30）。
+    pub fn delay2_ms(&self) -> u64 {
+        (self.delay2.parse::<f64>().unwrap_or(0.03) * 1000.0).round() as u64
+    }
+
     /// 每格滚动行数（解析失败回落 1）。
     pub fn once_line_count_value(&self) -> i32 {
         self.once_line_count.parse().unwrap_or(1)
@@ -353,5 +366,40 @@ mod tests {
     fn invalid_json_returns_err_not_panic() {
         assert!(LegacyConfig::from_json("not json").is_err());
         assert!(LegacyConfig::from_json("{").is_err());
+    }
+    #[test]
+    fn scroll_delays_are_parsed_as_seconds() {
+        // 🔴 AHK 里是 `"T0.2"`，KeyWait 的 T 选项按**秒**解释。
+        //    直接把 "0.2" 当毫秒会得到 0ms —— 长按会变成无间隔狂发。
+        let o = ScrollOptions {
+            delay1: "0.2".into(),
+            delay2: "0.03".into(),
+            once_line_count: "1".into(),
+        };
+        assert_eq!(o.delay1_ms(), 200);
+        assert_eq!(o.delay2_ms(), 30);
+    }
+
+    #[test]
+    fn scroll_delay1_and_delay2_are_distinct() {
+        // 两者若被写成同一个字段，长按节奏会变成等间隔
+        let o = ScrollOptions {
+            delay1: "0.2".into(),
+            delay2: "0.03".into(),
+            once_line_count: "1".into(),
+        };
+        assert_ne!(o.delay1_ms(), o.delay2_ms());
+    }
+
+    #[test]
+    fn scroll_delays_fall_back_on_garbage() {
+        let o = ScrollOptions {
+            delay1: "abc".into(),
+            delay2: "".into(),
+            once_line_count: "x".into(),
+        };
+        assert_eq!(o.delay1_ms(), 200, "脏数据回落默认 0.2s");
+        assert_eq!(o.delay2_ms(), 30, "脏数据回落默认 0.03s");
+        assert_eq!(o.once_line_count_value(), 1);
     }
 }

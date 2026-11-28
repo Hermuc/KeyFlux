@@ -561,16 +561,22 @@ fn main() {
                 };
                 mn += 1;
                 match action_id {
-                    // 按下且命中移动类动作 → 启动长按
+                    // 按下且命中移动/滚动类动作 → 启动长按
                     Some(id) => {
-                        if let Some(dir) = move_direction_of(&id, &cfg) {
-                            let now = started.elapsed().as_millis() as u64;
-                            match holds.press(vk, dir, exec.repeat, now) {
-                                kf_core::mouserepeat::MoveStep::Move { dx, dy } => {
-                                    let _ = exec.inject_mouse_move(dx, dy);
+                        if let Some(kind) = hold_kind_of(&id, &cfg) {
+                            // 🔴 滚动用 options.scroll 的 delay1/2，鼠标用 options.mouse 的。
+                            //    两者实测差一倍以上（滚动 200/30，鼠标 130/10）。
+                            let spec = match kind {
+                                kf_core::mouserepeat::HoldKind::Scroll { .. } => {
+                                    let mut s = exec.repeat;
+                                    s.delay1_ms = cfg.options.scroll.delay1_ms();
+                                    s.delay2_ms = cfg.options.scroll.delay2_ms();
+                                    s
                                 }
-                                kf_core::mouserepeat::MoveStep::Idle => {}
-                            }
+                                _ => exec.repeat,
+                            };
+                            let now = started.elapsed().as_millis() as u64;
+                            apply_step(&mut exec, holds.press(vk, kind, spec, now));
                         }
                     }
                     // 抬起 → 结束
@@ -580,8 +586,8 @@ fn main() {
             // 再按时间推进当前会话
             if holds.is_active() {
                 let now = started.elapsed().as_millis() as u64;
-                if let Some(kf_core::mouserepeat::MoveStep::Move { dx, dy }) = holds.tick(now) {
-                    let _ = exec.inject_mouse_move(dx, dy);
+                if let Some(step) = holds.tick(now) {
+                    apply_step(&mut exec, step);
                 }
             }
         }
@@ -782,26 +788,59 @@ fn local_time() -> (u16, u16, u16, u16, u16) {
 }
 
 /// 执行单个动作（受控验证）。
-/// 动作 id → 长按移动方向。非移动类返回 None。
+/// 把一个 `MoveStep` 落到实际注入。移动和滚动共用这条出口。
+fn apply_step(exec: &mut winexec::WinExecutor, step: kf_core::mouserepeat::MoveStep) {
+    match step {
+        kf_core::mouserepeat::MoveStep::Move { dx, dy } => {
+            let _ = exec.inject_mouse_move(dx, dy);
+        }
+        kf_core::mouserepeat::MoveStep::Scroll { dir, amount } => {
+            let _ = exec.inject_wheel(dir, amount);
+        }
+        kf_core::mouserepeat::MoveStep::Idle => {}
+    }
+}
+
+/// 动作 id → 长按类型（移动或滚动）。其它动作返回 None。
 ///
-/// 只认 4 个方向：AHK 的 `_moveMouse` 只对上下左右做加速
-/// （`KeymapManager.ahk:484-487`），滚动和点击都是单次。
-fn move_direction_of(
-    action_id: &str,
-    cfg: &LegacyConfig,
-) -> Option<kf_core::mouserepeat::Direction> {
+/// 依据 `KeymapManager.ahk:501-543`：只有 `_moveMouse` 和 `_scrollWheel`
+/// 有「首次 → delay1 → 重复 → delay2」的加速结构，点击类都是单次。
+fn hold_kind_of(action_id: &str, cfg: &LegacyConfig) -> Option<kf_core::mouserepeat::HoldKind> {
     use kf_core::mouse::MouseAction;
-    use kf_core::mouserepeat::Direction;
+    use kf_core::mouserepeat::{Direction, HoldKind, ScrollDir};
     let host = RealHost::new();
+    let amount = cfg.options.scroll.once_line_count_value();
     for (km, key, act) in cfg.all_actions() {
         if format!("{}:{}", km.name, key) == action_id {
             let plan = ActionPlan::from_legacy(act, &host).ok()?;
             if let ActionPlan::MouseAction { action } = plan {
                 return match action {
-                    MouseAction::MoveUp => Some(Direction::UP),
-                    MouseAction::MoveDown => Some(Direction::DOWN),
-                    MouseAction::MoveLeft => Some(Direction::LEFT),
-                    MouseAction::MoveRight => Some(Direction::RIGHT),
+                    MouseAction::MoveUp => Some(HoldKind::Move { dir: Direction::UP }),
+                    MouseAction::MoveDown => Some(HoldKind::Move {
+                        dir: Direction::DOWN,
+                    }),
+                    MouseAction::MoveLeft => Some(HoldKind::Move {
+                        dir: Direction::LEFT,
+                    }),
+                    MouseAction::MoveRight => Some(HoldKind::Move {
+                        dir: Direction::RIGHT,
+                    }),
+                    MouseAction::ScrollUp => Some(HoldKind::Scroll {
+                        dir: ScrollDir::Up,
+                        amount,
+                    }),
+                    MouseAction::ScrollDown => Some(HoldKind::Scroll {
+                        dir: ScrollDir::Down,
+                        amount,
+                    }),
+                    MouseAction::ScrollLeft => Some(HoldKind::Scroll {
+                        dir: ScrollDir::Left,
+                        amount,
+                    }),
+                    MouseAction::ScrollRight => Some(HoldKind::Scroll {
+                        dir: ScrollDir::Right,
+                        amount,
+                    }),
                     _ => None,
                 };
             }

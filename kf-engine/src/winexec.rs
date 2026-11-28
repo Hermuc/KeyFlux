@@ -360,12 +360,15 @@ impl WinExecutor {
             ));
         }
         let start = std::time::Instant::now();
-        let mut sess = kf_core::mouserepeat::RepeatSession::start(self.repeat, dir, 0);
+        let mut sess = kf_core::mouserepeat::RepeatSession::start_move(self.repeat, dir, 0);
         loop {
             let t = start.elapsed().as_millis() as u64;
             match sess.tick(t) {
                 kf_core::mouserepeat::MoveStep::Move { dx, dy } => {
                     self.inject_mouse_move(dx, dy)?
+                }
+                kf_core::mouserepeat::MoveStep::Scroll { dir, amount } => {
+                    self.inject_wheel(dir, amount)?
                 }
                 kf_core::mouserepeat::MoveStep::Idle => {}
             }
@@ -378,6 +381,64 @@ impl WinExecutor {
     }
 
     /// 相对移动鼠标 (dx, dy)。
+    /// 发滚轮事件。`amount` 是 `onceLineCount`（AHK `MouseClick("WheelUp", , , n)`）。
+    pub(crate) fn inject_wheel(
+        &mut self,
+        dir: kf_core::mouserepeat::ScrollDir,
+        amount: i32,
+    ) -> Result<(), ExecError> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL,
+            MOUSEINPUT,
+        };
+        if self.dry_run {
+            println!("    [dry-run] wheel {dir:?} x{amount}");
+            return Ok(());
+        }
+        if !self.allow_input {
+            return Err(ExecError::Platform(
+                "input injection disabled (set KF_ALLOW_INPUT=1 to enable)".into(),
+            ));
+        }
+        // 🔴 mouseData 是有符号的：向上/向左是正 delta，向下/向右是负。
+        //    AHK 的 MouseClick("WheelDown") 等价于负 delta。
+        // WHEEL_DELTA 固定 120（一个滚轮刻度），windows crate 不导出，本地定义。
+        const DELTA: i32 = 120;
+        let (flags, delta) = match dir {
+            kf_core::mouserepeat::ScrollDir::Up => (MOUSEEVENTF_WHEEL, DELTA),
+            kf_core::mouserepeat::ScrollDir::Down => (MOUSEEVENTF_WHEEL, -DELTA),
+            kf_core::mouserepeat::ScrollDir::Left => (MOUSEEVENTF_HWHEEL, -DELTA),
+            kf_core::mouserepeat::ScrollDir::Right => (MOUSEEVENTF_HWHEEL, DELTA),
+        };
+        let times = amount.max(1);
+        let mut inputs = Vec::with_capacity(times as usize);
+        for _ in 0..times {
+            inputs.push(INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: delta as u32,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+        }
+        let _guard = InjectGuard::enter();
+        // SAFETY: inputs 是有效切片。
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent as usize != inputs.len() {
+            return Err(ExecError::Platform(format!(
+                "SendInput(wheel) 只发送 {sent}/{}",
+                inputs.len()
+            )));
+        }
+        Ok(())
+    }
+
     pub(crate) fn inject_mouse_move(&mut self, dx: i32, dy: i32) -> Result<(), ExecError> {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
             SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT,

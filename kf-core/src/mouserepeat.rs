@@ -36,6 +36,27 @@ pub struct RepeatSpec {
     pub delay2_ms: u64,
 }
 
+/// 长按产生的动作类型。
+///
+/// 移动和滚动共用同一套时序（首次 → delay1 → 重复 → delay2），
+/// 区别只在「每步做什么」（`KeymapManager.ahk:501-543`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HoldKind {
+    /// 相对移动鼠标（`MouseMove`）
+    Move { dir: Direction },
+    /// 滚轮（`MouseClick("WheelUp", ...)`）。`amount` = `onceLineCount`
+    Scroll { dir: ScrollDir, amount: i32 },
+}
+
+/// 滚动方向（对应 AHK `_scrollWheel` 的 direction 1-4）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScrollDir {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
 /// 移动方向（单位向量，分量取 -1/0/1）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Direction {
@@ -50,11 +71,13 @@ impl Direction {
     pub const RIGHT: Self = Self { x: 1, y: 0 };
 }
 
-/// 状态机的输出：这一步该移动多少。
+/// 状态机的输出：这一步该做什么。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MoveStep {
     /// 移动 (dx, dy)
     Move { dx: i32, dy: i32 },
+    /// 滚动（`amount` 次滚轮刻度）
+    Scroll { dir: ScrollDir, amount: i32 },
     /// 还不到时候，继续等
     Idle,
 }
@@ -63,7 +86,7 @@ pub enum MoveStep {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepeatSession {
     spec: RepeatSpec,
-    dir: Direction,
+    kind: HoldKind,
     /// 第一次移动是否已发出
     first_done: bool,
     /// 下次允许移动的时刻（毫秒，调用方时钟）
@@ -74,13 +97,18 @@ impl RepeatSession {
     /// 开始一次会话。`now_ms` 是调用方时钟。
     ///
     /// 第一次移动**立即**发出（对应 AHK 在 `KeyWait` 之前就 `MouseMove`）。
-    pub fn start(spec: RepeatSpec, dir: Direction, now_ms: u64) -> Self {
+    pub fn start(spec: RepeatSpec, kind: HoldKind, now_ms: u64) -> Self {
         Self {
             spec,
-            dir,
+            kind,
             first_done: false,
             next_at_ms: now_ms,
         }
+    }
+
+    /// 便捷构造：纯移动。
+    pub fn start_move(spec: RepeatSpec, dir: Direction, now_ms: u64) -> Self {
+        Self::start(spec, HoldKind::Move { dir }, now_ms)
     }
 
     /// 推进到 `now_ms`，返回这一步该做什么。
@@ -109,9 +137,12 @@ impl RepeatSession {
         if self.next_at_ms < now_ms {
             self.next_at_ms = now_ms + wait;
         }
-        MoveStep::Move {
-            dx: self.dir.x * px,
-            dy: self.dir.y * px,
+        match self.kind {
+            HoldKind::Move { dir } => MoveStep::Move {
+                dx: dir.x * px,
+                dy: dir.y * px,
+            },
+            HoldKind::Scroll { dir, amount } => MoveStep::Scroll { dir, amount },
         }
     }
 }
@@ -138,8 +169,8 @@ impl HoldTracker {
     /// 按下 `vk`，开始一次长按。返回**第一次移动**（立即发出）。
     ///
     /// 若已有别的键在按住，直接替换 —— AHK 的 `KeyWait` 也只等当前这一个。
-    pub fn press(&mut self, vk: u16, dir: Direction, spec: RepeatSpec, now_ms: u64) -> MoveStep {
-        let mut sess = RepeatSession::start(spec, dir, now_ms);
+    pub fn press(&mut self, vk: u16, kind: HoldKind, spec: RepeatSpec, now_ms: u64) -> MoveStep {
+        let mut sess = RepeatSession::start(spec, kind, now_ms);
         let step = sess.tick(now_ms);
         self.active = Some((vk, sess));
         step
@@ -159,8 +190,8 @@ impl HoldTracker {
     pub fn tick(&mut self, now_ms: u64) -> Option<MoveStep> {
         let (_, sess) = self.active.as_mut()?;
         match sess.tick(now_ms) {
-            MoveStep::Move { dx, dy } => Some(MoveStep::Move { dx, dy }),
             MoveStep::Idle => None,
+            step => Some(step),
         }
     }
 
@@ -192,13 +223,13 @@ mod tests {
     #[test]
     fn first_move_is_immediate() {
         // AHK 在 KeyWait 之前就 MouseMove，所以 t=0 必须已经动过
-        let mut s = RepeatSession::start(fast(), Direction::UP, 0);
+        let mut s = RepeatSession::start_move(fast(), Direction::UP, 0);
         assert_eq!(s.tick(0), MoveStep::Move { dx: 0, dy: -110 });
     }
 
     #[test]
     fn second_move_waits_delay1() {
-        let mut s = RepeatSession::start(fast(), Direction::UP, 0);
+        let mut s = RepeatSession::start_move(fast(), Direction::UP, 0);
         s.tick(0);
         // delay1 = 130ms，未到
         assert_eq!(s.tick(129), MoveStep::Idle);
@@ -208,7 +239,7 @@ mod tests {
 
     #[test]
     fn subsequent_moves_use_delay2() {
-        let mut s = RepeatSession::start(fast(), Direction::DOWN, 0);
+        let mut s = RepeatSession::start_move(fast(), Direction::DOWN, 0);
         s.tick(0); // first: 110
         s.tick(130); // repeat: 70, next=140
         assert_eq!(s.tick(139), MoveStep::Idle);
@@ -224,7 +255,7 @@ mod tests {
             (Direction::LEFT, (-110, 0)),
             (Direction::RIGHT, (110, 0)),
         ] {
-            let mut s = RepeatSession::start(fast(), d, 0);
+            let mut s = RepeatSession::start_move(fast(), d, 0);
             assert_eq!(
                 s.tick(0),
                 MoveStep::Move {
@@ -239,7 +270,7 @@ mod tests {
     #[test]
     fn long_press_accumulates_the_right_distance() {
         // 模拟 1 秒长按：110（首次）+ 后续每 10ms 一个 70
-        let mut s = RepeatSession::start(fast(), Direction::RIGHT, 0);
+        let mut s = RepeatSession::start_move(fast(), Direction::RIGHT, 0);
         let mut total = 0i32;
         let mut moves = 0;
         for t in 0..=1000u64 {
@@ -256,7 +287,7 @@ mod tests {
     #[test]
     fn lag_does_not_cause_burst_catchup() {
         // 系统卡顿后一次性补发几十次移动会让鼠标瞬移，必须避免
-        let mut s = RepeatSession::start(fast(), Direction::UP, 0);
+        let mut s = RepeatSession::start_move(fast(), Direction::UP, 0);
         s.tick(0);
         // 卡了 5 秒才回来
         let step = s.tick(5000);
@@ -273,7 +304,7 @@ mod tests {
             delay1_ms: 130,
             delay2_ms: 10,
         };
-        let mut s = RepeatSession::start(slow, Direction::UP, 0);
+        let mut s = RepeatSession::start_move(slow, Direction::UP, 0);
         assert_eq!(s.tick(0), MoveStep::Move { dx: 0, dy: -10 });
     }
 
@@ -286,7 +317,7 @@ mod tests {
     fn press_emits_first_move_immediately() {
         let mut t = HoldTracker::new();
         assert_eq!(
-            t.press(VK_I, Direction::UP, fast(), 0),
+            t.press(VK_I, HoldKind::Move { dir: Direction::UP }, fast(), 0),
             MoveStep::Move { dx: 0, dy: -110 }
         );
         assert!(t.is_active());
@@ -296,21 +327,21 @@ mod tests {
     #[test]
     fn tick_before_delay1_is_none() {
         let mut t = HoldTracker::new();
-        t.press(VK_I, Direction::UP, fast(), 0);
+        t.press(VK_I, HoldKind::Move { dir: Direction::UP }, fast(), 0);
         assert_eq!(t.tick(100), None);
     }
 
     #[test]
     fn tick_after_delay1_returns_repeat_move() {
         let mut t = HoldTracker::new();
-        t.press(VK_I, Direction::UP, fast(), 0);
+        t.press(VK_I, HoldKind::Move { dir: Direction::UP }, fast(), 0);
         assert_eq!(t.tick(130), Some(MoveStep::Move { dx: 0, dy: -70 }));
     }
 
     #[test]
     fn release_stops_the_session() {
         let mut t = HoldTracker::new();
-        t.press(VK_I, Direction::UP, fast(), 0);
+        t.press(VK_I, HoldKind::Move { dir: Direction::UP }, fast(), 0);
         t.release(VK_I);
         assert!(!t.is_active());
         assert_eq!(t.tick(500), None, "松开后不该再移动");
@@ -320,7 +351,7 @@ mod tests {
     fn releasing_a_different_key_does_not_stop_the_hold() {
         // 🔴 用户可能同时按住两个键，先松开的那个不该终止另一个
         let mut t = HoldTracker::new();
-        t.press(VK_I, Direction::UP, fast(), 0);
+        t.press(VK_I, HoldKind::Move { dir: Direction::UP }, fast(), 0);
         t.release(VK_K);
         assert!(t.is_active(), "松开别的键不该终止长按");
         assert_eq!(t.held(), Some(VK_I));
@@ -329,9 +360,16 @@ mod tests {
     #[test]
     fn pressing_another_key_replaces_the_session() {
         let mut t = HoldTracker::new();
-        t.press(VK_I, Direction::UP, fast(), 0);
+        t.press(VK_I, HoldKind::Move { dir: Direction::UP }, fast(), 0);
         assert_eq!(
-            t.press(VK_K, Direction::DOWN, fast(), 200),
+            t.press(
+                VK_K,
+                HoldKind::Move {
+                    dir: Direction::DOWN
+                },
+                fast(),
+                200
+            ),
             MoveStep::Move { dx: 0, dy: 110 }
         );
         assert_eq!(t.held(), Some(VK_K), "新按的键接管");
@@ -347,7 +385,14 @@ mod tests {
     #[test]
     fn full_hold_then_release_produces_moves_then_stops() {
         let mut t = HoldTracker::new();
-        t.press(VK_I, Direction::RIGHT, fast(), 0);
+        t.press(
+            VK_I,
+            HoldKind::Move {
+                dir: Direction::RIGHT,
+            },
+            fast(),
+            0,
+        );
         let mut moves = 0;
         for ms in 0..=300u64 {
             if t.tick(ms).is_some() {
@@ -363,5 +408,75 @@ mod tests {
             }
         }
         assert_eq!(after, 0, "松开后不该再有任何移动");
+    }
+    // ── 滚动 ──
+
+    /// 实测生产配置 `options.scroll`：delay1=0.2s delay2=0.03s onceLineCount=1。
+    fn scroll_spec() -> RepeatSpec {
+        RepeatSpec {
+            first_px: 0,
+            repeat_px: 0,
+            delay1_ms: 200,
+            delay2_ms: 30,
+        }
+    }
+
+    #[test]
+    fn scroll_first_step_is_immediate() {
+        let mut t = HoldTracker::new();
+        assert_eq!(
+            t.press(
+                VK_I,
+                HoldKind::Scroll {
+                    dir: ScrollDir::Down,
+                    amount: 1
+                },
+                scroll_spec(),
+                0
+            ),
+            MoveStep::Scroll {
+                dir: ScrollDir::Down,
+                amount: 1
+            }
+        );
+    }
+
+    #[test]
+    fn scroll_repeats_after_delay1() {
+        let mut t = HoldTracker::new();
+        t.press(
+            VK_I,
+            HoldKind::Scroll {
+                dir: ScrollDir::Up,
+                amount: 3,
+            },
+            scroll_spec(),
+            0,
+        );
+        assert_eq!(t.tick(199), None);
+        assert_eq!(
+            t.tick(200),
+            Some(MoveStep::Scroll {
+                dir: ScrollDir::Up,
+                amount: 3
+            })
+        );
+    }
+
+    #[test]
+    fn scroll_uses_its_own_delays_not_the_mouse_ones() {
+        // 🔴 滚动是 delay1=200 delay2=30，鼠标是 130/10。
+        //    若误用鼠标参数，下面 130ms 就会触发，测试会红。
+        let mut t = HoldTracker::new();
+        t.press(
+            VK_I,
+            HoldKind::Scroll {
+                dir: ScrollDir::Right,
+                amount: 1,
+            },
+            scroll_spec(),
+            0,
+        );
+        assert_eq!(t.tick(130), None, "滚动不该在 130ms 就重复");
     }
 }
