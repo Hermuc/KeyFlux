@@ -691,12 +691,81 @@ impl Executor for WinExecutor {
         Ok(())
     }
 
-    fn system_action(&mut self, _value_id: i64) -> Result<(), ExecError> {
-        Err(ExecError::NotImplemented("system_action"))
+    fn system_action(&mut self, action: kf_core::sysaction::SystemAction) -> Result<(), ExecError> {
+        use windows::Win32::System::Shutdown::LockWorkStation;
+
+        if self.dry_run {
+            println!("    [dry-run] system_action {action:?}");
+            return Ok(());
+        }
+        if !action.is_implemented() {
+            return Err(ExecError::NotImplemented("system_action (not ported yet)"));
+        }
+        match action {
+            kf_core::sysaction::SystemAction::LockScreen => {
+                // SAFETY: LockWorkStation 无入参。
+                unsafe { LockWorkStation() }
+                    .map_err(|e| ExecError::Platform(format!("LockWorkStation: {e}")))
+            }
+            _ => Err(ExecError::NotImplemented("system_action (not ported yet)")),
+        }
     }
 
-    fn keyflux(&mut self, _value_id: i64) -> Result<(), ExecError> {
-        Err(ExecError::NotImplemented("keyflux"))
+    fn keyflux(&mut self, action: kf_core::sysaction::KeyfluxAction) -> Result<(), ExecError> {
+        if self.dry_run {
+            println!("    [dry-run] keyflux {action:?}");
+            return Ok(());
+        }
+        if !action.is_implemented() {
+            return Err(ExecError::NotImplemented("keyflux (needs engine state)"));
+        }
+        match action {
+            // ToggleCapslock 是唯一不依赖引擎状态的：直接切 CapsLock 键
+            kf_core::sysaction::KeyfluxAction::ToggleCapslock => {
+                use windows::Win32::UI::Input::KeyboardAndMouse::{
+                    GetKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+                    KEYEVENTF_KEYUP, VIRTUAL_KEY,
+                };
+                const VK_CAPITAL: u16 = 0x14;
+                if !self.allow_input {
+                    return Err(ExecError::Platform(
+                        "input injection disabled (set KF_ALLOW_INPUT=1 to enable)".into(),
+                    ));
+                }
+                // 读当前状态决定按一次还是两次（AHK 的 ToggleCapslock 同思路）
+                // SAFETY: GetKeyState 无入参风险。
+                let on = unsafe { GetKeyState(VK_CAPITAL as i32) } & 1 != 0;
+                let times = if on { 2 } else { 1 };
+                let mut inputs = Vec::new();
+                for _ in 0..times {
+                    for flags in [Default::default(), KEYEVENTF_KEYUP] {
+                        inputs.push(INPUT {
+                            r#type: INPUT_KEYBOARD,
+                            Anonymous: INPUT_0 {
+                                ki: KEYBDINPUT {
+                                    wVk: VIRTUAL_KEY(VK_CAPITAL),
+                                    wScan: 0,
+                                    dwFlags: flags,
+                                    time: 0,
+                                    dwExtraInfo: 0,
+                                },
+                            },
+                        });
+                    }
+                }
+                let _guard = InjectGuard::enter();
+                // SAFETY: inputs 是有效切片。
+                let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+                if sent as usize != inputs.len() {
+                    return Err(ExecError::Platform(format!(
+                        "SendInput(capslock) 只发送 {sent}/{}",
+                        inputs.len()
+                    )));
+                }
+                Ok(())
+            }
+            _ => Err(ExecError::NotImplemented("keyflux (needs engine state)")),
+        }
     }
 }
 

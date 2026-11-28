@@ -67,7 +67,7 @@ pub trait Executor {
     fn mouse_action(&mut self, action: MouseAction) -> Result<(), ExecError>;
 
     /// 系统动作（TypeID 2）。
-    fn system_action(&mut self, value_id: i64) -> Result<(), ExecError>;
+    fn system_action(&mut self, action: crate::sysaction::SystemAction) -> Result<(), ExecError>;
 
     /// 按住修饰键直到当前热键释放（`HoldDownModifierKey`）。
     fn hold_modifier(&mut self, vk: u16) -> Result<(), ExecError>;
@@ -76,7 +76,7 @@ pub trait Executor {
     fn process_exists(&mut self, name: &str) -> bool;
 
     /// KeyFlux 自身命令（TypeID 9）。
-    fn keyflux(&mut self, value_id: i64) -> Result<(), ExecError>;
+    fn keyflux(&mut self, action: crate::sysaction::KeyfluxAction) -> Result<(), ExecError>;
 }
 
 impl ActionPlan {
@@ -109,8 +109,8 @@ impl ActionPlan {
             ActionPlan::RemapKey { target } => ex.send_keys(&format!("{{blind}}{{{target}}}")),
             ActionPlan::MouseAction { action } => ex.mouse_action(*action),
             ActionPlan::WindowAction { action } => ex.window_action(*action),
-            ActionPlan::SystemAction { value_id } => ex.system_action(*value_id),
-            ActionPlan::Keyflux { value_id } => ex.keyflux(*value_id),
+            ActionPlan::SystemAction { action } => ex.system_action(*action),
+            ActionPlan::Keyflux { action } => ex.keyflux(*action),
             ActionPlan::TextFeature { func } => {
                 use crate::textfeature::TextFeatureFunc;
                 match func {
@@ -181,9 +181,9 @@ pub mod mock {
         /// 鼠标动作
         MouseAction(MouseAction),
         /// 系统动作
-        SystemAction(i64),
+        SystemAction(crate::sysaction::SystemAction),
         /// KeyFlux 命令
-        Keyflux(i64),
+        Keyflux(crate::sysaction::KeyfluxAction),
     }
 
     /// 记录型执行器。
@@ -238,12 +238,15 @@ pub mod mock {
             self.calls.push(Call::MouseAction(action));
             Ok(())
         }
-        fn system_action(&mut self, value_id: i64) -> Result<(), ExecError> {
-            self.calls.push(Call::SystemAction(value_id));
+        fn system_action(
+            &mut self,
+            action: crate::sysaction::SystemAction,
+        ) -> Result<(), ExecError> {
+            self.calls.push(Call::SystemAction(action));
             Ok(())
         }
-        fn keyflux(&mut self, value_id: i64) -> Result<(), ExecError> {
-            self.calls.push(Call::Keyflux(value_id));
+        fn keyflux(&mut self, action: crate::sysaction::KeyfluxAction) -> Result<(), ExecError> {
+            self.calls.push(Call::Keyflux(action));
             Ok(())
         }
     }
@@ -344,10 +347,21 @@ mod tests {
 
     #[test]
     fn system_and_keyflux_dispatch() {
-        let (c1, _) = run_plan(&ActionPlan::SystemAction { value_id: 7 }, false);
-        assert_eq!(c1, vec![Call::SystemAction(7)]);
-        let (c2, _) = run_plan(&ActionPlan::Keyflux { value_id: 2 }, false);
-        assert_eq!(c2, vec![Call::Keyflux(2)]);
+        use crate::sysaction::{KeyfluxAction, SystemAction};
+        let (c1, _) = run_plan(
+            &ActionPlan::SystemAction {
+                action: SystemAction::RestartExplorer,
+            },
+            false,
+        );
+        assert_eq!(c1, vec![Call::SystemAction(SystemAction::RestartExplorer)]);
+        let (c2, _) = run_plan(
+            &ActionPlan::Keyflux {
+                action: KeyfluxAction::Reload,
+            },
+            false,
+        );
+        assert_eq!(c2, vec![Call::Keyflux(KeyfluxAction::Reload)]);
     }
 
     #[test]
@@ -471,7 +485,9 @@ mod tests {
                 args: None,
                 win_match: WinMatch::default(),
             },
-            ActionPlan::SystemAction { value_id: 1 },
+            ActionPlan::SystemAction {
+                action: crate::sysaction::SystemAction::LockScreen,
+            },
             ActionPlan::WindowAction {
                 action: WindowActionId::Minimize,
             },
@@ -486,7 +502,9 @@ mod tests {
             ActionPlan::BuiltinCode {
                 code: crate::builtincode::BuiltinCode::Unrecognized("x".into()),
             },
-            ActionPlan::Keyflux { value_id: 1 },
+            ActionPlan::Keyflux {
+                action: crate::sysaction::KeyfluxAction::ToggleCapslock,
+            },
         ];
         for p in plans {
             let _ = run_plan(&p, false); // 不 panic 即通过

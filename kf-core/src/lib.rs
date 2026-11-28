@@ -41,6 +41,7 @@ pub mod mouse;
 pub mod platform;
 pub mod runpolicy;
 pub mod sendseq;
+pub mod sysaction;
 pub mod textfeature;
 pub mod winaction;
 
@@ -59,5 +60,6 @@ pub use mouse::{MouseAction, MouseSpeed};
 pub use platform::{FolderResolver, KnownFolder};
 pub use runpolicy::{activate_or_run, RunDecision, RunEnv};
 pub use sendseq::{parse_keys_to_send, parse_send_string, InputOp, SendParseError, SendStep};
+pub use sysaction::{KeyfluxAction, SystemAction};
 pub use textfeature::{remap_value, send_value, TextFeatureFunc};
 pub use winaction::{WindowActionId, WindowInfo};

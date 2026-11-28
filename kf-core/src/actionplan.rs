@@ -42,10 +42,10 @@ pub enum ActionPlan {
         /// 窗口匹配条件（为空表示无条件）
         win_match: WinMatch,
     },
-    /// TypeID 2：系统动作（音量、媒体键、锁屏等，由 `actionValueID` 区分）。
+    /// TypeID 2：系统动作。
     SystemAction {
-        /// 见 `bin/lib/actions/builtins/type2_system.ahk`
-        value_id: i64,
+        /// 强类型动作（见 [`crate::sysaction::SystemAction`]）
+        action: crate::sysaction::SystemAction,
     },
     /// TypeID 3：窗口动作。
     WindowAction {
@@ -76,8 +76,11 @@ pub enum ActionPlan {
         /// 识别结果
         code: crate::builtincode::BuiltinCode,
     },
-    /// TypeID 9：KeyFlux 自身命令（打开设置、命令框等）。
-    Keyflux { value_id: i64 },
+    /// TypeID 9：KeyFlux 自身命令。
+    Keyflux {
+        /// 强类型动作（见 [`crate::sysaction::KeyfluxAction`]）
+        action: crate::sysaction::KeyfluxAction,
+    },
 }
 
 /// 动作计划构造错误。
@@ -131,11 +134,14 @@ impl ActionPlan {
                     win_match,
                 })
             }
-            2 => Ok(ActionPlan::SystemAction {
-                value_id: action
+            2 => {
+                let vid = action
                     .action_value_id
-                    .ok_or(PlanError::MissingField("actionValueID"))?,
-            }),
+                    .ok_or(PlanError::MissingField("actionValueID"))?;
+                let a = crate::sysaction::SystemAction::from_value_id(vid)
+                    .ok_or_else(|| PlanError::InvalidValue(format!("system valueID {vid}")))?;
+                Ok(ActionPlan::SystemAction { action: a })
+            }
             3 => {
                 let vid = action
                     .action_value_id
@@ -194,11 +200,14 @@ impl ActionPlan {
                     code: crate::builtincode::parse_builtin_code(code),
                 })
             }
-            9 => Ok(ActionPlan::Keyflux {
-                value_id: action
+            9 => {
+                let vid = action
                     .action_value_id
-                    .ok_or(PlanError::MissingField("actionValueID"))?,
-            }),
+                    .ok_or(PlanError::MissingField("actionValueID"))?;
+                let a = crate::sysaction::KeyfluxAction::from_value_id(vid)
+                    .ok_or_else(|| PlanError::InvalidValue(format!("keyflux valueID {vid}")))?;
+                Ok(ActionPlan::Keyflux { action: a })
+            }
             other => Err(PlanError::UnknownTypeId(other)),
         }
     }
@@ -412,5 +421,62 @@ mod tests {
             win_match: WinMatch::default()
         }
         .injects_input());
+    }
+
+    #[test]
+    fn type2_maps_each_value_id_to_its_own_action() {
+        // 🔴 端到端：配置 valueID → 计划里的具体变体。
+        // 早期只测了 SystemAction::from_value_id 本身，没有测
+        // ActionPlan::from_legacy 的分派 —— 把 TypeID 2 全映射成 LockScreen
+        // 测试仍然绿。是变异测试发现的。
+        use crate::sysaction::SystemAction;
+        let h = TestHost::new();
+        let want = [
+            (1, SystemAction::LockScreen),
+            (2, SystemAction::Sleep),
+            (3, SystemAction::Shutdown),
+            (4, SystemAction::Reboot),
+            (5, SystemAction::SoundControl),
+            (6, SystemAction::BrightnessControl),
+            (7, SystemAction::RestartExplorer),
+            (8, SystemAction::CopySelectedAsPlainText),
+            (9, SystemAction::MuteActiveApp),
+            (10, SystemAction::ShowActiveProcessInFolder),
+        ];
+        for (vid, a) in want {
+            let p = ActionPlan::from_legacy(&act(2, Some(vid)), &h).unwrap();
+            assert_eq!(
+                p,
+                ActionPlan::SystemAction { action: a },
+                "valueID {vid} 应映射到 {a:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn type9_maps_each_value_id_to_its_own_action() {
+        use crate::sysaction::KeyfluxAction;
+        let h = TestHost::new();
+        let want = [
+            (1, KeyfluxAction::ToggleSuspend),
+            (2, KeyfluxAction::Reload),
+            (3, KeyfluxAction::Exit),
+            (4, KeyfluxAction::OpenSettings),
+            (5, KeyfluxAction::EnterSemicolonAbbr),
+            (6, KeyfluxAction::EnterCapslockAbbr),
+            (7, KeyfluxAction::ToggleCapslock),
+            (8, KeyfluxAction::ToggleLock),
+        ];
+        for (vid, a) in want {
+            let p = ActionPlan::from_legacy(&act(9, Some(vid)), &h).unwrap();
+            assert_eq!(p, ActionPlan::Keyflux { action: a }, "valueID {vid}");
+        }
+    }
+
+    #[test]
+    fn type2_and_9_unknown_value_ids_are_errors() {
+        let h = TestHost::new();
+        assert!(ActionPlan::from_legacy(&act(2, Some(11)), &h).is_err());
+        assert!(ActionPlan::from_legacy(&act(9, Some(9)), &h).is_err());
     }
 }
