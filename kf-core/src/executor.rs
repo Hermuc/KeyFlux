@@ -95,6 +95,23 @@ pub trait Executor {
     /// 进程是否在运行。
     fn process_exists(&mut self, name: &str) -> bool;
 
+    /// 对齐代码注释（`AlignComment()`，原 `bin/AlignComment.ahk`）。
+    ///
+    /// # 语义（AHK 原实现）
+    ///
+    /// 1. 备份剪贴板 → 清空 → `Send("^c")` → 等 0.4s → 读回选中文本
+    /// 2. 还原剪贴板（不污染用户内容）
+    /// 3. 对文本做 UTF-8 百分号编码
+    /// 4. `Run("msedge.exe --app=<dir>\\html\\AlignText.html?text=<encoded>")`
+    ///
+    /// 取不到选中文本时**不是错误**：原实现弹一个 Tip 就返回，
+    /// 这里同样按成功处理（`Ok`），因为「没选中东西」是正常操作，不是故障。
+    ///
+    /// 🔴 为什么放进 trait 而不是在 `kf-core` 里直接调 `get_selection`：
+    ///    `get_selection` 是平台相关自由函数，`executor` 必须保持可测
+    ///    （`mock::MockExecutor` 不碰真实剪贴板）。
+    fn align_comment(&mut self) -> Result<(), ExecError>;
+
     /// KeyFlux 自身命令（TypeID 9）。
     fn keyflux(&mut self, action: crate::sysaction::KeyfluxAction) -> Result<(), ExecError>;
 }
@@ -168,6 +185,8 @@ impl ActionPlan {
                         ex.run(target, None)
                     }
                 }
+                // `AlignComment()` —— 取选中文本 → URI 编码 → 打开本地 HTML。
+                crate::builtincode::BuiltinCode::AlignComment => ex.align_comment(),
                 crate::builtincode::BuiltinCode::Unrecognized(src) => Err(ExecError::Platform(
                     format!("unrecognized builtin code: {src}"),
                 )),
@@ -197,6 +216,7 @@ pub mod mock {
         CenterResize(i32, i32),
         /// 查询进程是否存在
         ProcessExists(String),
+    AlignComment,
         /// 按住修饰键
         HoldModifier(u16),
         /// 鼠标动作
@@ -279,6 +299,10 @@ pub mod mock {
         fn process_exists(&mut self, name: &str) -> bool {
             self.calls.push(Call::ProcessExists(name.to_string()));
             self.process_alive
+        }
+        fn align_comment(&mut self) -> Result<(), ExecError> {
+            self.calls.push(Call::AlignComment);
+            Ok(())
         }
         fn hold_modifier(&mut self, vk: u16) -> Result<(), ExecError> {
             self.calls.push(Call::HoldModifier(vk));

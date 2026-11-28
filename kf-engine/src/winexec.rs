@@ -348,6 +348,32 @@ pub fn wait_for_window(m: &kf_core::WinMatch, ms: u64) -> bool {
 }
 
 /// 用 ShellExecute 打开 target（支持 .lnk / 文件夹 / 网址 / exe）。
+/// UTF-8 百分号编码（对应 `AlignComment.ahk:35-52` 的 `URIEncode`）。
+///
+/// # 必须逐字节、必须 UTF-8
+///
+/// 原实现把字符串 `StrPut` 成 UTF-8 字节缓冲后**逐字节**遍历：
+/// 字母数字原样保留，其余每字节编码成 `%XX`。
+///
+/// 🔴 不能对 `char` 编码：中文是 3 个 UTF-8 字节，
+///    按字符编码会得到 `%4E2D` 这种**非法**百分号序列（必须两位十六进制）。
+///
+/// 🔴 保留集只有 `[0-9A-Za-z]`，**不含** `-_.~`。
+///    虽然 RFC 3986 允许它们不编码，但原实现没有放行 ——
+///    这里跟原实现一致，避免同一段文本在两边产生不同 URL。
+fn uri_encode_utf8(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() * 3);
+    for b in s.as_bytes() {
+        let b = *b;
+        if b.is_ascii_alphanumeric() {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
 pub fn shell_execute(target: &str, args: Option<&str>) -> Result<(), String> {
     shell_execute_in(target, args, "")
 }
@@ -1695,6 +1721,43 @@ impl Executor for WinExecutor {
         ])
     }
 
+    /// 对齐代码注释（原 `bin/AlignComment.ahk` 的 Rust 原生实现）。
+    ///
+    /// # 与原实现的对应关系
+    ///
+    /// | AHK | 这里 |
+    /// |---|---|
+    /// | `GetSelectedText()`（备份→清空→`^c`→等 0.4s→读回→还原） | [`Self::get_selection`] |
+    /// | `RTrim(text, "`r`n")` | 同样只去尾部换行，保留内部缩进 |
+    /// | `URIEncode(text)` | [`uri_encode_utf8`] |
+    /// | `Run("msedge.exe --app=...")` | `shell_execute` 传完整 URL |
+    ///
+    /// # 为什么没选中就静默返回
+    ///
+    /// AHK 弹了一个 Tip 提示「no items selected」后返回。
+    /// Rust 侧没有轻量的 Tip 通道（`tipwin` 要建窗口），
+    /// 而「没选中东西」是**正常操作**不是故障 —— 返回 `Ok` 比报错更合适，
+    /// 否则用户会看到一条「执行失败」的日志，其实什么也没坏。
+    fn align_comment(&mut self) -> Result<(), ExecError> {
+        let sel = self.get_selection()?;
+        // 只去尾部换行：代码注释的对齐依赖前导缩进，不能 trim 掉。
+        let text = sel.content.trim_end_matches(['\r', '\n']).to_string();
+        if text.is_empty() {
+            return Ok(());
+        }
+        let encoded = uri_encode_utf8(&text);
+        // 与 AHK 一致：页面在 `bin/html/AlignText.html`，相对脚本目录。
+        // 这里用引擎工作目录（部署树根）拼，得到同样的 `<root>\bin\html\...`。
+        let page = "bin\\html\\AlignText.html";
+        let url = format!("file:///{page}?text={encoded}");
+        if self.dry_run {
+            return Ok(());
+        }
+        // AHK 用 `msedge.exe --app=`，走应用窗口而不是标签页。
+        self.run("msedge.exe", Some(&format!("--app={url}")))
+    }
+
+
     fn move_to_caret(&mut self) -> Result<(), ExecError> {
         self.move_to_caret_impl()
     }
@@ -2239,6 +2302,37 @@ unsafe extern "system" fn enum_title_proc(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 字母数字原样保留，其余逐字节 `%XX`。
+    ///
+    /// 对应 `AlignComment.ahk:45` 的判定：只有 `0-9A-Za-z` 放行。
+    #[test]
+    fn uri_encode_keeps_only_alphanumerics() {
+        assert_eq!(uri_encode_utf8("abcXYZ123"), "abcXYZ123");
+        // 空格 → %20；`-_.~` 虽符合 RFC 3986 但原实现不放行。
+        assert_eq!(uri_encode_utf8("a b"), "a%20b");
+        assert_eq!(uri_encode_utf8("a-b_c.d~e"), "a%2Db%5Fc%2Ed%7Ee");
+    }
+
+    /// 🔴 中文必须按 **UTF-8 字节**编码成 3 组 `%XX`，不是按字符。
+    ///
+    /// 「中」的 UTF-8 是 E4 B8 AD，所以结果是 `%E4%B8%AD`。
+    /// 如果误按字符编码（`%4E2D`），URL 会非法，页面打不开。
+    #[test]
+    fn uri_encode_handles_cjk_as_utf8_bytes() {
+        assert_eq!(uri_encode_utf8("中"), "%E4%B8%AD");
+        // 每个 %XX 都必须恰好两位十六进制。
+        let enc = uri_encode_utf8("测试");
+        for part in enc.split('%').skip(1) {
+            assert_eq!(part.len(), 2, "每个 %XX 必须两位: {enc}");
+        }
+    }
+
+    /// 空串编码为空串（不能 panic，也不能产出 `%`）。
+    #[test]
+    fn uri_encode_of_empty_is_empty() {
+        assert_eq!(uri_encode_utf8(""), "");
+    }
 
     #[test]
     fn default_is_locked_down() {

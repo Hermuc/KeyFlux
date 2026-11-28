@@ -109,6 +109,47 @@ impl std::fmt::Display for PlanError {
 
 impl std::error::Error for PlanError {}
 
+/// 识别「借 AutoHotkey64.exe 跑内置脚本」的 TypeID 1 动作。
+///
+/// # 为什么要识别
+///
+/// 配置里有些动作是这样写的：
+///
+/// ```json
+/// { "actionTypeID": 1, "target": "bin\\AutoHotkey64.exe",
+///   "args": "bin\\AlignComment.ahk" }
+/// ```
+///
+/// 语义上它**不是**「启动一个程序」，而是「执行 AlignComment 这个能力」。
+/// 只要它还长这样，删掉 `AutoHotkey64.exe` 就会让功能失效 ——
+/// 这是 C6「AHK 完全退场」的实际阻塞点。
+///
+/// 认出来转成 [`ActionPlan::BuiltinCode`]，引擎就不再需要 AHK。
+///
+/// # 为什么按脚本名匹配而不是按 target
+///
+/// `target` 可能是 `bin\\AutoHotkey64.exe`、`AutoHotkey64.exe`，
+/// 也可能带绝对路径。真正决定行为的是**脚本名**，所以只看 `args`。
+///
+/// 返回 `None` 表示「不是已知的内置脚本」，调用方按普通 `ActivateOrRun` 处理 ——
+/// 未知脚本不能猜，猜错会让用户看到完全不相干的行为。
+fn recognize_ahk_script_action(target: &str, args: Option<&str>) -> Option<crate::BuiltinCode> {
+    // 只对 AutoHotkey 可执行文件做识别，避免误伤同名的普通程序。
+    let t = target.to_ascii_lowercase();
+    if !t.contains("autohotkey") {
+        return None;
+    }
+    let a = args?.to_ascii_lowercase();
+    // 只取文件名部分比较：`bin\\AlignComment.ahk` 与 `AlignComment.ahk` 等价。
+    let name = a.rsplit(['\\', '/']).next().unwrap_or(&a);
+    match name {
+        "aligncomment.ahk" => Some(crate::BuiltinCode::AlignComment),
+        // 未移植的脚本：显式不识别，走原路径（仍会启动 AHK）。
+        // 🔴 这里**不能**返回 Unrecognized —— 那会让原本能用的动作报错。
+        _ => None,
+    }
+}
+
 impl ActionPlan {
     /// 从配置动作构造执行计划。
     ///
@@ -128,6 +169,14 @@ impl ActionPlan {
                     .as_deref()
                     .ok_or(PlanError::MissingField("target"))?;
                 let target = resolve_field(raw, host).map_err(PlanError::EvalFailed)?;
+                // 🔴 有些「TypeID 1」其实是在借 `AutoHotkey64.exe` 跑一个内置脚本。
+                //    那类动作本质是内建能力，转成 `BuiltinCode` 才能让 AHK 退场。
+                //
+                //    实测配置里这样的只有一条：`semicolon/dq` 对齐代码注释
+                //    （`data/config.json:2075-2076`）。
+                if let Some(code) = recognize_ahk_script_action(&target, action.args.as_deref()) {
+                    return Ok(ActionPlan::BuiltinCode { code });
+                }
                 Ok(ActionPlan::ActivateOrRun {
                     target,
                     args: action.args.clone(),
@@ -229,6 +278,63 @@ mod tests {
     use super::*;
     use crate::expr::{EvalError, Value};
     use std::collections::HashMap;
+
+    /// 🔴 借 AutoHotkey 跑内置脚本的 TypeID 1 必须识别成内建动作。
+    ///
+    /// 否则删掉 `AutoHotkey64.exe` 时「对齐代码注释」会静默失效，
+    /// 而配置看起来完全正常。
+    #[test]
+    fn ahk_script_action_becomes_builtin() {
+        let host = TestHost(HashMap::new());
+        let a = LegacyAction {
+            action_type_id: 1,
+            target: Some(r"bin\AutoHotkey64.exe".into()),
+            args: Some(r"bin\AlignComment.ahk".into()),
+            ..Default::default()
+        };
+        let p = ActionPlan::from_legacy(&a, &host).unwrap();
+        assert_eq!(
+            p,
+            ActionPlan::BuiltinCode {
+                code: crate::BuiltinCode::AlignComment
+            },
+            "必须转成内建，不能继续 ActivateOrRun"
+        );
+    }
+
+    /// 🔴 普通的 `AutoHotkey64.exe` 动作**不能**被误识别。
+    ///
+    /// 配置里还有别的脚本（如 `CollectText.ahk` 尚未移植）。
+    /// 误识别会让它们从「能跑」变成「报错」，比不识别更糟。
+    #[test]
+    fn unknown_ahk_script_stays_activate_or_run() {
+        let host = TestHost(HashMap::new());
+        let a = LegacyAction {
+            action_type_id: 1,
+            target: Some(r"bin\AutoHotkey64.exe".into()),
+            args: Some(r"bin\CollectText.ahk".into()),
+            ..Default::default()
+        };
+        let p = ActionPlan::from_legacy(&a, &host).unwrap();
+        assert!(
+            matches!(p, ActionPlan::ActivateOrRun { .. }),
+            "未移植的脚本必须保持原路径，实际 {p:?}"
+        );
+    }
+
+    /// 非 AutoHotkey 的程序即使 args 叫 `AlignComment.ahk` 也不识别。
+    #[test]
+    fn non_ahk_target_is_never_recognized() {
+        let host = TestHost(HashMap::new());
+        let a = LegacyAction {
+            action_type_id: 1,
+            target: Some("notepad.exe".into()),
+            args: Some("AlignComment.ahk".into()),
+            ..Default::default()
+        };
+        let p = ActionPlan::from_legacy(&a, &host).unwrap();
+        assert!(matches!(p, ActionPlan::ActivateOrRun { .. }));
+    }
 
     struct TestHost(HashMap<&'static str, &'static str>);
     impl TestHost {

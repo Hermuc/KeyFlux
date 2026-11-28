@@ -50,6 +50,17 @@ pub enum BuiltinCode {
         /// 进程不存在时启动的目标
         target: String,
     },
+    /// `AlignComment()` —— 对齐代码注释（原 `bin/AlignComment.ahk`）。
+    ///
+    /// # 为什么变成内建
+    ///
+    /// 原实现是配置里一条 `actionTypeID: 1` 的动作，
+    /// `target = bin\\AutoHotkey64.exe`、`args = bin\\AlignComment.ahk`
+    /// （`data/config.json:2075-2076`）。
+    ///
+    /// 只要还有动作这样写，删掉 `AutoHotkey64.exe` 就会让功能失效 ——
+    /// 这是 C6「AHK 完全退场」的实质阻塞。做成内建之后那条配置不再需要 AHK。
+    AlignComment,
     /// 无法识别的形态（保留原文，执行时显式报错）
     Unrecognized(String),
 }
@@ -87,6 +98,11 @@ pub fn parse_builtin_code(src: &str) -> BuiltinCode {
             }
         }
         return BuiltinCode::Unrecognized(s.to_string());
+    }
+
+    // `AlignComment()` —— 无参数。
+    if s == "AlignComment()" {
+        return BuiltinCode::AlignComment;
     }
 
     BuiltinCode::Unrecognized(s.to_string())
