@@ -68,11 +68,39 @@ pub struct Mapping {
     pub entries: Vec<MappingEntry>,
 }
 
-/// mapping 内的一条 entry。
+/// mapping 内的一条 entry（**配置里的原始形态**）。
+///
+/// # 🔴 配置里没有 `action` 字段（Round 70 修）
+///
+/// 第一版假设 entry 带 `action`，实测 `config.json` 只有：
+///
+/// ```json
+/// {"behavior": "open_url", "options": {...}}
+/// {"behavior": "open_bilibili", "actionValue": "...", "options": {...}}
+/// ```
+///
+/// `action` 是**生成端展开的产物**（`SelectedAction.ahk:28-36` 的 8 列契约里
+/// 两者都有，但只有 `behavior` 来自配置）。
+///
+/// 展开规则（`config-ui-reactor/src/generator/behaviors.rs:151-187`）：
+///
+/// - 内置动作 ID → **直通**（`action == behavior`）
+/// - 用户行为包 `kind == "builtin"` → 展开为包里的基础动作 + 包默认模板
+/// - 找不到包 / 非 builtin → 直通
+///
+/// 本 crate 不做行为包解析（那是 `config-ui-reactor` 的职责，且需要文件系统），
+/// 所以 [`expand_rules`] 采用**直通**语义，与「无行为包」时的生成端一致。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MappingEntry {
-    /// 基础动作。
-    pub action: String,
+    /// 行为库 ID（配置里的 `behavior` 字段）。
+    ///
+    /// 内置动作时它就是最终的基础动作名；用户行为包时需要经
+    /// `resolve_rule_action` 展开（本 crate 不做）。
+    pub behavior: String,
+    /// 展开后的基础动作。缺省 = 直通（`action = behavior`）。
+    ///
+    /// 调用方若已用 `resolve_rule_action` 展开过，填这里；否则留 `None`。
+    pub action: Option<String>,
     /// 动作模板，可缺省。
     pub action_value: Option<String>,
     /// 工作目录，可缺省。
@@ -114,10 +142,11 @@ pub fn expand_rules(mappings: &[Mapping]) -> Vec<Rule> {
                     match_value: m.match_value.clone(),
                     key,
                 },
-                action: e.action.clone(),
+                // 未提供展开结果时直通 —— 与「无行为包」的生成端一致。
+                action: e.action.clone().unwrap_or_else(|| e.behavior.clone()),
                 action_value: e.action_value.clone().unwrap_or_default(),
                 working_dir: e.working_dir.clone().unwrap_or_default(),
-                name: e.name.clone().unwrap_or_else(|| e.action.clone()),
+                name: e.name.clone().unwrap_or_else(|| e.behavior.clone()),
             });
         }
     }
@@ -190,20 +219,43 @@ fn find_rule<'a>(rules: &'a [Rule], e: &Entry) -> Option<&'a Rule> {
 mod tests {
     use super::*;
 
-    fn mapping(mt: &str, mv: &str, actions: &[&str]) -> Mapping {
+    fn mapping(mt: &str, mv: &str, behaviors: &[&str]) -> Mapping {
         Mapping {
             match_type: mt.to_string(),
             match_value: mv.to_string(),
-            entries: actions
+            entries: behaviors
                 .iter()
-                .map(|a| MappingEntry {
-                    action: a.to_string(),
+                .map(|b| MappingEntry {
+                    behavior: b.to_string(),
+                    action: None,
                     action_value: None,
                     working_dir: None,
                     name: None,
                 })
                 .collect(),
         }
+    }
+
+    /// 🔴 未提供展开结果时，`action` 直通为 `behavior`。
+    ///
+    /// 与「无行为包」时的生成端一致（`behaviors.rs:157-163` 的 passthrough）。
+    #[test]
+    fn action_passes_through_to_behavior_when_not_expanded() {
+        let ms = vec![mapping("textType", "url", &["open_url"])];
+        let rules = expand_rules(&ms);
+        assert_eq!(rules[0].action, "open_url");
+    }
+
+    /// 提供了展开结果时，`action` 用展开值，`behavior` 保留原值。
+    ///
+    /// 用户行为包场景：`behavior` 是包 ID，`action` 是包里的基础动作。
+    #[test]
+    fn expanded_action_overrides_behavior_but_behavior_is_kept() {
+        let mut m = mapping("textType", "url", &["my_pack"]);
+        m.entries[0].action = Some("open_url".to_string());
+        let rules = expand_rules(&[m]);
+        assert_eq!(rules[0].action, "open_url", "应用展开值");
+        assert_eq!(rules[0].name, "my_pack", "name 回退用 behavior 而非 action");
     }
 
     #[test]
