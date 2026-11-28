@@ -85,6 +85,16 @@ pub struct Gate {
     /// 每个模式各自携带标志，而不是 Gate 上的一刀切开关。
     /// 这样 CapsLock 模式按到未绑定的键仍然吞掉，不会误退出。
     pub exit_and_forward: bool,
+    /// 每个键的按下时刻（毫秒）。
+    ///
+    /// 🔴 存在的唯一理由：`BindWindow` 需要区分短按（绑定）与长按（使用），
+    /// 而「按了多久」只能从 Down/Up 两个事件算出来。
+    ///
+    /// 用定长数组而非 HashMap：vk 只有 0..=255，数组索引是钩子热路径上
+    /// 最便宜的查法（与 `ModeTable.by_vk` 同款理由）。0 表示「未按下」。
+    ///
+    /// 内存 256 * 8 = 2KB，常驻 L1。
+    down_at: [u64; 256],
 }
 
 impl Gate {
@@ -94,7 +104,44 @@ impl Gate {
             leader: LeaderMachine::new(),
             in_mode: false,
             exit_and_forward: false,
+            down_at: [0; 256],
         }
+    }
+
+    /// 记录一次按键按下。
+    ///
+    /// 与 `decide` 分开而不是塞进去：`decide` 是纯判定，不该有副作用；
+    /// 而这个方法明确就是「记账」。调用方在钩子里先调这个、再调 `decide`。
+    pub fn note_down(&mut self, vk: u16, at_ms: u64) {
+        if let Some(slot) = self.down_at.get_mut(vk as usize) {
+            *slot = at_ms;
+        }
+    }
+
+    /// 记录一次按键抬起，返回这次按了多久（毫秒）。
+    ///
+    /// 返回 `None` 表示没有对应的按下记录 —— 可能是引擎启动前就按下的键，
+    /// 或者事件丢失。**不猜一个时长**：调用方应据此跳过时长相关逻辑。
+    ///
+    /// 时钟回退（`at_ms < down_at`）也返回 `None`：`GetMessageTime` 在某些
+    /// 情况下可能回退，用 `saturating_sub` 会算出一个假的 0ms（被当成短按），
+    /// 那是错误的绑定行为。
+    pub fn note_up(&mut self, vk: u16, at_ms: u64) -> Option<u64> {
+        let slot = self.down_at.get_mut(vk as usize)?;
+        if *slot == 0 {
+            return None;
+        }
+        let start = *slot;
+        *slot = 0;
+        if at_ms < start {
+            return None;
+        }
+        Some(at_ms - start)
+    }
+
+    /// 该键当前是否处于按下状态。
+    pub fn is_key_down(&self, vk: u16) -> bool {
+        self.down_at.get(vk as usize).is_some_and(|&t| t != 0)
     }
 
     /// 处理一个按键事件，给出「拦不拦 + 做什么」。
@@ -487,5 +534,65 @@ mod tests {
             "已绑定的鼠标键应执行自己的动作，不该被转发逻辑抢走"
         );
         assert!(g.in_mode(), "有绑定的鼠标键不该退出模式");
+    }
+
+    #[test]
+    fn note_up_returns_hold_duration() {
+        let mut g = Gate::new();
+        g.note_down(0x41, 1000);
+        assert_eq!(g.note_up(0x41, 1600), Some(600), "按住 600ms");
+    }
+
+    #[test]
+    fn note_up_without_down_returns_none() {
+        // 引擎启动前就按下的键、或事件丢失 —— 不猜时长
+        let mut g = Gate::new();
+        assert_eq!(g.note_up(0x41, 1000), None);
+    }
+
+    #[test]
+    fn note_up_clears_state() {
+        // 抬起后同一个键再抬起一次不该算出第二个时长
+        let mut g = Gate::new();
+        g.note_down(0x41, 1000);
+        assert_eq!(g.note_up(0x41, 1100), Some(100));
+        assert_eq!(g.note_up(0x41, 1200), None, "第二次抬起无按下记录");
+    }
+
+    #[test]
+    fn clock_going_backwards_returns_none() {
+        // 🔴 不能用 saturating_sub：那会算出假的 0ms，被当成短按，
+        //    导致用户长按却执行了绑定。
+        let mut g = Gate::new();
+        g.note_down(0x41, 2000);
+        assert_eq!(g.note_up(0x41, 1000), None);
+    }
+
+    #[test]
+    fn is_key_down_tracks_state() {
+        let mut g = Gate::new();
+        assert!(!g.is_key_down(0x41));
+        g.note_down(0x41, 1000);
+        assert!(g.is_key_down(0x41));
+        g.note_up(0x41, 1100);
+        assert!(!g.is_key_down(0x41));
+    }
+
+    #[test]
+    fn different_keys_are_tracked_independently() {
+        let mut g = Gate::new();
+        g.note_down(0x41, 1000);
+        g.note_down(0x42, 1500);
+        assert_eq!(g.note_up(0x41, 1600), Some(600));
+        assert_eq!(g.note_up(0x42, 1700), Some(200));
+    }
+
+    #[test]
+    fn out_of_range_vk_is_ignored() {
+        // vk > 255 不能 panic（钩子送来什么都不能崩）
+        let mut g = Gate::new();
+        g.note_down(0x1FF, 1000);
+        assert_eq!(g.note_up(0x1FF, 2000), None);
+        assert!(!g.is_key_down(0x1FF));
     }
 }
