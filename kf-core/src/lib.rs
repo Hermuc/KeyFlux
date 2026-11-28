@@ -28,6 +28,7 @@
 
 #![forbid(unsafe_op_in_unsafe_fn)]
 
+pub mod abbrsuggest;
 pub mod action;
 pub mod actionplan;
 pub mod audiosession;
