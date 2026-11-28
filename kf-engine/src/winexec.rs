@@ -176,15 +176,6 @@ fn clear_clipboard() {
     }
 }
 
-/// 剪贴板里是否有指定格式（Win32 的 `IsClipboardFormatAvailable`）。
-///
-/// CF_HDROP = 15 表示「文件列表」，用于区分选中文件还是选中文本。
-fn is_clipboard_format_available(format: u32) -> bool {
-    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
-    // SAFETY: 无指针参数。
-    unsafe { IsClipboardFormatAvailable(format) }.is_ok()
-}
-
 /// 读剪贴板纯文本（无内容返回 None）。
 fn read_clipboard_text() -> Option<String> {
     use windows::Win32::Foundation::HGLOBAL;
@@ -548,6 +539,43 @@ pub struct WinExecutor {
     pub scroll_lines: i32,
     /// 长按移动参数（`options.mouse` 的 fast 档）
     pub repeat: kf_core::mouserepeat::RepeatSpec,
+}
+
+/// 把 `selection_platform::get_selection` 的结果翻译成 `Executor` 的返回类型。
+///
+/// # 为什么抽成独立函数
+///
+/// 原来这段翻译内联在 `WinExecutor::get_selection` 里，测试**测不到**：
+/// 想覆盖「`NoContent` → 空内容」这条分支，就必须让真实剪贴板返回空，
+/// 而那取决于测试机上剪贴板里恰好有什么。
+///
+/// 实测踩到过：我写的第一版测试断言「`allow_input=false` 时返回 Err」，
+/// 变异掉 `allow_input` 检查后**测试仍然通过** —— 因为调用走到了真实剪贴板，
+/// 恰好返回 `ClipboardBusy`，也是 Err。测试通过的理由和它想验证的东西无关。
+///
+/// 抽成纯函数后，三条分支都能直接构造输入来测。
+///
+/// # 三条分支
+///
+/// | 输入 | 输出 | 理由 |
+/// |---|---|---|
+/// | `Ok(outcome)` | `Ok(selection)` | 正常 |
+/// | `Err(NoContent)` | `Ok(空 Selection)` | 「没选中」不是故障，调用方按空处理 |
+/// | 其它 `Err` | `Err` | 剪贴板被占用/格式不支持都是真实故障，不能吞 |
+fn translate_selection_result(
+    r: Result<kf_core::selection_get::SelectionOutcome, kf_core::selection_get::SelectionError>,
+) -> Result<kf_core::selection::Selection, ExecError> {
+    use kf_core::selection_get::SelectionError;
+    match r {
+        Ok(outcome) => Ok(outcome.selection),
+        // 「没选中东西」不是错误，调用方按空内容处理
+        Err(SelectionError::NoContent) => Ok(kf_core::selection::Selection {
+            kind: kf_core::selection::SelectionKind::Text,
+            content: String::new(),
+        }),
+        // 其余错误向上传播：剪贴板被占用、格式不支持都是真实故障
+        Err(e) => Err(ExecError::Platform(format!("取选中内容失败: {e:?}"))),
+    }
 }
 
 impl WinExecutor {
@@ -1026,63 +1054,39 @@ impl WinExecutor {
 
     /// 读当前选区（AHK `SelectionContext.Get`，`SelectionContext.ahk:16-35`）。
     ///
-    /// 走剪贴板绕道：快照 → 清空 → Ctrl+C → 等 → 读回 → 还原。
-    /// 见 `kf_core::selection` 的模块文档说明为什么没有别的办法。
+    /// # 这里曾经有一份独立的实现
+    ///
+    /// 本函数原本自己走一遍「快照 → 清空 → Ctrl+C → 轮询 → 还原」，而且
+    /// 注释里自承是**有意的简化**：只保存纯文本，丢掉文件类剪贴板内容。
+    ///
+    /// 后来 `kf-core` 有了完整实现（`clipboard_win` 全格式快照 +
+    /// `selection_platform::get_selection`），两份逻辑重叠但行为不同：
+    ///
+    /// | 项 | 旧（本函数） | 新（kf-core） |
+    /// |---|---|---|
+    /// | 剪贴板快照 | 只文本 | 全格式 |
+    /// | 超时 | 400ms | 800ms（实测 5MB 往返 266ms） |
+    /// | 轮询间隔 | 20ms | 5ms |
+    /// | 文件列表 | 只判格式存在 | 解析出真实路径 |
+    ///
+    /// 两套行为并存会让「同一个快捷键在不同路径下表现不同」，所以合并到
+    /// kf-core 的那一份。
+    ///
+    /// # 行为差异（有意接受）
+    ///
+    /// 新实现拿不到内容时返回 `Err(NoContent)`，旧实现返回空 `Selection`。
+    /// 这里把 `NoContent` 翻译成空 `Selection` —— 因为本函数的调用方
+    /// `insert_space_zh_en` 对空内容的处理就是「直接返回，不提示」
+    /// （`winexec.rs:1389-1392` 注释：AHK 里 GetSelectedText 返回空就直接返回）。
+    /// **其余错误（剪贴板被占用、格式不支持）仍然向上传播**，不吞。
     fn get_selection(&mut self) -> Result<kf_core::selection::Selection, ExecError> {
-        use kf_core::selection::{Selection, SelectionKind};
-
         if !self.allow_input {
             return Err(ExecError::Platform(
                 "input injection disabled (set KF_ALLOW_INPUT=1 to enable)".into(),
             ));
         }
 
-        // AHK 用 ClipboardAll 快照**所有**格式（保住文件类内容）。
-        // 这里只保存纯文本：完整快照需要枚举全部剪贴板格式并逐块复制，
-        // 代价大且易错；只恢复文本是**有意的简化**，已在文档标注。
-        let saved = read_clipboard_text();
-
-        clear_clipboard();
-        // Ctrl+C
-        self.inject(&[InputOp::KeyDown(0x11), InputOp::KeyDown(0x43)])?;
-        self.inject(&[InputOp::KeyUp(0x43), InputOp::KeyUp(0x11)])?;
-
-        // ClipWait(0.4)
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(400);
-        let mut got: Option<String> = None;
-        while std::time::Instant::now() < deadline {
-            if let Some(t) = read_clipboard_text() {
-                got = Some(t);
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(20));
-        }
-
-        // CF_HDROP = 15：剪贴板里是文件列表
-        let is_file = is_clipboard_format_available(15);
-
-        // 还原剪贴板
-        if let Some(ref t) = saved {
-            write_clipboard_text(t);
-        } else {
-            clear_clipboard();
-        }
-
-        match got {
-            Some(content) => Ok(Selection {
-                kind: if is_file {
-                    SelectionKind::File
-                } else {
-                    SelectionKind::Text
-                },
-                // AHK: RTrim(content, "`r`n")
-                content: content.trim_end_matches(['\r', '\n']).to_string(),
-            }),
-            None => Ok(Selection {
-                kind: SelectionKind::Text,
-                content: String::new(),
-            }),
-        }
+        translate_selection_result(kf_core::selection_platform::get_selection())
     }
 
     /// 把光标移到文本插入点（`MouseAction::MoveToCaret`）。
@@ -1901,6 +1905,73 @@ mod tests {
     /// 这条路径看不见防护，自己发出的键被当成用户按键。
     ///
     /// 验证方式：用 kf_core 的 guard 置位，本 crate 的 is_injecting 必须能看到。
+    /// 🔴 `get_selection` 的错误翻译：`NoContent` 是「没选中」不是故障，
+    /// 其余错误必须向上传播。
+    ///
+    /// 这条测试的价值：合并两份实现时，最容易犯的错是把 `NoContent` 当成
+    /// 错误抛出去（用户按快捷键没选中东西就弹错误），或者把所有错误都
+    /// 吞成空内容（剪贴板被占用时静默失败）。
+    ///
+    /// 🔴 三条分支直接构造输入来测，不碰真实剪贴板。
+    ///
+    /// 我写的第一版测试断言「allow_input=false 时返回 Err」，变异掉那个检查
+    /// 后**仍然通过** —— 因为调用走到真实剪贴板，恰好返回 ClipboardBusy。
+    /// 测试通过的理由和它想验证的东西无关，这是假阳性。
+    #[test]
+    fn translate_no_content_becomes_empty_selection() {
+        use kf_core::selection_get::SelectionError;
+        let r = translate_selection_result(Err(SelectionError::NoContent));
+        let sel = r.expect("NoContent 不是错误");
+        assert!(sel.is_empty(), "应翻译成空内容");
+    }
+
+    #[test]
+    fn translate_clipboard_busy_propagates() {
+        use kf_core::selection_get::SelectionError;
+        let r = translate_selection_result(Err(SelectionError::ClipboardBusy));
+        assert!(r.is_err(), "剪贴板被占用是真实故障，不能吞成空内容");
+    }
+
+    #[test]
+    fn translate_unsupported_format_propagates() {
+        use kf_core::selection_get::SelectionError;
+        let r = translate_selection_result(Err(SelectionError::UnsupportedFormat));
+        assert!(r.is_err(), "格式不支持是真实故障，不能吞成空内容");
+    }
+
+    #[test]
+    fn translate_ok_passes_selection_through() {
+        use kf_core::selection::SelectionKind;
+        use kf_core::selection_get::SelectionOutcome;
+        let r = translate_selection_result(Ok(SelectionOutcome {
+            selection: kf_core::selection::Selection {
+                kind: SelectionKind::Text,
+                content: "hello".into(),
+            },
+            restore: None,
+        }));
+        assert_eq!(r.expect("应成功").content, "hello");
+    }
+
+    /// `allow_input=false` 必须在**接触剪贴板之前**就拒绝。
+    ///
+    /// 这条不能用「返回了 Err」来判 —— 真实剪贴板路径也会返回 Err。
+    /// 判据是错误信息里必须出现 allow_input 的提示。
+    #[test]
+    fn get_selection_rejects_before_touching_clipboard() {
+        let mut e = WinExecutor {
+            allow_input: false,
+            dry_run: false,
+            scroll_lines: 3,
+            repeat: FAST_REPEAT,
+        };
+        let msg = format!("{:?}", e.get_selection().unwrap_err());
+        assert!(
+            msg.contains("input injection disabled"),
+            "必须是 allow_input 的拒绝，而不是剪贴板故障。实际: {msg}"
+        );
+    }
+
     #[test]
     fn inject_counter_is_shared_with_kf_core() {
         assert!(!is_injecting());
