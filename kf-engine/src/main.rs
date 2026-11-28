@@ -493,6 +493,8 @@ fn local_time() -> (u16, u16, u16, u16, u16) {
 /// 执行单个动作（受控验证）。
 fn run_exec_test(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
     let mut ex = winexec::WinExecutor::from_env();
+    // 滚动行数来自 options.scroll.onceLineCount（实测默认 1）
+    ex.scroll_lines = cfg.options.scroll.once_line_count_value();
     println!(
         "  exec-test {action_id}  (allow_input={} dry_run={})",
         ex.allow_input, ex.dry_run

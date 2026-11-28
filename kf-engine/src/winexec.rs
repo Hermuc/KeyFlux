@@ -15,7 +15,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use kf_core::executor::{ExecError, Executor};
-use kf_core::mouse::MouseAction;
+use kf_core::mouse::{MouseAction, MouseSpeed};
 use kf_core::sendseq::{parse_keys_to_send, InputOp, SendStep};
 use kf_core::winaction::WindowActionId;
 use kf_core::WinMatch;
@@ -50,6 +50,107 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+// ───────────────────────── 窗口查找 ─────────────────────────
+
+/// 枚举所有顶层窗口，返回第一个满足条件的。
+///
+/// 语义对齐 AHK：`WinExist(winTitle)` 默认只看**可见**窗口（除非
+/// `DetectHiddenWindows On`）。这里同样只考虑可见窗口。
+fn find_window(m: &WinMatch) -> Result<Option<windows::Win32::Foundation::HWND>, ExecError> {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowTextW, IsWindowVisible,
+    };
+
+    // EnumWindows 回调不能带状态，用「out 参数 + 提前停止」的经典做法。
+    struct Ctx<'a> {
+        target: &'a WinMatch,
+        found: Option<HWND>,
+    }
+
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: lparam 是 Ctx 的指针，生命周期覆盖整个 EnumWindows 调用。
+        let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
+        // SAFETY: hwnd 由系统提供。
+        if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+            return BOOL(1); // 继续枚举
+        }
+
+        let mut buf = [0u16; 512];
+        // SAFETY: buf 足够大；返回值为写入的字符数。
+        let n = unsafe { GetWindowTextW(hwnd, &mut buf) };
+        let title = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+
+        let mut cbuf = [0u16; 256];
+        // SAFETY: 同上。
+        let cn = unsafe { GetClassNameW(hwnd, &mut cbuf) };
+        let class = String::from_utf16_lossy(&cbuf[..cn.max(0) as usize]);
+
+        let exe = process_exe_name(hwnd);
+
+        let info = kf_core::WindowInfo { title, class, exe };
+        if ctx.target.matches(&info) {
+            ctx.found = Some(hwnd);
+            return BOOL(0); // 找到即停止
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        target: m,
+        found: None,
+    };
+    // SAFETY: 回调与上下文均在本栈帧内有效。
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    Ok(ctx.found)
+}
+
+/// 取窗口所属进程的可执行文件名（小写）。
+fn process_exe_name(hwnd: windows::Win32::Foundation::HWND) -> String {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    let mut pid = 0u32;
+    // SAFETY: hwnd 有效，pid 是可写局部变量。
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        return String::new();
+    }
+
+    // SAFETY: pid 来自系统；进程可能已退出，失败返回空串。
+    let Ok(h) = (unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }) else {
+        return String::new();
+    };
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: buf 与 len 都是有效局部变量。
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            h,
+            PROCESS_NAME_FORMAT(0),
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .is_ok();
+    unsafe {
+        let _ = CloseHandle(h);
+    };
+    if !ok {
+        return String::new();
+    }
+    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    // 只取文件名部分，并统一小写（匹配时大小写不敏感，这里统一减少分支）
+    full.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase()
+}
+
 // ───────────────────────── 执行器 ─────────────────────────
 
 /// Windows 执行器。
@@ -58,6 +159,12 @@ pub struct WinExecutor {
     pub allow_input: bool,
     /// 只打印不执行
     pub dry_run: bool,
+    /// 滚轮一次滚动的行数（`options.scroll.onceLineCount`，实测默认 1）。
+    ///
+    /// 🔴 早期版本硬编码 120（WHEEL_DELTA），那是**滚轮的一个刻度**，不是行数。
+    /// AHK 用的是 `MouseClick("WheelUp", , , onceLineCount)` —— 第 4 个参数是
+    /// **滚动次数**，即「一次发几个 WHEEL_DELTA」。
+    pub scroll_lines: i32,
 }
 
 impl WinExecutor {
@@ -66,6 +173,7 @@ impl WinExecutor {
         Self {
             allow_input: false,
             dry_run: true,
+            scroll_lines: 1,
         }
     }
 
@@ -83,6 +191,7 @@ impl WinExecutor {
         Self {
             allow_input: allow,
             dry_run: dry,
+            scroll_lines: 1,
         }
     }
 
@@ -291,7 +400,17 @@ impl Executor for WinExecutor {
             println!("    [dry-run] activate_window {m:?}");
             return Ok(false);
         }
-        Err(ExecError::NotImplemented("activate_window"))
+        use windows::Win32::UI::WindowsAndMessaging::SetForegroundWindow;
+        match find_window(m)? {
+            Some(hwnd) => {
+                // SAFETY: hwnd 来自 EnumWindows，仍在系统中。
+                unsafe {
+                    let _ = SetForegroundWindow(hwnd);
+                }
+                Ok(true)
+            }
+            None => Ok(false),
+        }
     }
 
     fn run(&mut self, target: &str, args: Option<&str>) -> Result<(), ExecError> {
@@ -378,11 +497,129 @@ impl Executor for WinExecutor {
     }
 
     fn mouse_action(&mut self, action: MouseAction) -> Result<(), ExecError> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
+            MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
+            MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+        };
+
         if self.dry_run {
             println!("    [dry-run] mouse_action {action:?}");
             return Ok(());
         }
-        Err(ExecError::NotImplemented("mouse_action"))
+        // 🔴 与 send_keys 同一道门禁。早期版本这里漏了检查 ——
+        //    实测 KF_ALLOW_INPUT 未设、dry_run=0 时鼠标真的被移动了 110px。
+        //    键鼠都是「向系统注入输入」，必须共用同一个开关。
+        if !self.allow_input {
+            return Err(ExecError::Platform(
+                "input injection disabled (set KF_ALLOW_INPUT=1 to enable)".into(),
+            ));
+        }
+
+        // 单次移动像素：来自实测 options.mouse（fast 档 110/70）
+        let step = MouseSpeed::FAST.single_px;
+
+        let (flags, data) = match action {
+            MouseAction::MoveUp => (MOUSEEVENTF_MOVE, -step),
+            MouseAction::MoveDown => (MOUSEEVENTF_MOVE, step),
+            MouseAction::MoveLeft => (MOUSEEVENTF_MOVE, -step),
+            MouseAction::MoveRight => (MOUSEEVENTF_MOVE, step),
+            // WHEEL_DELTA = 120 是「一个刻度」；onceLineCount 是「发几个刻度」
+            MouseAction::ScrollUp => (MOUSEEVENTF_WHEEL, 120),
+            MouseAction::ScrollDown => (MOUSEEVENTF_WHEEL, -120),
+            MouseAction::ScrollRight => (MOUSEEVENTF_HWHEEL, 120),
+            MouseAction::ScrollLeft => (MOUSEEVENTF_HWHEEL, -120),
+            MouseAction::LeftClick => (MOUSEEVENTF_LEFTDOWN, 0),
+            MouseAction::RightClick => (MOUSEEVENTF_RIGHTDOWN, 0),
+            MouseAction::MiddleClick => (MOUSEEVENTF_MIDDLEDOWN, 0),
+            MouseAction::LeftButtonDown => (MOUSEEVENTF_LEFTDOWN, 0),
+            MouseAction::MoveToCaret => {
+                return Err(ExecError::NotImplemented("MoveToCaret (needs GetCaretPos)"));
+            }
+        };
+
+        // 移动类用相对位移（dx/dy），其余用 mouseData
+        let is_move = matches!(
+            action,
+            MouseAction::MoveUp
+                | MouseAction::MoveDown
+                | MouseAction::MoveLeft
+                | MouseAction::MoveRight
+        );
+        let (dx, dy, mdata) = if is_move {
+            let (x, y) = match action {
+                MouseAction::MoveUp => (0, -step),
+                MouseAction::MoveDown => (0, step),
+                MouseAction::MoveLeft => (-step, 0),
+                _ => (step, 0),
+            };
+            (x, y, 0u32)
+        } else {
+            (0, 0, data as u32)
+        };
+
+        let mut inputs = Vec::new();
+        // 滚动类：AHK 的 `MouseClick(..., onceLineCount)` 发的是「几个刻度」
+        let repeats = if matches!(
+            action,
+            MouseAction::ScrollUp
+                | MouseAction::ScrollDown
+                | MouseAction::ScrollLeft
+                | MouseAction::ScrollRight
+        ) {
+            self.scroll_lines.max(1)
+        } else {
+            1
+        };
+        for _ in 0..repeats {
+            inputs.push(INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx,
+                        dy,
+                        mouseData: mdata,
+                        dwFlags: flags,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+        }
+
+        // 单击类补一个抬起事件（AHK 的 LButton() 是 click 不是 down）
+        let up_flag = match action {
+            MouseAction::LeftClick => Some(MOUSEEVENTF_LEFTUP),
+            MouseAction::RightClick => Some(MOUSEEVENTF_RIGHTUP),
+            MouseAction::MiddleClick => Some(MOUSEEVENTF_MIDDLEUP),
+            _ => None,
+        };
+        if let Some(f) = up_flag {
+            inputs.push(INPUT {
+                r#type: INPUT_MOUSE,
+                Anonymous: INPUT_0 {
+                    mi: MOUSEINPUT {
+                        dx: 0,
+                        dy: 0,
+                        mouseData: 0,
+                        dwFlags: f,
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+        }
+
+        let _guard = InjectGuard::enter();
+        // SAFETY: inputs 是有效切片；cbSize 为 INPUT 实际大小。
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent as usize != inputs.len() {
+            return Err(ExecError::Platform(format!(
+                "SendInput(mouse) 只发送 {sent}/{}",
+                inputs.len()
+            )));
+        }
+        Ok(())
     }
 
     fn system_action(&mut self, _value_id: i64) -> Result<(), ExecError> {
@@ -410,6 +647,32 @@ mod tests {
         let mut e = WinExecutor::new();
         let r = e.send_keys("{tab}");
         assert!(matches!(r, Err(ExecError::Platform(_))));
+    }
+
+    #[test]
+    fn mouse_action_refused_without_permission() {
+        // 回归：早期 mouse_action 没检查 allow_input，实测真的移动了鼠标。
+        let mut e = WinExecutor {
+            allow_input: false,
+            dry_run: false,
+            scroll_lines: 1,
+        };
+        let r = e.mouse_action(MouseAction::MoveUp);
+        assert!(
+            matches!(r, Err(ExecError::Platform(_))),
+            "未授权时鼠标动作必须被拒绝"
+        );
+    }
+
+    #[test]
+    fn window_action_does_not_need_input_permission() {
+        // 窗口操作不注入输入，不需要 allow_input（但 dry-run 时只打印）
+        let mut e = WinExecutor {
+            allow_input: false,
+            dry_run: true,
+            scroll_lines: 1,
+        };
+        assert!(e.window_action(WindowActionId::Minimize).is_ok());
     }
 
     #[test]
@@ -452,9 +715,17 @@ mod tests {
         let mut e = WinExecutor {
             allow_input: true,
             dry_run: true,
+            scroll_lines: 1,
         };
         assert!(e.send_keys("{tab}").is_ok());
         assert!(!is_injecting(), "dry-run 不应置位注入标志");
+    }
+
+    #[test]
+    fn scroll_lines_defaults_to_one() {
+        // options.scroll.onceLineCount 实测默认 1（不是 120）
+        assert_eq!(WinExecutor::new().scroll_lines, 1);
+        assert_eq!(WinExecutor::from_env().scroll_lines, 1);
     }
 
     #[test]
