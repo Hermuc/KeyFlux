@@ -20,6 +20,14 @@ use kf_core::sendseq::{parse_keys_to_send, InputOp, SendStep};
 use kf_core::winaction::WindowActionId;
 use kf_core::WinMatch;
 
+/// 实测生产配置 `options.mouse` 的 fast 档：single=110 repeat=70 delay1=0.13s delay2=0.01s。
+const FAST_REPEAT: kf_core::mouserepeat::RepeatSpec = kf_core::mouserepeat::RepeatSpec {
+    first_px: 110,
+    repeat_px: 70,
+    delay1_ms: 130,
+    delay2_ms: 10,
+};
+
 // ───────────────────────── 回环防护 ─────────────────────────
 
 static INJECTING: AtomicUsize = AtomicUsize::new(0);
@@ -165,6 +173,8 @@ pub struct WinExecutor {
     /// AHK 用的是 `MouseClick("WheelUp", , , onceLineCount)` —— 第 4 个参数是
     /// **滚动次数**，即「一次发几个 WHEEL_DELTA」。
     pub scroll_lines: i32,
+    /// 长按移动参数（`options.mouse` 的 fast 档）
+    pub repeat: kf_core::mouserepeat::RepeatSpec,
 }
 
 impl WinExecutor {
@@ -174,6 +184,7 @@ impl WinExecutor {
             allow_input: false,
             dry_run: true,
             scroll_lines: 1,
+            repeat: FAST_REPEAT,
         }
     }
 
@@ -192,6 +203,7 @@ impl WinExecutor {
             allow_input: allow,
             dry_run: dry,
             scroll_lines: 1,
+            repeat: FAST_REPEAT,
         }
     }
 
@@ -329,6 +341,71 @@ impl WinExecutor {
         Ok(())
     }
 
+    /// 执行一次完整的「按下 → 长按加速 → 松开」移动序列。
+    ///
+    /// ⚠️ 会**阻塞**直到 `hold_ms` 结束，只能用于 `--exec-test`。
+    ///    钩子路径必须用 [`Self::mouse_action_step`]，绝不能阻塞回调。
+    pub(crate) fn mouse_move_hold(
+        &mut self,
+        dir: kf_core::mouserepeat::Direction,
+        hold_ms: u64,
+    ) -> Result<(), ExecError> {
+        if self.dry_run {
+            println!("    [dry-run] mouse_move_hold {dir:?} {hold_ms}ms");
+            return Ok(());
+        }
+        if !self.allow_input {
+            return Err(ExecError::Platform(
+                "input injection disabled (set KF_ALLOW_INPUT=1 to enable)".into(),
+            ));
+        }
+        let start = std::time::Instant::now();
+        let mut sess = kf_core::mouserepeat::RepeatSession::start(self.repeat, dir, 0);
+        loop {
+            let t = start.elapsed().as_millis() as u64;
+            match sess.tick(t) {
+                kf_core::mouserepeat::MoveStep::Move { dx, dy } => {
+                    self.inject_mouse_move(dx, dy)?
+                }
+                kf_core::mouserepeat::MoveStep::Idle => {}
+            }
+            if t >= hold_ms {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    /// 相对移动鼠标 (dx, dy)。
+    fn inject_mouse_move(&mut self, dx: i32, dy: i32) -> Result<(), ExecError> {
+        use windows::Win32::UI::Input::KeyboardAndMouse::{
+            SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT,
+        };
+        let inputs = [INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx,
+                    dy,
+                    mouseData: 0,
+                    dwFlags: MOUSEEVENTF_MOVE,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        }];
+        let _guard = InjectGuard::enter();
+        // SAFETY: inputs 是有效切片。
+        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
+        if sent != 1 {
+            return Err(ExecError::Platform(format!(
+                "SendInput(move) 发送 {sent}/1"
+            )));
+        }
+        Ok(())
+    }
+
     /// 真正注入一批 INPUT。
     fn inject(&mut self, ops: &[InputOp]) -> Result<(), ExecError> {
         use windows::Win32::UI::Input::KeyboardAndMouse::SendInput;
@@ -373,6 +450,39 @@ impl Default for WinExecutor {
 }
 
 impl Executor for WinExecutor {
+    fn center_resize(&mut self, width: i32, height: i32) -> Result<(), ExecError> {
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+        if self.dry_run {
+            println!("    [dry-run] center_resize {width}x{height}");
+            return Ok(());
+        }
+        // SAFETY: GetForegroundWindow 无入参。
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.0.is_null() {
+            return Err(ExecError::WindowNotFound("<foreground>".into()));
+        }
+        self.center_window(hwnd, width, height)
+    }
+
+    fn hold_modifier(&mut self, vk: u16) -> Result<(), ExecError> {
+        if self.dry_run {
+            println!("    [dry-run] hold_modifier vk=0x{vk:02X}");
+            return Ok(());
+        }
+        if !self.allow_input {
+            return Err(ExecError::Platform(
+                "input injection disabled (set KF_ALLOW_INPUT=1 to enable)".into(),
+            ));
+        }
+
+        // AHK `HoldDownModifierKey`（type6_send_keys.ahk:6-11）：
+        //   send("{mod down}") → keywait(当前热键) → send("{mod up}")
+        // 这里只负责按下；抬起由调用方在热键释放后调用 release_modifier。
+        let ops = vec![InputOp::KeyDown(vk)];
+        self.inject(&ops)
+    }
+
     fn send_keys(&mut self, keys: &str) -> Result<(), ExecError> {
         if !self.allow_input {
             return Err(ExecError::Platform(
@@ -450,39 +560,6 @@ impl Executor for WinExecutor {
             )));
         }
         Ok(())
-    }
-
-    fn center_resize(&mut self, width: i32, height: i32) -> Result<(), ExecError> {
-        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-
-        if self.dry_run {
-            println!("    [dry-run] center_resize {width}x{height}");
-            return Ok(());
-        }
-        // SAFETY: GetForegroundWindow 无入参。
-        let hwnd = unsafe { GetForegroundWindow() };
-        if hwnd.0.is_null() {
-            return Err(ExecError::WindowNotFound("<foreground>".into()));
-        }
-        self.center_window(hwnd, width, height)
-    }
-
-    fn hold_modifier(&mut self, vk: u16) -> Result<(), ExecError> {
-        if self.dry_run {
-            println!("    [dry-run] hold_modifier vk=0x{vk:02X}");
-            return Ok(());
-        }
-        if !self.allow_input {
-            return Err(ExecError::Platform(
-                "input injection disabled (set KF_ALLOW_INPUT=1 to enable)".into(),
-            ));
-        }
-
-        // AHK `HoldDownModifierKey`（type6_send_keys.ahk:6-11）：
-        //   send("{mod down}") → keywait(当前热键) → send("{mod up}")
-        // 这里只负责按下；抬起由调用方在热键释放后调用 release_modifier。
-        let ops = vec![InputOp::KeyDown(vk)];
-        self.inject(&ops)
     }
 
     fn process_exists(&mut self, name: &str) -> bool {
@@ -794,6 +871,7 @@ mod tests {
             allow_input: false,
             dry_run: false,
             scroll_lines: 1,
+            repeat: FAST_REPEAT,
         };
         let r = e.mouse_action(MouseAction::MoveUp);
         assert!(
@@ -809,6 +887,7 @@ mod tests {
             allow_input: false,
             dry_run: true,
             scroll_lines: 1,
+            repeat: FAST_REPEAT,
         };
         assert!(e.window_action(WindowActionId::Minimize).is_ok());
     }
@@ -854,6 +933,7 @@ mod tests {
             allow_input: true,
             dry_run: true,
             scroll_lines: 1,
+            repeat: FAST_REPEAT,
         };
         assert!(e.send_keys("{tab}").is_ok());
         assert!(!is_injecting(), "dry-run 不应置位注入标志");

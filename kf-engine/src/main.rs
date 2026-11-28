@@ -724,6 +724,27 @@ fn run_exec_test(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
         if format!("{}:{}", km.name, key) == action_id {
             let plan = ActionPlan::from_legacy(act, &host).map_err(|e| e.to_string())?;
             println!("  plan = {plan:?}");
+            // 移动类动作：KF_HOLD_MS>0 时走长按加速路径，验证状态机
+            let hold: u64 = std::env::var("KF_HOLD_MS")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0);
+            if hold > 0 {
+                if let ActionPlan::MouseAction { action } = &plan {
+                    use kf_core::mouserepeat::Direction;
+                    let dir = match action {
+                        kf_core::mouse::MouseAction::MoveUp => Some(Direction::UP),
+                        kf_core::mouse::MouseAction::MoveDown => Some(Direction::DOWN),
+                        kf_core::mouse::MouseAction::MoveLeft => Some(Direction::LEFT),
+                        kf_core::mouse::MouseAction::MoveRight => Some(Direction::RIGHT),
+                        _ => None,
+                    };
+                    if let Some(d) = dir {
+                        println!("  长按 {hold}ms 测试");
+                        return ex.mouse_move_hold(d, hold).map_err(|e| e.to_string());
+                    }
+                }
+            }
             return plan.execute(&mut ex).map_err(|e| e.to_string());
         }
     }

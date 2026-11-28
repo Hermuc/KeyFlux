@@ -39,6 +39,7 @@ pub mod expr;
 pub mod gate;
 pub mod hotkey;
 pub mod mouse;
+pub mod mouserepeat;
 pub mod platform;
 pub mod runpolicy;
 pub mod sendseq;
@@ -59,6 +60,7 @@ pub use hotkey::{
     Binding, KeyEvent, KeyOutcome, LeaderMachine, ModeRegistry, ModeTable, Mods, StackChange,
 };
 pub use mouse::{MouseAction, MouseSpeed};
+pub use mouserepeat::{Direction, MoveStep, RepeatSession, RepeatSpec};
 pub use platform::{FolderResolver, KnownFolder};
 pub use runpolicy::{activate_or_run, RunDecision, RunEnv};
 pub use sendseq::{parse_keys_to_send, parse_send_string, InputOp, SendParseError, SendStep};
