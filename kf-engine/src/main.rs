@@ -37,6 +37,7 @@ mod actionhost;
 mod audio;
 mod brightness;
 mod commandbox;
+mod dialoginspector;
 mod keychar;
 mod menusurface;
 mod pluginhost;
