@@ -177,7 +177,7 @@ fn clear_clipboard() {
 }
 
 /// 读剪贴板纯文本（无内容返回 None）。
-fn read_clipboard_text() -> Option<String> {
+pub fn read_clipboard_text() -> Option<String> {
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::System::DataExchange::{
         CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
@@ -210,7 +210,7 @@ fn read_clipboard_text() -> Option<String> {
 }
 
 /// 写纯文本到剪贴板。
-fn write_clipboard_text(text: &str) {
+pub fn write_clipboard_text(text: &str) {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -1719,6 +1719,35 @@ impl Executor for WinExecutor {
             InputOp::KeyUp(0x2D),
             InputOp::KeyUp(0xA0),
         ])
+    }
+
+    /// 启动连续复制收集器（原 `bin/CollectText.ahk`）。
+    ///
+    /// # 为什么启动自己而不是内联跑窗口
+    ///
+    /// 收集器是**常驻窗口**（用户按 Esc 才退出），而 `Executor` 的调用发生在
+    /// 引擎主循环里。内联跑窗口会阻塞主循环 —— 键盘钩子收不到消息，
+    /// 整个 KeyFlux 哑掉。
+    ///
+    /// 原实现也是独立进程（`AutoHotkey64.exe bin\CollectText.ahk`），
+    /// 这里保持同样形态：启动 `本 exe --collect-text`，立即返回。
+    ///
+    /// # 为什么用 `current_exe`
+    ///
+    /// 部署后引擎可能从任意路径启动（计划任务、调试、生产树）。
+    /// 用 `current_exe()` 拿到**自己**的绝对路径，避免猜「部署树在哪」。
+    fn collect_text(&mut self) -> Result<(), ExecError> {
+        if self.dry_run {
+            return Ok(());
+        }
+        let exe = std::env::current_exe()
+            .map_err(|e| ExecError::Platform(format!("取自身路径失败: {e}")))?;
+        // SAFETY: 只启动进程，不传危险参数。
+        let mut cmd = std::process::Command::new(&exe);
+        cmd.arg("--collect-text");
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| ExecError::Platform(format!("启动收集器失败: {e}")))
     }
 
     /// 对齐代码注释（原 `bin/AlignComment.ahk` 的 Rust 原生实现）。

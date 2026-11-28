@@ -112,6 +112,17 @@ pub trait Executor {
     ///    （`mock::MockExecutor` 不碰真实剪贴板）。
     fn align_comment(&mut self) -> Result<(), ExecError>;
 
+    /// 启动连续复制收集器（`CollectText()`，原 `bin/CollectText.ahk`）。
+    ///
+    /// # 语义
+    ///
+    /// 启动一个**独立进程**（引擎自己带 `--collect-text`），它有窗口、
+    /// 监听剪贴板、用户按 Esc/C 才退出。
+    ///
+    /// 🔴 不是「同步等它结束」：收集器是常驻的，用户可能收集十分钟。
+    ///    阻塞会让引擎主循环停摆，键盘全哑。
+    fn collect_text(&mut self) -> Result<(), ExecError>;
+
     /// KeyFlux 自身命令（TypeID 9）。
     fn keyflux(&mut self, action: crate::sysaction::KeyfluxAction) -> Result<(), ExecError>;
 }
@@ -187,6 +198,8 @@ impl ActionPlan {
                 }
                 // `AlignComment()` —— 取选中文本 → URI 编码 → 打开本地 HTML。
                 crate::builtincode::BuiltinCode::AlignComment => ex.align_comment(),
+                // `CollectText()` —— 启动独立的收集器进程。
+                crate::builtincode::BuiltinCode::CollectText => ex.collect_text(),
                 crate::builtincode::BuiltinCode::Unrecognized(src) => Err(ExecError::Platform(
                     format!("unrecognized builtin code: {src}"),
                 )),
@@ -217,6 +230,7 @@ pub mod mock {
         /// 查询进程是否存在
         ProcessExists(String),
     AlignComment,
+    CollectText,
         /// 按住修饰键
         HoldModifier(u16),
         /// 鼠标动作
@@ -302,6 +316,10 @@ pub mod mock {
         }
         fn align_comment(&mut self) -> Result<(), ExecError> {
             self.calls.push(Call::AlignComment);
+            Ok(())
+        }
+        fn collect_text(&mut self) -> Result<(), ExecError> {
+            self.calls.push(Call::CollectText);
             Ok(())
         }
         fn hold_modifier(&mut self, vk: u16) -> Result<(), ExecError> {

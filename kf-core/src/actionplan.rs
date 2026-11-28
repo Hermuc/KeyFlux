@@ -144,6 +144,7 @@ fn recognize_ahk_script_action(target: &str, args: Option<&str>) -> Option<crate
     let name = a.rsplit(['\\', '/']).next().unwrap_or(&a);
     match name {
         "aligncomment.ahk" => Some(crate::BuiltinCode::AlignComment),
+        "collecttext.ahk" => Some(crate::BuiltinCode::CollectText),
         // 未移植的脚本：显式不识别，走原路径（仍会启动 AHK）。
         // 🔴 这里**不能**返回 Unrecognized —— 那会让原本能用的动作报错。
         _ => None,
@@ -302,17 +303,40 @@ mod tests {
         );
     }
 
-    /// 🔴 普通的 `AutoHotkey64.exe` 动作**不能**被误识别。
+    /// `CollectText.ahk` 也必须识别成内建 —— 它是 AHK 退场的最后一道坎。
+    #[test]
+    fn collect_text_ahk_becomes_builtin() {
+        let host = TestHost(HashMap::new());
+        let a = LegacyAction {
+            action_type_id: 1,
+            target: Some(r"bin\AutoHotkey64.exe".into()),
+            args: Some(r"bin\CollectText.ahk".into()),
+            ..Default::default()
+        };
+        let p = ActionPlan::from_legacy(&a, &host).unwrap();
+        assert_eq!(
+            p,
+            ActionPlan::BuiltinCode {
+                code: crate::BuiltinCode::CollectText
+            },
+            "CollectText 必须转内建，否则 AutoHotkey64.exe 删不掉"
+        );
+    }
+
+    /// 🔴 未移植的 `AutoHotkey64.exe` 动作**不能**被误识别。
     ///
-    /// 配置里还有别的脚本（如 `CollectText.ahk` 尚未移植）。
     /// 误识别会让它们从「能跑」变成「报错」，比不识别更糟。
+    ///
+    /// 🔴 这里用 `SomeUnknown.ahk` 而不是 `CollectText.ahk` ——
+    ///    后者已经移植成内建了。拿它当「未移植」的例子会让测试
+    ///    在移植完成后莫名其妙地红，而不是在行为真出问题时红。
     #[test]
     fn unknown_ahk_script_stays_activate_or_run() {
         let host = TestHost(HashMap::new());
         let a = LegacyAction {
             action_type_id: 1,
             target: Some(r"bin\AutoHotkey64.exe".into()),
-            args: Some(r"bin\CollectText.ahk".into()),
+            args: Some(r"bin\SomeUnknown.ahk".into()),
             ..Default::default()
         };
         let p = ActionPlan::from_legacy(&a, &host).unwrap();

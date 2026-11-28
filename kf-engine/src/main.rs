@@ -36,6 +36,7 @@ use std::time::{Duration, Instant};
 mod actionhost;
 mod audio;
 mod brightness;
+mod collecttext;
 mod commandbox;
 mod dialoginspector;
 mod keychar;
@@ -1151,6 +1152,27 @@ fn main() {
     });
     let log_path = arg_value(&args, "--log");
 
+    // 连续复制收集器（独立子命令：不需要配置，不需要钩子）。
+    //
+    // 🔴 放在这里（横幅与配置加载**之前**）有两个原因：
+    //
+    //    1. 它不需要 `config.json`。第一版放在配置加载之后，
+    //       结果在源码树跑时先去找 exe 旁边的 `data/config.json`，
+    //       找不到就 os error 3 退出，窗口根本没建起来。
+    //       `--brightness` 早先踩的是同一个坑。
+    //
+    //    2. 它不该打印引擎横幅。「kf-engine —— 影子记录器」对收集器
+    //       是误导：用户看到的是一个收集窗口，不是引擎。
+    //
+    // 用法：--collect-text
+    if args.iter().any(|a| a == "--collect-text") {
+        if let Err(e) = collecttext::run() {
+            eprintln!("收集器失败: {e}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
     // 🔴 横幅不能写死「只记录不拦截」（Round 75 修）：
     //    加 `--intercept` 时它仍打印这句，与实际状态相反。
     //    实测踩过：以为 intercept 没生效，其实是 KeyFlux 在跑被拒绝了。
@@ -1191,6 +1213,7 @@ fn main() {
         let hold: u64 = ms.parse().unwrap_or(2000);
         std::process::exit(run_tip_test(hold));
     }
+
 
     // 1. 加载配置
     let text = match std::fs::read_to_string(&config_path) {
@@ -1309,6 +1332,7 @@ fn main() {
         }
         return;
     }
+
     // 2.59 --qs-overlay-test：浮层渲染自检。
     //
     // 用途：浮层窗口层已实现，但「真的画出来了没有」只能真跑才知道。

@@ -61,6 +61,23 @@ pub enum BuiltinCode {
     /// 只要还有动作这样写，删掉 `AutoHotkey64.exe` 就会让功能失效 ——
     /// 这是 C6「AHK 完全退场」的实质阻塞。做成内建之后那条配置不再需要 AHK。
     AlignComment,
+    /// `CollectText()` —— 连续复制收集器（原 `bin/CollectText.ahk`）。
+    ///
+    /// # 为什么是内建而不是普通动作
+    ///
+    /// 配置里它长这样（`data/config.json:2185-2186`）：
+    ///
+    /// ```json
+    /// { "actionTypeID": 1, "target": "bin\\AutoHotkey64.exe",
+    ///   "args": "bin\\CollectText.ahk" }
+    /// ```
+    ///
+    /// 表面是「启动一个程序」，实质是「执行收集器这个能力」。
+    /// 只要还这样写，删掉 `AutoHotkey64.exe` 就会让它失效。
+    ///
+    /// 做成内建后，引擎启动**自己**（`--collect-text`）跑收集器窗口，
+    /// 不再需要 AHK。
+    CollectText,
     /// 无法识别的形态（保留原文，执行时显式报错）
     Unrecognized(String),
 }
@@ -100,9 +117,12 @@ pub fn parse_builtin_code(src: &str) -> BuiltinCode {
         return BuiltinCode::Unrecognized(s.to_string());
     }
 
-    // `AlignComment()` —— 无参数。
+    // `AlignComment()` / `CollectText()` —— 无参数。
     if s == "AlignComment()" {
         return BuiltinCode::AlignComment;
+    }
+    if s == "CollectText()" {
+        return BuiltinCode::CollectText;
     }
 
     BuiltinCode::Unrecognized(s.to_string())
