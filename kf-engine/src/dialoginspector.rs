@@ -184,9 +184,11 @@ pub fn classify_window(hwnd: HWND) -> DialogKind {
 
 /// 枚举子控件并统计。
 ///
-/// 🔴 只统计**可见**控件。隐藏控件（如保存框隐藏的 1152）参与判别会造成误判 ——
-/// 原实现在这一点上没有过滤，但它的实测结论依赖「1152 只在文件夹选择器出现」。
-/// 这里加可见性过滤是**收紧**，方向安全。
+/// 🔴 **不过滤可见性** —— 与 `enum_child_proc` 及原实现保持一致。
+///
+/// 早先这里写着「只统计可见控件、已加过滤」，那是**错的**：代码从未过滤，
+/// 注释与行为相反。而真正的理由在 `enum_child_proc` 里记着 ——
+/// 保存框会带一个**故意隐藏**的 `Edit id=1152`，过滤后文件夹选择器判别会失效。
 fn scan_children(hwnd: HWND) -> ChildStats {
     let mut stats = ChildStats::default();
     let ptr = &mut stats as *mut ChildStats;

@@ -254,21 +254,50 @@ pub fn esearch_channel() -> Option<&'static ChannelInfo> {
 /// 而 `run_entry` 只有 `&mut self`（宿主）—— 见下方「已知限制」。
 /// QuickSwitch 的历史文件路径。
 ///
-/// 与插件同目录：`<plugins>/quick_switch/history.tsv`。
-/// 放插件目录而不是全局数据目录，卸载插件时一并带走。
-/// 插件配置文件路径：`<config 目录>/plugin-settings.json`。
+/// # 🔴 必须与 AHK 原实现落在同一个文件
 ///
-/// `history` 在 `<plugins>/quick_switch/history.tsv`，往上两级就是 config 目录。
-fn settings_path(hist: &std::path::Path) -> std::path::PathBuf {
-    hist.parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-        .map(|p| p.join(kf_core::pluginconfig::FILE_NAME))
-        .unwrap_or_else(|| std::path::PathBuf::from(kf_core::pluginconfig::FILE_NAME))
+/// AHK 的 `QSHistoryPath()`（`QuickSwitch.ahk:475-477`）返回**相对路径**
+/// `data\quickswitch\history.tsv`，而引擎工作目录是部署树根
+/// （计划任务 `WorkingDirectory = D:\PortableApps\KeyFlux-compiled`），
+/// 于是实际文件是 `<部署树>\data\quickswitch\history.tsv`。
+///
+/// 本函数的 `plugins_dir` 是 `<config 目录>/plugins`，所以
+/// `plugins_dir.parent()` 就是 `<config 目录>`（= `data`），
+/// 拼上 `quickswitch` 正好落在同一处。
+///
+/// # 为什么不能放插件目录
+///
+/// 早先写的是 `<plugins>/quick_switch/history.tsv`，理由是「卸载插件时一并带走」。
+/// 那会让**老用户的全部切换历史在迁移后丢失**：
+///
+/// - AHK 的真数据在 `data\quickswitch\history.tsv`（实测 854 B，含真实条目）
+/// - Rust 写到 `data\plugins\quick_switch\history.tsv`（实测 0 B，从没写进去过）
+///
+/// 两个路径都在部署树里，却互不相认。历史是用户攒出来的资产，
+/// 迁移时读不到等于清空 —— 比「卸载残留」严重得多。
+fn history_path(plugins_dir: &std::path::Path) -> std::path::PathBuf {
+    plugins_dir
+        .parent()
+        .map(|config_dir| config_dir.join("quickswitch"))
+        .unwrap_or_else(|| std::path::PathBuf::from("quickswitch"))
+        .join("history.tsv")
 }
 
-fn history_path(plugins_dir: &std::path::Path) -> std::path::PathBuf {
-    plugins_dir.join("quick_switch").join("history.tsv")
+/// 插件配置文件路径：`<config 目录>/plugin-settings.json`。
+///
+/// # 为什么从 `plugins_dir` 推而不是从历史文件推
+///
+/// 原来从历史文件往上数三级（`<plugins>/quick_switch/history.tsv` → `<config>`）。
+/// 历史路径一改层级（见 [`history_path`]），这个推导就**静默指错地方**，
+/// 而错的是配置文件 —— 用户会看到「设置全丢了」。
+///
+/// 直接从 `plugins_dir` 推：它是 `<config>/plugins`，上一级就是 config 目录，
+/// 与历史路径怎么改都无关。
+fn settings_path(plugins_dir: &std::path::Path) -> std::path::PathBuf {
+    plugins_dir
+        .parent()
+        .map(|config_dir| config_dir.join(kf_core::pluginconfig::FILE_NAME))
+        .unwrap_or_else(|| std::path::PathBuf::from(kf_core::pluginconfig::FILE_NAME))
 }
 
 /// `goto` 的动作体：读历史 → 按推荐排序 → 打开第一条。
@@ -276,7 +305,7 @@ fn history_path(plugins_dir: &std::path::Path) -> std::path::PathBuf {
 /// # 为什么现在只能做到「打开第一条」
 ///
 /// 完整语义是「弹出候选列表让用户选」，而候选列表需要 UI 层
-/// （AHK 的 `QuickSwitchUI.ahk` 236 行，Win32 绘制）。
+/// （AHK 的 `QuickSwitchUI.ahk` 7,361 B，Win32 绘制）。
 ///
 /// 🔴 但「打开最常用的一条」是**真实可用**的行为，不是占位：
 ///    用户按一次就跳到最可能的目录。等 UI 层移植后，
@@ -369,13 +398,23 @@ fn now_unix() -> i64 {
 ///
 /// 只做简单换算，不引入时区库：用 UTC 日期，误差最多一天。
 /// 🔴 这是已知的近似 —— 完整实现要 `LocalTime`，但那是另一个依赖。
+///
+/// # 为什么必须先把天数折进一年
+///
+/// 早先直接从 1970 起的**总天数**开始逐月扣减。总天数是 20,000+，
+/// 而一年只有 365 天，循环最多走 12 个月就停 —— `rest` 仍是两万多，
+/// 于是打印出 `13-20418` 这种荒谬的「月-日」（实测就是这样）。
+///
+/// 正确做法：先对年取余得到「年内第几天」，再逐月扣。
 fn month_day(ts: i64) -> String {
     // 1970-01-01 起的天数 → 月日。用简单的累加，不追求闰年精确到日。
     const DAYS: [i64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    const YEAR: i64 = 365;
     let days = ts.div_euclid(86400);
-    let mut rest = days;
+    // 🔴 折进一年：否则 rest 会保持两万多天，月名溢出成 13。
+    let mut rest = days.rem_euclid(YEAR);
     let mut month = 0usize;
-    while month < 12 && rest >= DAYS[month] {
+    while month < 11 && rest >= DAYS[month] {
         rest -= DAYS[month];
         month += 1;
     }
@@ -404,21 +443,20 @@ fn quick_switch_main(
     // 纯逻辑层已移植到 `kf_core::quickswitch`（历史存储 + 排序，28 个测试）。
     // 这里只做**动作体**：读历史 → 排序 → 取第一条 → 打开。
     //
-    // 🔴 历史文件路径：`<插件目录>/history.tsv`。插件目录由调用方传入
-    //    （`pluginhost` 知道自己在哪个目录加载的插件）。
+    // 🔴 历史文件路径与 AHK 同源（见 [`history_path`]）—— **不是**插件目录：
+    //    AHK 用 `data\quickswitch\history.tsv`，迁移后必须读同一个文件。
     // 🔴 两个动作都要读同一个路径，而 `Box<dyn FnMut>` 各自捕获。
     //    用 `Rc` 共享：执行器是单线程的（`ActionFn` 不带 `Send`），
     //    所以 `Rc` 而非 `Arc`。
     let hist_path = std::rc::Rc::new(history_path(plugins_dir));
+    let settings_p = std::rc::Rc::new(settings_path(plugins_dir));
     let for_goto = std::rc::Rc::clone(&hist_path);
+    let for_goto_cfg = std::rc::Rc::clone(&settings_p);
     let for_clear = std::rc::Rc::clone(&hist_path);
     Ok(vec![
         PendingAction {
             id: "goto".to_string(),
-            run: Box::new(move || {
-                let settings = settings_path(&for_goto);
-                quick_switch_goto(&for_goto, &settings)
-            }),
+            run: Box::new(move || quick_switch_goto(&for_goto, &for_goto_cfg)),
         },
         PendingAction {
             id: "clear_history".to_string(),
@@ -659,6 +697,57 @@ mod tests {
         assert!(
             host.run_entry("QuickSwitchMain", &api).is_ok(),
             "quick_switch 的入口名必须已注册"
+        );
+    }
+
+    /// `month_day` 必须给出合法的 `MM-dd`，不能溢出成 `13-xxxxx`。
+    ///
+    /// 实测输出过 `13-20418`：总天数直接逐月扣，12 个月扣完还剩两万多天。
+    /// 这类「格式对但内容荒谬」的 bug 不会被类型系统拦住，只能靠断言日期范围。
+    #[test]
+    fn month_day_stays_within_a_valid_calendar() {
+        // 2026-11-28 00:00:00 UTC 附近的一个真实时间戳。
+        for ts in [0i64, 1_700_000_000, 1_795_876_425, 4_000_000_000] {
+            let s = month_day(ts);
+            let (m, d) = s.split_once('-').expect("必须是 MM-dd");
+            let m: u32 = m.parse().expect("月份必须是数字");
+            let d: u32 = d.parse().expect("日期必须是数字");
+            assert!((1..=12).contains(&m), "月份越界: {s} (ts={ts})");
+            assert!((1..=31).contains(&d), "日期越界: {s} (ts={ts})");
+            assert_eq!(s.len(), 5, "必须是两位月两位日: {s}");
+        }
+    }
+
+    /// 🔴 历史文件必须与 AHK 落在**同一个文件**上。
+    ///
+    /// AHK 用相对路径 `data\quickswitch\history.tsv`（`QuickSwitch.ahk:475`），
+    /// 引擎工作目录是部署树根，所以实际文件是 `<部署树>\data\quickswitch\history.tsv`。
+    ///
+    /// 早先 Rust 写在 `<plugins>/quick_switch/history.tsv`，两个路径互不相认 ——
+    /// 迁移后老用户的历史会**全部丢失**（实测 AHK 侧有 854 B 真实数据）。
+    /// 这个测试把两个路径锁死在一起，防止再漂移。
+    #[test]
+    fn history_path_matches_the_ahk_location() {
+        // 部署树里 config 在 `data\config.json`，所以 plugins_dir 是 `data\plugins`。
+        let plugins_dir = std::path::Path::new("D:\\KeyFlux\\data\\plugins");
+        let got = history_path(plugins_dir);
+        let want = std::path::Path::new("D:\\KeyFlux\\data\\quickswitch\\history.tsv");
+        assert_eq!(got, want, "必须与 AHK 的 data\\quickswitch\\history.tsv 同源");
+    }
+
+    /// 设置文件必须落在 config 目录下，且**不受**历史路径层级变化影响。
+    ///
+    /// 早先 `settings_path` 从历史文件往上数三级推；历史路径一改层级，
+    /// 它就会静默指错地方 —— 而错的是配置文件，用户会看到「设置全丢了」。
+    #[test]
+    fn settings_path_derives_from_plugins_dir_not_history() {
+        let plugins_dir = std::path::Path::new("D:\\KeyFlux\\data\\plugins");
+        let got = settings_path(plugins_dir);
+        assert_eq!(got.file_name().unwrap(), kf_core::pluginconfig::FILE_NAME);
+        assert_eq!(
+            got.parent().unwrap(),
+            std::path::Path::new("D:\\KeyFlux\\data"),
+            "必须在 config 目录（data）下"
         );
     }
 
