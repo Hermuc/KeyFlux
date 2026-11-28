@@ -11,7 +11,6 @@
 //!    `INJECTING` 计数器在注入期间置位，钩子回调据此跳过。
 //! 3. **dry-run**。`dry_run = true` 时只打印将要发送的 INPUT，不真正注入。
 
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use kf_core::executor::{ExecError, Executor};
@@ -31,27 +30,15 @@ const FAST_REPEAT: kf_core::mouserepeat::RepeatSpec = kf_core::mouserepeat::Repe
 
 // ───────────────────────── 回环防护 ─────────────────────────
 
-static INJECTING: AtomicUsize = AtomicUsize::new(0);
-
-/// 当前是否正在注入按键。钩子回调必须据此跳过。
-pub fn is_injecting() -> bool {
-    INJECTING.load(Ordering::SeqCst) > 0
-}
-
-struct InjectGuard;
-
-impl InjectGuard {
-    fn enter() -> Self {
-        INJECTING.fetch_add(1, Ordering::SeqCst);
-        Self
-    }
-}
-
-impl Drop for InjectGuard {
-    fn drop(&mut self) {
-        INJECTING.fetch_sub(1, Ordering::SeqCst);
-    }
-}
+// 🔴 计数器**只有一份**，在 `kf_core::inject`。
+//
+// 这里曾经有一份独立的 `static INJECTING`。两份各算各的，防护会失效：
+// `kf-core` 发键时置的是它自己的计数，本 crate 的钩子查的是另一份，看不到，
+// 于是自己发出的键被当成用户按键处理。
+//
+// 现在统一 re-export，调用点写法不变，但查的是同一个原子量。
+pub use kf_core::inject::is_injecting;
+use kf_core::inject::InjectGuard;
 
 // ───────────────────────── 工具 ─────────────────────────
 
@@ -1906,19 +1893,40 @@ mod tests {
         assert!(e.window_action(WindowActionId::Minimize).is_ok());
     }
 
+    /// 🔴 计数器必须是**同一份**（`kf_core::inject`），不是本 crate 的副本。
+    ///
+    /// 这条测试的价值不在「置位/复位能工作」——那个 kf-core 已测过。
+    /// 它的价值在于：如果有人把 `pub use kf_core::inject::is_injecting` 改回
+    /// 本地 static，两条独立的计数器会让「kf-core 发键 → 本 crate 的钩子」
+    /// 这条路径看不见防护，自己发出的键被当成用户按键。
+    ///
+    /// 验证方式：用 kf_core 的 guard 置位，本 crate 的 is_injecting 必须能看到。
     #[test]
-    fn inject_guard_is_balanced_and_nestable() {
+    fn inject_counter_is_shared_with_kf_core() {
         assert!(!is_injecting());
         {
-            let _g1 = InjectGuard::enter();
-            assert!(is_injecting());
-            {
-                let _g2 = InjectGuard::enter();
-                assert!(is_injecting());
-            }
-            assert!(is_injecting(), "内层释放后外层仍应置位");
+            // 用 kf-core 的 guard —— 如果两份计数器，这里置位对本 crate 不可见
+            let _g = kf_core::inject::InjectGuard::enter();
+            assert!(
+                is_injecting(),
+                "🔴 本 crate 的 is_injecting 看不到 kf_core 的 guard —— 计数器被拆成两份了"
+            );
         }
-        assert!(!is_injecting(), "全部释放后必须归零");
+        assert!(!is_injecting());
+    }
+
+    /// 本 crate 的 InjectGuard 也必须落到同一份计数器。
+    #[test]
+    fn local_guard_writes_to_the_shared_counter() {
+        assert!(!kf_core::inject::is_injecting());
+        {
+            let _g = InjectGuard::enter();
+            assert!(
+                kf_core::inject::is_injecting(),
+                "🔴 本 crate 的 guard 没有落到共享计数器"
+            );
+        }
+        assert!(!kf_core::inject::is_injecting());
     }
 
     #[test]
