@@ -31,13 +31,25 @@ use kf_core::pluginmgr::{PendingAction, PluginHost, PluginManager};
 pub struct EnginePluginHost {
     /// 已记录的警告。主循环会打印它们。
     warnings: Vec<String>,
+    /// 插件根目录（`<config 目录>/plugins`）。
+    ///
+    /// 插件动作要读写自己的数据文件（如 `quick_switch/history.tsv`），
+    /// 而 `run_entry` 拿不到目录 —— 放宿主里最自然。
+    pub plugins_dir: std::path::PathBuf,
 }
 
 impl EnginePluginHost {
     pub fn new() -> Self {
         Self {
             warnings: Vec::new(),
+            plugins_dir: std::path::PathBuf::from("plugins"),
         }
+    }
+
+    /// 指定插件根目录。
+    pub fn with_plugins_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
+        self.plugins_dir = dir.into();
+        self
     }
 
     /// 取出累积的警告（清空）。
@@ -66,7 +78,8 @@ impl PluginHost for EnginePluginHost {
     fn run_entry(&mut self, entry_func: &str, api: &ApiView) -> Result<Vec<PendingAction>, String> {
         match entry_func {
             "EverythingSearchMain" => everything_search_main(api),
-            "QuickSwitchMain" => quick_switch_main(api),
+            // 🔴 传目录：动作要读写自己的 `history.tsv`，而 `api` 只有权限信息。
+            "QuickSwitchMain" => quick_switch_main(api, &self.plugins_dir.clone()),
             // 🔴 未知入口**不是崩溃**，是隔离的失败：
             //    一个插件入口写错不该影响其他插件。
             other => Err(format!("未知插件入口: {other}")),
@@ -116,7 +129,80 @@ fn everything_search_main(api: &ApiView) -> Result<Vec<PendingAction>, String> {
 ///
 /// 只校验权限。动作注册需要 `PluginManager::register_action` 的 `&mut` 借用，
 /// 而 `run_entry` 只有 `&mut self`（宿主）—— 见下方「已知限制」。
-fn quick_switch_main(api: &ApiView) -> Result<Vec<PendingAction>, String> {
+/// QuickSwitch 的历史文件路径。
+///
+/// 与插件同目录：`<plugins>/quick_switch/history.tsv`。
+/// 放插件目录而不是全局数据目录，卸载插件时一并带走。
+fn history_path(plugins_dir: &std::path::Path) -> std::path::PathBuf {
+    plugins_dir.join("quick_switch").join("history.tsv")
+}
+
+/// `goto` 的动作体：读历史 → 按推荐排序 → 打开第一条。
+///
+/// # 为什么现在只能做到「打开第一条」
+///
+/// 完整语义是「弹出候选列表让用户选」，而候选列表需要 UI 层
+/// （AHK 的 `QuickSwitchUI.ahk` 236 行，Win32 绘制）。
+///
+/// 🔴 但「打开最常用的一条」是**真实可用**的行为，不是占位：
+///    用户按一次就跳到最可能的目录。等 UI 层移植后，
+///    这里改成「弹出列表」即可，排序逻辑不用动。
+fn quick_switch_goto(hist: &std::path::Path) -> Result<(), String> {
+    use kf_core::quickswitch::{history, rank};
+
+    let (store, diag) = history::load(hist);
+    if diag.bad_lines > 0 {
+        println!("    · 历史文件有 {} 行损坏，已跳过", diag.bad_lines);
+    }
+    if store.is_empty() {
+        return Err("还没有切换历史：先用过一次才会有记录".to_string());
+    }
+
+    let now = now_unix();
+    let ranked = rank::rank_recent(&store, None, now, &rank::ZhText, month_day);
+    let top = ranked.first().ok_or_else(|| "没有可用候选".to_string())?;
+
+    println!(
+        "    · 目标 [{}]（{}，访问 {} 次）",
+        top.path, top.relative_time, top.count
+    );
+    open_folder(&top.path)
+}
+
+/// 当前本地 Unix 秒。
+fn now_unix() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// `MM-dd` 文案（相对时间的最后一级）。
+///
+/// 只做简单换算，不引入时区库：用 UTC 日期，误差最多一天。
+/// 🔴 这是已知的近似 —— 完整实现要 `LocalTime`，但那是另一个依赖。
+fn month_day(ts: i64) -> String {
+    // 1970-01-01 起的天数 → 月日。用简单的累加，不追求闰年精确到日。
+    const DAYS: [i64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    let days = ts.div_euclid(86400);
+    let mut rest = days;
+    let mut month = 0usize;
+    while month < 12 && rest >= DAYS[month] {
+        rest -= DAYS[month];
+        month += 1;
+    }
+    format!("{:02}-{:02}", month + 1, rest + 1)
+}
+
+/// 在资源管理器里打开目录。
+fn open_folder(path: &str) -> Result<(), String> {
+    crate::winexec::shell_execute(path, None).map_err(|e| format!("打开目录失败 {path}: {e}"))
+}
+
+fn quick_switch_main(
+    api: &ApiView,
+    plugins_dir: &std::path::Path,
+) -> Result<Vec<PendingAction>, String> {
     use kf_core::apibridge::Namespace;
 
     if !api.has(Namespace::Window) {
@@ -127,18 +213,28 @@ fn quick_switch_main(api: &ApiView) -> Result<Vec<PendingAction>, String> {
     //   goto           快速切换
     //   clear_history  清空切换历史
     //
-    // 🔴 这里只建立**注册机制**，动作体是占位：
-    //    真实逻辑需要文件夹历史存储 + 对话框探测，是独立工作量。
-    //    占位动作返回 Err 而不是 Ok(()) —— 「假装成功」比「明确未实现」更糟：
-    //    用户点了动作看到「成功」但什么也没发生，会以为程序坏了。
+    // 纯逻辑层已移植到 `kf_core::quickswitch`（历史存储 + 排序，28 个测试）。
+    // 这里只做**动作体**：读历史 → 排序 → 取第一条 → 打开。
+    //
+    // 🔴 历史文件路径：`<插件目录>/history.tsv`。插件目录由调用方传入
+    //    （`pluginhost` 知道自己在哪个目录加载的插件）。
+    // 🔴 两个动作都要读同一个路径，而 `Box<dyn FnMut>` 各自捕获。
+    //    用 `Rc` 共享：执行器是单线程的（`ActionFn` 不带 `Send`），
+    //    所以 `Rc` 而非 `Arc`。
+    let hist_path = std::rc::Rc::new(history_path(plugins_dir));
+    let for_goto = std::rc::Rc::clone(&hist_path);
+    let for_clear = std::rc::Rc::clone(&hist_path);
     Ok(vec![
         PendingAction {
             id: "goto".to_string(),
-            run: Box::new(|| Err("快速切换：尚未实现（需要文件夹历史存储）".to_string())),
+            run: Box::new(move || quick_switch_goto(&for_goto)),
         },
         PendingAction {
             id: "clear_history".to_string(),
-            run: Box::new(|| Err("清空历史：尚未实现（需要文件夹历史存储）".to_string())),
+            run: Box::new(move || {
+                kf_core::quickswitch::history::clear(&for_clear)
+                    .map(|()| println!("    · 切换历史已清空"))
+            }),
         },
     ])
 }
@@ -296,7 +392,8 @@ mod tests {
     #[test]
     fn quick_switch_produces_the_two_declared_actions() {
         let api = ApiView::new(&[Permission::Window], "quick_switch");
-        let acts = quick_switch_main(&api).expect("权限齐全应成功");
+        let dir = std::path::Path::new("plugins");
+        let acts = quick_switch_main(&api, dir).expect("权限齐全应成功");
         let ids: Vec<&str> = acts.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(
             ids,
@@ -305,18 +402,41 @@ mod tests {
         );
     }
 
-    /// 占位动作必须返回 `Err`，不能假装成功。
+    /// 🔴 没有历史文件时 `goto` 必须**明确报错**，不能假装成功。
     ///
-    /// 「成功但什么也没发生」比「明确未实现」更糟：用户会以为程序坏了。
+    /// 「成功但什么也没发生」比「没有历史记录」更糟：用户会以为程序坏了。
+    /// 用一个不存在的临时目录构造，确保读不到任何历史。
     #[test]
-    fn placeholder_actions_report_not_implemented() {
+    fn goto_reports_clearly_when_there_is_no_history() {
         let api = ApiView::new(&[Permission::Window], "quick_switch");
-        let mut acts = quick_switch_main(&api).unwrap();
-        for a in &mut acts {
-            let r = (a.run)();
-            assert!(r.is_err(), "占位动作 {} 必须返回 Err", a.id);
-            assert!(r.unwrap_err().contains("尚未实现"));
-        }
+        let dir = std::path::Path::new("__no_such_plugins_dir__");
+        let mut acts = quick_switch_main(&api, dir).unwrap();
+        let goto = acts
+            .iter_mut()
+            .find(|a| a.id == "goto")
+            .expect("必须有 goto 动作");
+        let r = (goto.run)();
+        assert!(r.is_err(), "没有历史时必须报错");
+        assert!(
+            r.unwrap_err().contains("还没有切换历史"),
+            "错误消息要说清是「没有历史」，不是别的原因"
+        );
+    }
+
+    /// `clear_history` 在没有文件时也**应该成功** —— 清空一个不存在的历史
+    /// 等价于「已经是空的」，不该报错。
+    #[test]
+    fn clear_history_succeeds_even_without_a_file() {
+        let api = ApiView::new(&[Permission::Window], "quick_switch");
+        let tmp = std::env::temp_dir().join("kf_clear_test");
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut acts = quick_switch_main(&api, &tmp).unwrap();
+        let clear = acts
+            .iter_mut()
+            .find(|a| a.id == "clear_history")
+            .expect("必须有 clear_history 动作");
+        assert!((clear.run)().is_ok(), "清空不存在的历史应成功");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// 未知入口返回 `Err` 而不是 panic —— 同样是为了隔离。

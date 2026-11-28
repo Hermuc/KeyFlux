@@ -1303,15 +1303,19 @@ fn main() {
     //    出块即销毁 —— 之前就是这样，动作注册了但注册表立刻消失，
     //    `invoke_action` 永远拿不到任何动作。
     let mut plugin_mgr = kf_core::pluginmgr::PluginManager::new();
-    let mut plugin_host = pluginhost::EnginePluginHost::new();
+    // 插件目录与配置同源：`<config 所在目录>/plugins`。
+    // 找不到目录不是错误 —— 用户可能没装任何插件。
+    let plugins_dir = std::path::Path::new(&config_path)
+        .parent()
+        .map(|p| p.join("plugins"))
+        .unwrap_or_else(|| std::path::PathBuf::from("plugins"));
+    // 🔴 目录要交给宿主：插件动作要读写自己的数据文件（如 history.tsv），
+    //    而 `run_entry` 只有 `ApiView`（权限信息），拿不到路径。
+    let mut plugin_host = pluginhost::EnginePluginHost::new().with_plugins_dir(plugins_dir.clone());
     // 插件动作调用通道：`run_action_by_id` 发请求，主循环执行。
     let (pc_tx, pc_rx) = mpsc::channel::<(String, String)>();
     let _ = PLUGIN_CALL.set(pc_tx);
     {
-        let plugins_dir = std::path::Path::new(&config_path)
-            .parent()
-            .map(|p| p.join("plugins"))
-            .unwrap_or_else(|| std::path::PathBuf::from("plugins"));
         let report =
             pluginhost::load_all(&plugins_dir, &mut plugin_mgr, &mut plugin_host, &mut events);
         println!("  {}", report.summary());
@@ -2339,7 +2343,9 @@ fn run_exec_test(action_id: &str, cfg: &LegacyConfig, config_path: &str) -> Resu
             .map(|p| p.join("plugins"))
             .unwrap_or_else(|| std::path::PathBuf::from("plugins"));
         let mut mgr = kf_core::pluginmgr::PluginManager::new();
-        let mut ph = pluginhost::EnginePluginHost::new();
+        // 🔴 必须带目录：`quick_switch` 的动作要读写 `history.tsv`，
+        //    不带目录会退回默认的 `plugins`（相对路径），读不到真实历史。
+        let mut ph = pluginhost::EnginePluginHost::new().with_plugins_dir(plugins_dir.clone());
         let mut bus = kf_core::eventbus::EventBus::new();
         let report = pluginhost::load_all(&plugins_dir, &mut mgr, &mut ph, &mut bus);
         println!("  {}", report.summary());

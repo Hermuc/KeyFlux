@@ -94,6 +94,7 @@ pub mod pluginaction;
 pub mod pluginconfig;
 pub mod pluginload;
 pub mod pluginmgr;
+pub mod quickswitch;
 pub mod resultpayload;
 pub mod runpolicy;
 pub mod sadispatch;
