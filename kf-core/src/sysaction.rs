@@ -52,8 +52,52 @@ impl SystemAction {
     ///
     /// ⚠️ 未实现的返回 `false`，执行器据此报 `NotImplemented`，
     /// 而不是静默什么都不做。
+    ///
+    /// # 为什么这 6 个能做、其余 4 个不做
+    ///
+    /// 看 `bin/lib/actions/builtins/type2_system.ahk` 的实际实现：
+    ///
+    /// | valueID | AHK 怎么做的 | Rust 能否独立实现 |
+    /// |---|---|---|
+    /// | 1 锁屏 | `DllCall("LockWorkStation")` | ✅ 纯 Win32 |
+    /// | 2 睡眠 | `DllCall("PowrProf\SetSuspendState")` | ✅ 纯 Win32 |
+    /// | 3 关机 | `Run("SlideToShutDown.exe")` | ✅ 系统自带 exe，或 `ExitWindowsEx` |
+    /// | 4 重启 | `Shutdown(2)` | ✅ 纯 Win32 |
+    /// | 7 重启 Explorer | `Run("tools\Rexplorer_x64.exe")` | ✅ 自己杀进程重启即可 |
+    /// | 8 复制纯文本 | 清空剪贴板 + `Send "^c"` | ✅ 纯 Win32 |
+    /// | 9 静音当前应用 | `SoundControl.exe ToggleMute` | ❌ **第三方 exe** |
+    /// | 10 在文件夹中显示 | `ShowFileInFolder(path)` | ✅ `SHOpenFolderAndSelectItems` |
+    /// | 5 音量面板 | `ActivateOrRun(, "bin\SoundControl.exe")` | ❌ **第三方 exe** |
+    /// | 6 亮度 | `Run("KeyFlux.exe /script bin\ChangeBrightness.ahk")` | ❌ **依赖 AHK 脚本** |
+    ///
+    /// 🔴 `SoundControl.exe` 与 `Rexplorer_x64.exe` 都是**预编译二进制**，
+    /// 仓库里没有源码（`Rexplorer` 的版本信息指向 sordum.org）。
+    /// 它们不属于「AHK 退场」的范围 —— 换掉它们需要重写第三方软件，
+    /// 那是另一个项目。所以 5 和 9 保持 `NotImplemented`，显式报错。
     pub fn is_implemented(&self) -> bool {
-        matches!(self, Self::LockScreen)
+        matches!(
+            self,
+            Self::LockScreen
+                | Self::Sleep
+                | Self::Shutdown
+                | Self::Reboot
+                | Self::RestartExplorer
+                | Self::CopySelectedAsPlainText
+                | Self::ShowActiveProcessInFolder
+        )
+    }
+
+    /// 该动作是否依赖仓库外的第三方二进制。
+    ///
+    /// 供文档与测试用：这类动作**永远**无法靠 Rust 重写消除，
+    /// 需要用户另行决定（换成 Rust 实现 / 保留 exe / 放弃功能）。
+    pub fn needs_third_party_binary(&self) -> bool {
+        matches!(self, Self::SoundControl | Self::MuteActiveApp)
+    }
+
+    /// 该动作在 AHK 里是否依赖 `.ahk` 脚本（因此必须重写）。
+    pub fn needs_ahk_script(&self) -> bool {
+        matches!(self, Self::BrightnessControl)
     }
 }
 
@@ -160,13 +204,67 @@ mod tests {
     }
 
     #[test]
-    fn implemented_sets_are_explicit() {
-        assert!(SystemAction::LockScreen.is_implemented());
-        assert!(
-            !SystemAction::Shutdown.is_implemented(),
-            "关机不该被默认放行"
-        );
+    fn keyflux_implemented_set_is_explicit() {
+        // TypeID 2 的已实现集合在 `implemented_set_is_exact` 里逐个断言；
+        // 这里只管 TypeID 9。
         assert!(KeyfluxAction::ToggleCapslock.is_implemented());
-        assert!(!KeyfluxAction::Exit.is_implemented());
+        assert!(!KeyfluxAction::Exit.is_implemented(), "退出需要引擎状态");
+    }
+    #[test]
+    fn implemented_set_is_exact() {
+        // 逐个断言，不用 is_implemented() 的返回值反推 —— 那样改动一处永远测不出。
+        use SystemAction::*;
+        for a in [
+            LockScreen,
+            Sleep,
+            Shutdown,
+            Reboot,
+            RestartExplorer,
+            CopySelectedAsPlainText,
+            ShowActiveProcessInFolder,
+        ] {
+            assert!(a.is_implemented(), "{a:?} 应已实现");
+        }
+        for a in [SoundControl, BrightnessControl, MuteActiveApp] {
+            assert!(
+                !a.is_implemented(),
+                "{a:?} 依赖第三方二进制，不该声称已实现"
+            );
+        }
+    }
+
+    #[test]
+    fn third_party_actions_are_named_explicitly() {
+        use SystemAction::*;
+        // SoundControl.exe 与 MuteActiveApp 都调 bin\SoundControl.exe，
+        // 那是仓库里的预编译二进制、无源码，换掉它不属于「AHK 退场」的范围。
+        assert!(SoundControl.needs_third_party_binary());
+        assert!(MuteActiveApp.needs_third_party_binary());
+        assert!(!LockScreen.needs_third_party_binary());
+        assert!(
+            !RestartExplorer.needs_third_party_binary(),
+            "我们自己做，不用 Rexplorer"
+        );
+    }
+
+    #[test]
+    fn brightness_is_the_only_one_needing_an_ahk_script() {
+        use SystemAction::*;
+        // AHK 的实现是 Run("KeyFlux.exe /script bin\ChangeBrightness.ahk")，
+        // 所以它必须被重写才能让 AHK 退场。
+        assert!(BrightnessControl.needs_ahk_script());
+        for a in [
+            LockScreen,
+            Sleep,
+            Shutdown,
+            Reboot,
+            RestartExplorer,
+            CopySelectedAsPlainText,
+            ShowActiveProcessInFolder,
+            SoundControl,
+            MuteActiveApp,
+        ] {
+            assert!(!a.needs_ahk_script(), "{a:?} 不依赖 ahk 脚本");
+        }
     }
 }

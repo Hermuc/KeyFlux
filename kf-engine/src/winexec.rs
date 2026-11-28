@@ -58,6 +58,197 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+// ───────────────────── 系统动作辅助函数 ─────────────────────
+
+/// 挂起系统（睡眠）。对应 AHK `DllCall("PowrProf\SetSuspendState")`。
+///
+/// 参数 `(false, false, false)` = 不休眠到磁盘、不强制、允许唤醒事件。
+fn suspend_system() -> Result<(), ExecError> {
+    use windows::Win32::System::Power::SetSuspendState;
+    // SAFETY: 无指针参数。
+    let ok = unsafe { SetSuspendState(false, false, false) };
+    if ok {
+        Ok(())
+    } else {
+        Err(ExecError::Platform(
+            "SetSuspendState 失败（可能被策略禁用）".into(),
+        ))
+    }
+}
+
+/// 重启系统。
+///
+/// 🔴 需要 `SE_SHUTDOWN_NAME` 特权，否则 `ExitWindowsEx` 返回失败。
+/// 普通权限进程**拿不到**这个特权 —— 引擎以 `RunLevel: Highest` 运行才能用。
+fn exit_windows(
+    flags: windows::Win32::System::Shutdown::EXIT_WINDOWS_FLAGS,
+) -> Result<(), ExecError> {
+    use windows::Win32::System::Shutdown::{
+        ExitWindowsEx, EWX_FORCEIFHUNG, EXIT_WINDOWS_FLAGS, SHTDN_REASON_MAJOR_OTHER,
+    };
+    // SAFETY: 无指针参数。
+    // SAFETY: 无指针参数。
+    unsafe {
+        ExitWindowsEx(
+            EXIT_WINDOWS_FLAGS(flags.0 | EWX_FORCEIFHUNG.0),
+            SHTDN_REASON_MAJOR_OTHER,
+        )
+    }
+    .map_err(|e| {
+        ExecError::Platform(format!(
+            "ExitWindowsEx 失败（需要 SE_SHUTDOWN_NAME 特权，引擎须以管理员运行）: {e}"
+        ))
+    })
+}
+
+/// 重启 Explorer：结束所有 explorer.exe，再让它自己回来。
+///
+/// AHK 用 `tools\Rexplorer_x64.exe`（第三方，sordum.org）。
+/// 我们自己做同样的事，不需要那个 exe。
+fn restart_explorer() -> Result<(), ExecError> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Diagnostics::ToolHelp::{
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+        TH32CS_SNAPPROCESS,
+    };
+    use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+    let mut killed = 0usize;
+    // SAFETY: 快照句柄在所有路径关闭；PROCESSENTRY32W 的 dwSize 先填。
+    unsafe {
+        let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return Err(ExecError::Platform("进程快照失败".into()));
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut ok = Process32FirstW(snap, &mut entry).is_ok();
+        while ok {
+            let end = entry
+                .szExeFile
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(entry.szExeFile.len());
+            let exe = String::from_utf16_lossy(&entry.szExeFile[..end]);
+            if exe.eq_ignore_ascii_case("explorer.exe") {
+                if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, entry.th32ProcessID) {
+                    let _ = TerminateProcess(h, 1);
+                    let _ = CloseHandle(h);
+                    killed += 1;
+                }
+            }
+            ok = Process32NextW(snap, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snap);
+    }
+
+    if killed == 0 {
+        return Err(ExecError::Platform("没找到 explorer.exe".into()));
+    }
+    // Windows 通常会自动重启 shell；等一下再确认，没起来就手动拉一个。
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    if process_exists_by_name("explorer.exe") {
+        return Ok(());
+    }
+    shell_execute("explorer.exe", None).map_err(ExecError::Platform)
+}
+
+/// 在文件资源管理器中定位当前前台进程的 exe。
+///
+/// 对应 AHK `ShowActiveProcessInFolder` → `ShowFileInFolder(path)`。
+fn show_active_process_in_folder() -> Result<(), ExecError> {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    // SAFETY: GetForegroundWindow 无入参。
+    let hwnd = unsafe { GetForegroundWindow() };
+    let Some(exe) = process_exe_path(hwnd) else {
+        return Err(ExecError::Platform("取不到前台进程路径".into()));
+    };
+    // 用 ShellExecute 打开父目录更简单可靠；选中文件需要 ITEMIDLIST 构造，
+    // 对「打开所在文件夹」这个需求而言 explorer /select 已足够。
+    shell_execute("explorer.exe", Some(&format!("/select,\"{exe}\""))).map_err(ExecError::Platform)
+}
+
+/// 剪贴板格式号：Unicode 文本。
+///
+/// windows crate 不导出这个常量（它是 `windows-sys` 里的 `CF_UNICODETEXT`），
+/// Win32 文档固定值 13。
+const CF_UNICODETEXT: u32 = 13;
+
+/// 清空剪贴板。
+fn clear_clipboard() {
+    use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard};
+    // SAFETY: 打开-清空-关闭成对出现。
+    unsafe {
+        if OpenClipboard(None).is_ok() {
+            let _ = EmptyClipboard();
+            let _ = CloseClipboard();
+        }
+    }
+}
+
+/// 读剪贴板纯文本（无内容返回 None）。
+fn read_clipboard_text() -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
+    };
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+
+    // SAFETY: 句柄与锁在所有路径释放。
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
+            return None;
+        }
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let mut out = None;
+        if let Ok(h) = GetClipboardData(CF_UNICODETEXT) {
+            let p = GlobalLock(HGLOBAL(h.0));
+            if !p.is_null() {
+                let len = (0..)
+                    .take_while(|&i| *(p as *const u16).add(i) != 0)
+                    .count();
+                let slice = std::slice::from_raw_parts(p as *const u16, len);
+                out = Some(String::from_utf16_lossy(slice));
+                let _ = GlobalUnlock(HGLOBAL(h.0));
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+/// 写纯文本到剪贴板。
+fn write_clipboard_text(text: &str) {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::DataExchange::{
+        CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
+    };
+    use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE};
+
+    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+    let bytes = wide.len() * 2;
+    // SAFETY: 全局内存由系统在 SetClipboardData 成功后接管，不在此释放。
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return;
+        }
+        let _ = EmptyClipboard();
+        if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
+            let p = GlobalLock(h);
+            if !p.is_null() {
+                std::ptr::copy_nonoverlapping(wide.as_ptr(), p as *mut u16, wide.len());
+                let _ = GlobalUnlock(h);
+                let _ = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(h.0)));
+            }
+        }
+        let _ = CloseClipboard();
+    }
+}
+
 // ───────────────────── RunEnv 需要的辅助函数 ─────────────────────
 
 /// 按窗口条件激活。
@@ -259,6 +450,46 @@ fn find_window(m: &WinMatch) -> Result<Option<windows::Win32::Foundation::HWND>,
         let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
     }
     Ok(ctx.found)
+}
+
+/// 取窗口所属进程的**完整路径**。
+///
+/// 与 [`process_exe_name`] 的区别：那个只给文件名（用于匹配），
+/// 这个给全路径（用于「在文件夹中显示」）。
+fn process_exe_path(hwnd: windows::Win32::Foundation::HWND) -> Option<String> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+
+    let mut pid = 0u32;
+    // SAFETY: hwnd 有效，pid 是可写局部变量。
+    unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: pid 来自系统；进程可能已退出，失败返回 None。
+    let h = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }.ok()?;
+    let mut buf = [0u16; 1024];
+    let mut len = buf.len() as u32;
+    // SAFETY: buf 与 len 都是有效局部变量。
+    let ok = unsafe {
+        QueryFullProcessImageNameW(
+            h,
+            PROCESS_NAME_FORMAT(0),
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+    }
+    .is_ok();
+    // SAFETY: h 由 OpenProcess 取得，必须关闭。
+    let _ = unsafe { CloseHandle(h) };
+    if !ok {
+        return None;
+    }
+    Some(String::from_utf16_lossy(&buf[..len as usize]))
 }
 
 /// 取窗口所属进程的可执行文件名（小写）。
@@ -610,6 +841,34 @@ impl WinExecutor {
             )));
         }
         Ok(())
+    }
+
+    /// 复制选中内容为纯文本：清空剪贴板 → 发 Ctrl+C → 等待 → 去格式重设。
+    ///
+    /// 对应 `type2_system.ahk:49-58`。AHK 的 `A_Clipboard := A_Clipboard`
+    /// 是「重新赋值以剥离格式」的惯用法；Rust 侧显式读纯文本再写回。
+    fn copy_selected_as_plain_text(&mut self) -> Result<(), ExecError> {
+        if !self.allow_input {
+            return Err(ExecError::Platform(
+                "input injection disabled (set KF_ALLOW_INPUT=1 to enable)".into(),
+            ));
+        }
+        clear_clipboard();
+        self.inject(&[InputOp::KeyDown(0x11), InputOp::KeyDown(0x43)])?;
+        self.inject(&[InputOp::KeyUp(0x43), InputOp::KeyUp(0x11)])?;
+        // 等剪贴板被目标程序填上（AHK 用 ClipWait(1) = 最多 1 秒）
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1000);
+        while std::time::Instant::now() < deadline {
+            if let Some(text) = read_clipboard_text() {
+                // 去格式：只写回纯文本
+                write_clipboard_text(&text);
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        Err(ExecError::Platform(
+            "复制超时（目标程序没有响应 Ctrl+C）".into(),
+        ))
     }
 
     /// 真正注入一批 INPUT。
@@ -966,13 +1225,37 @@ impl Executor for WinExecutor {
         if !action.is_implemented() {
             return Err(ExecError::NotImplemented("system_action (not ported yet)"));
         }
+        use kf_core::sysaction::SystemAction as A;
         match action {
-            kf_core::sysaction::SystemAction::LockScreen => {
+            A::LockScreen => {
+                // AHK 先 Sleep 300 再锁屏（`type2_system.ahk:10-11`），
+                // 否则刚按下热键的那一下可能被锁屏界面吞掉。
+                std::thread::sleep(std::time::Duration::from_millis(300));
                 // SAFETY: LockWorkStation 无入参。
                 unsafe { LockWorkStation() }
                     .map_err(|e| ExecError::Platform(format!("LockWorkStation: {e}")))
             }
-            _ => Err(ExecError::NotImplemented("system_action (not ported yet)")),
+            A::Sleep => suspend_system(),
+            A::Shutdown => {
+                // AHK 用的是 `Run("SlideToShutDown.exe")`（滑动关机），
+                // 不是直接关机 —— 因为它更符合触屏/防误触的预期。
+                // 这里沿用同一行为，用系统自带的 SlideToShutDown.exe。
+                let windir = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
+                shell_execute(&format!("{windir}\\System32\\SlideToShutDown.exe"), None)
+                    .map_err(ExecError::Platform)
+            }
+            A::Reboot => {
+                // AHK 的 `Shutdown(2)` = 重启（不带强制）。
+                use windows::Win32::System::Shutdown::EWX_REBOOT;
+                exit_windows(EWX_REBOOT)
+            }
+            A::RestartExplorer => restart_explorer(),
+            A::CopySelectedAsPlainText => self.copy_selected_as_plain_text(),
+            A::ShowActiveProcessInFolder => show_active_process_in_folder(),
+            // 见 SystemAction::is_implemented 的文档：这两个依赖第三方 exe。
+            A::SoundControl | A::MuteActiveApp | A::BrightnessControl => Err(
+                ExecError::NotImplemented("system_action (needs third-party binary)"),
+            ),
         }
     }
 
