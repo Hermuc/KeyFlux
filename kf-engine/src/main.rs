@@ -1212,6 +1212,21 @@ fn main() {
             println!("    · {w}");
         }
     }
+    // ── 拉起命令框进程
+    //
+    // 🔴 AHK 版在 `KeyFlux.ahk:78` 直接 Run 它，Rust 版之前**漏了这一行**。
+    //    后果：`show()` 必然失败，整条命令框会话（字符回显 / IME 守卫 / 候选显示）
+    //    全部空转。实测证据：
+    //      · IME: 会话开始，EchoMode=Deliver
+    //      ✗ 打开命令框失败: 命令框未运行
+    //
+    // 失败不阻止引擎启动：没有命令框时热键动作仍然可用，
+    // 只是缩写会话不可用。降级而不是崩溃。
+    match commandbox::ensure_running() {
+        Ok(()) => println!("  命令框已就绪"),
+        Err(e) => println!("  ! {e}（缩写会话将不可用）"),
+    }
+
     let mut pending_abbr: Option<(String, String, Instant)> = None;
     // 动作线程请求开启缩写会话时置位（钩子回调不能直接动命令框）
     // 会话由 EnterCapslockAbbr 触发，见下方主循环。

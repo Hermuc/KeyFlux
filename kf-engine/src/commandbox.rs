@@ -194,6 +194,59 @@ pub fn foreground_hwnd() -> Option<isize> {
     }
 }
 
+/// 命令框可执行文件名（部署名）。
+const COMMAND_INPUT_EXE: &str = "KeyFlux-CommandInput.exe";
+
+/// 确保命令框进程在运行。
+///
+/// # 为什么引擎要负责拉起它
+///
+/// AHK 版在 `KeyFlux.ahk:78` 直接 `Run("bin\\KeyFlux-CommandInput.exe")` ——
+/// 命令框是**引擎的子进程**，不是计划任务单独拉起的。
+/// 计划任务的 Action 只有 `KeyFlux.exe`（实测确认）。
+///
+/// Rust 引擎缺了这一行，后果是 `show()` 必然失败：
+///
+/// ```text
+///   · IME: 会话开始，EchoMode=Deliver
+///   ✗ 打开命令框失败: 命令框未运行
+/// ```
+///
+/// 会话逻辑（`begin` / IME 守卫 / `show`）全部正确执行了，
+/// 只是没有窗口可以接收消息。
+///
+/// # 路径解析
+///
+/// 命令框与引擎同目录部署（`bin/` 下两个 exe 并列）。
+/// 用 `current_exe()` 的父目录而不是当前工作目录 —— 后者取决于谁启动的引擎。
+///
+/// # 幂等
+///
+/// 已在运行就什么都不做。多实例会让 `FindWindowW` 找到其中一个，
+/// 消息发错进程。
+pub fn ensure_running() -> Result<(), String> {
+    // 已经能查到窗口 = 已在运行
+    if find_command_box().is_some() {
+        return Ok(());
+    }
+
+    let exe_dir = std::env::current_exe()
+        .map_err(|e| format!("取不到引擎路径: {e}"))?
+        .parent()
+        .ok_or_else(|| "引擎路径没有父目录".to_string())?
+        .to_path_buf();
+    let cmd_input = exe_dir.join(COMMAND_INPUT_EXE);
+
+    if !cmd_input.exists() {
+        return Err(format!("命令框不存在: {}", cmd_input.display()));
+    }
+
+    // 用 shell_execute 而不是 CreateProcess：
+    // 前者已在本 crate 里实现并测过，且不需要再引 Win32 进程 API。
+    crate::winexec::shell_execute(&cmd_input.to_string_lossy(), None)
+        .map_err(|e| format!("启动命令框失败: {e}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
