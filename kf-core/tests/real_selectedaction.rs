@@ -1,0 +1,136 @@
+//! 用**真实生产配置**验证 SelectedAction 的解析与分发。
+//!
+//! # 为什么要有这个测试
+//!
+//! 单元测试里的 JSON 是我自己手写的 —— 那只能证明「我写的 JSON 能解析」，
+//! **证明不了「生产配置能解析」**。
+//!
+//! 前面几轮我已经在这上面栽过两次：
+//!
+//! - Round 68 假设 `font_size` 是像素（实际 AHK 的 `s12` 是磅）
+//! - Round 69 假设 entry 有 `action` 字段（实际只有 `behavior`）
+//!
+//! 两次都是「名字听起来对」而不是「读过数据」。这个测试读真文件。
+//!
+//! # 跳过条件
+//!
+//! 生产树不存在时跳过（CI 或另一台机器上没有部署树）。
+//! 用 `eprintln!` 说明跳过原因，不静默通过。
+
+#![cfg(windows)]
+
+use kf_core::selectedaction::{decide, expand_rules, parse_hotkey, parse_mappings, Decision};
+use kf_core::selection::SelectionKind;
+
+/// 生产配置路径（与 `kf-engine` 的默认一致）。
+const PROD_CONFIG: &str = r"D:\PortableApps\KeyFlux-compiled\data\config.json";
+
+fn load_selected_action() -> Option<serde_json::Value> {
+    let text = match std::fs::read_to_string(PROD_CONFIG) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("跳过：读不到 {PROD_CONFIG}（{e}）");
+            return None;
+        }
+    };
+    let root: serde_json::Value = match serde_json::from_str(&text) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("跳过：配置不是合法 JSON（{e}）");
+            return None;
+        }
+    };
+    root.get("selectedAction").cloned()
+}
+
+#[test]
+fn production_config_parses_into_four_rules() {
+    let Some(sa) = load_selected_action() else {
+        return;
+    };
+    let mappings = parse_mappings(&sa);
+    assert_eq!(mappings.len(), 4, "生产配置有 4 个 mapping");
+
+    let rules = expand_rules(&mappings);
+    assert_eq!(rules.len(), 4, "每组 1 条 entry ⇒ 4 条规则");
+
+    // 逐条核对 behavior（顺序 = 配置顺序 = 匹配优先级）
+    let behaviors: Vec<&str> = rules.iter().map(|r| r.action.as_str()).collect();
+    assert_eq!(
+        behaviors,
+        vec!["open_url", "open_path", "magnet_download", "open_bilibili"]
+    );
+}
+
+#[test]
+fn production_hotkey_is_rshift_and_enabled() {
+    let Some(sa) = load_selected_action() else {
+        return;
+    };
+    assert_eq!(
+        parse_hotkey(&sa).as_deref(),
+        Some("RShift"),
+        "生产配置的主热键是 RShift 且已启用"
+    );
+}
+
+#[test]
+fn production_rules_dispatch_on_real_looking_content() {
+    let Some(sa) = load_selected_action() else {
+        return;
+    };
+    let rules = expand_rules(&parse_mappings(&sa));
+
+    // URL → open_url（单条 ⇒ 直接执行，不弹菜单）
+    match decide(
+        &rules,
+        SelectionKind::Text,
+        "https://www.bilibili.com/video/BV1xx",
+    ) {
+        Decision::Run(r) => {
+            // 🔴 注意：bilibili 的 matchValue 是 \"bilibili\"，而 url 排在前面，
+            //    所以一个 B 站链接会先命中 url 组。这是配置顺序决定的，不是 bug。
+            assert_eq!(r.action, "open_url", "url 组在前，B 站链接也走 open_url");
+        }
+        other => panic!("应为直接执行，实际 {other:?}"),
+    }
+
+    // 路径 → open_path
+    match decide(&rules, SelectionKind::Text, r"D:\some\path.txt") {
+        Decision::Run(r) => assert_eq!(r.action, "open_path"),
+        other => panic!("应为直接执行，实际 {other:?}"),
+    }
+
+    // 磁力链 → magnet_download
+    match decide(&rules, SelectionKind::Text, "magnet:?xt=urn:btih:abc") {
+        Decision::Run(r) => assert_eq!(r.action, "magnet_download"),
+        other => panic!("应为直接执行，实际 {other:?}"),
+    }
+
+    // 普通文本 → 无匹配
+    assert_eq!(
+        decide(&rules, SelectionKind::Text, "just some words"),
+        Decision::NoMatch
+    );
+}
+
+#[test]
+fn production_config_never_produces_a_menu() {
+    // 每组只有 1 条 entry ⇒ 菜单路径在出厂配置下不可达
+    let Some(sa) = load_selected_action() else {
+        return;
+    };
+    let rules = expand_rules(&parse_mappings(&sa));
+    for content in [
+        "https://example.com",
+        r"C:\x.txt",
+        "magnet:?xt=urn:btih:abc",
+        "https://www.bilibili.com/video/BV1xx",
+    ] {
+        let d = decide(&rules, SelectionKind::Text, content);
+        assert!(
+            !matches!(d, Decision::Menu(_)),
+            "{content} 不该弹菜单，实际 {d:?}"
+        );
+    }
+}

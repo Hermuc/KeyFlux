@@ -215,6 +215,122 @@ fn find_rule<'a>(rules: &'a [Rule], e: &Entry) -> Option<&'a Rule> {
     })
 }
 
+/// 从 `config.json` 的 `selectedAction` 值解析出 mapping 列表。
+///
+/// # 实测的生产配置形态（Round 72 核对）
+///
+/// ```json
+/// {
+///   "hotkey": "RShift",
+///   "enable": true,
+///   "mappings": [
+///     {"matchType": "textType", "matchValue": "url",
+///      "entries": [{"behavior": "open_url", "options": {...}}]},
+///     ...
+///   ]
+/// }
+/// ```
+///
+/// `entries` 里实际出现过的字段只有三个：
+///
+/// | 字段 | 出现 | 说明 |
+/// |---|---|---|
+/// | `behavior` | 4/4 | 必有 |
+/// | `actionValue` | 1/4 | 仅 bilibili |
+/// | `options` | 4/4 | **本 crate 不使用**（见下） |
+///
+/// 没有 `name` / `workingDir` / `action` —— 那三个是生成端补的。
+///
+/// # 🔴 `options` 为什么被忽略
+///
+/// `SelectedAction.ahk:46-48` 明确记录：
+///
+/// > 决策记录 (2026-09-05): 本版引擎不做 confirm/copyToClipboard/clearSelection
+/// > 选项 —— 方案 D 菜单语义下这三个选项的行为未定义, 生成端 (任务 #29) 也
+/// > 未把 entry.options 写进数据数组
+///
+/// 也就是说 **AHK 引擎从不读 `options`**，它只是 UI 端存着。本 crate 同样不读。
+///
+/// # 缺字段的处理
+///
+/// - `mappings` 缺失 / 不是数组 → 空表（不报错，等同未配置）
+/// - 单个 mapping 缺 `matchType`/`matchValue` → 跳过该 mapping
+/// - 单个 entry 缺 `behavior` → 跳过该 entry
+///
+/// 与 [`expand_rules`] 的「未知 matchType 静默跳过」同策略：一条坏数据不该让
+/// 整个系统停摆。
+pub fn parse_mappings(value: &serde_json::Value) -> Vec<Mapping> {
+    let Some(list) = value.get("mappings").and_then(|m| m.as_array()) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for m in list {
+        let Some(mt) = m.get("matchType").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(mv) = m.get("matchValue").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let mut entries = Vec::new();
+        if let Some(es) = m.get("entries").and_then(|e| e.as_array()) {
+            for e in es {
+                let Some(behavior) = e.get("behavior").and_then(|v| v.as_str()) else {
+                    continue;
+                };
+                entries.push(MappingEntry {
+                    behavior: behavior.to_string(),
+                    // 生成端才做行为包展开；配置里没有 action 字段。
+                    action: None,
+                    action_value: e
+                        .get("actionValue")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    working_dir: e
+                        .get("workingDir")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                    name: e
+                        .get("name")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.to_string()),
+                });
+            }
+        }
+        out.push(Mapping {
+            match_type: mt.to_string(),
+            match_value: mv.to_string(),
+            entries,
+        });
+    }
+    out
+}
+
+/// 从 `selectedAction` 值取出主热键。
+///
+/// 返回 `None` 表示未配置或已禁用 —— 调用方不应注册任何触发键。
+///
+/// # 🔴 为什么 `enable == false` 也返回 `None`
+///
+/// `SelectedAction.ahk:68` 的守卫是 `hotkeyName == "" || entries.Length == 0`，
+/// 不含 `enable`。但 `enable` 是**生成端**决定要不要调用 `SelectedActionInit` 的开关
+/// （`SelectedAction.ahk:63` 「禁用/空热键时生成端输出空串不调用本函数」）。
+///
+/// 所以「`enable = false` ⇒ 不注册」是生成端语义，在这里落实。
+pub fn parse_hotkey(value: &serde_json::Value) -> Option<String> {
+    let enabled = value
+        .get("enable")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    if !enabled {
+        return None;
+    }
+    let hk = value.get("hotkey").and_then(|v| v.as_str())?;
+    if hk.is_empty() {
+        return None;
+    }
+    Some(hk.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -234,6 +350,139 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    // ---- 配置解析（Round 72）----
+
+    /// 用**真实生产配置的形态**解析，逐项核对。
+    #[test]
+    fn parses_the_production_config_shape() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"
+        {
+          "hotkey": "RShift",
+          "enable": true,
+          "mappings": [
+            {"matchType": "textType", "matchValue": "url",
+             "entries": [{"behavior": "open_url", "options": {}}]},
+            {"matchType": "textType", "matchValue": "path",
+             "entries": [{"behavior": "open_path", "options": {}}]},
+            {"matchType": "textType", "matchValue": "magnet",
+             "entries": [{"behavior": "magnet_download", "options": {}}]},
+            {"matchType": "textType", "matchValue": "bilibili",
+             "entries": [{"behavior": "open_bilibili",
+                            "actionValue": "https://www.bilibili.com/video/%selected%",
+                            "options": {}}]}
+          ]
+        }
+        "#,
+        )
+        .expect("JSON 应能解析");
+
+        let ms = parse_mappings(&v);
+        assert_eq!(ms.len(), 4);
+        assert_eq!(ms[0].match_value, "url");
+        assert_eq!(ms[0].entries[0].behavior, "open_url");
+        assert_eq!(ms[3].match_value, "bilibili");
+        assert_eq!(
+            ms[3].entries[0].action_value.as_deref(),
+            Some("https://www.bilibili.com/video/%selected%")
+        );
+
+        // 端到端：解析 → 展开 → 分发
+        let rules = expand_rules(&ms);
+        assert_eq!(rules.len(), 4);
+        match decide(&rules, SelectionKind::Text, "https://example.com") {
+            Decision::Run(r) => assert_eq!(r.action, "open_url"),
+            other => panic!("应为直接执行，实际 {other:?}"),
+        }
+    }
+
+    /// `options` 被忽略 —— AHK 引擎从不读它（SelectedAction.ahk:46-48）。
+    #[test]
+    fn options_field_is_ignored() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"
+        {"mappings": [{"matchType": "textType", "matchValue": "url",
+          "entries": [{"behavior": "open_url",
+                         "options": {"confirm": true, "copyToClipboard": true}}]}]}
+        "#,
+        )
+        .unwrap();
+        let ms = parse_mappings(&v);
+        assert_eq!(ms.len(), 1);
+        assert_eq!(ms[0].entries[0].behavior, "open_url");
+        // 解析结果里没有任何 options 的痕迹
+        let rules = expand_rules(&ms);
+        assert_eq!(rules[0].action, "open_url");
+    }
+
+    #[test]
+    fn missing_mappings_yields_empty() {
+        let v: serde_json::Value = serde_json::from_str(r#"{"hotkey": "RShift"}"#).unwrap();
+        assert!(parse_mappings(&v).is_empty());
+    }
+
+    #[test]
+    fn non_array_mappings_yields_empty() {
+        let v: serde_json::Value = serde_json::from_str(r#"{"mappings": "oops"}"#).unwrap();
+        assert!(parse_mappings(&v).is_empty());
+    }
+
+    #[test]
+    fn mapping_without_match_type_is_skipped() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"
+        {"mappings": [
+          {"matchValue": "url", "entries": [{"behavior": "open_url"}]},
+          {"matchType": "textType", "matchValue": "path",
+           "entries": [{"behavior": "open_path"}]}
+        ]}
+        "#,
+        )
+        .unwrap();
+        let ms = parse_mappings(&v);
+        assert_eq!(ms.len(), 1, "缺 matchType 的那条应被跳过");
+        assert_eq!(ms[0].match_value, "path");
+    }
+
+    #[test]
+    fn entry_without_behavior_is_skipped() {
+        let v: serde_json::Value = serde_json::from_str(
+            r#"
+        {"mappings": [{"matchType": "textType", "matchValue": "url",
+          "entries": [{"actionValue": "x"}, {"behavior": "open_url"}]}]}
+        "#,
+        )
+        .unwrap();
+        let ms = parse_mappings(&v);
+        assert_eq!(ms[0].entries.len(), 1, "缺 behavior 的那条应被跳过");
+        assert_eq!(ms[0].entries[0].behavior, "open_url");
+    }
+
+    // ---- 主热键 ----
+
+    #[test]
+    fn hotkey_requires_enable_and_nonempty() {
+        let mk = |enable: bool, hk: &str| {
+            serde_json::from_str::<serde_json::Value>(&format!(
+                r#"{{"enable": {enable}, "hotkey": "{hk}"}}"#
+            ))
+            .unwrap()
+        };
+        assert_eq!(
+            parse_hotkey(&mk(true, "RShift")),
+            Some("RShift".to_string())
+        );
+        assert_eq!(parse_hotkey(&mk(false, "RShift")), None, "禁用时不该注册");
+        assert_eq!(parse_hotkey(&mk(true, "")), None, "空热键不该注册");
+    }
+
+    #[test]
+    fn hotkey_defaults_to_disabled_when_enable_missing() {
+        // 缺 enable 字段 = 未启用，不能当成 true
+        let v: serde_json::Value = serde_json::from_str(r#"{"hotkey": "RShift"}"#).unwrap();
+        assert_eq!(parse_hotkey(&v), None);
     }
 
     /// 🔴 未提供展开结果时，`action` 直通为 `behavior`。
