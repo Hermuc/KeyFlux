@@ -34,6 +34,14 @@ pub struct Binding {
 /// 实测参考：256 项指针数组 = 2KB，可全部驻留 L1。
 pub struct ModeTable {
     by_vk: Box<[Option<Box<[Binding]>>; 256]>,
+    /// 模式内按到未绑定的键时，是否退出模式并把该键透传。
+    ///
+    /// 只有**鼠标模式**为 true（`KeymapManager.ahk:623-640` 的
+    /// `TaskSwitchKeymap` 同款语义：鼠标模式下按任意键退出鼠标模式）。
+    ///
+    /// 🔴 CapsLock 等普通模式必须为 false —— 否则误触一个未绑定的键
+    /// 就会退出模式，用户会觉得「按了没反应还退出了」。
+    pub exit_and_forward: bool,
 }
 
 impl ModeTable {
@@ -41,7 +49,10 @@ impl ModeTable {
         // Box::new([const { None }; 256]) 需 Rust 1.79+；用 Vec 转换保持兼容
         let v: Vec<Option<Box<[Binding]>>> = (0..256).map(|_| None).collect();
         let arr: Box<[Option<Box<[Binding]>>; 256]> = v.into_boxed_slice().try_into().unwrap();
-        Self { by_vk: arr }
+        Self {
+            by_vk: arr,
+            exit_and_forward: false,
+        }
     }
 
     pub fn insert(&mut self, vk: u16, b: Binding) {
@@ -144,6 +155,23 @@ impl ModeRegistry {
 
     pub fn lookup(&self, vk: u16, mods: Mods) -> Option<&Binding> {
         self.tables[self.current].lookup(vk, mods)
+    }
+
+    /// 当前模式是否「未命中就退出并透传」。
+    ///
+    /// 只有鼠标模式为 true，见 [`ModeTable::exit_and_forward`]。
+    pub fn current_exit_and_forward(&self) -> bool {
+        self.tables[self.current].exit_and_forward
+    }
+
+    /// 设置某个模式的「未命中就退出并透传」标志。
+    /// 读某个模式的标志（供测试与装配用）。
+    pub fn tables_is_exit_and_forward(&self, idx: usize) -> bool {
+        self.tables[idx].exit_and_forward
+    }
+
+    pub fn set_exit_and_forward(&mut self, idx: usize, on: bool) {
+        self.tables[idx].exit_and_forward = on;
     }
 
     pub fn depth(&self) -> usize {
@@ -775,5 +803,43 @@ mod tests {
             KeyOutcome::PassThrough
         );
         assert_eq!(m.state, SessionState::Idle);
+    }
+
+    #[test]
+    fn new_mode_defaults_to_no_exit_and_forward() {
+        // 🔴 默认必须是 false：CapsLock 等普通模式按到未绑定的键
+        //    仍然吞掉，不会误退出。只有鼠标模式才显式打开。
+        let mut r = ModeRegistry::new();
+        let idx = r.add_mode();
+        assert!(!r.tables_is_exit_and_forward(idx), "新模式默认不透传");
+    }
+
+    #[test]
+    fn exit_and_forward_is_per_mode() {
+        // 鼠标模式开、CapsLock 模式不开 —— 两者互不影响
+        let mut r = ModeRegistry::new();
+        let caps = r.add_mode();
+        let mouse = r.add_mode();
+        r.set_exit_and_forward(mouse, true);
+        assert!(r.tables_is_exit_and_forward(mouse));
+        assert!(
+            !r.tables_is_exit_and_forward(caps),
+            "CapsLock 模式不该受影响"
+        );
+    }
+
+    #[test]
+    fn current_exit_and_forward_follows_enter() {
+        // 进入哪个模式就采用哪个模式的标志
+        let mut r = ModeRegistry::new();
+        let caps = r.add_mode();
+        let mouse = r.add_mode();
+        r.set_exit_and_forward(mouse, true);
+        r.enter(caps);
+        assert!(!r.current_exit_and_forward(), "在 CapsLock 模式里不透传");
+        r.enter(mouse);
+        assert!(r.current_exit_and_forward(), "在鼠标模式里透传");
+        r.exit();
+        assert!(!r.current_exit_and_forward(), "退回 CapsLock 后又不透传");
     }
 }

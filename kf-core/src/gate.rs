@@ -79,6 +79,11 @@ pub struct Gate {
     /// 语义见 `KeymapManager.ahk:613-619`：先 `clearOrUnlock` 退出模式，
     /// 再 `Send("{blind}{" 该键 "}")` 把这次按键原样发出去。
     /// 动机（`KeymapManager.ahk:493`）：鼠标模式里用户经常忘记按退出键。
+    ///
+    /// 🔴 **只有鼠标模式为 true**（用户裁决 2026-11-28）。
+    /// 现在这个值由 [`ModeRegistry::current_exit_and_forward`] 驱动 ——
+    /// 每个模式各自携带标志，而不是 Gate 上的一刀切开关。
+    /// 这样 CapsLock 模式按到未绑定的键仍然吞掉，不会误退出。
     pub exit_and_forward: bool,
 }
 
@@ -137,7 +142,9 @@ impl Gate {
                 }
             }
             // 鼠标模式：按任意键退出模式，并把这次按键原样转发
-            None if self.exit_and_forward && self.in_mode => {
+            None if self.in_mode
+                && (self.exit_and_forward || self.registry.current_exit_and_forward()) =>
+            {
                 self.registry.exit();
                 self.in_mode = self.registry.depth() > 1;
                 // 先退出，再放行 —— 放行让这个键照常到达前台程序
@@ -169,7 +176,7 @@ impl Gate {
                 action_id: b.action_id.clone(),
             },
             Some(_) => Decision::Swallow,
-            None if self.exit_and_forward => {
+            None if self.exit_and_forward || self.registry.current_exit_and_forward() => {
                 self.registry.exit();
                 self.in_mode = self.registry.depth() > 1;
                 Decision::Pass

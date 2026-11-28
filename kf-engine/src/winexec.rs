@@ -1495,7 +1495,27 @@ impl Executor for WinExecutor {
             WindowActionId::SmartClose => self.smart_close(hwnd),
             WindowActionId::CloseProcesses => self.close_window_processes(hwnd),
             WindowActionId::CloseSameClass => self.close_same_class(hwnd),
-            _ => Err(ExecError::NotImplemented("window_action (not ported yet)")),
+            WindowActionId::BindWindow => {
+                // BindWindow 需要按键时长（短按绑定 / 长按使用），
+                // 而 Executor 接口拿不到时长 —— 那是钩子层的信息。
+                //
+                // 🔴 所以这里**显式报错**而不是猜一个时长：
+                //    猜错会让用户按一下就把窗口绑了，而他本意是用绑定。
+                //    接线需要 gate 记录每个键的按下时刻，是后续工作。
+                Err(ExecError::NotImplemented(
+                    "BindWindow (需要按键时长；判定逻辑见 kf_core::windowbind)",
+                ))
+            }
+            // 这五个在上面的 `sends_system_hotkey()` 分支已经 return 了，
+            // 走不到这里。显式列出来而不是用 `_ =>`：
+            // `_ =>` 会把将来新增但忘记实现的动作一起吞掉。
+            WindowActionId::GoToLastWindow
+            | WindowActionId::TaskSwitch
+            | WindowActionId::PrevDesktop
+            | WindowActionId::NextDesktop
+            | WindowActionId::MoveToNextMonitor => {
+                unreachable!("{action:?} 由 sends_system_hotkey 分支提前返回")
+            }
         }
     }
 
