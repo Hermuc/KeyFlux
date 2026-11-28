@@ -1,4 +1,4 @@
-# 把计划任务 KeyFlux 从 AHK 版切到 Rust 版，或切回。
+﻿# 把计划任务 KeyFlux 从 AHK 版切到 Rust 版，或切回。
 #
 # 用法（切换需要管理员，Status 不需要）：
 #   .\switch-engine.ps1 -To Rust
@@ -28,6 +28,13 @@ param(
   # 日志落点
   [string]$Log = 'D:\PortableApps\KeyFlux-compiled\logs\kf-engine.log'
 )
+
+# 中文输出必须显式声明编码 —— cmd 在中文 Windows 上是 936 (GBK)，
+# PowerShell 默认按 GBK 解释自己的 UTF-8 输出，中文全变 mojibake。
+# 实测：不加这行时 936 代码页下显示 "��ǰ״̬"，加了才正常。
+[Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+$OutputEncoding = [System.Text.Encoding]::UTF8
+
 
 $ErrorActionPreference = 'Stop'
 $TaskName = 'KeyFlux'
