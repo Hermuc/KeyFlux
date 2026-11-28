@@ -30,6 +30,7 @@
 
 pub mod action;
 pub mod actionplan;
+pub mod audiosession;
 pub mod binding;
 pub mod brightness;
 pub mod builtincode;

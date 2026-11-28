@@ -33,6 +33,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+mod audio;
 mod brightness;
 mod runenv;
 mod winexec;

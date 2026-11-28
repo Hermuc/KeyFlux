@@ -85,15 +85,21 @@ impl SystemAction {
                 | Self::CopySelectedAsPlainText
                 | Self::ShowActiveProcessInFolder
                 | Self::BrightnessControl
+                | Self::SoundControl
+                | Self::MuteActiveApp
         )
     }
 
     /// 该动作是否依赖仓库外的第三方二进制。
     ///
-    /// 供文档与测试用：这类动作**永远**无法靠 Rust 重写消除，
-    /// 需要用户另行决定（换成 Rust 实现 / 保留 exe / 放弃功能）。
+    /// 🔴 已全部为 false。`SoundControl` 与 `MuteActiveApp` 曾都调
+    /// `bin\SoundControl.exe`（仓库里的预编译 .NET GUI，无源码），
+    /// 现已改用 Core Audio COM（`kf-engine/src/audio.rs`）。
+    ///
+    /// 保留此方法是为了让「还有没有第三方 exe 依赖」可以被测试断言 ——
+    /// 与 `needs_ahk_script` 同理，答案为空集也要能验证。
     pub fn needs_third_party_binary(&self) -> bool {
-        matches!(self, Self::SoundControl | Self::MuteActiveApp)
+        false
     }
 
     /// 该动作在 AHK 里是否依赖 `.ahk` 脚本。
@@ -255,23 +261,22 @@ mod tests {
         ] {
             assert!(a.is_implemented(), "{a:?} 应已实现");
         }
-        // BrightnessControl 已由 WMI 重写（见 kf-engine/src/brightness.rs）
-        assert!(BrightnessControl.is_implemented());
-        for a in [SoundControl, MuteActiveApp] {
-            assert!(
-                !a.is_implemented(),
-                "{a:?} 依赖第三方二进制，不该声称已实现"
-            );
+        // 以下三个已不再依赖 AHK 脚本或第三方 exe：
+        //   BrightnessControl → WMI（kf-engine/src/brightness.rs）
+        //   SoundControl / MuteActiveApp → Core Audio COM（kf-engine/src/audio.rs）
+        for a in [BrightnessControl, SoundControl, MuteActiveApp] {
+            assert!(a.is_implemented(), "{a:?} 已用 Win32/COM 重写");
         }
     }
 
     #[test]
     fn third_party_actions_are_named_explicitly() {
         use SystemAction::*;
-        // SoundControl.exe 与 MuteActiveApp 都调 bin\SoundControl.exe，
-        // 那是仓库里的预编译二进制、无源码，换掉它不属于「AHK 退场」的范围。
-        assert!(SoundControl.needs_third_party_binary());
-        assert!(MuteActiveApp.needs_third_party_binary());
+        // 曾经 SoundControl 与 MuteActiveApp 都调 bin\SoundControl.exe，
+        // 那是仓库里的预编译 .NET GUI、无源码。
+        // 现已改用 Core Audio COM（kf-engine/src/audio.rs），不再需要它。
+        assert!(!SoundControl.needs_third_party_binary());
+        assert!(!MuteActiveApp.needs_third_party_binary());
         assert!(!LockScreen.needs_third_party_binary());
         assert!(
             !RestartExplorer.needs_third_party_binary(),

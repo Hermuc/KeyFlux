@@ -1559,10 +1559,35 @@ impl Executor for WinExecutor {
                 }
                 Ok(())
             }
-            // 见 SystemAction::is_implemented 的文档：这两个依赖第三方 exe。
-            A::SoundControl | A::MuteActiveApp => Err(ExecError::NotImplemented(
-                "system_action (needs third-party binary)",
-            )),
+            A::MuteActiveApp => {
+                // 对应 type2_system.ahk:60-67：静音**当前前台进程**的会话，
+                // 不是静音整台机器。见 kf-engine/src/audio.rs。
+                let pid = super::audio::foreground_pid()
+                    .ok_or(ExecError::Platform("取不到前台进程".into()))?;
+                match super::audio::toggle_mute_for_pid(pid) {
+                    Ok(true) => {
+                        println!("    已静音 (pid {pid})");
+                        Ok(())
+                    }
+                    Ok(false) => {
+                        println!("    已取消静音 (pid {pid})");
+                        Ok(())
+                    }
+                    Err(e) => Err(ExecError::Platform(e)),
+                }
+            }
+            A::SoundControl => {
+                // AHK 是 ActivateOrRun(, "bin\SoundControl.exe") —— 拉起那个 .NET GUI 面板。
+                // Rust 版列出所有音频会话，供后续面板复用；不再依赖那个 exe。
+                let list = super::audio::enumerate_sessions().map_err(ExecError::Platform)?;
+                println!("    音频会话 {} 个:", list.len());
+                for (i, sess) in list.iter().enumerate() {
+                    let kind = if sess.is_system() { "(系统)" } else { "" };
+                    let mute = if sess.muted { "[静音]" } else { "" };
+                    println!("      [{i}] pid={} {kind}{mute}", sess.pid);
+                }
+                Ok(())
+            }
         }
     }
 
