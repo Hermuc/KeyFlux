@@ -82,6 +82,7 @@ pub mod planexpand;
 pub mod platform;
 pub mod resultpayload;
 pub mod runpolicy;
+pub mod sadispatch;
 pub mod selection;
 pub mod selection_get;
 pub mod selection_platform;
