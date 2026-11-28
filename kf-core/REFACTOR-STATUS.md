@@ -375,6 +375,71 @@ kf-engine --config <config.json> --qs-test
 打开任意文件对话框后运行，会列出每个 `#32770` 的标题、分类、目录。
 在有真实桌面的环境下应该能看到 `file_open` / `file_save` 等分类。
 
+### 2.7 AHK 退场评估（Round 109-110，只读）
+
+**核心事实：计划任务启动的已经是 `kf-engine.exe`，不是 AHK。**
+
+```text
+Execute: cmd.exe
+Args: /c ... start "" "D:\Repos\KeyFlux-source\kf-engine\target\release\kf-engine.exe"
+      --config "D:\PortableApps\KeyFlux-compiled\data\config.json" --intercept
+```
+
+当前运行进程：`kf-engine` PID 6372 + `KeyFlux-CommandInput` PID 12148。
+**没有任何 AutoHotkey 进程。** 用户现在用的就是 Rust 版。
+
+## 功能覆盖：全部有对应 Rust 模块
+
+| AHK 组 | 文件数 | 功能 | Rust 模块 |
+|---|---|---|---|
+| `core/` | 16 | KeymapManager / InputHook / 缩略 / IME | `gate` `hotkey` `session` `imehost` `imeguard` `inject` |
+| `rules/` | 8 | SelectedAction 规则匹配与分发 | `sadispatch` `textmatch` `textfeature` `selectedaction` `sahandlers` |
+| `commands/` | 3 | 缩写解析 / 模糊匹配 / 建议 | `commandresolver` `fuzzy` `abbrchain` `abbrsuggest` `builtincode` |
+| `actions/` | 12 | 内建动作 type1..type9 | `winaction` `sysaction` `execctx` `actionplan` `executor` `sendseq` |
+| `plugins/` | 5 | 插件宿主 / API 桥 / 脚本 | `pluginmgr` `pluginload` `apibridge` `pluginaction` `scripthost` |
+| `lib/Monitor.ahk` | 1 | 显示器枚举与工作区 | `winexec.rs:852` `MonitorFromWindow` + `GetMonitorInfoW` |
+| `context/` | 1 | 选中内容采集 | `selection` `selection_get` `selection_platform` |
+
+## 生产配置的 ahkCode：3 处，已全部由 Rust 实现
+
+`data/config.json` 里 `actionTypeID: 8` 的 `ahkCode` 共 3 条：
+
+```text
+CenterAndResizeWindow(1740, 1000)
+ProcessExistSendKeyOrRun("TIM.exe", "^!z", "shortcuts\\TIM.lnk")
+ProcessExistSendKeyOrRun("Weixin.exe", "^!w", "shortcuts\\微信.lnk")
+```
+
+这三条**不需要 AHK**：
+- `builtincode.rs` 解析成 `BuiltinCode::{CenterAndResize, ProcessExistSendKeyOrRun}`
+- `executor.rs:152-171` 有完整执行分支
+- 测试覆盖全部三种形态 + `Unrecognized`
+
+## 唯一残留：run_script_with_selected 零生产调用
+
+`sahandlers.rs:532` 的 `run_script_with_selected` 会拼出
+`"<root>\bin\AutoHotkey64.exe" "<root>\data\selected_action_cache.ahk"`。
+
+**但没有任何生产代码调用它** —— 只有定义（532 行）和三处测试（1118 / 1133 / 1155）。
+`ScriptLayout::under_root` 同理。
+
+这是 C6（零 AHK 运行时依赖）的**唯一真实缺口**：不是「用了 AHK」，而是
+「留了一条能用 AHK 的路，但没有调用方」。
+
+生产树里 `bin\AutoHotkey64.exe`（1,279,488 B）仍然存在，因为没人删。
+
+## 退场清单（按风险从低到高）
+
+| 步骤 | 风险 | 说明 |
+|---|---|---|
+| 1. 删除 `run_script_with_selected` + `ScriptLayout` | 低 | 零调用方，删掉不影响任何行为 |
+| 2. 从生产树删除 `AutoHotkey64.exe` | 低 | 无调用方，删掉不改变行为 |
+| 3. 停掉 `GenerateAHK` 生成 `bin\KeyFlux.ahk` | 中 | 该文件当前不被执行（引擎不读），但面板保存时会重新生成 |
+| 4. 删除 `bin\` 下 54 个 `.ahk` | 中 | 需确认没有工具脚本依赖 |
+| 5. 删除 `templates\keyflux.tmpl` 与生成链路 | 高 | 涉及 `settings.exe GenerateAHK`，需同步改面板 |
+
+**步骤 1-2 可以立即做**，风险接近零。步骤 3 之后需要用户确认。
+
 ### 2.5 自动拉起 Everything 未实现
 
 `ChannelInfo.everything_exe` 探到了但没用 —— `-startup` 静默拉起 + 轮询探活

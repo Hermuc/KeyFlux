@@ -198,42 +198,6 @@ impl std::fmt::Display for HandlerError {
 
 impl std::error::Error for HandlerError {}
 
-/// 临时脚本的落地位置。
-///
-/// # 为什么参数化而不是硬编码
-///
-/// AHK 用 `A_WorkingDir`（引擎工作目录）拼出三个路径。Rust 侧不该假设进程
-/// cwd 是什么 —— 那是调用方的知识。这里把三处都做成字段。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ScriptLayout {
-    /// 临时脚本路径（AHK：引擎根 + `data\selected_action_cache.ahk`）。
-    pub script_path: String,
-    /// AHK 解释器路径（AHK：引擎根 + `bin\AutoHotkey64.exe`）。
-    pub interpreter: String,
-    /// 脚本运行时的工作目录（AHK：引擎根 + `data`）。
-    ///
-    /// 🔴 **不是脚本所在目录的巧合**：脚本内容里的相对路径按这个目录解析，
-    /// AHK 原实现就把它设成了 `data`（`Handlers.ahk:111`）。
-    pub working_dir: String,
-}
-
-impl ScriptLayout {
-    /// 按引擎根目录拼出三个路径（等价于 AHK 的 `A_WorkingDir` 展开）。
-    ///
-    /// 路径分隔符统一用反斜杠：目标平台是 Windows，且 AHK 侧硬编码的就是反斜杠。
-    pub fn under_root(root: &str) -> Self {
-        // 🔴 去掉尾部（可能重复的）分隔符，并把正斜杠统一成反斜杠：
-        //    调用方传 "D:/KeyFlux" 与 "D:\KeyFlux\" 必须得到同一个结果，
-        //    否则拼出来的路径风格取决于调用方，无法断言。
-        let root = root.trim_end_matches(['\\', '/']).replace('/', "\\");
-        Self {
-            script_path: format!("{root}\\data\\{SCRIPT_FILE_NAME}"),
-            interpreter: format!("{root}\\bin\\AutoHotkey64.exe"),
-            working_dir: format!("{root}\\data"),
-        }
-    }
-}
-
 /// 取选中内容的**首行并去两端空白**。
 ///
 /// # 与 AHK 的差异（刻意修正）
@@ -490,63 +454,6 @@ pub fn run_replaced<H: HandlerHost>(
     Ok(HandlerOutcome::Done)
 }
 
-/// 生成临时 AHK 脚本的源码（`Handlers.ahk:107`）。
-///
-/// # 🔴 只替换 `%selected%`，不替换 `{selected}`
-///
-/// AHK 只做 `StrReplace(code, "%selected%", ToAHKString(content))` ——
-/// **只有** `%selected%` 这一种形式。
-///
-/// 这与 [`build_run_commands`] 不同（那里两种都认，因为 `Normalize` 两种都替换）。
-/// 这个不对称是 AHK 的现状，不是笔误：脚本片段里的花括号是 **AHK 自身语法**
-/// （`Send("{Enter}")`、`{text}` 字面量前缀），无差别替换会破坏它们。
-///
-/// 替换值是**字符串字面量**（带引号、已转义），因为脚本里这个位置需要一个表达式：
-///
-/// ```text
-/// 模板  MsgBox %selected%
-/// 结果  MsgBox "选中的文字"
-/// ```
-pub fn build_script_source(code: &str, content: &str) -> String {
-    code.replace("%selected%", &to_ahk_string(content))
-}
-
-/// 把 `%selected%` 替换成字符串字面量，写入临时脚本并用 AHK 执行
-/// （`Handlers.ahk:105-112`）。
-///
-/// # 🔴 写文件必须带 BOM
-///
-/// AHK 是 `FileOpen(file, "w", "UTF-8")`。AHK v2 里 `UTF-8` 的语义是
-/// 「**带 BOM** 的 UTF-8」，无 BOM 的写法是 `UTF-8-RAW`。
-///
-/// 这不是可选的细节：脚本内容含中文（选中内容原样嵌入）时，BOM 是解释器判定
-/// 编码的**唯一可靠依据**。缺了它，某些环境会把脚本按 ANSI 解码，中文变乱码
-/// 甚至语法错误。
-///
-/// 所以 BOM 由本模块加，[`HandlerHost::write_text_file`] 只负责写字节。
-///
-/// # 命令行形状
-///
-/// AHK 把解释器路径与脚本路径**无条件**加引号（不是条件加引号）——
-/// AHK 就是这么写的，而且工作目录名完全可能含空格。
-pub fn run_script_with_selected<H: HandlerHost>(
-    host: &mut H,
-    code: &str,
-    content: &str,
-    layout: &ScriptLayout,
-) -> Result<HandlerOutcome, HandlerError> {
-    let source = build_script_source(code, content);
-    // 🔴 U+FEFF 前缀 = AHK 的 UTF-8（带 BOM）写入语义
-    let with_bom = format!("\u{feff}{source}");
-    host.write_text_file(&layout.script_path, &with_bom)
-        .map_err(HandlerError::Host)?;
-
-    let target = format!("\"{}\" \"{}\"", layout.interpreter, layout.script_path);
-    host.run(&target, Some(&layout.working_dir))
-        .map_err(HandlerError::Host)?;
-    Ok(HandlerOutcome::Done)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -605,17 +512,6 @@ mod tests {
                 .iter()
                 .filter_map(|c| match c {
                     Call::Run(t, _) => Some(t.as_str()),
-                    _ => None,
-                })
-                .collect()
-        }
-
-        /// 写过的文件内容。
-        fn written_files(&self) -> Vec<(&str, &str)> {
-            self.calls
-                .iter()
-                .filter_map(|c| match c {
-                    Call::WriteFile(p, s) => Some((p.as_str(), s.as_str())),
                     _ => None,
                 })
                 .collect()
@@ -689,10 +585,6 @@ mod tests {
             }
             Ok(())
         }
-    }
-
-    fn layout() -> ScriptLayout {
-        ScriptLayout::under_root(r"D:\KeyFlux")
     }
 
     // ────────────────────────────────────────────────────────────
@@ -1080,94 +972,4 @@ mod tests {
     // ────────────────────────────────────────────────────────────
     // 脚本落地
     // ────────────────────────────────────────────────────────────
-
-    #[test]
-    fn script_source_replaces_percent_form_with_literal() {
-        // %selected% → 带引号、已转义的字符串字面量
-        assert_eq!(
-            build_script_source("MsgBox %selected%", "hello"),
-            "MsgBox \"hello\""
-        );
-    }
-
-    #[test]
-    fn script_source_leaves_brace_form_untouched() {
-        // 🔴 与 run_replaced 不同：脚本片段里的花括号是 AHK 自身语法，
-        //    无差别替换会破坏 Send("{Enter}") 这类代码。AHK 也只替换 %selected%。
-        assert_eq!(
-            build_script_source("Send(\"{Enter}\")", "x"),
-            "Send(\"{Enter}\")"
-        );
-        assert_eq!(
-            build_script_source("Send(\"{text}{selected}\")", "x"),
-            "Send(\"{text}{selected}\")"
-        );
-    }
-
-    #[test]
-    fn script_source_escapes_embedded_quotes() {
-        // 选中内容含引号/换行时，脚本仍是合法 AHK
-        let src = build_script_source("MsgBox %selected%", "say \"hi\"\nline2");
-        assert_eq!(src, "MsgBox \"say `\"hi`\"`nline2\"");
-    }
-
-    #[test]
-    fn script_is_written_with_utf8_bom_and_then_run() {
-        // 🔴 AHK 的 FileOpen(..., "UTF-8") 带 BOM；缺了它中文内容可能被按 ANSI 解码
-        let mut host = MockHost::new();
-        run_script_with_selected(&mut host, "MsgBox %selected%", "中文", &layout()).unwrap();
-
-        let files = host.written_files();
-        assert_eq!(files.len(), 1);
-        assert_eq!(files[0].0, r"D:\KeyFlux\data\selected_action_cache.ahk");
-        assert_eq!(
-            files[0].1, "\u{feff}MsgBox \"中文\"",
-            "必须以 U+FEFF 开头，其后是替换后的脚本"
-        );
-    }
-
-    #[test]
-    fn script_interpreter_command_line_quotes_both_paths() {
-        // AHK 无条件加引号（不是条件加引号）：工作目录名可能含空格
-        let mut host = MockHost::new();
-        run_script_with_selected(&mut host, "MsgBox 1", "", &layout()).unwrap();
-        assert_eq!(
-            host.runs(),
-            vec![
-                r#""D:\KeyFlux\bin\AutoHotkey64.exe" "D:\KeyFlux\data\selected_action_cache.ahk""#
-            ]
-        );
-        // 工作目录是 data，不是脚本所在目录的巧合 —— 脚本里的相对路径按它解析
-        assert_eq!(
-            host.calls.iter().find_map(|c| match c {
-                Call::Run(_, wd) => Some(wd.clone()),
-                _ => None,
-            }),
-            Some(Some(r"D:\KeyFlux\data".to_string()))
-        );
-    }
-
-    #[test]
-    fn script_write_failure_does_not_run_interpreter() {
-        let mut host = MockHost::new();
-        host.fail_write_file = true;
-        assert!(matches!(
-            run_script_with_selected(&mut host, "MsgBox 1", "", &layout()),
-            Err(HandlerError::Host(_))
-        ));
-        assert!(host.runs().is_empty(), "脚本没写成就不该启动解释器");
-    }
-
-    #[test]
-    fn script_layout_tolerates_trailing_separator() {
-        // 调用方可能传带尾分隔符或不带的根，都该得到同一个结果
-        assert_eq!(
-            ScriptLayout::under_root(r"D:\KeyFlux\"),
-            ScriptLayout::under_root(r"D:\KeyFlux")
-        );
-        assert_eq!(
-            ScriptLayout::under_root("D:/KeyFlux"),
-            ScriptLayout::under_root(r"D:\KeyFlux")
-        );
-    }
 }
