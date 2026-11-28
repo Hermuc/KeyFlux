@@ -302,7 +302,12 @@ impl LegacyConfig {
         self.keymaps
             .iter()
             .find(|k| k.enable && k.name == "Command")
-            .map(|k| k.hotkeys.iter().map(|(a, b)| (a.clone(), b.clone())).collect())
+            .map(|k| {
+                k.hotkeys
+                    .iter()
+                    .map(|(a, b)| (a.clone(), b.clone()))
+                    .collect()
+            })
             .unwrap_or_default()
     }
 }

@@ -204,6 +204,19 @@ mod win_impl {
                                     return CallNextHookEx(None, ncode, wparam, lparam);
                                 }
                             }
+                            // ── 模式锁定
+                            //
+                            // 锁定后模式表不再响应子热键（KeymapManager.ahk:105），
+                            // 但**锁定键自身必须仍可响应**，否则用户解不开锁。
+                            //
+                            // 与挂起同款问题：判定必须在这里做，而「哪些键免疫」
+                            // 只能在启动时算好（钩子回调不能碰配置）。
+                            if is_locked() {
+                                let immune = d.action_id().map(is_lock_immune).unwrap_or(false);
+                                if !immune {
+                                    return CallNextHookEx(None, ncode, wparam, lparam);
+                                }
+                            }
                             if d.blocks() {
                                 if let Some(action) = d.action_id() {
                                     // 动作执行必须**离开**钩子回调：这里只排队
@@ -685,6 +698,7 @@ fn main() {
 
     // 2. 建热键表（走 BindingPlan：会检查 enable、区分伪热键/鼠标键、注册子热键）
     register_suspend_immune(&cfg);
+    register_lock_immune(&cfg);
     let plan = BindingPlan::from_config(&cfg);
     let mut registry = ModeRegistry::new();
     let mut leader = LeaderMachine::new();
@@ -881,6 +895,16 @@ fn main() {
         None => println!("  ! 取不到前台窗口，缩写会话未开始"),
     }
     while win_impl::running() {
+        // 动作线程可能请求退出（KeyFluxExit）—— 必须在主循环收尾，
+        // 不能在动作线程里直接 exit：那会跳过钩子卸载与日志刷新。
+        if REQUEST_EXIT.load(std::sync::atomic::Ordering::SeqCst) {
+            println!("  收到退出请求，正在收尾");
+            win_impl::RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
+        }
+        // 配置重载请求：目前只记录，重建模式表在后续阶段实现。
+        if take_reload_request() {
+            println!("  ! 收到重载请求，但热重载尚未实现（需重启引擎）");
+        }
         // 先泵消息 —— 钩子必须靠消息泵才能持续收到回调
         win_impl::pump_once();
 
@@ -1234,6 +1258,40 @@ fn register_suspend_immune(cfg: &LegacyConfig) {
 /// 该动作 id 是否免疫挂起。
 fn is_suspend_immune(action_id: &str) -> bool {
     SUSPEND_IMMUNE
+        .get()
+        .map(|s| s.contains(action_id))
+        .unwrap_or(false)
+}
+
+/// 锁定模式下仍可用的动作 id 集合（启动时算好）。
+///
+/// 🔴 与 `SUSPEND_IMMUNE` 同款理由：钩子回调里不能遍历配置。
+///
+/// 锁定后模式表不再响应子热键（`KeymapManager.ahk:105`），但**锁定键自身
+/// 必须仍可响应** —— 否则用户锁上就再也解不开，只能杀进程。
+static LOCK_IMMUNE: std::sync::OnceLock<std::collections::HashSet<String>> =
+    std::sync::OnceLock::new();
+
+/// 计算并登记锁定模式下仍可用的动作 id。
+///
+/// 只放行 `ToggleLock`（解锁）与 `Reload`（配置改坏了还能救回来）。
+/// 不放行 `Exit`：锁定时误按退出会让人以为程序崩了。
+fn register_lock_immune(cfg: &LegacyConfig) {
+    let host = RealHost::new();
+    let mut set = std::collections::HashSet::new();
+    for (km, key, act) in cfg.all_actions() {
+        if let Ok(ActionPlan::Keyflux { action }) = ActionPlan::from_legacy(act, &host) {
+            if action.immune_to_lock() {
+                set.insert(format!("{}:{}", km.name, key));
+            }
+        }
+    }
+    let _ = LOCK_IMMUNE.set(set);
+}
+
+/// 该动作在锁定时是否仍可执行。
+fn is_lock_immune(action_id: &str) -> bool {
+    LOCK_IMMUNE
         .get()
         .map(|s| s.contains(action_id))
         .unwrap_or(false)

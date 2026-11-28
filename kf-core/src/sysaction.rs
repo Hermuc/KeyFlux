@@ -155,6 +155,17 @@ impl KeyfluxAction {
         matches!(self, Self::ToggleSuspend | Self::Reload)
     }
 
+    /// 锁定模式下是否仍可执行。
+    ///
+    /// 🔴 锁定后模式表不再响应子热键（`KeymapManager.ahk:105`），但
+    /// **解锁键自身必须仍可用**，否则用户锁上就再也解不开，只能杀进程。
+    ///
+    /// 放行 `ToggleLock`（解锁）与 `Reload`（配置改坏时还能救回来）。
+    /// **不放行 `Exit`**：锁定时误按退出会让人以为程序崩了。
+    pub fn immune_to_lock(&self) -> bool {
+        matches!(self, Self::ToggleLock | Self::Reload)
+    }
+
     /// Rust 侧是否已实现。
     ///
     /// # 8 个动作的实际归属
@@ -244,6 +255,25 @@ mod tests {
             let want = v == 1 || v == 2;
             assert_eq!(a.immune_to_suspend(), want, "valueID {v}");
         }
+    }
+
+    #[test]
+    fn only_toggle_lock_and_reload_are_lock_immune() {
+        // 锁上之后必须还能解锁，否则只能杀进程。
+        // Exit 不在免疫集合里：锁定时误按退出会让人以为程序崩了。
+        for v in 1..=8 {
+            let a = KeyfluxAction::from_value_id(v).unwrap();
+            let want = v == 2 || v == 8;
+            assert_eq!(a.immune_to_lock(), want, "valueID {v}");
+        }
+    }
+
+    #[test]
+    fn lock_immune_never_grants_exit() {
+        // 显式点名 Exit —— 这是最容易被"顺手加上"的一项
+        let exit = KeyfluxAction::from_value_id(3).unwrap();
+        assert_eq!(exit, KeyfluxAction::Exit);
+        assert!(!exit.immune_to_lock(), "锁定时不得放行退出");
     }
 
     #[test]
