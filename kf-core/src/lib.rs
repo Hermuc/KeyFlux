@@ -49,6 +49,7 @@ pub mod expr;
 pub mod fuzzy;
 pub mod gate;
 pub mod hotkey;
+pub mod imehost;
 pub mod inject;
 pub mod mouse;
 pub mod mouserepeat;
