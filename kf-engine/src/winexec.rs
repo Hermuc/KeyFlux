@@ -452,6 +452,57 @@ impl Executor for WinExecutor {
         Ok(())
     }
 
+    fn center_resize(&mut self, width: i32, height: i32) -> Result<(), ExecError> {
+        use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+        if self.dry_run {
+            println!("    [dry-run] center_resize {width}x{height}");
+            return Ok(());
+        }
+        // SAFETY: GetForegroundWindow 无入参。
+        let hwnd = unsafe { GetForegroundWindow() };
+        if hwnd.0.is_null() {
+            return Err(ExecError::WindowNotFound("<foreground>".into()));
+        }
+        self.center_window(hwnd, width, height)
+    }
+
+    fn process_exists(&mut self, name: &str) -> bool {
+        use windows::Win32::Foundation::CloseHandle;
+        use windows::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+
+        // SAFETY: 快照句柄在函数末尾关闭；PROCESSENTRY32W 的 dwSize 必须先填。
+        unsafe {
+            let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+                return false;
+            };
+            let mut entry = PROCESSENTRY32W {
+                dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+                ..Default::default()
+            };
+            let mut ok = Process32FirstW(snap, &mut entry).is_ok();
+            let target = name.to_lowercase();
+            while ok {
+                let end = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
+                let exe = String::from_utf16_lossy(&entry.szExeFile[..end]).to_lowercase();
+                if exe == target {
+                    let _ = CloseHandle(snap);
+                    return true;
+                }
+                ok = Process32NextW(snap, &mut entry).is_ok();
+            }
+            let _ = CloseHandle(snap);
+        }
+        false
+    }
+
     fn window_action(&mut self, action: WindowActionId) -> Result<(), ExecError> {
         use windows::Win32::UI::WindowsAndMessaging::{
             GetForegroundWindow, ShowWindow, SW_MAXIMIZE, SW_MINIMIZE,
@@ -726,6 +777,22 @@ mod tests {
         // options.scroll.onceLineCount 实测默认 1（不是 120）
         assert_eq!(WinExecutor::new().scroll_lines, 1);
         assert_eq!(WinExecutor::from_env().scroll_lines, 1);
+    }
+
+    #[test]
+    fn process_exists_finds_running_process() {
+        // 当前进程自己一定在跑：取其 exe 名验证
+        let mut e = WinExecutor::new();
+        let me = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .unwrap_or_default();
+        assert!(!me.is_empty(), "拿不到自身 exe 名");
+        assert!(e.process_exists(&me), "应找到自身进程 {me}");
+        // 大小写不敏感
+        assert!(e.process_exists(&me.to_uppercase()), "应大小写不敏感");
+        // 不存在的进程
+        assert!(!e.process_exists("definitely-not-a-real-process-xyz.exe"));
     }
 
     #[test]

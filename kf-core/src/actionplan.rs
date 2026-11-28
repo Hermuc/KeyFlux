@@ -60,11 +60,14 @@ pub enum ActionPlan {
     SendKeys { keys: String },
     /// TypeID 7：文本特性（选中文本处理等）。
     TextFeature { value_id: i64 },
-    /// TypeID 8：内置 AHK 代码块。
+    /// TypeID 8：内联 AHK 代码（已识别为强类型）。
     ///
-    /// 🔴 全 Rust 后这一类需要逐个迁移成 Rust 函数；`ahk_code` 保留原文用于
-    /// 迁移期对账与报错定位。
-    BuiltinCode { ahk_code: String },
+    /// 实测配置只出现 3 种形态，见 [`crate::builtincode`]。识别不了的保留原文，
+    /// 执行时显式报错。
+    BuiltinCode {
+        /// 识别结果
+        code: crate::builtincode::BuiltinCode,
+    },
     /// TypeID 9：KeyFlux 自身命令（打开设置、命令框等）。
     Keyflux { value_id: i64 },
 }
@@ -163,9 +166,11 @@ impl ActionPlan {
             8 => {
                 let code = action
                     .ahk_code
-                    .clone()
+                    .as_deref()
                     .ok_or(PlanError::MissingField("ahkCode"))?;
-                Ok(ActionPlan::BuiltinCode { ahk_code: code })
+                Ok(ActionPlan::BuiltinCode {
+                    code: crate::builtincode::parse_builtin_code(code),
+                })
             }
             9 => Ok(ActionPlan::Keyflux {
                 value_id: action
@@ -323,7 +328,10 @@ mod tests {
         assert_eq!(
             p,
             ActionPlan::BuiltinCode {
-                ahk_code: "CenterAndResizeWindow(1740, 1000)".into()
+                code: crate::builtincode::BuiltinCode::CenterAndResize {
+                    width: 1740,
+                    height: 1000
+                }
             }
         );
     }

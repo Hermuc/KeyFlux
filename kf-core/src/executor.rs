@@ -57,6 +57,9 @@ pub trait Executor {
     /// 运行程序 / 打开路径 / URL。
     fn run(&mut self, target: &str, args: Option<&str>) -> Result<(), ExecError>;
 
+    /// 居中并调整窗口大小（`CenterAndResizeWindow`）。
+    fn center_resize(&mut self, width: i32, height: i32) -> Result<(), ExecError>;
+
     /// 窗口动作（TypeID 3）。
     fn window_action(&mut self, action: WindowActionId) -> Result<(), ExecError>;
 
@@ -65,6 +68,9 @@ pub trait Executor {
 
     /// 系统动作（TypeID 2）。
     fn system_action(&mut self, value_id: i64) -> Result<(), ExecError>;
+
+    /// 进程是否在运行。
+    fn process_exists(&mut self, name: &str) -> bool;
 
     /// KeyFlux 自身命令（TypeID 9）。
     fn keyflux(&mut self, value_id: i64) -> Result<(), ExecError>;
@@ -108,12 +114,29 @@ impl ActionPlan {
                     "TextFeature (needs SelectionContext)",
                 ))
             }
-            ActionPlan::BuiltinCode { .. } => {
-                // TypeID 8 是内联 AHK 代码，全 Rust 后必须逐个改写为 Rust 函数
-                Err(ExecError::NotImplemented(
-                    "BuiltinCode (needs per-case port)",
-                ))
-            }
+            ActionPlan::BuiltinCode { code } => match code {
+                // `CenterAndResizeWindow(w, h)` —— 复用窗口居中
+                crate::builtincode::BuiltinCode::CenterAndResize { width, height } => {
+                    ex.center_resize(*width, *height)
+                }
+                // `ProcessExistSendKeyOrRun(pname, key, target)`：进程在就发键，
+                // 不在就启动。**只按进程名判断**，不做窗口匹配
+                // （type1_activate_or_run.ahk:139-145）。
+                crate::builtincode::BuiltinCode::ProcessExistSendKeyOrRun {
+                    process,
+                    keys,
+                    target,
+                } => {
+                    if ex.process_exists(process) {
+                        ex.send_keys(keys)
+                    } else {
+                        ex.run(target, None)
+                    }
+                }
+                crate::builtincode::BuiltinCode::Unrecognized(src) => Err(ExecError::Platform(
+                    format!("unrecognized builtin code: {src}"),
+                )),
+            },
         }
     }
 }
@@ -135,6 +158,10 @@ pub mod mock {
         Run(String, Option<String>),
         /// 窗口动作
         WindowAction(WindowActionId),
+        /// 居中并调整大小
+        CenterResize(i32, i32),
+        /// 查询进程是否存在
+        ProcessExists(String),
         /// 鼠标动作
         MouseAction(MouseAction),
         /// 系统动作
@@ -150,6 +177,8 @@ pub mod mock {
         pub calls: Vec<Call>,
         /// 下一次 `activate_window` 是否返回「找到」
         pub window_found: bool,
+        /// `process_exists` 是否返回 true
+        pub process_alive: bool,
     }
 
     impl MockExecutor {
@@ -176,6 +205,14 @@ pub mod mock {
         fn window_action(&mut self, action: WindowActionId) -> Result<(), ExecError> {
             self.calls.push(Call::WindowAction(action));
             Ok(())
+        }
+        fn center_resize(&mut self, w: i32, h: i32) -> Result<(), ExecError> {
+            self.calls.push(Call::CenterResize(w, h));
+            Ok(())
+        }
+        fn process_exists(&mut self, name: &str) -> bool {
+            self.calls.push(Call::ProcessExists(name.to_string()));
+            self.process_alive
         }
         fn mouse_action(&mut self, action: MouseAction) -> Result<(), ExecError> {
             self.calls.push(Call::MouseAction(action));
@@ -294,17 +331,78 @@ mod tests {
     }
 
     #[test]
+    fn builtin_center_and_resize_dispatches() {
+        let p = ActionPlan::BuiltinCode {
+            code: crate::builtincode::BuiltinCode::CenterAndResize {
+                width: 1740,
+                height: 1000,
+            },
+        };
+        let (calls, _) = run_plan(&p, false);
+        assert_eq!(calls, vec![Call::CenterResize(1740, 1000)]);
+    }
+
+    #[test]
+    fn builtin_process_exist_sends_keys_when_running() {
+        // ProcessExistSendKeyOrRun：进程在 → Send(key)，不启动
+        let p = ActionPlan::BuiltinCode {
+            code: crate::builtincode::BuiltinCode::ProcessExistSendKeyOrRun {
+                process: "Weixin.exe".into(),
+                keys: "^!w".into(),
+                target: "shortcuts/微信.lnk".into(),
+            },
+        };
+        let mut ex = MockExecutor::new();
+        ex.process_alive = true;
+        p.execute(&mut ex).unwrap();
+        assert_eq!(
+            ex.calls,
+            vec![
+                Call::ProcessExists("Weixin.exe".into()),
+                Call::SendKeys("^!w".into()),
+            ],
+            "进程在就发键，绝不 Run"
+        );
+    }
+
+    #[test]
+    fn builtin_process_exist_runs_when_absent() {
+        let p = ActionPlan::BuiltinCode {
+            code: crate::builtincode::BuiltinCode::ProcessExistSendKeyOrRun {
+                process: "Weixin.exe".into(),
+                keys: "^!w".into(),
+                target: "shortcuts/微信.lnk".into(),
+            },
+        };
+        let mut ex = MockExecutor::new();
+        ex.process_alive = false;
+        p.execute(&mut ex).unwrap();
+        assert_eq!(
+            ex.calls,
+            vec![
+                Call::ProcessExists("Weixin.exe".into()),
+                Call::Run("shortcuts/微信.lnk".into(), None),
+            ],
+            "进程不在就 Run，不发键"
+        );
+    }
+
+    #[test]
+    fn builtin_unrecognized_reports_error() {
+        let p = ActionPlan::BuiltinCode {
+            code: crate::builtincode::BuiltinCode::Unrecognized("Foo()".into()),
+        };
+        let (_, r) = run_plan(&p, false);
+        assert!(matches!(r, Err(ExecError::Platform(_))));
+    }
+
+    #[test]
     fn unimplemented_variants_report_explicitly() {
-        // 宁可显式报「未实现」，也不要静默什么都不做
+        // 宁可显式报错，也不要静默什么都不做。
+        // 注意：BuiltinCode 现在**可执行**了，只有 Unrecognized 才报错，
+        // 且报的是 Platform（带原文），不再是 NotImplemented。
         let (_, r1) = run_plan(&ActionPlan::TextFeature { value_id: 1 }, false);
         assert!(matches!(r1, Err(ExecError::NotImplemented(_))));
-        let (_, r2) = run_plan(
-            &ActionPlan::BuiltinCode {
-                ahk_code: "Foo()".into(),
-            },
-            false,
-        );
-        assert!(matches!(r2, Err(ExecError::NotImplemented(_))));
     }
 
     #[test]
@@ -326,7 +424,7 @@ mod tests {
             ActionPlan::SendKeys { keys: "a".into() },
             ActionPlan::TextFeature { value_id: 1 },
             ActionPlan::BuiltinCode {
-                ahk_code: "x".into(),
+                code: crate::builtincode::BuiltinCode::Unrecognized("x".into()),
             },
             ActionPlan::Keyflux { value_id: 1 },
         ];

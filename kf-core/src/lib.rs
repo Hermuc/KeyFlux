@@ -31,6 +31,7 @@
 pub mod action;
 pub mod actionplan;
 pub mod binding;
+pub mod builtincode;
 pub mod chord;
 pub mod config;
 pub mod executor;
@@ -45,6 +46,7 @@ pub mod winaction;
 pub use action::{Action, ActionContext, ActionError, ActionRegistry, ActionSource};
 pub use actionplan::{ActionPlan, PlanError};
 pub use binding::{BindingPlan, LoadedBinding, LoadedMode, SkipReason, Skipped};
+pub use builtincode::{parse_builtin_code, BuiltinCode};
 pub use chord::{parse_ahk_hotkey, Device, ParsedHotkey};
 pub use config::migrate::WinMatch;
 pub use executor::{ExecError, Executor};
