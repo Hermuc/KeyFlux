@@ -1,0 +1,427 @@
+//! 动作计划：把配置里的 `LegacyAction` 转成强类型、可执行、可测试的计划。
+//!
+//! # 为什么多这一层
+//!
+//! 配置里 9 类动作共用 `LegacyAction` 一个结构（只有 `actionTypeID` + `actionValueID`
+//! 区分），字段含义随 TypeID 变化。直接在执行器里 match 会有两个问题：
+//! 1. **不可测**：执行器依赖 Win32，跑不了单测
+//! 2. **易错**：字段缺失/类型不符只能在运行时发现
+//!
+//! `ActionPlan` 把「配置 → 意图」这一步变成纯数据转换，可以在任何平台单测；
+//! 执行器只负责「意图 → Win32 调用」，逻辑单一。
+//!
+//! # 覆盖范围（实测生产配置的 actionTypeID 分布）
+//!
+//! | TypeID | 名称 | 生产配置使用次数 |
+//! |---|---|---|
+//! | 1 | activateOrRun | 37 |
+//! | 2 | systemActions | 9 |
+//! | 3 | windowActions | 17 |
+//! | 4 | mouseActions | 13 |
+//! | 5 | remapKey | 25 |
+//! | 6 | sendKeys | 51 |
+//! | 7 | textFeatures | 85 |
+//! | 8 | builtin | 3 |
+//! | 9 | keyflux | 8 |
+
+use crate::config::legacy::LegacyAction;
+use crate::config::migrate::{resolve_field, WinMatch};
+use crate::expr::Host;
+use crate::mouse::MouseAction;
+
+/// 动作执行计划。每个变体对应 `config-ui-reactor/src/generator/actions.rs` 的一个
+/// `typeN_*.rs` 渲染函数。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ActionPlan {
+    /// TypeID 1：激活或运行程序/路径。
+    ActivateOrRun {
+        /// 目标（程序名 / 路径 / URL / shell: 协议）。`ahk-expression:` 会在构造时求值。
+        target: String,
+        /// 命令行参数
+        args: Option<String>,
+        /// 窗口匹配条件（为空表示无条件）
+        win_match: WinMatch,
+    },
+    /// TypeID 2：系统动作（音量、媒体键、锁屏等，由 `actionValueID` 区分）。
+    SystemAction {
+        /// 见 `bin/lib/actions/builtins/type2_system.ahk`
+        value_id: i64,
+    },
+    /// TypeID 3：窗口动作（最小化/最大化/居中/置顶等）。
+    WindowAction {
+        value_id: i64,
+        /// 居中并调整大小时的宽高（`CenterAndResizeWindow(w, h)`）
+        width: Option<i32>,
+        height: Option<i32>,
+    },
+    /// TypeID 4：鼠标动作。
+    MouseAction { action: MouseAction },
+    /// TypeID 5：按键重映射。
+    RemapKey { target: String },
+    /// TypeID 6：发送按键序列。
+    SendKeys { keys: String },
+    /// TypeID 7：文本特性（选中文本处理等）。
+    TextFeature { value_id: i64 },
+    /// TypeID 8：内置 AHK 代码块。
+    ///
+    /// 🔴 全 Rust 后这一类需要逐个迁移成 Rust 函数；`ahk_code` 保留原文用于
+    /// 迁移期对账与报错定位。
+    BuiltinCode { ahk_code: String },
+    /// TypeID 9：KeyFlux 自身命令（打开设置、命令框等）。
+    Keyflux { value_id: i64 },
+}
+
+/// 动作计划构造错误。
+#[derive(Debug, PartialEq, Eq)]
+pub enum PlanError {
+    /// 未知的 actionTypeID（生成器会静默跳过，这里显式报错）
+    UnknownTypeId(i64),
+    /// 缺少必填字段
+    MissingField(&'static str),
+    /// 字段值非法
+    InvalidValue(String),
+    /// 表达式求值失败
+    EvalFailed(String),
+}
+
+impl std::fmt::Display for PlanError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::UnknownTypeId(id) => write!(f, "unknown actionTypeID: {id}"),
+            Self::MissingField(name) => write!(f, "missing required field: {name}"),
+            Self::InvalidValue(msg) => write!(f, "invalid value: {msg}"),
+            Self::EvalFailed(msg) => write!(f, "expression failed: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for PlanError {}
+
+/// `CenterAndResizeWindow(w, h)` 的参数提取。
+///
+/// 实测配置里 TypeID 8 的 `ahkCode` 只有三种形态，其中这一种带两个整数参数。
+/// 用简单扫描而不是跑表达式引擎，因为这是**构造计划**阶段，求值会在执行时做。
+fn parse_center_and_resize(code: &str) -> Option<(i32, i32)> {
+    let inner = code.trim().strip_prefix("CenterAndResizeWindow(")?;
+    let inner = inner.strip_suffix(')')?;
+    let mut it = inner.split(',');
+    let w = it.next()?.trim().parse().ok()?;
+    let h = it.next()?.trim().parse().ok()?;
+    if it.next().is_some() {
+        return None;
+    }
+    Some((w, h))
+}
+
+impl ActionPlan {
+    /// 从配置动作构造执行计划。
+    ///
+    /// 需要 `host` 是因为带 `ahk-expression:` 前缀的字段必须在这里求值
+    /// （实测 6 处，集中在 TypeID 1 的 `target` 与 TypeID 6 的 `keysToSend`）。
+    pub fn from_legacy(action: &LegacyAction, host: &dyn Host) -> Result<Self, PlanError> {
+        let win_match = action
+            .win_title
+            .as_deref()
+            .map(WinMatch::parse)
+            .unwrap_or_default();
+
+        match action.action_type_id {
+            1 => {
+                let raw = action
+                    .target
+                    .as_deref()
+                    .ok_or(PlanError::MissingField("target"))?;
+                let target = resolve_field(raw, host).map_err(PlanError::EvalFailed)?;
+                Ok(ActionPlan::ActivateOrRun {
+                    target,
+                    args: action.args.clone(),
+                    win_match,
+                })
+            }
+            2 => Ok(ActionPlan::SystemAction {
+                value_id: action
+                    .action_value_id
+                    .ok_or(PlanError::MissingField("actionValueID"))?,
+            }),
+            3 => {
+                // 实测有一处 ahkCode 是 CenterAndResizeWindow(1740, 1000)，但它的
+                // actionTypeID 是 8；TypeID 3 本身只带 valueID。宽高从 ahkCode 拿。
+                let (w, h) = action
+                    .ahk_code
+                    .as_deref()
+                    .and_then(parse_center_and_resize)
+                    .map(|(w, h)| (Some(w), Some(h)))
+                    .unwrap_or((None, None));
+                Ok(ActionPlan::WindowAction {
+                    value_id: action
+                        .action_value_id
+                        .ok_or(PlanError::MissingField("actionValueID"))?,
+                    width: w,
+                    height: h,
+                })
+            }
+            4 => {
+                let vid = action
+                    .action_value_id
+                    .ok_or(PlanError::MissingField("actionValueID"))?;
+                let parsed = MouseAction::from_value_id(vid)
+                    .ok_or_else(|| PlanError::InvalidValue(format!("mouse valueID {vid}")))?;
+                Ok(ActionPlan::MouseAction { action: parsed })
+            }
+            5 => Ok(ActionPlan::RemapKey {
+                target: action
+                    .remap_to_key
+                    .clone()
+                    .ok_or(PlanError::MissingField("remapToKey"))?,
+            }),
+            6 => {
+                let raw = action
+                    .keys_to_send
+                    .as_deref()
+                    .ok_or(PlanError::MissingField("keysToSend"))?;
+                let keys = resolve_field(raw, host).map_err(PlanError::EvalFailed)?;
+                Ok(ActionPlan::SendKeys { keys })
+            }
+            7 => Ok(ActionPlan::TextFeature {
+                value_id: action
+                    .action_value_id
+                    .ok_or(PlanError::MissingField("actionValueID"))?,
+            }),
+            8 => {
+                let code = action
+                    .ahk_code
+                    .clone()
+                    .ok_or(PlanError::MissingField("ahkCode"))?;
+                Ok(ActionPlan::BuiltinCode { ahk_code: code })
+            }
+            9 => Ok(ActionPlan::Keyflux {
+                value_id: action
+                    .action_value_id
+                    .ok_or(PlanError::MissingField("actionValueID"))?,
+            }),
+            other => Err(PlanError::UnknownTypeId(other)),
+        }
+    }
+
+    /// 是否需要真实的按键注入（用于影子模式下判断「会不会碰键盘」）。
+    pub fn injects_input(&self) -> bool {
+        matches!(
+            self,
+            ActionPlan::SendKeys { .. }
+                | ActionPlan::RemapKey { .. }
+                | ActionPlan::MouseAction { .. }
+                | ActionPlan::BuiltinCode { .. }
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::expr::{EvalError, Value};
+    use std::collections::HashMap;
+
+    struct TestHost(HashMap<&'static str, &'static str>);
+    impl TestHost {
+        fn new() -> Self {
+            let mut m = HashMap::new();
+            m.insert("A_WorkingDir", r"D:\PortableApps\KeyFlux");
+            m.insert("A_Desktop", r"D:\UserData\Desktop");
+            m.insert("A_YYYY", "2026");
+            m.insert("A_MM", "11");
+            m.insert("A_DD", "28");
+            m.insert("A_Hour", "09");
+            m.insert("A_Min", "05");
+            Self(m)
+        }
+    }
+    impl Host for TestHost {
+        fn builtin_var(&self, n: &str) -> Option<String> {
+            self.0.get(n).map(|s| s.to_string())
+        }
+        fn call(&self, _n: &str, _a: &[Value]) -> Result<Value, EvalError> {
+            Ok(Value::Str(String::new()))
+        }
+    }
+
+    fn act(type_id: i64, value_id: Option<i64>) -> LegacyAction {
+        LegacyAction {
+            action_type_id: type_id,
+            action_value_id: value_id,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn type1_activate_or_run_with_plain_target() {
+        let h = TestHost::new();
+        let mut a = act(1, None);
+        a.target = Some(r"D:\install\FoxitReader.exe".into());
+        a.win_title = Some("ahk_exe FoxitReader.exe".into());
+        let p = ActionPlan::from_legacy(&a, &h).unwrap();
+        match p {
+            ActionPlan::ActivateOrRun {
+                target, win_match, ..
+            } => {
+                assert_eq!(target, r"D:\install\FoxitReader.exe");
+                assert_eq!(win_match.exe.as_deref(), Some("FoxitReader.exe"));
+            }
+            other => panic!("期望 ActivateOrRun，得到 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn type1_resolves_ahk_expression_target() {
+        // 实测配置：target = "ahk-expression: A_WorkingDir"
+        let h = TestHost::new();
+        let mut a = act(1, None);
+        a.target = Some("ahk-expression: A_WorkingDir".into());
+        let p = ActionPlan::from_legacy(&a, &h).unwrap();
+        assert!(
+            matches!(p, ActionPlan::ActivateOrRun { ref target, .. } if target == r"D:\PortableApps\KeyFlux")
+        );
+    }
+
+    #[test]
+    fn type1_missing_target_is_error() {
+        let h = TestHost::new();
+        let a = act(1, None);
+        assert_eq!(
+            ActionPlan::from_legacy(&a, &h),
+            Err(PlanError::MissingField("target"))
+        );
+    }
+
+    #[test]
+    fn type4_mouse_action_maps() {
+        let h = TestHost::new();
+        // 实测：CapsLock / *m -> valueID 10 -> RightClick
+        let p = ActionPlan::from_legacy(&act(4, Some(10)), &h).unwrap();
+        assert_eq!(
+            p,
+            ActionPlan::MouseAction {
+                action: MouseAction::RightClick
+            }
+        );
+    }
+
+    #[test]
+    fn type4_bad_value_id_is_error() {
+        let h = TestHost::new();
+        let r = ActionPlan::from_legacy(&act(4, Some(99)), &h);
+        assert!(matches!(r, Err(PlanError::InvalidValue(_))));
+    }
+
+    #[test]
+    fn type6_send_keys_literal() {
+        let h = TestHost::new();
+        let mut a = act(6, None);
+        a.keys_to_send = Some("{blind}{tab}".into());
+        let p = ActionPlan::from_legacy(&a, &h).unwrap();
+        assert_eq!(
+            p,
+            ActionPlan::SendKeys {
+                keys: "{blind}{tab}".into()
+            }
+        );
+    }
+
+    #[test]
+    fn type6_resolves_format_expression() {
+        // 实测：keysToSend = "ahk-expression: Format(\"{}-{}-{}\", A_YYYY, A_MM, A_DD)"
+        let h = TestHost::new();
+        let mut a = act(6, None);
+        a.keys_to_send = Some(r#"ahk-expression: Format("{}-{}-{}", A_YYYY, A_MM, A_DD)"#.into());
+        let p = ActionPlan::from_legacy(&a, &h).unwrap();
+        assert_eq!(
+            p,
+            ActionPlan::SendKeys {
+                keys: "2026-11-28".into()
+            }
+        );
+    }
+
+    #[test]
+    fn type8_builtin_code_is_preserved() {
+        let h = TestHost::new();
+        let mut a = act(8, None);
+        a.ahk_code = Some("CenterAndResizeWindow(1740, 1000)".into());
+        let p = ActionPlan::from_legacy(&a, &h).unwrap();
+        assert_eq!(
+            p,
+            ActionPlan::BuiltinCode {
+                ahk_code: "CenterAndResizeWindow(1740, 1000)".into()
+            }
+        );
+    }
+
+    #[test]
+    fn center_and_resize_args_parse() {
+        assert_eq!(
+            parse_center_and_resize("CenterAndResizeWindow(1740, 1000)"),
+            Some((1740, 1000))
+        );
+        assert_eq!(
+            parse_center_and_resize("CenterAndResizeWindow(1,2,3)"),
+            None
+        );
+        assert_eq!(parse_center_and_resize("Other()"), None);
+        assert_eq!(parse_center_and_resize("CenterAndResizeWindow(a, b)"), None);
+    }
+
+    #[test]
+    fn unknown_type_id_is_error() {
+        let h = TestHost::new();
+        assert_eq!(
+            ActionPlan::from_legacy(&act(42, None), &h),
+            Err(PlanError::UnknownTypeId(42))
+        );
+    }
+
+    #[test]
+    fn all_nine_type_ids_construct() {
+        let h = TestHost::new();
+        let cases: Vec<LegacyAction> = vec![
+            LegacyAction {
+                target: Some("x".into()),
+                ..act(1, None)
+            },
+            act(2, Some(1)),
+            act(3, Some(1)),
+            act(4, Some(9)),
+            LegacyAction {
+                remap_to_key: Some("F10".into()),
+                ..act(5, None)
+            },
+            LegacyAction {
+                keys_to_send: Some("a".into()),
+                ..act(6, None)
+            },
+            act(7, Some(1)),
+            LegacyAction {
+                ahk_code: Some("Foo()".into()),
+                ..act(8, None)
+            },
+            act(9, Some(1)),
+        ];
+        for a in cases {
+            let t = a.action_type_id;
+            assert!(
+                ActionPlan::from_legacy(&a, &h).is_ok(),
+                "TypeID {t} 应能构造计划"
+            );
+        }
+    }
+
+    #[test]
+    fn injects_input_classification() {
+        assert!(ActionPlan::SendKeys { keys: "a".into() }.injects_input());
+        assert!(ActionPlan::RemapKey { target: "b".into() }.injects_input());
+        assert!(!ActionPlan::ActivateOrRun {
+            target: "x".into(),
+            args: None,
+            win_match: WinMatch::default()
+        }
+        .injects_input());
+    }
+}

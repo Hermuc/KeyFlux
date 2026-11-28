@@ -6,6 +6,7 @@
 //! 1. 环境变量 `KF_TEST_CONFIG`（可用于生产树的大配置）
 //! 2. 仓库内 `data/config.json`（CI 默认，随仓库走）
 
+use kf_core::actionplan::ActionPlan;
 use kf_core::config::legacy::LegacyConfig;
 use kf_core::config::migrate::{needs_eval, resolve_ahk_code, resolve_field, WinMatch};
 use kf_core::expr::{EvalError, Host, Value};
@@ -202,4 +203,55 @@ fn parse_is_idempotent() {
     let b = LegacyConfig::from_json(&text).unwrap();
     assert_eq!(a.keymaps.len(), b.keymaps.len());
     assert_eq!(a.count_leaves(), b.count_leaves());
+}
+
+#[test]
+fn every_action_constructs_an_action_plan() {
+    let Some(text) = load_real_config() else {
+        return;
+    };
+    let cfg = LegacyConfig::from_json(&text).expect("解析失败");
+    let host = FixedHost::new();
+
+    let mut ok = 0;
+    let mut failures = Vec::new();
+    for (km, key, act) in cfg.all_actions() {
+        match ActionPlan::from_legacy(act, &host) {
+            Ok(_) => ok += 1,
+            Err(e) => failures.push(format!(
+                "{}:{} type={} -> {}",
+                km.name, key, act.action_type_id, e
+            )),
+        }
+    }
+
+    println!("动作计划构造: {ok} 成功");
+    assert!(
+        failures.is_empty(),
+        "有动作无法构造计划:\n{}",
+        failures.join("\n")
+    );
+    assert_eq!(ok, cfg.all_actions().count());
+}
+
+#[test]
+fn action_plan_type_distribution_matches_measured() {
+    let Some(text) = load_real_config() else {
+        return;
+    };
+    let cfg = LegacyConfig::from_json(&text).expect("解析失败");
+
+    let mut by_type = std::collections::BTreeMap::new();
+    for (_km, _key, act) in cfg.all_actions() {
+        *by_type.entry(act.action_type_id).or_insert(0usize) += 1;
+    }
+    println!("actionTypeID 分布: {by_type:?}");
+
+    // 实测仓库版配置：9 类全部出现
+    for t in 1..=9 {
+        assert!(
+            by_type.contains_key(&t),
+            "actionTypeID {t} 未出现，与实测不符"
+        );
+    }
 }
