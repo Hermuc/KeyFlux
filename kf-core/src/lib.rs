@@ -52,6 +52,7 @@ pub mod resultpayload;
 pub mod runpolicy;
 pub mod selection;
 pub mod sendseq;
+pub mod session;
 pub mod sysaction;
 pub mod textfeature;
 pub mod winaction;

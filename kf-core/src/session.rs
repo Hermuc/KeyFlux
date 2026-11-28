@@ -1,0 +1,350 @@
+//! 命令框输入会话的状态机（对应 `CommandInputHooks.ahk` + `type9_keyflux.ahk:26-115`）。
+//!
+//! # 为什么需要状态机而不是一次函数调用
+//!
+//! 缩写输入是**跨多次按键**的过程：按 CapsLock 开会话，之后每敲一个字符
+//! 判定一次，直到命中、取消或超时。这期间的缓冲、待执行命令、后台窗口
+//! 都要在多次事件之间保持。
+//!
+//! # 状态转移表
+//!
+//! ```text
+//!                  ┌─────────────────────────────────────────┐
+//!                  │  Idle                                   │
+//!                  └──────────────┬──────────────────────────┘
+//!                      begin()     │
+//!                                 ▼
+//!                  ┌─────────────────────────────────────────┐
+//!                  │  Active { buffer, backend }             │
+//!                  └──┬────────┬──────────┬──────────┬───────┘
+//!        push_char()  │        │ enter()  │ esc()    │ timeout()
+//!                     ▼        │          │          │
+//!          decide() 结果        │          │          │
+//!                     │        ▼          ▼          ▼
+//!    ┌────────────────┼───┐  ┌──────────────────────────────┐
+//!    │ Exact/Fuzzy    │   │  │  Ending { pending }          │
+//!    │  → Ending      │   │  └──────────────┬───────────────┘
+//!    │ Suggest        │   │     finish()     │
+//!    │  → 仍 Active   │   │                 ▼
+//!    │ Nothing        │   │             Idle
+//!    └────────────────┘   │
+//! ```
+//!
+//! # 为什么「命中」不立即执行
+//!
+//! `CommandInputHooks.ahk:35-42` 记录了一个真机 bug：命中这一击的字符（终止字符）
+//! 需要经 `EchoTerminalChar` 补投，而「投递 → 命令框处理 → 绘制」需要 1~2 个
+//! 绘制周期。投完立刻执行并隐藏命令框，那个字符就来不及上屏 —— 用户看到
+//! 「最后一个字母不显示」。
+//!
+//! 所以命中后进入 `Ending` 状态，等 `FINISH_DELAY_MS` 再真正执行。
+//!
+//! 🔴 **延迟是 30ms，不是 150ms**。`CommandInputHooks.ahk:42` 的实测结论：
+//! 首版用 150ms，被用户判为「太慢」；30ms ≈ 2 帧（60Hz 下一帧 16.7ms），
+//! 既保证字符上屏，又让「执行」在感知上仍是「打完即执行」。
+//! 不要设 0 —— ≤1 帧有丢字符风险。
+
+use crate::abbrchain::{decide, AbbrOutcome};
+use crate::abbrsuggest::{RegisteredCommand, SuggestOptions};
+use crate::commandresolver::CommandTable;
+use crate::fuzzy::FuzzyOptions;
+
+/// 命中后的收尾延迟（ms）。见模块文档。
+pub const FINISH_DELAY_MS: u64 = 30;
+
+/// 会话状态。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionState {
+    /// 无会话
+    Idle,
+    /// 会话进行中：累积输入，每次变化判定一次
+    Active {
+        /// 已输入的字符
+        buffer: String,
+        /// 会话开始时的前台窗口（命令框会抢走前台，取选中文字要切回去）
+        backend_hwnd: isize,
+    },
+    /// 已命中，等待延迟后执行
+    Ending {
+        /// 要执行的命令（scope, command）
+        pending: (String, String),
+    },
+}
+
+/// 一次字符输入的处理结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CharEffect {
+    /// 继续累积，什么都不做
+    Continue,
+    /// 显示候选（已编码的载荷由调用方发送 0x406）
+    ShowCandidates(Vec<crate::abbrsuggest::Candidate>),
+    /// 命中，应进入 Ending 并安排延迟执行
+    Pending { scope: String, command: String },
+}
+
+/// 会话状态机。
+#[derive(Debug)]
+pub struct InputSession {
+    state: SessionState,
+    scope: String,
+    suggest_opts: SuggestOptions,
+    fuzzy_opts: FuzzyOptions,
+}
+
+impl InputSession {
+    pub fn new(scope: &str) -> Self {
+        Self {
+            state: SessionState::Idle,
+            scope: scope.to_string(),
+            suggest_opts: SuggestOptions::default(),
+            fuzzy_opts: FuzzyOptions::default(),
+        }
+    }
+
+    pub fn state(&self) -> &SessionState {
+        &self.state
+    }
+
+    pub fn is_active(&self) -> bool {
+        matches!(self.state, SessionState::Active { .. })
+    }
+
+    /// 开始会话。`backend_hwnd` 是会话开始时的前台窗口。
+    ///
+    /// 对应 `CommandInputHooks.ahk:78-88` 的 `BeginSession`：
+    /// 记下后台窗口、复位待收尾状态、标记会话激活。
+    ///
+    /// 🔴 复位待收尾状态是必要的：延后收尾的回调**可能跨越会话边界**返回，
+    /// 不复位会让上一会话的命令在本会话里执行。
+    pub fn begin(&mut self, backend_hwnd: isize) {
+        self.state = SessionState::Active {
+            buffer: String::new(),
+            backend_hwnd,
+        };
+    }
+
+    /// 结束会话，返回是否有待执行的命令。
+    ///
+    /// 对应 `EndSession` + `TakePending`（一次性消费，取出即清空）。
+    pub fn end(&mut self) -> Option<(String, String)> {
+        let pending = match &self.state {
+            SessionState::Ending { pending } => Some(pending.clone()),
+            _ => None,
+        };
+        self.state = SessionState::Idle;
+        pending
+    }
+
+    /// 取消会话（Esc / 超时）。不执行任何命令。
+    pub fn cancel(&mut self) {
+        self.state = SessionState::Idle;
+    }
+
+    /// 处理一个输入字符。
+    ///
+    /// 非 `Active` 状态下忽略（返回 `Continue`）—— 延迟收尾期间到达的字符
+    /// 属于下一次输入，不该混进当前会话。
+    pub fn push_char(
+        &mut self,
+        ch: char,
+        table: &CommandTable,
+        registry: &[RegisteredCommand],
+    ) -> CharEffect {
+        let buffer = match &mut self.state {
+            SessionState::Active { buffer, .. } => buffer,
+            _ => return CharEffect::Continue,
+        };
+        buffer.push(ch);
+
+        match decide(
+            table,
+            registry,
+            &self.scope,
+            buffer,
+            self.suggest_opts,
+            self.fuzzy_opts,
+        ) {
+            AbbrOutcome::Exact { scope, command }
+            | AbbrOutcome::FuzzyExecute { scope, command } => {
+                // 命中：进入 Ending，等延迟后执行
+                self.state = SessionState::Ending {
+                    pending: (scope, command),
+                };
+                CharEffect::Continue
+            }
+            AbbrOutcome::Suggest { candidates } => {
+                // 建议层接管：保持 Active，继续累积
+                CharEffect::ShowCandidates(candidates)
+            }
+            AbbrOutcome::FuzzyHint { .. } | AbbrOutcome::Nothing => CharEffect::Continue,
+        }
+    }
+
+    /// 当前缓冲内容（供调试与测试）。
+    pub fn buffer(&self) -> Option<&str> {
+        match &self.state {
+            SessionState::Active { buffer, .. } => Some(buffer.as_str()),
+            _ => None,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commandresolver::{CommandStep, ConditionType, StepAction};
+
+    fn step() -> CommandStep {
+        CommandStep {
+            action: StepAction::SendKeys("x".into()),
+            win_title: String::new(),
+            condition: ConditionType::None,
+        }
+    }
+
+    fn setup(cmds: &[&str]) -> (CommandTable, Vec<RegisteredCommand>) {
+        let mut t = CommandTable::new();
+        let mut r = Vec::new();
+        for c in cmds {
+            t.register("capslock", c, vec![step()]);
+            r.push(RegisteredCommand {
+                scope: "capslock".into(),
+                command: (*c).into(),
+                note: String::new(),
+            });
+        }
+        (t, r)
+    }
+
+    #[test]
+    fn begins_idle_and_becomes_active() {
+        let mut s = InputSession::new("capslock");
+        assert_eq!(s.state(), &SessionState::Idle);
+        s.begin(12345);
+        assert!(s.is_active());
+        assert_eq!(s.buffer(), Some(""));
+    }
+
+    #[test]
+    fn chars_accumulate_in_buffer() {
+        let (t, r) = setup(&["zzz"]);
+        let mut s = InputSession::new("capslock");
+        s.begin(0);
+        assert_eq!(s.push_char('k', &t, &r), CharEffect::Continue);
+        assert_eq!(s.buffer(), Some("k"));
+        assert_eq!(s.push_char('z', &t, &r), CharEffect::Continue);
+        assert_eq!(s.buffer(), Some("kz"));
+    }
+
+    #[test]
+    fn exact_hit_moves_to_ending() {
+        let (t, r) = setup(&["cw"]);
+        let mut s = InputSession::new("capslock");
+        s.begin(0);
+        s.push_char('c', &t, &r);
+        s.push_char('w', &t, &r);
+        match s.state() {
+            SessionState::Ending { pending } => {
+                assert_eq!(pending.0, "capslock");
+                assert_eq!(pending.1, "cw");
+            }
+            other => panic!("命中应进入 Ending，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn suggest_keeps_session_active() {
+        // "kz" 是 "kzm" 的前缀但不是命令 → 建议层，会话保持 Active
+        let (t, r) = setup(&["kzm"]);
+        let mut s = InputSession::new("capslock");
+        s.begin(0);
+        s.push_char('k', &t, &r);
+        let e = s.push_char('z', &t, &r);
+        assert!(matches!(e, CharEffect::ShowCandidates(_)), "应显示候选");
+        assert!(s.is_active(), "建议层不结束会话");
+        assert_eq!(s.buffer(), Some("kz"));
+    }
+
+    #[test]
+    fn end_returns_pending_once_then_clears() {
+        let (t, r) = setup(&["cw"]);
+        let mut s = InputSession::new("capslock");
+        s.begin(0);
+        s.push_char('c', &t, &r);
+        s.push_char('w', &t, &r);
+        assert_eq!(s.end(), Some(("capslock".into(), "cw".into())));
+        assert_eq!(s.end(), None, "一次性消费，第二次必须为空");
+        assert_eq!(s.state(), &SessionState::Idle);
+    }
+
+    #[test]
+    fn cancel_discards_pending() {
+        let (t, r) = setup(&["cw"]);
+        let mut s = InputSession::new("capslock");
+        s.begin(0);
+        s.push_char('c', &t, &r);
+        s.push_char('w', &t, &r);
+        s.cancel();
+        assert_eq!(s.state(), &SessionState::Idle);
+        assert_eq!(s.end(), None, "取消后不该有残留命令");
+    }
+
+    #[test]
+    fn chars_during_ending_are_ignored() {
+        // 延迟收尾期间到达的字符属于下一次输入，不能混进当前会话
+        let (t, r) = setup(&["cw"]);
+        let mut s = InputSession::new("capslock");
+        s.begin(0);
+        s.push_char('c', &t, &r);
+        s.push_char('w', &t, &r);
+        assert!(!s.is_active());
+        assert_eq!(s.push_char('x', &t, &r), CharEffect::Continue);
+        // 状态不变，仍待收尾 cw
+        match s.state() {
+            SessionState::Ending { pending } => assert_eq!(pending.1, "cw"),
+            other => panic!("不该被字符改变，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn begin_while_active_clears_buffer() {
+        // 🔴 上一个测试是从 Ending 状态再 begin —— 那时 buffer 已不在 state 里，
+        //    所以测不到「begin 是否清空缓冲」。这里保持在 Active 状态再 begin。
+        let (t, r) = setup(&["zzzz"]);
+        let mut s = InputSession::new("capslock");
+        s.begin(0);
+        s.push_char('a', &t, &r);
+        s.push_char('b', &t, &r);
+        assert_eq!(s.buffer(), Some("ab"));
+        assert!(s.is_active(), "必须仍在 Active 才测得到缓冲清空");
+        s.begin(999);
+        assert_eq!(s.buffer(), Some(""), "新会话必须从空缓冲开始");
+    }
+
+    #[test]
+    fn chars_when_idle_are_ignored() {
+        let (t, r) = setup(&["cw"]);
+        let mut s = InputSession::new("capslock");
+        assert_eq!(s.push_char('c', &t, &r), CharEffect::Continue);
+        assert_eq!(s.state(), &SessionState::Idle);
+    }
+
+    #[test]
+    fn new_session_resets_previous_pending() {
+        // 延后收尾的回调可能跨越会话边界返回，新会话必须清掉旧待执行
+        let (t, r) = setup(&["cw"]);
+        let mut s = InputSession::new("capslock");
+        s.begin(0);
+        s.push_char('c', &t, &r);
+        s.push_char('w', &t, &r);
+        // 未取走就开新会话
+        s.begin(999);
+        assert_eq!(s.end(), None, "新会话不该继承旧会话的待执行命令");
+    }
+
+    #[test]
+    fn finish_delay_is_30ms_not_150() {
+        // 实测值：150ms 被用户判为太慢，30ms ≈ 2 帧
+        assert_eq!(FINISH_DELAY_MS, 30);
+    }
+}
