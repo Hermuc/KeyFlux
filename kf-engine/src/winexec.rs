@@ -393,8 +393,7 @@ pub fn shell_execute_in(target: &str, args: Option<&str>, workdir: &str) -> Resu
             params
                 .as_ref()
                 .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
-            cwd.as_ref()
-                .map_or(PCWSTR::null(), |c| PCWSTR(c.as_ptr())),
+            cwd.as_ref().map_or(PCWSTR::null(), |c| PCWSTR(c.as_ptr())),
             SW_SHOWNORMAL,
         )
     };

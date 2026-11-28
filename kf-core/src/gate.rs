@@ -221,6 +221,31 @@ impl Gate {
         // 2. 状态机有明确结论时优先
         match &outcome {
             KeyOutcome::EnterMode { mode } => {
+                // 🔴 已经在某个模式里，再按同一个引导键 = **要关掉它**（Round 89e）。
+                //
+                // AHK 不会有这个问题：`EnterCapslockAbbr` 是**阻塞**的
+                // （`KeymapManager.ahk:72-96` 的 `Wait()` 里跑 `KeyWait`），
+                // 会话期间引导键根本不会再触发一次进入。
+                //
+                // Rust 版非阻塞（动作只置标志），所以第二次按 CapsLock 时
+                // 状态机已回到 Idle，又判成 EnterMode —— 模式栈只进不出，
+                // 实测深度一路 2→3→4→5，命令框关不掉。
+                //
+                // 这里把它翻成「退出」：用户按第二下的意图就是关掉。
+                if self.registry.depth() > 1 && self.registry.current_index() == *mode {
+                    let depth = self.registry.depth();
+                    self.registry.exit();
+                    self.in_mode = self.registry.depth() > 1;
+                    // 让调用方知道这是「关掉」而不是「打开」：
+                    // 用 SwallowExitAndRun 且动作 id 留空 —— 只退出，不跑 singlePress。
+                    //
+                    // 不跑 singlePress 是关键：那个动作会**再打开**命令框，
+                    // 正好和用户想要的相反。
+                    let _ = depth;
+                    return Decision::SwallowExitAndRun {
+                        action_id: String::new(),
+                    };
+                }
                 self.registry.enter(*mode);
                 self.in_mode = true;
                 return Decision::Swallow;

@@ -89,6 +89,21 @@ static ABBR_OPEN_REQUESTED: std::sync::atomic::AtomicBool =
 static ABBR_CLOSE_REQUESTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// 命令框当前是否可见（缩写会话进行中）。
+///
+/// # 为什么需要这个独立标志
+///
+/// AHK 的 `EnterCapslockAbbr` 是**阻塞**的 —— 它 `Wait()` 等用户输入，
+/// 期间那个函数还没返回，所以「会话开着」是天然的状态。
+///
+/// Rust 版非阻塞：动作只置 `ABBR_OPEN_REQUESTED` 就返回了。于是「会话开着」
+/// 没有任何地方记录，主循环无从判断「用户按第二下是要关掉」。
+///
+/// 用它来对齐 AHK 的语义：
+///   - `EnterCapslockAbbr` 打开命令框时置 true
+///   - 用户再次按同一个引导键时，主循环看到它为 true → 关闭并清回 false
+static ABBR_BOX_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 mod win_impl {
     use super::*;
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
@@ -278,6 +293,14 @@ mod win_impl {
                                 gate.note_down(vk, at);
                             }
                             let d = gate.decide(ev, current_mods());
+                            // 诊断开关：`KF_DEBUG_DECIDE=1` 时打印每次判定的结果。
+                            //
+                            // 留着不是偷懒 —— 钩子路径的问题（模式不退出、动作不触发）
+                            // 光看「进入模式」日志分不清是「没判定」还是「判错了」。
+                            // 这次就是靠它看出第二次按下被判成 EnterMode 而非 ExitMode。
+                            if std::env::var("KF_DEBUG_DECIDE").as_deref() == Ok("1") {
+                                println!("    [decide] vk=0x{vk:02X} down={down} -> {d:?}");
+                            }
                             // 抬起时算时长。**结果暂不使用** —— BindWindow 的
                             // 动作接线尚未完成（见 winexec.rs 里 BindWindow 分支）。
                             // 这里先把数据采集接通，动作层接线时直接用。
@@ -1512,6 +1535,8 @@ fn main() {
                     println!("  · IME: 会话开始，EchoMode={:?}", echo_mode);
                     if let Err(e) = commandbox::show() {
                         println!("  ✗ 打开命令框失败: {e}");
+                    } else {
+                        ABBR_BOX_VISIBLE.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
                 }
                 None => println!("  ! 取不到前台窗口，缩写会话未开始"),
@@ -1534,9 +1559,57 @@ fn main() {
         //    `退出模式`，之后字符 `is_active()` 为 false 全部丢失。
         //
         //    放在这里：会话刚开时 `is_active()` 已为 true，标记被保留。
+        //
+        // 🔴 但「保留」不能变成「永远不消费」（Round 89e 修）。
+        //
+        //    旧写法是 `if !is_active() && take_pending_exit()` —— `&&` 短路，
+        //    会话一活跃，`take_pending_exit()` 根本不会被调用。
+        //
+        //    后果：CapsLock 弹框后，**再按 CapsLock 关不掉**。用户实测反馈
+        //    「按下能弹出，再次按下不能关闭」，日志里模式深度一路累积 4→5→6→7。
+        //
+        //    正确语义：会话活跃时**不退出模式**（那是上面的理由），
+        //    但标志要保留给「会话结束后」用，而不是让它在活跃期永远得不到处理。
+        //
+        //    这里拆成两步：先看有没有请求，再看能不能执行。
+        //
+        // 🔴 但「会话活跃时关闭命令框」是我加错的（Round 89e 二次修）。
+        //
+        //    `singlePress` 在**抬起**时触发，它置了 pending_exit；如果这里
+        //    看到 `is_active()` 就 hide，等于「按下弹框、一松手就关掉」——
+        //    实测命令框句柄始终是 0，用户根本看不到框。
+        //
+        //    正确语义（对齐 AHK 的阻塞式 `Wait()`）：
+        //      - `singlePress` 触发的退出 = 弹框并**保持**，等用户打字
+        //      - 用户再次按同一个引导键 = 关闭（由 gate 的「同键再按」分支处理，
+        //        那条路径返回 `SwallowExitAndRun { action_id: "" }`）
+        //
+        //    所以这里只在**会话不活跃**时执行模式出栈；会话活跃期间
+        //    不清标志、不隐藏 —— 让 ABBR_CLOSE_REQUESTED 那条路径负责收尾。
         if !abbr_session.is_active() && win_impl::take_pending_exit() {
             let depth = win_impl::gate_exit_mode();
             println!("  -> 退出模式 (深度 {depth})");
+        }
+
+        // 🔴 用户再次按同一个引导键 → 关闭命令框（Round 89e）。
+        //
+        // gate 的「同键再按」分支返回 `SwallowExitAndRun { action_id: "" }`
+        // （空动作 id = 只退出不跑动作），模式栈已经弹回去了。
+        // 但命令框是我们自己开的，gate 不知道它的存在 —— 这里收尾。
+        //
+        // 判据用 `ABBR_BOX_VISIBLE` 而不是 `is_active()`：
+        //   `singlePress` 在抬起时执行，那一刻会话刚 `begin()` 还没结束，
+        //   `is_active()` 为 true，用它会把刚弹出的框立刻关掉（实测句柄恒 0）。
+        if ABBR_BOX_VISIBLE.load(std::sync::atomic::Ordering::SeqCst) && win_impl::gate_depth() <= 1
+        {
+            let _ = commandbox::hide();
+            abbr_session.end();
+            // IME 与提示窗的收尾交给既有的 `ABBR_CLOSE_REQUESTED` 路径 ——
+            // 它们需要 `ImeInputHost` / `TipState` 的可变借用，这里拿不到。
+            // 命令框关掉后用户已经看到结果，那两个是锦上添花。
+            ABBR_CLOSE_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+            ABBR_BOX_VISIBLE.store(false, std::sync::atomic::Ordering::SeqCst);
+            println!("  -> 关闭命令框（再次按引导键）");
         }
 
         // ── 托盘菜单命令
@@ -1552,7 +1625,11 @@ fn main() {
                     win_impl::INTERCEPT.store(!now_paused, Ordering::SeqCst);
                     println!(
                         "  -> {}",
-                        if now_paused { "已暂停（热键失效，打字正常）" } else { "已恢复" }
+                        if now_paused {
+                            "已暂停（热键失效，打字正常）"
+                        } else {
+                            "已恢复"
+                        }
                     );
                 }
                 tray::TrayCommand::Reload => {

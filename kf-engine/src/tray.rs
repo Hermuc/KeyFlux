@@ -57,12 +57,11 @@ mod imp {
         NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
-        DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, LoadIconW,
-        PostQuitMessage, RegisterClassW, SetForegroundWindow, TrackPopupMenu,
-        TranslateMessage, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, TPM_RETURNCMD,
-        TPM_RIGHTBUTTON, WM_APP, WM_COMMAND, WM_DESTROY, WM_RBUTTONUP, WNDCLASSW,
-        WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
+        DispatchMessageW, GetCursorPos, GetMessageW, LoadImageW, PostQuitMessage, RegisterClassW,
+        SetForegroundWindow, TrackPopupMenu, TranslateMessage, LR_LOADFROMFILE, MF_CHECKED,
+        MF_SEPARATOR, MF_STRING, MSG, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND,
+        WM_DESTROY, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
     };
 
     /// 托盘回调消息号。
@@ -80,12 +79,67 @@ mod imp {
     /// 全局发送端 —— 窗口过程是 C 回调，拿不到 Rust 闭包捕获。
     static CMD_TX: std::sync::OnceLock<Sender<TrayCommand>> = std::sync::OnceLock::new();
 
+    /// 找并加载托盘图标。
+    ///
+    /// 查找顺序（与部署形态一致）：
+    ///   1. `<exe 目录>/../bin/icons/logo.ico`  —— 开发态（target/release/）
+    ///   2. `<exe 目录>/icons/logo.ico`        —— 部署态（exe 与 icons 同级）
+    ///   3. `<exe 目录>/../icons/logo.ico`
+    ///
+    /// 都找不到就返回 None，调用方打印警告 —— 空白图标比「假装成功」诚实。
+    fn load_tray_icon() -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+        use windows::core::PCWSTR;
+        use windows::Win32::UI::WindowsAndMessaging::{HICON, IMAGE_ICON, LR_DEFAULTSIZE};
+
+        let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+        let candidates = [
+            exe_dir
+                .join("..")
+                .join("bin")
+                .join("icons")
+                .join("logo.ico"),
+            exe_dir.join("icons").join("logo.ico"),
+            exe_dir.join("..").join("icons").join("logo.ico"),
+        ];
+        for path in candidates {
+            let Ok(path) = path.canonicalize() else {
+                continue;
+            };
+            if !path.is_file() {
+                continue;
+            }
+            let wide: Vec<u16> = path
+                .to_string_lossy()
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            // SAFETY: wide 在调用期间存活；失败返回 null 句柄。
+            let h = unsafe {
+                LoadImageW(
+                    None,
+                    PCWSTR(wide.as_ptr()),
+                    IMAGE_ICON,
+                    0,
+                    0,
+                    LR_LOADFROMFILE | LR_DEFAULTSIZE,
+                )
+            };
+            if let Ok(h) = h {
+                if !h.is_invalid() {
+                    return Some(HICON(h.0));
+                }
+            }
+        }
+        None
+    }
+
     fn nid(hwnd: HWND) -> NOTIFYICONDATAW {
-        let mut n = NOTIFYICONDATAW::default();
-        n.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
-        n.hWnd = hwnd;
-        n.uID = ICON_ID;
-        n
+        NOTIFYICONDATAW {
+            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+            hWnd: hwnd,
+            uID: ICON_ID,
+            ..Default::default()
+        }
     }
 
     fn set_tip(n: &mut NOTIFYICONDATAW, tip: &str) {
@@ -94,12 +148,7 @@ mod imp {
         n.szTip[..utf16.len()].copy_from_slice(&utf16);
     }
 
-    unsafe extern "system" fn wndproc(
-        hwnd: HWND,
-        msg: u32,
-        wp: WPARAM,
-        lp: LPARAM,
-    ) -> LRESULT {
+    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             WM_TRAYICON => {
                 // 只处理右键抬起；左键单击 AHK 版是「暂停」，这里保持一致
@@ -233,9 +282,21 @@ mod imp {
         n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         n.uCallbackMessage = WM_TRAYICON;
         set_tip(&mut n, "KeyFlux");
-        // 用系统默认应用图标：本项目没有内嵌资源，加载 exe 自身图标
-        if let Ok(icon) = unsafe { LoadIconW(Some(hinst.into()), windows::core::PCWSTR(1 as _)) } {
+        // 🔴 图标必须从**外部文件**加载，不能指望 exe 内嵌资源。
+        //
+        // 第一版写的是 `LoadIconW(hinst, PCWSTR(1))` —— 加载 exe 的资源 ID 1。
+        // 但 `kf-engine.exe` 没有 .rc、没有内嵌图标，那个调用返回空，
+        // 结果是**托盘里有个位置但图标是空白**（用户实测反馈）。
+        //
+        // AHK 版同样用外部文件（`KeyFlux.ahk:285`）：
+        //   TraySetIcon("./bin/icons/logo.ico", , true)
+        //
+        // `LoadImageW` + `LR_LOADFROMFILE` 才能读 .ico 文件；
+        // `LoadIconW` 只认 exe 内嵌资源。
+        if let Some(icon) = load_tray_icon() {
             n.hIcon = icon;
+        } else {
+            eprintln!("  ⚠ 找不到托盘图标文件，图标将为空白");
         }
         let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &n) };
 
@@ -263,7 +324,14 @@ mod imp {
             let hwnd = HWND(h as *mut _);
             let mut n = nid(hwnd);
             n.uFlags = NIF_TIP;
-            set_tip(&mut n, if paused { "KeyFlux（已暂停）" } else { "KeyFlux" });
+            set_tip(
+                &mut n,
+                if paused {
+                    "KeyFlux（已暂停）"
+                } else {
+                    "KeyFlux"
+                },
+            );
             let _ = Shell_NotifyIconW(NIM_MODIFY, &n);
         }
     }
