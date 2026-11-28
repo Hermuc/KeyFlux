@@ -1758,6 +1758,15 @@ impl Executor for WinExecutor {
                 Ok(())
             }
             K::OpenSettings => host.open_settings().map_err(ExecError::Platform),
+            // 缩写会话：只置标志，由主循环动命令框（理由见 ABBR_OPEN_REQUESTED）。
+            //
+            // 两个动作语义相同 —— AHK 里 EnterSemicolonAbbr / EnterCapslockAbbr
+            // 都是「进入命令框输入模式」，只是引导键不同（`;` vs CapsLock）。
+            // Rust 版用同一个会话，scope 由主循环的 InputSession 决定。
+            K::EnterCapslockAbbr | K::EnterSemicolonAbbr => {
+                super::ABBR_OPEN_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
             K::ToggleLock => {
                 host.toggle_lock();
                 Ok(())
@@ -1805,8 +1814,8 @@ impl Executor for WinExecutor {
                     )));
                 }
                 Ok(())
-            }
-            _ => Err(ExecError::NotImplemented("keyflux (needs engine state)")),
+            } // 8 个动作已全部覆盖，无需兜底分支。
+              // 加动作时编译器会在此报 non-exhaustive，而不是静默落进 `_ =>`。
         }
     }
 }

@@ -54,6 +54,18 @@ use kf_core::platform::{FolderResolver, KnownFolder};
 /// 与 `ACTIONS` 同款理由：回调阻塞会被系统卸载钩子。
 static SESSION_CHAR: OnceLock<Sender<char>> = OnceLock::new();
 
+/// 动作线程请求开启缩写会话。
+///
+/// 🔴 钩子回调与动作线程都不能直接动命令框：前者不能阻塞，后者的
+///    `PostMessage` 会被 UIPI 挡（实测 ERROR_ACCESS_DENIED）。
+///    统一由主循环执行。
+static ABBR_OPEN_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 动作线程请求关闭缩写会话。
+static ABBR_CLOSE_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 mod win_impl {
     use super::*;
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
@@ -880,20 +892,15 @@ fn main() {
     exec.scroll_lines = cfg.options.scroll.once_line_count_value();
 
     // 缩写输入会话。表与注册表从配置构建一次，循环内只读。
+    //
+    // 🔴 会话**不在启动时打开**（Round 32 的实现错误）：那样引擎一启动就
+    //    弹出命令框。正确行为是按下 CapsLock 时由 EnterCapslockAbbr 动作触发。
     let mut abbr_session = kf_core::session::InputSession::new("capslock");
     let (abbr_table, abbr_registry, abbr_actions) = build_abbr_tables(&cfg);
     println!("  缩写命令: {} 条", abbr_table.len());
     let mut pending_abbr: Option<(String, String, Instant)> = None;
-    // 会话开始：显示命令框并记下前台窗口
-    match commandbox::foreground_hwnd() {
-        Some(h) => {
-            abbr_session.begin(h);
-            if let Err(e) = commandbox::show() {
-                println!("  ✗ 打开命令框失败: {e}");
-            }
-        }
-        None => println!("  ! 取不到前台窗口，缩写会话未开始"),
-    }
+    // 动作线程请求开启缩写会话时置位（钩子回调不能直接动命令框）
+    // 会话由 EnterCapslockAbbr 触发，见下方主循环。
     while win_impl::running() {
         // 动作线程可能请求退出（KeyFluxExit）—— 必须在主循环收尾，
         // 不能在动作线程里直接 exit：那会跳过钩子卸载与日志刷新。
@@ -923,6 +930,26 @@ fn main() {
                     Err(e) => println!("  ✗ 执行 [{action_id}] 失败: {e}"),
                 }
             }
+        }
+
+        // ── 缩写会话的开启/关闭请求
+        //
+        // EnterCapslockAbbr / EnterSemicolonAbbr 动作只置标志，真正动命令框
+        // 必须在这里做（钩子回调不能阻塞，动作线程会被 UIPI 挡）。
+        if ABBR_OPEN_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            match commandbox::foreground_hwnd() {
+                Some(h) => {
+                    abbr_session.begin(h);
+                    if let Err(e) = commandbox::show() {
+                        println!("  ✗ 打开命令框失败: {e}");
+                    }
+                }
+                None => println!("  ! 取不到前台窗口，缩写会话未开始"),
+            }
+        }
+        if ABBR_CLOSE_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let _ = commandbox::hide();
+            abbr_session.end();
         }
 
         // ── 命令框输入会话

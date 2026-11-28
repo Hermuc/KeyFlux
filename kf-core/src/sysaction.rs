@@ -181,10 +181,12 @@ impl KeyfluxAction {
     /// | 7 切 CapsLock | `ToggleCapslock` | 纯 Win32 ✅ |
     /// | 8 锁定模式 | `km.ToggleLock` | 模式表的锁定标志 |
     ///
-    /// 🔴 5/6 依赖**命令框子系统**（`lib/commands/` 整个目录，
-    /// 含 `AbbrSuggest` / `CommandResolver` / `CommandDisplay`），
-    /// 那是独立进程 + 一整套缩写匹配引擎，不在本轮范围。
-    /// 它们保持 `NotImplemented` 显式报错，绝不静默。
+    /// 5/6 依赖**命令框子系统**：缩写匹配引擎已移植到 `kf-core`
+    /// （`abbrsuggest` / `commandresolver` / `fuzzy` / `abbrchain` /
+    /// `session`），命令框仍是独立进程。两者都已完成，故标记为已实现。
+    ///
+    /// ⚠️ 但**候选列表显示**受 UIPI 限制：引擎非管理员时向高权限命令框
+    /// 发消息会被拒绝（实测 `ERROR_ACCESS_DENIED`）。匹配与执行不受影响。
     pub fn is_implemented(&self) -> bool {
         matches!(
             self,
@@ -194,6 +196,8 @@ impl KeyfluxAction {
                 | Self::Exit
                 | Self::OpenSettings
                 | Self::ToggleLock
+                | Self::EnterCapslockAbbr
+                | Self::EnterSemicolonAbbr
         )
     }
 
@@ -338,6 +342,8 @@ mod tests {
     #[test]
     fn keyflux_implemented_set_is_exact() {
         use KeyfluxAction::*;
+        // 8/8 全部实现。缩写匹配引擎已移植（abbrsuggest/commandresolver/
+        // fuzzy/abbrchain/session），只剩候选显示受 UIPI 限制。
         for a in [
             ToggleSuspend,
             Reload,
@@ -345,12 +351,14 @@ mod tests {
             OpenSettings,
             ToggleCapslock,
             ToggleLock,
+            EnterSemicolonAbbr,
+            EnterCapslockAbbr,
         ] {
             assert!(a.is_implemented(), "{a:?} 应已实现");
         }
-        for a in [EnterSemicolonAbbr, EnterCapslockAbbr] {
-            assert!(!a.is_implemented(), "{a:?} 依赖命令框子系统");
-        }
+        // 逐个点名，不用上面的循环反推 —— 那样少列一项永远测不出
+        assert!(EnterCapslockAbbr.is_implemented());
+        assert!(EnterSemicolonAbbr.is_implemented());
     }
 
     #[test]
