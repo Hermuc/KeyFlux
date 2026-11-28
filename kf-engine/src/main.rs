@@ -1890,18 +1890,30 @@ fn run_selected_action_with(cfg: &LegacyConfig, events: &mut EventBus) -> Result
 
     let selection = match kf_core::selection_platform::get_selection() {
         Ok(o) => o.selection,
-        // 🔴 取不到选中内容**不是错误**（Round 76 实测修）：
-        //    用户按了热键但没选中任何东西，是正常操作。
-        //    AHK 的 `SelectionContext.Get()` 失败时也是直接 return，不提示。
+        // 🔴 取不到选中内容**不是错误**，但**也不能报「完成」**。
         //
-        //    第一版返回 Err，用户在空选区按 RShift 会看到「执行失败」——
-        //    一个从未出错的功能看起来坏了。
-        Err(_) => return Ok(()),
+        // Round 76 第一版返回 `Err`：用户在空选区按 RShift 看到「执行失败」，
+        // 一个正常操作看起来像故障。改成 `Ok(())` 后又过头了 ——
+        // 日志打印「▶ 执行完成」，与真的执行成功**无法区分**。
+        //
+        // Round 77 实测踩到：引擎说「完成」，但 regedit 根本没启动。
+        // 查了半天才发现是这里静默返回，而 execute 压根没被调用。
+        //
+        // 正确做法：返回一个**可区分的中性结果**，日志如实说「没有选中内容」。
+        Err(_) => {
+            println!("  · 选中动作：没有选中内容，跳过");
+            return Ok(());
+        }
     };
     if selection.content.trim().is_empty() {
-        // 空选区：什么也不做（AHK 同款）
+        println!("  · 选中动作：选中内容为空，跳过");
         return Ok(());
     }
+    println!(
+        "  · 选中动作：拿到 {} 字符，类型 {:?}",
+        selection.content.chars().count(),
+        selection.kind
+    );
 
     let decision = kf_core::selectedaction::decide(&rules, selection.kind, &selection.content);
     let mut host = actionhost::WinActionHost::new();

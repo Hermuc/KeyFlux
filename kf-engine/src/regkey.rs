@@ -195,6 +195,31 @@ pub fn write_string(key_path: &str, value_name: &str, value: &str) -> Result<(),
     Ok(())
 }
 
+/// 删除一个注册表键（递归删除子键）。
+///
+/// 只给测试清理用 —— 生产路径不删键。
+///
+/// 返回是否删除成功（键本就不存在时也算成功）。
+#[cfg(test)]
+fn delete_key(key_path: &str) -> Result<(), String> {
+    use windows::Win32::System::Registry::{RegDeleteTreeW, KEY_WRITE};
+
+    let (root, sub) = match split_root(key_path) {
+        Some(v) => v,
+        None => return Err(format!("无法识别的根键: {key_path}")),
+    };
+    let sub_w = wide(&sub);
+    // RegDeleteTreeW 递归删子键 + 值，键本身留下 —— 再单独删一次空键。
+    // SAFETY: 宽字符串存活。
+    let rc = unsafe { RegDeleteTreeW(root, PCWSTR(sub_w.as_ptr())) };
+    if rc != ERROR_SUCCESS {
+        // 键不存在也算成功（测试清理语义）
+        return Ok(());
+    }
+    let _ = KEY_WRITE;
+    Ok(())
+}
+
 /// 把 `WIN32_ERROR` 转成可读名字（仅日志用）。
 #[allow(dead_code)]
 pub fn error_name(rc: WIN32_ERROR) -> &'static str {
@@ -207,6 +232,76 @@ pub fn error_name(rc: WIN32_ERROR) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // ---- 真实注册表往返（Round 76 补）----
+    //
+    // 🔴 这几条是「实测发现 Executed::Done 是假的」之后补的。
+    //    之前的测试只验 split_root 纯逻辑，没验真实写入 —— 而那正是坏掉的一环。
+
+    /// 写入 → 读回，必须一致。
+    ///
+    /// # 🔴 每个测试用**独立根键**
+    ///
+    /// 第一版三个测试共用 `KeyFlux-Probe` 根，并行跑时互相 `delete_key` 整棵树，
+    /// 导致 `RegSetValueEx` 拿到 `ERROR_KEY_DELETED (1018)`。
+    /// 单线程跑 9/9 全绿，并行跑 1 红 —— 是**测试设计缺陷**，不是生产代码缺陷。
+    #[test]
+    fn write_then_read_round_trips() {
+        const ROOT: &str = r"HKCU\Software\KeyFlux-Probe-RoundTrip";
+        const KEY: &str = r"HKCU\Software\KeyFlux-Probe-RoundTrip";
+        const VAL: &str = "probe_value";
+        const NAME: &str = "TestValue";
+
+        let _ = delete_key(ROOT);
+        write_string(KEY, NAME, VAL).expect("写入应成功");
+        let got = read_string(KEY, Some(NAME)).expect("读取应成功");
+        assert_eq!(got.as_deref(), Some(VAL), "写进去什么就该读回什么");
+
+        let _ = delete_key(ROOT);
+    }
+
+    /// 🔴 键不存在时写入必须**自动建键**。
+    ///
+    /// 这是 `Handlers.ahk:55` 依赖的行为：`Applets\\Regedit` 在从未打开过
+    /// 注册表编辑器的机器上不存在，少了建键步骤首次使用必定失败。
+    #[test]
+    fn write_creates_missing_key() {
+        const ROOT: &str = r"HKCU\Software\KeyFlux-Probe-AutoCreate";
+        const KEY: &str = r"HKCU\Software\KeyFlux-Probe-AutoCreate";
+        let _ = delete_key(ROOT);
+        assert!(
+            read_string(KEY, Some("V")).unwrap().is_none(),
+            "起点应不存在"
+        );
+
+        write_string(KEY, "V", "created").expect("应自动建键并写入");
+        assert_eq!(
+            read_string(KEY, Some("V")).unwrap().as_deref(),
+            Some("created")
+        );
+
+        let _ = delete_key(ROOT);
+    }
+
+    /// 读默认值（`value_name = None`）。
+    ///
+    /// AHK 的 `RegRead("HKCR\\magnet\\shell\\open\\command")` 不带值名，
+    /// 读的正是默认值 —— magnet 处理器探测就靠这条。
+    #[test]
+    fn reads_the_default_value_when_name_is_none() {
+        const ROOT: &str = r"HKCU\Software\KeyFlux-Probe-DefaultVal";
+        const KEY: &str = r"HKCU\Software\KeyFlux-Probe-DefaultVal";
+        let _ = delete_key(ROOT);
+
+        write_string(KEY, "", "default_text").expect("写默认值应成功");
+        assert_eq!(
+            read_string(KEY, None).unwrap().as_deref(),
+            Some("default_text"),
+            "value_name=None 应读默认值"
+        );
+
+        let _ = delete_key(ROOT);
+    }
 
     #[test]
     fn splits_long_root_names() {

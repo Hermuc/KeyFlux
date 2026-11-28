@@ -134,6 +134,59 @@ fn run_with_dir(target: &str, dir: &str) -> Result<(), String> {
 mod tests {
     use super::*;
 
+    /// 🔴 端到端：注册表路径真的会启动 regedit，并写入 LastKey。
+    ///
+    /// # 这条测试补的是什么
+    ///
+    /// Round 76 实测：引擎打印「执行完成」，但 regedit 没启动。
+    /// 当时以为是 `execute` 坏了 —— 实际是 `get_selection` 拿不到内容，
+    /// 根本没走到 `execute`。
+    ///
+    /// 这条测试**绕开 get_selection**，直接验 `execute` 的行为，
+    /// 把「动作执行」与「取选中内容」两个环节分开证明。
+    #[test]
+    fn registry_path_actually_launches_regedit() {
+        use kf_core::selectedaction::{execute, Executed, Rule};
+
+        const LASTKEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Applets\Regedit";
+
+        // 记下原值，测完恢复
+        let before = crate::regkey::read_string(LASTKEY, Some("LastKey"))
+            .ok()
+            .flatten();
+
+        let mut host = WinActionHost::new();
+        let rule = Rule {
+            entry: kf_core::selectedaction::Entry {
+                match_type: kf_core::selectedaction::MatchType::TextType,
+                match_value: "path".to_string(),
+                key: 1,
+            },
+            action: "open_path".to_string(),
+            action_value: String::new(),
+            working_dir: String::new(),
+            name: "open_path".to_string(),
+        };
+
+        let content = r"HKCU\Control Panel\Desktop";
+        let result = execute(&rule, content, &mut host);
+
+        // 恢复 LastKey
+        if let Some(v) = before {
+            let _ = crate::regkey::write_string(LASTKEY, "LastKey", &v);
+        }
+
+        assert_eq!(result, Executed::Done, "注册表路径应执行成功");
+
+        // regedit 是异步启动的，给它一点时间
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        let running = crate::winexec::process_exists_by_name("regedit.exe");
+        if running {
+            let _ = crate::winexec::close_process_and_wait("regedit.exe", 2000);
+        }
+        assert!(running, "execute 返回 Done，就必须真的启动了 regedit");
+    }
+
     #[test]
     fn new_constructs_without_side_effects() {
         // 构造不该碰任何系统资源

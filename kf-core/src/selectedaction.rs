@@ -33,7 +33,12 @@
 //! 这不是本模块可以简化掉菜单的理由：用户加第二条 entry 就会用到，
 //! 而 `samenu` 已有 54 个测试覆盖它。
 
-use crate::sadispatch::{Dispatch, Entry, MatchType};
+use crate::sadispatch::Dispatch;
+// 🔴 必须 re-export：`Rule` 的 `entry` 字段是 `pub` 的 `Entry`，
+//    但 `Entry` 若只 `use` 进来就是私有的 —— 外部能拿到 `Rule` 却**构造不出它**。
+//    实测踩到：kf-engine 想写一条 `execute` 的端到端测试，卡在 `Entry is private`。
+//    这不是测试的问题，是公开 API 缺了一块。
+pub use crate::sadispatch::{Entry, MatchType};
 use crate::selection::SelectionKind;
 
 /// 一条可执行的规则（`Entry` + 执行所需的字段）。
