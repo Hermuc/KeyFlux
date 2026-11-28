@@ -1,0 +1,112 @@
+# 把计划任务 KeyFlux 从 AHK 版切到 Rust 版，或切回。
+#
+# 用法（需要管理员）：
+#   .\switch-engine.ps1 -To Rust
+#   .\switch-engine.ps1 -To Ahk
+#   .\switch-engine.ps1 -Status
+#
+# 🔴 为什么必须原子切换：
+#   kf-core/HOOK-CHAIN.md 实测证明，两个拦截型低级键盘钩子不能共存 ——
+#   后装的先进链，先收到的一旦吞键就截断链，另一个完全收不到。
+#   所以必须先停一个、再起另一个，中间的空窗期热键失效但键盘本身正常。
+
+param(
+  [Parameter(Mandatory = $false)]
+  [ValidateSet('Rust', 'Ahk', 'Status')]
+  [string]$To = 'Status',
+
+  # 引擎 exe 路径（默认取仓库 debug 构建）
+  [string]$RustExe = 'D:\Repos\KeyFlux-source\kf-engine\target\release\kf-engine.exe',
+
+  # 生产配置（Rust 版读同一份 config.json）
+  [string]$Config = 'D:\PortableApps\KeyFlux-compiled\data\config.json',
+
+  # 日志落点
+  [string]$Log = 'D:\PortableApps\KeyFlux-compiled\logs\kf-engine.log'
+)
+
+$ErrorActionPreference = 'Stop'
+$TaskName = 'KeyFlux'
+
+function Show-Status {
+  Write-Host '=== 当前状态 ===' -ForegroundColor Cyan
+
+  $ahk = Get-Process -Name 'KeyFlux' -ErrorAction SilentlyContinue
+  $rust = Get-Process -Name 'kf-engine' -ErrorAction SilentlyContinue
+
+  Write-Host ('  AHK  引擎: ' + $(if ($ahk) { "运行中 PID $($ahk.Id -join ',')" } else { '未运行' }))
+  Write-Host ('  Rust 引擎: ' + $(if ($rust) { "运行中 PID $($rust.Id -join ',')" } else { '未运行' }))
+
+  if ($ahk -and $rust) {
+    Write-Host '  ⚠ 两个引擎同时在跑 —— 钩子链会互相踩踏（见 HOOK-CHAIN.md）' -ForegroundColor Red
+  }
+
+  $t = schtasks /Query /TN $TaskName /XML 2>$null
+  if ($LASTEXITCODE -eq 0) {
+    $cmd = if ($t -match '<Command>(.*?)</Command>') { $Matches[1] } else { '?' }
+    $arg = if ($t -match '<Arguments>(.*?)</Arguments>') { $Matches[1] } else { '?' }
+    Write-Host "  计划任务: $cmd $arg"
+  } else {
+    Write-Host '  计划任务: 查询失败（需管理员）' -ForegroundColor Yellow
+  }
+}
+
+function Stop-Both {
+  foreach ($n in @('KeyFlux', 'kf-engine')) {
+    $p = Get-Process -Name $n -ErrorAction SilentlyContinue
+    if ($p) {
+      Write-Host "  停止 $n (PID $($p.Id -join ','))"
+      $p | Stop-Process -Force -ErrorAction SilentlyContinue
+      Start-Sleep -Milliseconds 400
+    }
+  }
+}
+
+function Set-TaskToRust {
+  if (-not (Test-Path $RustExe)) {
+    throw "Rust 引擎不存在: $RustExe`n先构建: cargo build --release --manifest-path D:\Repos\KeyFlux-source\kf-engine\Cargo.toml"
+  }
+  if (-not (Test-Path $Config)) { throw "配置不存在: $Config" }
+
+  # 与 AHK 版同样的形态：cmd.exe /c if exist <exe> start "" <exe> <args>
+  # 这样任务属性里能直接看到完整命令行，便于回滚时比对。
+  $inner = 'if exist "{0}" start "" "{0}" --config "{1}" --log "{2}" --intercept' -f $RustExe, $Config, $Log
+  $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument ("/c $inner") `
+    -WorkingDirectory 'D:\PortableApps\KeyFlux-compiled'
+
+  Write-Host '  写入计划任务（Rust 版，--intercept）'
+  Set-ScheduledTask -TaskName $TaskName -Action $action | Out-Null
+}
+
+function Set-TaskToAhk {
+  $ahkExe = 'D:\PortableApps\KeyFlux-compiled\KeyFlux.exe'
+  $inner = 'if exist "{0}" start "" "{0}"' -f $ahkExe
+  $action = New-ScheduledTaskAction -Execute 'cmd.exe' -Argument ("/c $inner") `
+    -WorkingDirectory 'D:\PortableApps\KeyFlux-compiled'
+
+  Write-Host '  写入计划任务（AHK 版，回滚）'
+  Set-ScheduledTask -TaskName $TaskName -Action $action | Out-Null
+}
+
+switch ($To) {
+  'Status' { Show-Status }
+
+  'Rust' {
+    Write-Host '=== 切换到 Rust 引擎 ===' -ForegroundColor Cyan
+    Write-Host '  🔴 空窗期：热键失效，但打字/鼠标/系统快捷键正常。' -ForegroundColor Yellow
+    Stop-Both
+    Set-TaskToRust
+    Start-ScheduledTask -TaskName $TaskName
+    Start-Sleep -Seconds 3
+    Show-Status
+  }
+
+  'Ahk' {
+    Write-Host '=== 回滚到 AHK 引擎 ===' -ForegroundColor Cyan
+    Stop-Both
+    Set-TaskToAhk
+    Start-ScheduledTask -TaskName $TaskName
+    Start-Sleep -Seconds 3
+    Show-Status
+  }
+}

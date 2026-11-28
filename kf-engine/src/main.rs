@@ -370,7 +370,90 @@ mod win_impl {
 
 // ───────────────────────── 主程序 ─────────────────────────
 
+/// 单实例保护。
+///
+/// # 为什么必须有
+///
+/// 两个 kf-engine 同时跑时，各自装一个 `WH_KEYBOARD_LL`。按
+/// `kf-core/HOOK-CHAIN.md` 的实测：后装的先进链，先收到的若吞键就截断链。
+/// 结果是**两个实例互相踩踏** —— 谁先收到取决于启动顺序，行为不可预测。
+/// 更糟的是两个实例各自维护 `ModeRegistry`，模式状态会分叉。
+///
+/// # 为什么用命名 Mutex 而不是锁文件
+///
+/// 命名 Mutex 由内核管理：进程崩溃时句柄自动释放，不会留下「上次没清干净
+/// 导致这次起不来」的僵局。锁文件需要额外处理 PID 复用与残留判断。
+///
+/// 返回 `None` 表示已有实例在跑。调用方应立即退出。
+///
+/// 🔴 句柄必须在进程生命周期内**一直持有**。一旦 drop 掉，Mutex 就释放了，
+/// 后来的实例会误以为没人占用。
+/// 当前本地时间的 `HH:MM:SS` 形式（日志前缀用）。
+///
+/// 不引入 chrono：这里只需要「哪次启动」，完整日期由文件系统时间戳提供。
+fn now_stamp() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    // 东八区：UTC+8。硬编码时区偏移是**有意的简化** —— 日志时间只用于
+    // 对齐「哪次启动」，精确到秒足够，不值得为此引入时区库。
+    let local = (secs + 8 * 3600) % 86400;
+    format!(
+        "{:02}:{:02}:{:02}",
+        local / 3600,
+        (local % 3600) / 60,
+        local % 60
+    )
+}
+
+fn acquire_single_instance() -> Option<windows::Win32::Foundation::HANDLE> {
+    use windows::core::PCWSTR;
+    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows::Win32::System::Threading::CreateMutexW;
+
+    // 名字带 Global\ 前缀：跨会话可见，避免「用户 A 跑着，用户 B 也能起一个」。
+    // 对单用户桌面工具这已足够；若要严格限制到本会话，去掉 Global\ 即可。
+    let name: Vec<u16> = "Global\\KeyFlux-Rust-Engine-v1"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+
+    // SAFETY: name 以 NUL 结尾；无其它指针参数。
+    let h = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) };
+    match h {
+        Ok(h) => {
+            // SAFETY: GetLastError 无参数。
+            if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+                // 已有实例：关掉自己刚拿到的句柄，返回 None
+                let _ = unsafe { windows::Win32::Foundation::CloseHandle(h) };
+                None
+            } else {
+                Some(h)
+            }
+        }
+        Err(_) => {
+            // 创建失败（极罕见）：不阻止启动，但要说清楚
+            eprintln!("警告: 单实例保护不可用（CreateMutexW 失败）");
+            None
+        }
+    }
+}
+
 fn main() {
+    // 🔴 必须在做任何事之前：两个实例会互相踩踏钩子链（见 kf-core/HOOK-CHAIN.md）。
+    //    句柄绑定到 `_instance_guard` 的生命周期，进程结束才释放。
+    let _instance_guard = match acquire_single_instance() {
+        Some(h) => h,
+        None => {
+            eprintln!("错误: 已有 kf-engine 实例在运行。");
+            eprintln!("      两个实例会各自安装低级键盘钩子，按 HOOK-CHAIN.md 的实测，");
+            eprintln!("      后装的先进链且吞键会截断链 —— 行为不可预测。");
+            std::process::exit(4);
+        }
+    };
+
     let args: Vec<String> = std::env::args().collect();
     let config_path = arg_value(&args, "--config").unwrap_or_else(|| {
         let mut p = std::env::current_exe().unwrap_or_default();
@@ -542,7 +625,32 @@ fn main() {
     }
 
     // 4. 日志文件（缓冲写：每秒 flush 一次，避免每键一次系统调用拖慢消费）
-    let mut log_file = log_path.and_then(|p| std::fs::File::create(&p).ok());
+    //
+    // 🔴 追加而不是覆盖：崩溃后重启时，上次的记录正是排查依据。
+    //    `File::create` 会把它清掉 —— 那等于每次重启都销毁现场。
+    //    父目录不存在时先建，否则 `--log logs\x.log` 会静默失败。
+    let mut log_file = log_path.and_then(|p| {
+        if let Some(dir) = std::path::Path::new(&p).parent() {
+            if !dir.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+        }
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&p)
+        {
+            Ok(mut f) => {
+                use std::io::Write;
+                let _ = writeln!(f, "\n=== kf-engine 启动 {} ===", now_stamp());
+                Some(f)
+            }
+            Err(e) => {
+                eprintln!("警告: 无法打开日志文件 {p}: {e}");
+                None
+            }
+        }
+    });
     let mut pending: Vec<String> = Vec::new();
     let mut last_flush = Instant::now();
 
