@@ -9,6 +9,7 @@
 //! 本模块给实现。这样**分派逻辑**能用假宿主测，**真实副作用**隔离在这里。
 
 use kf_core::sahandlers::HandlerHost;
+use kf_core::samenu::MenuSurface;
 use kf_core::selectedaction::ActionHost;
 
 /// 真实的 Win32 宿主。
@@ -129,6 +130,103 @@ fn run_with_dir(target: &str, dir: &str) -> Result<(), String> {
     }
     result
 }
+
+
+/// 弹菜单让用户按序号选一条规则，返回选中的下标。
+///
+/// 对应 AHK `SelectedAction._RunMenu`（`Menu.ahk:10-120`）。
+///
+/// # 与 AHK 的差异：等待方式
+///
+/// AHK 用 `InputHook("T5", "{Esc}123456789")` + `ih.Wait()` —— **阻塞**，
+/// 期间 `Suspend(true)` 并停用主热键，所以用户按 `1` 不会被当成热键。
+///
+/// Rust 版这里是**动作线程**，不能阻塞钩子；但也不能让按键漏进主循环 ——
+/// 主循环会把 `1` 当热键处理。所以接管键盘的方式不同：
+///
+///   1. 置 `MENU_ACTIVE`，钩子回调看到就吞键并投进菜单通道
+///   2. 本线程跑自己的消息泵，让菜单窗能重绘
+///   3. 从通道取按键，按 1-9 / Esc / 超时判定
+///
+/// # 返回
+///
+/// `Some(idx)` = 用户选了第 idx 项；`None` = 取消（Esc / 超时 / 窗口没了）。
+/// 取消不是错误 —— 调用方不该把它当失败上报。
+pub fn run_menu(layout: &kf_core::samenu::MenuLayout) -> Option<usize> {
+    use kf_core::samenu::{close_menu, is_timed_out, open_menu, FadeStep, Generation};
+    use std::time::{Duration, Instant};
+
+    let mut surface = super::menusurface::WinMenuSurface::new();
+    let mut gen = Generation::new();
+    let (win, mut fade) = open_menu(&mut surface, layout, &mut gen)?;
+
+    // 淡入。
+    loop {
+        let seq = fade.spec().seq;
+        match fade.next(gen.is_current(seq)) {
+            FadeStep::Continue(a) => {
+                surface.set_alpha(win, a);
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            FadeStep::Finish(a) => {
+                surface.set_alpha(win, a);
+                break;
+            }
+            FadeStep::Abandon { .. } => break,
+        }
+    }
+
+    // 接管键盘，等用户选择。
+    super::MENU_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+    let start = Instant::now();
+    let mut chosen: Option<usize> = None;
+
+    while !is_timed_out(start.elapsed().as_millis() as u64) {
+        // 消息泵：分层窗口需要处理 WM_PAINT 才会画出来。
+        super::menusurface::pump_once();
+
+        let Some(ev) = super::take_menu_key() else {
+            std::thread::sleep(Duration::from_millis(8));
+            continue;
+        };
+        if !ev.down {
+            continue;
+        }
+        if ev.vk == 0x1B {
+            break;
+        }
+        if (0x31..=0x39).contains(&ev.vk) {
+            let digit = ((ev.vk - 0x30) as i32).to_string();
+            chosen = layout.lookup(&digit);
+            break;
+        }
+        // 其它键：AHK 的 InputHook 白名单外不结束，继续等。
+    }
+
+    super::MENU_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+
+    // 关闭：淡出 + 销毁。
+    let mut out_fade = close_menu(&mut gen);
+    loop {
+        let seq = out_fade.spec().seq;
+        match out_fade.next(gen.is_current(seq)) {
+            FadeStep::Continue(a) => {
+                surface.set_alpha(win, a);
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            FadeStep::Finish(a) => {
+                surface.set_alpha(win, a);
+                break;
+            }
+            FadeStep::Abandon { .. } => break,
+        }
+    }
+    surface.hide_window(win);
+
+    chosen
+}
+
+
 
 #[cfg(test)]
 mod tests {

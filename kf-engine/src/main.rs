@@ -38,6 +38,7 @@ mod audio;
 mod brightness;
 mod commandbox;
 mod keychar;
+mod menusurface;
 mod pluginhost;
 mod regkey;
 mod runenv;
@@ -292,6 +293,19 @@ mod win_impl {
                             if down {
                                 gate.note_down(vk, at);
                             }
+                            // 🔴 菜单激活期间：吞掉所有按键并投给菜单线程。
+                            //
+                            //    对应 AHK 的 `Suspend(true)` + `DisableHotkey(waitKey)`
+                            //    （`Menu.ahk:36-41`）。不拦的话用户按 `1` 会被主循环
+                            //    当成热键处理 —— 菜单永远收不到输入。
+                            //
+                            //    必须在 `decide` **之前**：decide 会把数字键判成
+                            //    「模式内未命中 ⇒ Pass」，那个键就漏进前台程序了。
+                            if MENU_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
+                                push_menu_key(vk, down);
+                                return LRESULT(1);
+                            }
+
                             let d = gate.decide(ev, current_mods());
                             // 诊断开关：`KF_DEBUG_DECIDE=1` 时打印每次判定的结果。
                             //
@@ -1114,7 +1128,53 @@ fn main() {
 
     // 2.5 dry-run：只加载配置 + 建表，不装钩子，打印摘要后退出。
     //     用途：验证配置可解析、热键可解析，且**零副作用**（不碰键盘）。
-    if args.iter().any(|a| a == "--dry-run") {
+    // 2.55 --menu-test：弹一个测试菜单，验证窗口层与选择逻辑。
+    //
+    // 用途：`samenu` 的逻辑层有 100+ 单元测试，但窗口层（`menusurface`）
+    // 与「接管键盘 → 取按键 → 判定」这条链只能真跑。没有这个入口，
+    // 唯一验证方式是配一个多 entry 的选中动作再手动按键 —— 不可重复。
+    //
+    // 用法：`kf-engine --menu-test`，2 秒后自动按 `2`（模拟用户选择），
+    // 打印选中项后退出。加 `--menu-test-wait` 则等人按键。
+    if args.iter().any(|a| a == "--menu-test") {
+        use kf_core::samenu::{build_menu, MenuEntryRef};
+        let refs = [
+            MenuEntryRef {
+                key: 1,
+                name: "第一项 alpha",
+            },
+            MenuEntryRef {
+                key: 2,
+                name: "第二项 beta",
+            },
+            MenuEntryRef {
+                key: 3,
+                name: "第三项 gamma",
+            },
+        ];
+        let layout = build_menu(&refs).expect("build_menu 失败");
+        println!("  菜单文本:\n{}", layout.text());
+
+        let auto = !args.iter().any(|a| a == "--menu-test-wait");
+        if auto {
+            // 模拟用户按 `2`：等窗口出来再投键。
+            let h = std::thread::spawn(|| {
+                std::thread::sleep(std::time::Duration::from_millis(600));
+                push_menu_key(0x32, true); // '2'
+            });
+            let chosen = actionhost::run_menu(&layout);
+            let _ = h.join();
+            match chosen {
+                Some(i) => println!("  ✓ 选中下标 {i}（期望 1 = 第二项）"),
+                None => println!("  ✗ 取消（期望选中）"),
+            }
+            return;
+        }
+        let chosen = actionhost::run_menu(&layout);
+        println!("  结果: {chosen:?}");
+        return;
+    }
+if args.iter().any(|a| a == "--dry-run") {
         println!(
             "
 --dry-run: 配置与热键表均已就绪，不安装钩子。"
@@ -2454,12 +2514,7 @@ fn run_selected_action_with(cfg: &LegacyConfig, events: &mut EventBus) -> Result
             }
         }
         kf_core::selectedaction::Decision::Menu(group) => {
-            // 🔴 菜单还没接（samenu 已实现，缺显示层）。
-            //    生产配置每组只有 1 条 ⇒ 走不到这里。显式报错而不是静默取第一条。
-            Err(format!(
-                "需要菜单选择 {} 项，但菜单显示尚未接线",
-                group.len()
-            ))
+            run_selected_action_menu(&group, &mut host)
         }
     }
 }
@@ -2630,4 +2685,107 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
 fn main() {
     eprintln!("kf-engine 目前只支持 Windows");
     std::process::exit(1);
+}
+
+/// 菜单是否正在等待用户选择。
+///
+/// 钩子回调看到它为 true 就**吞掉所有按键**并投进 `MENU_KEYS` —— 否则用户按 `1`
+/// 会被主循环当成热键处理。
+///
+/// 对应 AHK 的 `Suspend(true)` + `KeymapManager.GlobalKeymap.DisableHotkey(waitKey)`
+/// （`Menu.ahk:36-41`）。AHK 用两个全局开关做同一件事；Rust 用一个标志更直接。
+pub static MENU_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 菜单期间被吞下的按键，由动作线程取走。
+static MENU_KEYS: std::sync::Mutex<Vec<MenuKey>> = std::sync::Mutex::new(Vec::new());
+
+/// 投递一个按键给菜单。
+///
+/// 只在 `MENU_ACTIVE` 为 true 时由钩子回调调用。**不能阻塞** —— 用 `try_lock`，
+/// 拿不到锁就丢弃（菜单一帧内会再取，丢一个键不影响判定，而阻塞钩子是硬错误）。
+pub fn push_menu_key(vk: u16, down: bool) {
+    if let Ok(mut q) = MENU_KEYS.try_lock() {
+        // 队列上限：菜单只关心 1-9 与 Esc，积压说明消费方卡住了。
+        if q.len() < 64 {
+            q.push(MenuKey { vk, down });
+        }
+    }
+}
+
+/// 取一个按键（非阻塞）。
+pub fn take_menu_key() -> Option<MenuKey> {
+    MENU_KEYS.lock().ok()?.pop()
+}
+
+/// 清空队列（菜单开始时调用，丢掉上一轮的残留）。
+pub fn clear_menu_keys() {
+    if let Ok(mut q) = MENU_KEYS.lock() {
+        q.clear();
+    }
+}
+
+/// 菜单期间的一个按键事件。
+#[derive(Debug, Clone, Copy)]
+pub struct MenuKey {
+    pub vk: u16,
+    pub down: bool,
+}
+
+/// 弹菜单让用户选一条选中动作，执行它。
+///
+/// 对应 AHK `SelectedAction._RunMenu`（`Menu.ahk:10-120`）。
+///
+/// # 分工
+///
+/// | 层 | 职责 |
+/// |---|---|
+/// | 本函数 | 规则 → 菜单条目、执行选中的规则 |
+/// | `kf_core::samenu` | 序号收集、菜单文本、结束判定（纯逻辑） |
+/// | `actionhost::run_menu` | 建窗、淡入淡出、接管键盘（Win32） |
+///
+/// # 为什么取消不算错误
+///
+/// 用户按 Esc 是正常操作，不是失败。返回 `Ok(())` 让调用方知道「已经处理完了」，
+/// 不要弹错误提示。
+fn run_selected_action_menu(
+    group: &[kf_core::selectedaction::Rule],
+    host: &mut actionhost::WinActionHost,
+) -> Result<(), String> {
+    use kf_core::samenu::{build_menu, MenuEntryRef};
+
+    let refs: Vec<MenuEntryRef<'_>> = group
+        .iter()
+        .map(|r| MenuEntryRef {
+            key: r.entry.key as i32,
+            name: r.name.as_str(),
+        })
+        .collect();
+
+    let Some(layout) = build_menu(&refs) else {
+        return Err(format!(
+            "菜单条目无合法序号（{} 条），配置里 key 必须是 1-9",
+            group.len()
+        ));
+    };
+
+    println!("  · 选中动作菜单（{} 项）", layout.len());
+    clear_menu_keys();
+
+    match actionhost::run_menu(&layout) {
+        Some(idx) => {
+            let rule = &group[idx];
+            println!("  · 菜单选中 [{}] {}", rule.entry.key, rule.name);
+            match kf_core::selectedaction::execute(rule, "", host) {
+                kf_core::selectedaction::Executed::Done => Ok(()),
+                kf_core::selectedaction::Executed::UnknownAction(a) => {
+                    Err(format!("未知动作: {a}"))
+                }
+                kf_core::selectedaction::Executed::Failed(e) => Err(e),
+            }
+        }
+        None => {
+            println!("  · 菜单取消");
+            Ok(())
+        }
+    }
 }
