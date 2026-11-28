@@ -36,6 +36,11 @@ pub struct EnginePluginHost {
     /// 插件动作要读写自己的数据文件（如 `quick_switch/history.tsv`），
     /// 而 `run_entry` 拿不到目录 —— 放宿主里最自然。
     pub plugins_dir: std::path::PathBuf,
+    /// 插件设置文件路径（`<config 目录>/plugin-settings.json`）。
+    ///
+    /// `everything_search` 要从这里读 `triggerKey` / `everythingPath` / `esPath`。
+    /// 与 `plugins_dir` 同理：`run_entry` 拿不到，只能放宿主里。
+    pub settings_path: std::path::PathBuf,
 }
 
 impl EnginePluginHost {
@@ -43,12 +48,19 @@ impl EnginePluginHost {
         Self {
             warnings: Vec::new(),
             plugins_dir: std::path::PathBuf::from("plugins"),
+            settings_path: std::path::PathBuf::from("plugin-settings.json"),
         }
     }
 
     /// 指定插件根目录。
     pub fn with_plugins_dir(mut self, dir: impl Into<std::path::PathBuf>) -> Self {
         self.plugins_dir = dir.into();
+        self
+    }
+
+    /// 指定插件设置文件。
+    pub fn with_settings_path(mut self, p: impl Into<std::path::PathBuf>) -> Self {
+        self.settings_path = p.into();
         self
     }
 
@@ -77,7 +89,7 @@ impl PluginHost for EnginePluginHost {
     /// Rust 没有运行时按名查函数，这是唯一安全的方式。
     fn run_entry(&mut self, entry_func: &str, api: &ApiView) -> Result<Vec<PendingAction>, String> {
         match entry_func {
-            "EverythingSearchMain" => everything_search_main(api),
+            "EverythingSearchMain" => everything_search_main(api, &self.settings_path.clone()),
             // 🔴 传目录：动作要读写自己的 `history.tsv`，而 `api` 只有权限信息。
             "QuickSwitchMain" => quick_switch_main(api, &self.plugins_dir.clone()),
             // 🔴 未知入口**不是崩溃**，是隔离的失败：
@@ -98,11 +110,30 @@ impl PluginHost for EnginePluginHost {
 /// 在命令框里按前置键（默认空格）用 Everything 搜索选中文字，
 /// 结果以下拉列表展示。需要 `selection` / `run` / `settings` 三个权限。
 ///
-/// # 本轮实现
+/// # 本入口做的事：**读设置 + 探测通道**，不执行搜索
 ///
-/// 只校验权限并报告自己已加载。搜索逻辑需要 Everything 集成（0x40C 查询桥
-/// 或 `es.exe` 子进程），那是独立工作量。
-fn everything_search_main(api: &ApiView) -> Result<Vec<PendingAction>, String> {
+/// 搜索是**会话内**的行为（用户按空格那一刻才发生），不是启动时的事。
+/// 入口的职责是：
+///
+///   1. 校验权限（缺权限是插件自身的问题，返回 Err 让 PluginManager 记错）
+///   2. 读 `plugin-settings.json` 的 `triggerKey` / `everythingPath` / `esPath`
+///   3. 探测可用通道，把结果存进 `ESEARCH` 静态量供会话用
+///
+/// 实际查询与结果推送在 `esession`（状态机）+ `searchbridge`（0x40C 桥）
+/// + `esearch`（`es.exe` 回落）里，由主循环驱动。
+///
+/// # 为什么设置在这里读一次
+///
+/// AHK 版是**每次命令框会话开始时重读**（`main.ahk:39-41`），
+/// 那样改设置不用重启引擎。但 Rust 版入口只在启动时跑一次，
+/// 所以这里读到的值会缓存；设置面板保存后需要重启引擎才生效。
+///
+/// 🔴 这是**已知差异**，不是遗漏：要让设置即时生效，得在主循环里
+///    每次会话开始时重读一次 `plugin-settings.json`。留给下一轮。
+fn everything_search_main(
+    api: &ApiView,
+    settings_path: &std::path::Path,
+) -> Result<Vec<PendingAction>, String> {
     use kf_core::apibridge::Namespace;
 
     // 权限校验：缺权限是**插件自身的问题**，返回 Err 让 PluginManager 记错。
@@ -113,9 +144,101 @@ fn everything_search_main(api: &ApiView) -> Result<Vec<PendingAction>, String> {
     if !api.has(Namespace::Run) {
         return Err("缺少 run 权限".to_string());
     }
+
+    // ── 读设置
+    //
+    // 文件不存在是**正常情况**（用户从没打开过设置面板），不是错误：
+    // 用 `plugin.json` 的默认值。
+    let mut trigger = kf_core::esession::DEFAULT_TRIGGER;
+    let mut everything_path = String::new();
+    let mut es_path = String::new();
+
+    if let Ok(text) = std::fs::read_to_string(settings_path) {
+        // 结构是 `{ "<plugin_id>:<key>": "<value>" }`（见 pluginconfig.rs:10 的示例）。
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            let get = |k: &str| -> Option<String> {
+                v.get(format!("{}:{k}", api.plugin_id()))
+                    .and_then(|x| x.as_str())
+                    .map(|s| s.to_string())
+            };
+            if let Some(s) = get("triggerKey") {
+                // 只取第一个字符：`plugin.json` 说这是「单个可打印字符」。
+                if let Some(c) = s.chars().next() {
+                    trigger = c;
+                }
+            }
+            if let Some(s) = get("everythingPath") {
+                everything_path = s;
+            }
+            if let Some(s) = get("esPath") {
+                es_path = s;
+            }
+        }
+    }
+
+    // ── 探测通道
+    //
+    // 0x40C 桥不需要探测：它在**会话内**用命令框窗口试，失败就回落。
+    // 这里只探测 `es.exe` 在哪，以及 Everything 主程序在哪。
+    let es = kf_core::esearch::resolve_es(&es_path, &everything_path);
+    let everything = if !everything_path.is_empty() {
+        Some(std::path::PathBuf::from(&everything_path))
+    } else {
+        kf_core::esearch::guess_everything_paths()
+            .into_iter()
+            .find(|p| p.is_file())
+    };
+
+    let ch = ChannelInfo {
+        trigger,
+        es_exe: es,
+        everything_exe: everything,
+    };
+    let summary = ch.summary();
+    let _ = ESEARCH.set(ch);
+    println!("    · {summary}");
+
     // 该插件**不提供动作**：它的功能是命令框内的搜索触发器，
     // 不是可从动作列表调用的条目（`plugin.json` 里也没有 `provides`）。
     Ok(Vec::new())
+}
+
+/// 探测到的搜索通道信息，供会话层使用。
+#[derive(Debug, Clone)]
+pub struct ChannelInfo {
+    /// 触发键（命令框里按它进搜索模式）。
+    pub trigger: char,
+    /// `es.exe` 路径（回落通道）。`None` = 找不到。
+    pub es_exe: Option<std::path::PathBuf>,
+    /// `Everything.exe` 路径（未运行时用它拉起）。`None` = 找不到。
+    ///
+    /// 🔴 本轮未使用：自动拉起 Everything 还没实现（`-startup` 静默启动 + 轮询探活）。
+    ///    当前若 Everything 未运行，桥和 es.exe 都会失败并打印提示。
+    #[allow(dead_code)]
+    pub everything_exe: Option<std::path::PathBuf>,
+}
+
+impl ChannelInfo {
+    /// 一行摘要，启动时打印。
+    pub fn summary(&self) -> String {
+        let es = self
+            .es_exe
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_else(|| "无".into());
+        format!(
+            "Everything 搜索就绪（触发键 {:?}，es.exe={es}）",
+            self.trigger
+        )
+    }
+}
+
+/// 全局通道信息（启动时由入口写入，会话层读取）。
+static ESEARCH: std::sync::OnceLock<ChannelInfo> = std::sync::OnceLock::new();
+
+/// 读全局通道信息。
+pub fn esearch_channel() -> Option<&'static ChannelInfo> {
+    ESEARCH.get()
 }
 
 /// `quick_switch` 的入口。
@@ -441,7 +564,7 @@ mod tests {
     #[test]
     fn missing_permission_is_an_error_not_a_panic() {
         let api = ApiView::new(&[], "test_plugin");
-        let r = everything_search_main(&api);
+        let r = everything_search_main(&api, std::path::Path::new("nonexistent.json"));
         assert!(r.is_err(), "无权限时必须返回 Err");
         assert!(r.unwrap_err().contains("selection"));
     }
@@ -449,7 +572,8 @@ mod tests {
     #[test]
     fn granted_permission_lets_the_entry_succeed() {
         let api = ApiView::new(&[Permission::Selection, Permission::Run], "test_plugin");
-        let r = everything_search_main(&api).expect("权限齐全应成功");
+        let r = everything_search_main(&api, std::path::Path::new("nonexistent.json"))
+            .expect("权限齐全应成功");
         assert!(r.is_empty(), "everything_search 不提供动作");
     }
 

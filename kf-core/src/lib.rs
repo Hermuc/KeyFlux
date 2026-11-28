@@ -75,6 +75,8 @@ pub mod commandresolver;
 pub mod config;
 pub mod echo;
 pub mod enginehost;
+pub mod esearch;
+pub mod esession;
 pub mod eventbus;
 pub mod execctx;
 pub mod executor;

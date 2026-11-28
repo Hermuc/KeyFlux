@@ -49,6 +49,14 @@ pub const APP_CANCEL: u32 = 0x0403;
 pub const APP_SEARCH_ACTIVATE: u32 = 0x0404;
 /// 0x405 = 查询 IME 组合态，LRESULT 1 = 组合中（`config.rs:33`）。
 pub const APP_SEARCH_STATE: u32 = 0x0405;
+/// 高亮某一行（`command-input/src/config.rs:53`）。
+pub const APP_RESULTS_SELECT: u32 = 0x0407;
+/// 收起结果列表（`config.rs:55`）。
+pub const APP_RESULTS_CLEAR: u32 = 0x0408;
+/// 显示搜索徽标（`config.rs:67`）。
+pub const APP_BADGE_SHOW: u32 = 0x040A;
+/// 隐藏搜索徽标（`config.rs:69`）。
+pub const APP_BADGE_HIDE: u32 = 0x040B;
 
 /// 找到命令框窗口。
 ///
@@ -246,6 +254,50 @@ pub fn ensure_running() -> Result<(), String> {
     crate::winexec::shell_execute(&cmd_input.to_string_lossy(), None)
         .map_err(|e| format!("启动命令框失败: {e}"))
 }
+
+
+/// 读命令框当前文本（`WM_GETTEXT` 读回通道）。
+///
+/// # 为什么这条消息能读到文本
+///
+/// 命令框窗口的标题恒为一个空格（`command-input/src/config.rs:13` 的 R4/R19），
+/// 原版对 `WM_GETTEXT` 一律 `DefWindowProcW`（文本只写不读）。
+///
+/// 2026-10-04 的 Rust 版**有意扩展**了它（`config.rs:34-37`、`wndproc.rs:8-9`）：
+/// `WM_GETTEXT` 返回框内文本缓冲、`WM_GETTEXTLENGTH` 返回码元数。
+/// 这不是原生控件行为，是两端约定的协议 —— 引擎靠它把「框里打了什么」读回来，
+/// 显示与检索词天然一致。
+///
+/// # 跨进程
+///
+/// 命令框是独立进程，`WM_GETTEXT` 的缓冲区指针在**本进程**，
+/// 系统会替我们做跨进程封送（`WM_GETTEXT` 是系统消息之一）。
+pub fn read_box_text(box_hwnd: HWND) -> String {
+    use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_GETTEXT, WM_GETTEXTLENGTH};
+
+    // 先问长度，再分配。
+    let len = unsafe { SendMessageW(box_hwnd, WM_GETTEXTLENGTH, Some(WPARAM(0)), Some(LPARAM(0))) };
+    let n = len.0 as usize;
+    if n == 0 {
+        return String::new();
+    }
+    // 防御异常长度：命令框正常不会有几万个字符。
+    if n > 8192 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; n + 1];
+    let copied = unsafe {
+        SendMessageW(
+            box_hwnd,
+            WM_GETTEXT,
+            Some(WPARAM(buf.len())),
+            Some(LPARAM(buf.as_mut_ptr() as isize)),
+        )
+    };
+    let got = (copied.0.max(0) as usize).min(n);
+    String::from_utf16_lossy(&buf[..got])
+}
+
 
 #[cfg(test)]
 mod tests {

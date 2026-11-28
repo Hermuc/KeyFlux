@@ -41,6 +41,9 @@ mod keychar;
 mod menusurface;
 mod pluginhost;
 mod regkey;
+mod searchbridge;
+
+use windows::Win32::Foundation::HWND;
 mod runenv;
 mod tipwin;
 mod tray;
@@ -1174,7 +1177,7 @@ fn main() {
         println!("  结果: {chosen:?}");
         return;
     }
-if args.iter().any(|a| a == "--dry-run") {
+    if args.iter().any(|a| a == "--dry-run") {
         println!(
             "
 --dry-run: 配置与热键表均已就绪，不安装钩子。"
@@ -1407,9 +1410,16 @@ if args.iter().any(|a| a == "--dry-run") {
         .parent()
         .map(|p| p.join("plugins"))
         .unwrap_or_else(|| std::path::PathBuf::from("plugins"));
+    // 插件设置文件与 plugins 同源：`<config 目录>/plugin-settings.json`。
+    let settings_path = std::path::Path::new(&config_path)
+        .parent()
+        .map(|p| p.join("plugin-settings.json"))
+        .unwrap_or_else(|| std::path::PathBuf::from("plugin-settings.json"));
     // 🔴 目录要交给宿主：插件动作要读写自己的数据文件（如 history.tsv），
     //    而 `run_entry` 只有 `ApiView`（权限信息），拿不到路径。
-    let mut plugin_host = pluginhost::EnginePluginHost::new().with_plugins_dir(plugins_dir.clone());
+    let mut plugin_host = pluginhost::EnginePluginHost::new()
+        .with_plugins_dir(plugins_dir.clone())
+        .with_settings_path(settings_path.clone());
     // 插件动作调用通道：`run_action_by_id` 发请求，主循环执行。
     let (pc_tx, pc_rx) = mpsc::channel::<(String, String)>();
     let _ = PLUGIN_CALL.set(pc_tx);
@@ -1579,6 +1589,9 @@ if args.iter().any(|a| a == "--dry-run") {
             match commandbox::foreground_hwnd() {
                 Some(h) => {
                     abbr_session.begin(h);
+                    // Everything 搜索会话与缩写会话同生命周期（AHK 的
+                    // `CommandInputHooks.BeginSession` 会通知所有 provider）。
+                    esearch_begin();
                     // 🔴 注册顺序决定最终效果：ImeInputHost 先置「透传」，
                     //    CommandImeGuard 后置「锁英文」覆盖它（CommandImeGuard.ahk:24-26）。
                     //    反过来写会让命令框在中英文输入法下随机变成中文。
@@ -1605,6 +1618,7 @@ if args.iter().any(|a| a == "--dry-run") {
         if ABBR_CLOSE_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
             let _ = commandbox::hide();
             abbr_session.end();
+            esearch_end();
             end_ime_session(&mut ime_host, &mut ime_guard);
         }
 
@@ -1773,6 +1787,15 @@ if args.iter().any(|a| a == "--dry-run") {
         // 🔴 命中后**不立即执行**：终止字符要经 EchoTerminalChar 补投，
         //    需要 1~2 个绘制周期才上屏（用户实测「最后一个字母不显示」）。
         //    故记下待执行时间，到点再跑 —— 主循环每轮都在跑，天然是定时器。
+        // ── Everything 搜索：检索词轮询
+        //
+        // 对应 AHK 的 `_SyncQuery`（`EverythingSession.ahk:460`，SetTimer 40ms）。
+        // 命令框自己持有输入缓冲，引擎靠 WM_GETTEXT 读回 —— 不轮询的话
+        // 用户打字后结果列表不更新。
+        if let Some(box_hwnd) = commandbox::find_command_box() {
+            esearch_poll(box_hwnd);
+        }
+
         {
             const MAX_CHARS: usize = 32;
             let mut cn = 0;
@@ -1780,6 +1803,15 @@ if args.iter().any(|a| a == "--dry-run") {
                 let Ok(ch) = srx.try_recv() else { break };
                 cn += 1;
                 if !abbr_session.is_active() {
+                    continue;
+                }
+
+                // ── Everything 搜索：触发键必须**先于**缩写模糊匹配截获
+                //
+                //    AHK 版由 `CommandInputHooks` 的 OnChar 拦截（`EverythingSession.ahk:162`），
+                //    它排在引擎原有语义之前。这里同理：用户在命令框按空格想搜索，
+                //    不能被当成缩写检索词。
+                if handle_esearch_char(ch).is_some() {
                     continue;
                 }
                 // 字符回显。历史形态下靠投递显示（命令框自己不会显示），
@@ -1915,7 +1947,13 @@ if args.iter().any(|a| a == "--dry-run") {
             //
             // 只处理按下：抬起不产生字符。
             if raw.down && abbr_session.is_active() {
-                if let Some(tx) = SESSION_CHAR.get() {
+                // Everything 搜索模式下，↑↓/回车要先被搜索层拿走。
+                //
+                // 否则这些键会走缩写逻辑（↑↓ 在缩写里无意义，回车会提交缩写），
+                // 而用户此刻的意图是「在搜索结果里选一项」。
+                if handle_esearch_key(raw.vk) {
+                    // 搜索层消费了，跳过缩写与热键处理。
+                } else if let Some(tx) = SESSION_CHAR.get() {
                     if let Some(ch) = keychar::vk_to_char(raw.vk) {
                         let _ = tx.send(ch);
                     }
@@ -2599,10 +2637,16 @@ fn run_exec_test(action_id: &str, cfg: &LegacyConfig, config_path: &str) -> Resu
             .parent()
             .map(|p| p.join("plugins"))
             .unwrap_or_else(|| std::path::PathBuf::from("plugins"));
+        let settings_path = std::path::Path::new(config_path)
+            .parent()
+            .map(|p| p.join("plugin-settings.json"))
+            .unwrap_or_else(|| std::path::PathBuf::from("plugin-settings.json"));
         let mut mgr = kf_core::pluginmgr::PluginManager::new();
         // 🔴 必须带目录：`quick_switch` 的动作要读写 `history.tsv`，
         //    不带目录会退回默认的 `plugins`（相对路径），读不到真实历史。
-        let mut ph = pluginhost::EnginePluginHost::new().with_plugins_dir(plugins_dir.clone());
+        let mut ph = pluginhost::EnginePluginHost::new()
+            .with_plugins_dir(plugins_dir.clone())
+            .with_settings_path(settings_path.clone());
         let mut bus = kf_core::eventbus::EventBus::new();
         let report = pluginhost::load_all(&plugins_dir, &mut mgr, &mut ph, &mut bus);
         println!("  {}", report.summary());
@@ -2788,4 +2832,251 @@ fn run_selected_action_menu(
             Ok(())
         }
     }
+}
+
+// ═══════════════════════════════════════════════════════════════
+// Everything 搜索：会话驱动
+// ═══════════════════════════════════════════════════════════════
+
+/// 当前 Everything 搜索会话。
+///
+/// 全局可变是因为钩子回调与主循环共享它 —— 与 `GATE` 同样的约束：
+/// **不能加锁**（钩子回调里加锁会阻塞键盘）。
+///
+/// 这里的访问只在主循环线程（`handle_esearch_char` 从字符通道消费，
+/// 不在钩子回调里），所以用 `Mutex` 是安全的。
+static ESEARCH_SESSION: std::sync::Mutex<Option<kf_core::esession::Session>> =
+    std::sync::Mutex::new(None);
+
+/// 当前搜索结果（供 ↑↓ 导航与回车打开）。
+static ESEARCH_HITS: std::sync::Mutex<Vec<searchbridge::Hit>> = std::sync::Mutex::new(Vec::new());
+
+/// 会话开始时调用：建/复位会话。
+fn esearch_begin() {
+    let Some(ch) = pluginhost::esearch_channel() else {
+        return;
+    };
+    let mut s = kf_core::esession::Session::with_trigger(ch.trigger);
+    s.begin();
+    if let Ok(mut g) = ESEARCH_SESSION.lock() {
+        *g = Some(s);
+    }
+}
+
+/// 会话结束时调用。
+fn esearch_end() {
+    if let Ok(mut g) = ESEARCH_SESSION.lock() {
+        if let Some(s) = g.as_mut() {
+            s.end();
+        }
+        *g = None;
+    }
+    if let Ok(mut h) = ESEARCH_HITS.lock() {
+        h.clear();
+    }
+    let _ = commandbox::post(commandbox::APP_RESULTS_CLEAR, 0, 0);
+    let _ = commandbox::post(commandbox::APP_BADGE_HIDE, 0, 0);
+}
+
+/// 处理一个输入字符。返回 `Some(())` 表示搜索层消费了它（调用方应跳过缩写逻辑）。
+fn handle_esearch_char(ch: char) -> Option<()> {
+    let (intent, consumed) = {
+        let mut g = ESEARCH_SESSION.lock().ok()?;
+        let s = g.as_mut()?;
+        s.on_char(ch)
+    };
+
+    match intent {
+        kf_core::esession::Intent::EnterSearch => {
+            // 进搜索模式：激活命令框（摘 NOACTIVATE、自取前台焦点）、置徽标。
+            let _ = commandbox::activate_search();
+            let _ = commandbox::post(commandbox::APP_BADGE_SHOW, 0, 0);
+            println!("  · Everything 搜索模式");
+            Some(())
+        }
+        _ => {
+            if consumed {
+                Some(())
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// 轮询命令框文本，检索词变了就重查。
+///
+/// 对应 AHK 的 `_SyncQuery`（`EverythingSession.ahk:460`，40ms 一次）。
+/// 不轮询的话用户打字后列表不更新。
+fn esearch_poll(box_hwnd: HWND) {
+    let Ok(mut g) = ESEARCH_SESSION.lock() else {
+        return;
+    };
+    let Some(s) = g.as_mut() else {
+        return;
+    };
+    if !s.is_active() {
+        return;
+    }
+    let text = commandbox::read_box_text(box_hwnd);
+    let Some(intent) = s.on_query_synced(&text) else {
+        return;
+    };
+    if intent != kf_core::esession::Intent::Refresh {
+        return;
+    }
+
+    let query = s.query().to_string();
+    drop(g); // 释放锁再查询（查询可能要几十毫秒）
+
+    let hits = esearch_run_query(box_hwnd, &query);
+    let n = hits.len();
+
+    if let Ok(mut h) = ESEARCH_HITS.lock() {
+        *h = hits;
+    }
+    if let Ok(mut g) = ESEARCH_SESSION.lock() {
+        if let Some(s) = g.as_mut() {
+            s.set_results(n);
+        }
+    }
+    esearch_push_results();
+}
+
+/// 执行一次查询：先试 0x40C 桥，失败回落 `es.exe`。
+fn esearch_run_query(box_hwnd: HWND, query: &str) -> Vec<searchbridge::Hit> {
+    // 空检索词不查（Everything 会返回全盘，没意义）。
+    if query.trim().is_empty() {
+        return Vec::new();
+    }
+
+    // 通道 1：0x40C 桥（~12ms，命令框内嵌 Everything 客户端）
+    let payload = searchbridge::encode_query(query, kf_core::esession::MAX_RESULTS, 0, false);
+    if let Ok(hits) = searchbridge::query(box_hwnd, 0, &payload) {
+        if std::env::var("KF_DEBUG_ESEARCH").as_deref() == Ok("1") {
+            println!("    [esearch] 桥 {} 条", hits.len());
+        }
+        return hits;
+    }
+
+    // 通道 2：es.exe 子进程（~130ms）
+    let Some(ch) = pluginhost::esearch_channel() else {
+        return Vec::new();
+    };
+    let Some(es) = ch.es_exe.as_ref() else {
+        println!("  ✗ Everything 搜索不可用：桥失败且找不到 es.exe");
+        return Vec::new();
+    };
+    match kf_core::esearch::query_es(es, query, kf_core::esession::MAX_RESULTS) {
+        Ok(rows) => {
+            if std::env::var("KF_DEBUG_ESEARCH").as_deref() == Ok("1") {
+                println!("    [esearch] es.exe {} 条", rows.len());
+            }
+            rows.into_iter()
+                .map(|(name, path, is_folder)| searchbridge::Hit {
+                    name,
+                    path,
+                    is_folder,
+                })
+                .collect()
+        }
+        Err(e) => {
+            println!("  ✗ es.exe 查询失败: {e}");
+            Vec::new()
+        }
+    }
+}
+
+/// 把当前结果推给命令框（0x004A WM_COPYDATA，KFR3 载荷）。
+fn esearch_push_results() {
+    let (hits, sel) = {
+        let h = ESEARCH_HITS.lock().ok();
+        let g = ESEARCH_SESSION.lock().ok();
+        let sel = g
+            .as_ref()
+            .and_then(|g| g.as_ref().map(|s| s.selected()))
+            .unwrap_or(0);
+        (h.map(|h| h.clone()).unwrap_or_default(), sel)
+    };
+    let payload = searchbridge::hits_to_payload(&hits, sel);
+    if let Err(e) = commandbox::post_results(&payload) {
+        println!("  ✗ 推送搜索结果失败: {e}");
+    }
+}
+
+/// 处理搜索模式下的按键（↑↓ / 回车）。返回 `true` 表示消费。
+fn handle_esearch_key(vk: u16) -> bool {
+    let intent = {
+        let Ok(mut g) = ESEARCH_SESSION.lock() else {
+            return false;
+        };
+        let Some(s) = g.as_mut() else {
+            return false;
+        };
+        s.on_key(vk)
+    };
+    let Some(intent) = intent else {
+        return false;
+    };
+
+    match intent {
+        kf_core::esession::Intent::Move(delta) => {
+            if let Ok(mut g) = ESEARCH_SESSION.lock() {
+                if let Some(s) = g.as_mut() {
+                    s.move_selection(delta);
+                }
+            }
+            esearch_push_results();
+            // 高亮同步给命令框（0x407）。
+            let sel = ESEARCH_SESSION
+                .lock()
+                .ok()
+                .and_then(|g| g.as_ref().map(|s| s.selected()))
+                .unwrap_or(0);
+            let _ = commandbox::post(commandbox::APP_RESULTS_SELECT, sel, 0);
+            true
+        }
+        kf_core::esession::Intent::OpenSelected => {
+            esearch_open_selected();
+            true
+        }
+        _ => true,
+    }
+}
+
+/// 打开当前高亮项。
+fn esearch_open_selected() {
+    let path = {
+        let sel = ESEARCH_SESSION
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|s| s.selected()))
+            .unwrap_or(0);
+        let h = ESEARCH_HITS.lock().ok();
+        h.as_ref().and_then(|h| h.get(sel)).map(|x| x.path.clone())
+    };
+    let Some(path) = path else {
+        return;
+    };
+
+    // 守卫链：会话状态 + 去抖 + 路径校验（防「连点 Enter 成批弹资源管理器」）。
+    let allowed = {
+        let Ok(mut g) = ESEARCH_SESSION.lock() else {
+            return;
+        };
+        let Some(s) = g.as_mut() else {
+            return;
+        };
+        s.try_open(&path, std::time::Instant::now()).is_some()
+    };
+    if !allowed {
+        return;
+    }
+
+    println!("  · 打开 {path}");
+    if let Err(e) = winexec::shell_execute_in(&path, None, "") {
+        println!("  ✗ 打开失败: {e}");
+    }
+    esearch_end();
+    let _ = commandbox::cancel();
 }

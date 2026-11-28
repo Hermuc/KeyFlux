@@ -58,6 +58,44 @@ Rust 版在钩子回调里查 `MENU_ACTIVE`，命中就吞键并投进通道（�
 
 文件头写明：「本模块不移植，能力已在别处」。这是**结论记录**，不是缺口。
 
+### 2.4 Everything 搜索 —— 代码已落地，但本机无法验证
+
+已完成（Round 91）：
+
+| 文件 | 内容 | 测试 |
+|---|---|---|
+| `kf-core/src/esession.rs` | 会话状态机（触发键 / 检索词 / 导航 / 守卫链） | 11 |
+| `kf-core/src/esearch.rs` | 编排（通道探测 / `es.exe` 回落） | 3 |
+| `kf-engine/src/searchbridge.rs` | 0x40C 查询桥引擎侧（载荷编码 / 镜像解析） | 11 |
+| `kf-engine/src/pluginhost.rs` | 入口从空壳改为读设置 + 探测通道 | — |
+| `kf-engine/src/main.rs` | 会话驱动（轮询命令框文本 / 推结果 / 按键） | — |
+
+🔴 **本机没有安装 Everything**，所以端到端无法验证：
+
+```text
+es.exe -version      → 1.1.0.38（可用）
+es.exe -n 3 "*.txt"  → Error 8: Everything IPC not found
+常见安装位置          → 均不存在
+```
+
+连 `find_files` 工具都报「Everything is not running」。
+
+因此以下路径**未经真机验证**：
+
+- 0x40C 桥的实际往返（命令框内嵌 Everything 客户端是否响应）
+- `es.exe` 回落的实际查询
+- 结果列表在命令框里的渲染
+- 回车打开文件
+
+已验证的是：协议编码/解码（22 个单元测试，含畸形输入不 panic）、
+状态机全部转移、守卫链（空路径不打开 / 300ms 去重）。
+
+### 2.5 自动拉起 Everything 未实现
+
+`ChannelInfo.everything_exe` 探到了但没用 —— `-startup` 静默拉起 + 轮询探活
+（`EverythingSearch.ahk:134-162`）还没写。当前 Everything 未运行时，
+桥和 `es.exe` 都会失败并打印提示，不会自动恢复。
+
 ## 三、埋雷（当前无害，一改设置就坏）
 
 | 项 | 现状 | 触发条件 |
