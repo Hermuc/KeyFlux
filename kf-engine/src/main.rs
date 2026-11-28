@@ -972,6 +972,8 @@ fn main() {
     //    而钩子回调必须零阻塞（LowLevelHooksTimeout 会卸载钩子）。
     let mut ime_host = kf_core::imehost::ImeInputHost::new();
     let mut ime_guard = kf_core::imeguard::CommandImeGuard::new();
+    // 会话期间的字符回显策略。会话外无意义，故初值与 Deliver 无关。
+    let mut echo_mode = kf_core::echo::EchoMode::Deliver;
     let (abbr_table, abbr_registry, abbr_actions) = build_abbr_tables(&cfg);
     println!("  缩写命令: {} 条", abbr_table.len());
     let mut pending_abbr: Option<(String, String, Instant)> = None;
@@ -1025,8 +1027,11 @@ fn main() {
                     // 不是命令框进程的状态 —— 没有消息可发。
                     // 目前 kf-engine 还没有字符投递路径（见 CommandDisplay.ahk:85-89），
                     // 所以这个值先只用于日志，等投递落地后再接上去。
-                    let suppress_keycap = guard_effect.suppress_keycap;
-                    println!("  · IME: 会话开始，SuppressKeycap={suppress_keycap}");
+                    // `SuppressKeycap` 是**引擎内部**状态（控制 EchoChar 是否投递），
+                    // 不是命令框进程的状态 —— 没有消息可发，它是本进程的变量。
+                    echo_mode =
+                        kf_core::echo::EchoMode::from_suppress_keycap(guard_effect.suppress_keycap);
+                    println!("  · IME: 会话开始，EchoMode={:?}", echo_mode);
                     if let Err(e) = commandbox::show() {
                         println!("  ✗ 打开命令框失败: {e}");
                     }
@@ -1056,6 +1061,13 @@ fn main() {
                 cn += 1;
                 if !abbr_session.is_active() {
                     continue;
+                }
+                // 字符回显。历史形态下靠投递显示（命令框自己不会显示），
+                // 透传形态下物理键已原生显示，投递会造成双显 —— 由 echo 判定。
+                if let Some(e) = kf_core::echo::echo_char(echo_mode, ch) {
+                    if let Err(err) = commandbox::echo(e) {
+                        println!("  ✗ 字符回显失败: {err}");
+                    }
                 }
                 match abbr_session.push_char(ch, &abbr_table, &abbr_registry) {
                     kf_core::session::CharEffect::ShowCandidates(cands) => {

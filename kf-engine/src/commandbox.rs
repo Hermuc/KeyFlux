@@ -87,6 +87,21 @@ pub fn post(msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
         .map_err(|e| format!("PostMessage(0x{msg:04X}) 失败: {e}"))
 }
 
+/// 把 `kf_core::echo` 产出的投递意图发到命令框。
+///
+/// # 为什么分两层
+///
+/// 「该不该投递」是纯逻辑（`kf_core::echo`，有 11 个测试 + 6 个变异），
+/// 「怎么投递」是 Win32（这里）。合在一起会让判断逻辑无法在非 Windows 上测。
+///
+/// # 🔴 恒用 `PostMessage`，不用 `SendMessage`
+///
+/// 阻塞式发送会让引擎在命令框处理期间卡住 —— 而调用点可能靠近钩子线程，
+/// 钩子线程绝不能阻塞（`LowLevelHooksTimeout` 会卸载钩子）。
+pub fn echo(e: kf_core::echo::Echo) -> Result<(), String> {
+    post(e.message(), e.wparam() as usize, 0)
+}
+
 /// 显示命令框（0x401）。
 pub fn show() -> Result<(), String> {
     post(APP_SHOW, 0, 0)
