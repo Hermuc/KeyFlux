@@ -11,11 +11,26 @@
 
 use crate::hotkey::{Binding, Mods};
 
+/// 按键所属设备。
+///
+/// 🔴 必须区分：`*LButton` / `*WheelUp` 这类鼠标键**也能解析出 VK 码**（0x01/0x02…），
+/// 但低级键盘钩子（`WH_KEYBOARD_LL`）永远收不到它们。若不加区分，绑定表里会出现
+/// 永远不可能命中的项，日志会误导排查方向。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Device {
+    /// 键盘键（含 CapsLock / F1-F24 / 媒体键）
+    Keyboard,
+    /// 鼠标键（需 `WH_MOUSE_LL`，本阶段不处理）
+    Mouse,
+}
+
 /// 解析后的热键。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ParsedHotkey {
     /// 虚拟键码
     pub vk: u16,
+    /// 所属设备（键盘 / 鼠标）
+    pub device: Device,
     /// AHK `*` 前缀：无论修饰符如何都触发
     pub wildcard: bool,
     /// 修饰符要求（wildcard 为真时忽略）
@@ -36,16 +51,24 @@ impl ParsedHotkey {
     }
 }
 
-/// 伪热键：这些不是真实按键，而是生成端用来标记特殊模式。
+/// 特殊值：`customHotkeys` 表示「全局热键表」而不是独立模式。
 ///
-/// 来源：templates/keyflux.tmpl 的 NewKeymap(...) 调用点。
-pub const PSEUDO_HOTKEYS: &[&str] = &[
-    "customHotkeys",
-    "capslockAbbr",
-    "semicolonAbbr",
-    "settings",
-    "singlePress",
-];
+/// AHK 侧证据（`bin/lib/core/KeymapManager.ahk:20-23`）：
+/// ```ahk
+/// static NewKeymap(globalHotkey, name, delay, disableAt) {
+///   if globalHotkey == "customHotkeys" {
+///     return this.GlobalKeymap      // ← 直接返回全局表，不建新模式
+///   }
+/// ```
+///
+/// 所以此模式的 `hotkeys` 必须注册到**全局表（index 0）**，
+/// 而不是跳过 —— 否则 `!\'`（重载）/ `!+\'`（暂停）/ `!f17` 全部失效。
+pub const GLOBAL_HOTKEY_MODE: &str = "customHotkeys";
+
+/// 伪热键：不是真实按键，也不承载子热键绑定。
+///
+/// 注意 `customHotkeys` **不在**此列 —— 它是全局表，见 [`GLOBAL_HOTKEY_MODE`]。
+pub const PSEUDO_HOTKEYS: &[&str] = &["capslockAbbr", "semicolonAbbr", "settings", "singlePress"];
 
 /// 是否为伪热键（不注册真实按键）。
 pub fn is_pseudo_hotkey(s: &str) -> bool {
@@ -53,82 +76,86 @@ pub fn is_pseudo_hotkey(s: &str) -> bool {
 }
 
 /// 键名 → VK 码。只覆盖实测配置出现的键 + 常用键。
-fn key_name_to_vk(name: &str) -> Option<u16> {
+fn key_name_to_vk(name: &str) -> Option<(u16, Device)> {
     let upper = name.to_ascii_uppercase();
 
     // 单字母 A-Z（'A' = 0x41）与数字 0-9（'0' = 0x30）
     if upper.len() == 1 {
         let c = upper.chars().next()?;
         if c.is_ascii_alphanumeric() {
-            return Some(c as u16);
+            return Some((c as u16, Device::Keyboard));
         }
     }
 
-    Some(match upper.as_str() {
+    let (vk, dev): (u16, Device) = match upper.as_str() {
         // 符号（OEM 键）
-        ";" => 0xBA,
-        "." => 0xBE,
-        "," => 0xBC,
-        "/" => 0xBF,
-        "\\" => 0xDC,
-        "-" => 0xBD,
-        "=" => 0xBB,
-        "[" => 0xDB,
-        "]" => 0xDD,
-        "'" => 0xDE,
-        "`" => 0xC0,
+        ";" => (0xBA, Device::Keyboard),
+        "." => (0xBE, Device::Keyboard),
+        "," => (0xBC, Device::Keyboard),
+        "/" => (0xBF, Device::Keyboard),
+        "\\" => (0xDC, Device::Keyboard),
+        "-" => (0xBD, Device::Keyboard),
+        "=" => (0xBB, Device::Keyboard),
+        "[" => (0xDB, Device::Keyboard),
+        "]" => (0xDD, Device::Keyboard),
+        "'" => (0xDE, Device::Keyboard),
+        "`" => (0xC0, Device::Keyboard),
         // 功能键
-        "CAPSLOCK" => 0x14,
-        "SPACE" => 0x20,
-        "TAB" => 0x09,
-        "ENTER" => 0x0D,
-        "ESC" | "ESCAPE" => 0x1B,
-        "BACKSPACE" => 0x08,
-        "DELETE" | "DEL" => 0x2E,
-        "INSERT" => 0x2D,
-        "HOME" => 0x24,
-        "END" => 0x23,
-        "PAGEUP" => 0x21,
-        "PAGEDOWN" => 0x22,
-        "UP" => 0x26,
-        "DOWN" => 0x28,
-        "LEFT" => 0x25,
-        "RIGHT" => 0x27,
+        "CAPSLOCK" => (0x14, Device::Keyboard),
+        "SPACE" => (0x20, Device::Keyboard),
+        "TAB" => (0x09, Device::Keyboard),
+        "ENTER" => (0x0D, Device::Keyboard),
+        "ESC" | "ESCAPE" => (0x1B, Device::Keyboard),
+        "BACKSPACE" => (0x08, Device::Keyboard),
+        "DELETE" | "DEL" => (0x2E, Device::Keyboard),
+        "INSERT" => (0x2D, Device::Keyboard),
+        "HOME" => (0x24, Device::Keyboard),
+        "END" => (0x23, Device::Keyboard),
+        "PAGEUP" => (0x21, Device::Keyboard),
+        "PAGEDOWN" => (0x22, Device::Keyboard),
+        "UP" => (0x26, Device::Keyboard),
+        "DOWN" => (0x28, Device::Keyboard),
+        "LEFT" => (0x25, Device::Keyboard),
+        "RIGHT" => (0x27, Device::Keyboard),
         // 修饰符（作为独立键时）
-        "LCONTROL" => 0xA2,
-        "RCONTROL" => 0xA3,
-        "LSHIFT" => 0xA0,
-        "RSHIFT" => 0xA1,
-        "LALT" => 0xA4,
-        "RALT" => 0xA5,
-        "LWIN" => 0x5B,
-        "RWIN" => 0x5C,
-        // 鼠标按钮
-        "LBUTTON" => 0x01,
-        "RBUTTON" => 0x02,
-        "MBUTTON" => 0x04,
-        "XBUTTON1" => 0x05,
-        "XBUTTON2" => 0x06,
+        "LCONTROL" => (0xA2, Device::Keyboard),
+        "RCONTROL" => (0xA3, Device::Keyboard),
+        "LSHIFT" => (0xA0, Device::Keyboard),
+        "RSHIFT" => (0xA1, Device::Keyboard),
+        "LALT" => (0xA4, Device::Keyboard),
+        "RALT" => (0xA5, Device::Keyboard),
+        "LWIN" => (0x5B, Device::Keyboard),
+        "RWIN" => (0x5C, Device::Keyboard),
+        // 鼠标按钮 —— 单独返回 Mouse 设备，绑定层据此跳过
+        "LBUTTON" => return Some((0x01, Device::Mouse)),
+        "RBUTTON" => return Some((0x02, Device::Mouse)),
+        "MBUTTON" => return Some((0x04, Device::Mouse)),
+        "XBUTTON1" => return Some((0x05, Device::Mouse)),
+        "XBUTTON2" => return Some((0x06, Device::Mouse)),
+        "WHEELUP" => return Some((0x00, Device::Mouse)),
+        "WHEELDOWN" => return Some((0x00, Device::Mouse)),
         // 媒体键
-        "MEDIA_NEXT" => 0xB0,
-        "MEDIA_PREV" => 0xB1,
-        "MEDIA_STOP" => 0xB2,
-        "MEDIA_PLAY_PAUSE" => 0xB3,
-        "VOLUME_MUTE" => 0xAD,
-        "VOLUME_DOWN" => 0xAE,
-        "VOLUME_UP" => 0xAF,
+        "MEDIA_NEXT" => (0xB0, Device::Keyboard),
+        "MEDIA_PREV" => (0xB1, Device::Keyboard),
+        "MEDIA_STOP" => (0xB2, Device::Keyboard),
+        "MEDIA_PLAY_PAUSE" => (0xB3, Device::Keyboard),
+        "VOLUME_MUTE" => (0xAD, Device::Keyboard),
+        "VOLUME_DOWN" => (0xAE, Device::Keyboard),
+        "VOLUME_UP" => (0xAF, Device::Keyboard),
         _ => {
             // F1-F24（F1 = 0x70）
             if let Some(rest) = upper.strip_prefix('F') {
                 if let Ok(n) = rest.parse::<u16>() {
                     if (1..=24).contains(&n) {
-                        return Some(0x6F + n);
+                        return Some((0x6F + n, Device::Keyboard));
                     }
                 }
             }
             return None;
         }
-    })
+    };
+
+    Some((vk, dev))
 }
 
 /// 解析 AHK 热键字符串。
@@ -189,8 +216,13 @@ pub fn parse_ahk_hotkey(s: &str) -> Result<ParsedHotkey, String> {
         return Err(format!("no key name in: {raw}"));
     }
 
-    let vk = key_name_to_vk(key).ok_or_else(|| format!("unknown key name: {key}"))?;
-    Ok(ParsedHotkey { vk, wildcard, mods })
+    let (vk, device) = key_name_to_vk(key).ok_or_else(|| format!("unknown key name: {key}"))?;
+    Ok(ParsedHotkey {
+        vk,
+        device,
+        wildcard,
+        mods,
+    })
 }
 
 #[cfg(test)]
@@ -230,7 +262,24 @@ mod tests {
         let p = parse_ahk_hotkey("*CapsLock").unwrap();
         assert!(p.wildcard);
         assert_eq!(p.vk, 0x14);
+        assert_eq!(p.device, Device::Keyboard);
         assert_eq!(p.mods, Mods::default());
+    }
+
+    #[test]
+    fn mouse_keys_report_mouse_device() {
+        // 鼠标键也能解析出 vk，但设备必须标成 Mouse，否则绑定层会当成键盘键
+        for k in ["*LButton", "*RButton", "*MButton", "*XButton1", "*XButton2"] {
+            let p = parse_ahk_hotkey(k).unwrap();
+            assert_eq!(p.device, Device::Mouse, "{k} 应标为鼠标设备");
+        }
+    }
+
+    #[test]
+    fn keyboard_keys_report_keyboard_device() {
+        for k in ["*a", "*CapsLock", "F12", "*;"] {
+            assert_eq!(parse_ahk_hotkey(k).unwrap().device, Device::Keyboard);
+        }
     }
 
     #[test]

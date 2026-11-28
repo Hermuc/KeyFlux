@@ -1,0 +1,408 @@
+//! 从配置构建热键绑定计划。
+//!
+//! # 为什么要单独一层
+//!
+//! kf-engine 之前直接在 main 里遍历 `cfg.keymaps` 插表，有两个缺陷：
+//!
+//! 1. **没检查 `enable`** —— 生产配置里 16 个模式只有 5 个是启用的，
+//!    把禁用的也注册进去会让判定与 AHK 实际行为不一致。
+//! 2. **没注册子热键** —— 只插了模式引导键（`*CapsLock`），进入模式后
+//!    按下的 `*c` / `*z` / `*i` 全部查不到，等于模式内功能全废。
+//!
+//! 这一层把「配置 → 应注册哪些绑定」变成纯数据，可单测、可审计
+//! （跳过了什么、为什么跳过都记录下来）。
+//!
+//! # 三类需要区别对待的「子项」
+//!
+//! | 类别 | 判据 | 处理 |
+//! |---|---|---|
+//! | 缩写命令 | 所属模式的 `hotkey` 是伪热键（`capslockAbbr` 等） | 不注册为按键 |
+//! | 鼠标键 | `*LButton` / `*WheelUp` 等 | 本阶段不处理（需鼠标钩子） |
+//! | `singlePress` | 字面量 | 不是按键，是「单击动作」语义 |
+
+use crate::chord::{is_pseudo_hotkey, parse_ahk_hotkey, Device, ParsedHotkey, GLOBAL_HOTKEY_MODE};
+use crate::config::legacy::LegacyConfig;
+use crate::hotkey::ModeRegistry;
+
+/// 一条可注册的绑定。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LoadedBinding {
+    /// 配置里的原始键名（如 `*c`），用于日志与对账
+    pub key: String,
+    /// 解析后的按键
+    pub parsed: ParsedHotkey,
+    /// 动作标识（`<模式名>:<键名>`），便于在日志里定位
+    pub action_id: String,
+}
+
+/// 一个要创建的模式。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LoadedMode {
+    /// 模式名
+    pub name: String,
+    /// 引导键。`None` 表示该模式没有真实引导键（如 `settings`）。
+    pub leader: Option<ParsedHotkey>,
+    /// 模式下层的按键绑定
+    pub bindings: Vec<LoadedBinding>,
+}
+
+/// 跳过一项的原因（可审计）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SkipReason {
+    /// 模式 `enable=false`
+    ModeDisabled,
+    /// 模式的 `hotkey` 是伪热键（缩写命令模式）
+    PseudoMode,
+    /// 键名无法解析
+    UnparsableKey(String),
+    /// 鼠标键（能解析出 vk，但键盘钩子收不到，需 WH_MOUSE_LL）
+    MouseKey,
+    /// `singlePress` 特殊项
+    SinglePress,
+}
+
+/// 跳过记录。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skipped {
+    /// 模式名
+    pub mode: String,
+    /// 键名
+    pub key: String,
+    /// 原因
+    pub reason: SkipReason,
+}
+
+/// 完整的绑定计划。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BindingPlan {
+    /// 全局热键表（来自 `customHotkeys` 模式）。绑定进 index 0。
+    pub global: LoadedMode,
+    /// 要创建的模式（只含 `enable=true` 的按键模式）
+    pub modes: Vec<LoadedMode>,
+    /// 被跳过的项
+    pub skipped: Vec<Skipped>,
+}
+
+impl BindingPlan {
+    /// 从配置构建计划。
+    pub fn from_config(cfg: &LegacyConfig) -> Self {
+        let mut plan = BindingPlan::default();
+
+        for km in &cfg.keymaps {
+            if !km.enable {
+                plan.skipped.push(Skipped {
+                    mode: km.name.clone(),
+                    key: km.hotkey.clone(),
+                    reason: SkipReason::ModeDisabled,
+                });
+                continue;
+            }
+
+            // `customHotkeys` = 全局热键表：绑定要进 index 0，不建新模式
+            if km.hotkey == GLOBAL_HOTKEY_MODE {
+                let mut bindings = Vec::new();
+                for key in km.hotkeys.keys() {
+                    if key == "singlePress" {
+                        plan.skipped.push(Skipped {
+                            mode: km.name.clone(),
+                            key: key.clone(),
+                            reason: SkipReason::SinglePress,
+                        });
+                        continue;
+                    }
+                    match parse_ahk_hotkey(key) {
+                        Ok(p) if p.device == Device::Mouse => plan.skipped.push(Skipped {
+                            mode: km.name.clone(),
+                            key: key.clone(),
+                            reason: SkipReason::MouseKey,
+                        }),
+                        Ok(p) => bindings.push(LoadedBinding {
+                            key: key.clone(),
+                            parsed: p,
+                            action_id: format!("{}:{}", km.name, key),
+                        }),
+                        Err(e) => plan.skipped.push(Skipped {
+                            mode: km.name.clone(),
+                            key: key.clone(),
+                            reason: SkipReason::UnparsableKey(e),
+                        }),
+                    }
+                }
+                plan.global.bindings = bindings;
+                continue;
+            }
+
+            // 伪热键 = 缩写命令模式：它的 hotkeys 是缩写串，不是按键
+            if km.hotkey.is_empty() || is_pseudo_hotkey(&km.hotkey) {
+                plan.skipped.push(Skipped {
+                    mode: km.name.clone(),
+                    key: km.hotkey.clone(),
+                    reason: SkipReason::PseudoMode,
+                });
+                continue;
+            }
+
+            let leader = match parse_ahk_hotkey(&km.hotkey) {
+                Ok(p) => p,
+                Err(e) => {
+                    plan.skipped.push(Skipped {
+                        mode: km.name.clone(),
+                        key: km.hotkey.clone(),
+                        reason: SkipReason::UnparsableKey(e),
+                    });
+                    continue;
+                }
+            };
+
+            let mut bindings = Vec::new();
+            for key in km.hotkeys.keys() {
+                if key == "singlePress" {
+                    plan.skipped.push(Skipped {
+                        mode: km.name.clone(),
+                        key: key.clone(),
+                        reason: SkipReason::SinglePress,
+                    });
+                    continue;
+                }
+                match parse_ahk_hotkey(key) {
+                    Ok(p) if p.device == Device::Mouse => {
+                        plan.skipped.push(Skipped {
+                            mode: km.name.clone(),
+                            key: key.clone(),
+                            reason: SkipReason::MouseKey,
+                        });
+                    }
+                    Ok(p) => bindings.push(LoadedBinding {
+                        key: key.clone(),
+                        parsed: p,
+                        action_id: format!("{}:{}", km.name, key),
+                    }),
+                    Err(e) => plan.skipped.push(Skipped {
+                        mode: km.name.clone(),
+                        key: key.clone(),
+                        reason: SkipReason::UnparsableKey(e),
+                    }),
+                }
+            }
+
+            plan.modes.push(LoadedMode {
+                name: km.name.clone(),
+                leader: Some(leader),
+                bindings,
+            });
+        }
+
+        plan
+    }
+
+    /// 可注册的绑定总数（含引导键）。
+    pub fn total_bindings(&self) -> usize {
+        self.global.bindings.len()
+            + self
+                .modes
+                .iter()
+                .map(|m| m.bindings.len() + usize::from(m.leader.is_some()))
+                .sum::<usize>()
+    }
+
+    /// 装入一个 `ModeRegistry`。返回 (模式名 -> 表下标) 的映射。
+    pub fn load_into(&self, registry: &mut ModeRegistry) -> Vec<(String, usize)> {
+        let mut out = Vec::new();
+        // 全局热键进 index 0（`ModeRegistry::new()` 已建好那张表）
+        for b in &self.global.bindings {
+            registry
+                .table_mut(0)
+                .insert(b.parsed.vk, b.parsed.to_binding(b.action_id.clone()));
+        }
+        for m in &self.modes {
+            let idx = registry.add_mode();
+            if let Some(leader) = m.leader {
+                registry
+                    .table_mut(idx)
+                    .insert(leader.vk, leader.to_binding(format!("leader:{}", m.name)));
+            }
+            for b in &m.bindings {
+                registry
+                    .table_mut(idx)
+                    .insert(b.parsed.vk, b.parsed.to_binding(b.action_id.clone()));
+            }
+            out.push((m.name.clone(), idx));
+        }
+        out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::legacy::{LegacyAction, LegacyKeymap};
+
+    fn km(name: &str, hotkey: &str, enable: bool, subs: &[&str]) -> LegacyKeymap {
+        let mut k = LegacyKeymap {
+            name: name.into(),
+            hotkey: hotkey.into(),
+            enable,
+            ..Default::default()
+        };
+        for s in subs {
+            k.hotkeys
+                .insert(s.to_string(), vec![LegacyAction::default()]);
+        }
+        k
+    }
+
+    #[test]
+    fn disabled_modes_are_skipped() {
+        let cfg = LegacyConfig {
+            keymaps: vec![
+                km("On", "*CapsLock", true, &["*a"]),
+                km("Off", "*j", false, &["*b"]),
+            ],
+            ..Default::default()
+        };
+        let plan = BindingPlan::from_config(&cfg);
+        assert_eq!(plan.modes.len(), 1);
+        assert_eq!(plan.modes[0].name, "On");
+        assert!(plan
+            .skipped
+            .iter()
+            .any(|s| s.mode == "Off" && s.reason == SkipReason::ModeDisabled));
+    }
+
+    #[test]
+    fn pseudo_modes_do_not_register_keys() {
+        // Command / Abbreviation 的 hotkey 是 capslockAbbr / semicolonAbbr，
+        // 它们的 hotkeys 是缩写串（cw / dl / edge），绝不能当按键注册
+        let cfg = LegacyConfig {
+            keymaps: vec![km("Command", "capslockAbbr", true, &["cw", "dl", "edge"])],
+            ..Default::default()
+        };
+        let plan = BindingPlan::from_config(&cfg);
+        assert!(plan.modes.is_empty(), "伪热键模式不应产生按键绑定");
+        assert!(plan
+            .skipped
+            .iter()
+            .any(|s| s.reason == SkipReason::PseudoMode));
+    }
+
+    #[test]
+    fn sub_hotkeys_are_registered() {
+        let cfg = LegacyConfig {
+            keymaps: vec![km("CapsLock", "*CapsLock", true, &["*a", "*b", "*c"])],
+            ..Default::default()
+        };
+        let plan = BindingPlan::from_config(&cfg);
+        assert_eq!(plan.modes.len(), 1);
+        assert_eq!(plan.modes[0].bindings.len(), 3, "三个子热键都要注册");
+        // 引导键也算一个
+        assert_eq!(plan.total_bindings(), 4);
+    }
+
+    #[test]
+    fn single_press_is_skipped_not_registered_as_key() {
+        let cfg = LegacyConfig {
+            keymaps: vec![km("CapsLock", "*CapsLock", true, &["*a", "singlePress"])],
+            ..Default::default()
+        };
+        let plan = BindingPlan::from_config(&cfg);
+        assert_eq!(plan.modes[0].bindings.len(), 1);
+        assert!(plan
+            .skipped
+            .iter()
+            .any(|s| s.reason == SkipReason::SinglePress));
+    }
+
+    #[test]
+    fn mouse_keys_are_skipped_as_mouse_device() {
+        let cfg = LegacyConfig {
+            keymaps: vec![km("CapsLock", "*CapsLock", true, &["*LButton", "*a"])],
+            ..Default::default()
+        };
+        let plan = BindingPlan::from_config(&cfg);
+        assert_eq!(plan.modes[0].bindings.len(), 1, "只保留 *a，鼠标键跳过");
+        assert!(
+            plan.skipped
+                .iter()
+                .any(|s| s.reason == SkipReason::MouseKey),
+            "鼠标键必须以 MouseKey 原因跳过"
+        );
+    }
+
+    #[test]
+    fn custom_hotkeys_go_into_the_global_table() {
+        // `customHotkeys` 在 AHK 里特判映射到 GlobalKeymap（不建新模式）。
+        // 若当成伪热键跳过，`!'`(重载) / `!+'`(暂停) / `!f17` 会全部失效。
+        let cfg = LegacyConfig {
+            keymaps: vec![
+                km("CapsLock", "*CapsLock", true, &[]),
+                km("Custom Hotkeys", GLOBAL_HOTKEY_MODE, true, &["!'", "!+'"]),
+            ],
+            ..Default::default()
+        };
+        let plan = BindingPlan::from_config(&cfg);
+        assert_eq!(plan.global.bindings.len(), 2, "全局热键应有 2 条");
+        assert_eq!(plan.modes.len(), 1, "只建 CapsLock 一个模式表");
+        assert!(!plan
+            .skipped
+            .iter()
+            .any(|s| s.mode == "Custom Hotkeys" && s.reason == SkipReason::PseudoMode));
+    }
+
+    #[test]
+    fn global_bindings_land_in_table_zero() {
+        let cfg = LegacyConfig {
+            keymaps: vec![km("Custom Hotkeys", GLOBAL_HOTKEY_MODE, true, &["!f17"])],
+            ..Default::default()
+        };
+        let plan = BindingPlan::from_config(&cfg);
+        let mut reg = ModeRegistry::new();
+        plan.load_into(&mut reg);
+        // !f17 = Alt+F17。F17 = 0x6F + 17 = 0x80
+        let hit = reg.lookup(
+            0x80,
+            crate::hotkey::Mods {
+                alt: true,
+                ..Default::default()
+            },
+        );
+        assert!(hit.is_some(), "全局表应能查到 !f17");
+    }
+
+    #[test]
+    fn load_into_creates_one_table_per_mode() {
+        let cfg = LegacyConfig {
+            keymaps: vec![
+                km("A", "*CapsLock", true, &["*a"]),
+                km("B", "f", true, &["*b"]),
+            ],
+            ..Default::default()
+        };
+        let plan = BindingPlan::from_config(&cfg);
+        let mut reg = ModeRegistry::new();
+        let map = plan.load_into(&mut reg);
+        assert_eq!(map.len(), 2);
+        // 1 个初始全局表 + 2 个模式表
+        assert_eq!(reg.table_count(), 3);
+    }
+
+    #[test]
+    fn lookup_finds_sub_hotkey_after_entering_mode() {
+        // 这是对「只注册引导键」缺陷的回归测试
+        let cfg = LegacyConfig {
+            keymaps: vec![km("CapsLock", "*CapsLock", true, &["*a"])],
+            ..Default::default()
+        };
+        let plan = BindingPlan::from_config(&cfg);
+        let mut reg = ModeRegistry::new();
+        let map = plan.load_into(&mut reg);
+        let idx = map[0].1;
+
+        // 进入 CapsLock 模式
+        reg.enter(idx);
+
+        // `*a` = VK_A = 0x41，通配
+        let hit = reg.lookup(0x41, crate::hotkey::Mods::default());
+        assert!(hit.is_some(), "进入模式后应能查到 *a");
+        assert_eq!(hit.unwrap().action_id, "CapsLock:*a");
+    }
+}

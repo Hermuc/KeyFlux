@@ -30,6 +30,7 @@
 
 pub mod action;
 pub mod actionplan;
+pub mod binding;
 pub mod chord;
 pub mod config;
 pub mod expr;
@@ -39,7 +40,8 @@ pub mod platform;
 
 pub use action::{Action, ActionContext, ActionError, ActionRegistry, ActionSource};
 pub use actionplan::{ActionPlan, PlanError};
-pub use chord::{parse_ahk_hotkey, ParsedHotkey};
+pub use binding::{BindingPlan, LoadedBinding, LoadedMode, SkipReason, Skipped};
+pub use chord::{parse_ahk_hotkey, Device, ParsedHotkey};
 pub use expr::{eval, lex, parse, Expr, Host, Value};
 pub use hotkey::{
     Binding, KeyEvent, KeyOutcome, LeaderMachine, ModeRegistry, ModeTable, Mods, StackChange,

@@ -27,13 +27,12 @@
 //! - 不实现窗口条件（`winTitle` / `windowGroupID`）——判定只看 vk + 修饰符
 //! - 不执行动作，只报告「会命中哪个动作」
 
-use std::collections::HashMap;
 use std::io::Write;
 use std::sync::mpsc::{self, Sender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
-use kf_core::chord::{is_pseudo_hotkey, parse_ahk_hotkey};
+use kf_core::binding::BindingPlan;
 use kf_core::config::legacy::LegacyConfig;
 use kf_core::hotkey::{KeyEvent, LeaderMachine, ModeRegistry, Mods, StackChange};
 
@@ -197,31 +196,41 @@ fn main() {
         cfg.count_leaves()
     );
 
-    // 2. 建热键表
+    // 2. 建热键表（走 BindingPlan：会检查 enable、区分伪热键/鼠标键、注册子热键）
+    let plan = BindingPlan::from_config(&cfg);
     let mut registry = ModeRegistry::new();
     let mut leader = LeaderMachine::new();
-    let mut mode_names: HashMap<usize, String> = HashMap::new();
-    // 模式 0 是全局表；为每个真实 keymap 分配一个下标
-    for km in cfg.keymaps.iter() {
-        if km.hotkey.is_empty() || is_pseudo_hotkey(&km.hotkey) {
-            continue;
-        }
-        match parse_ahk_hotkey(&km.hotkey) {
-            Ok(parsed) => {
-                let idx = registry.add_mode();
-                registry.table_mut(idx).insert(
-                    parsed.vk,
-                    parsed.to_binding(format!("leader:{}:{}", km.name, km.hotkey)),
-                );
-                leader.bind_leader(parsed.vk, idx);
-                mode_names.insert(idx, km.name.clone());
-                println!(
-                    "  模式[{idx}] {:?} -> vk=0x{:02X} wildcard={}",
-                    km.name, parsed.vk, parsed.wildcard
-                );
+    let mut mode_names: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
+
+    // 先打印被跳过的项 —— 这是审计入口，避免「为什么这个键没反应」无从查起
+    for sk in &plan.skipped {
+        println!("  跳过 [{}] {} : {:?}", sk.mode, sk.key, sk.reason);
+    }
+
+    let loaded = plan.load_into(&mut registry);
+    for (name, idx) in &loaded {
+        mode_names.insert(*idx, name.clone());
+        if let Some(m) = plan.modes.iter().find(|m| &m.name == name) {
+            if let Some(l) = m.leader {
+                leader.bind_leader(l.vk, *idx);
             }
-            Err(e) => println!("  跳过 {:?} / {}: {e}", km.name, km.hotkey),
         }
+    }
+
+    println!(
+        "  全局热键 {} 条，模式 {} 个，合计绑定 {} 条（含引导键）",
+        plan.global.bindings.len(),
+        plan.modes.len(),
+        plan.total_bindings()
+    );
+    for (name, idx) in &loaded {
+        let n = plan
+            .modes
+            .iter()
+            .find(|m| &m.name == name)
+            .map(|m| m.bindings.len())
+            .unwrap_or(0);
+        println!("    [{idx}] {name}: {n} 个子热键");
     }
 
     // 2.5 dry-run：只加载配置 + 建表，不装钩子，打印摘要后退出。
