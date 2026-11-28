@@ -620,12 +620,8 @@ pub fn is_main_key_repeat(req: &MainKeyReq, pressed_vk: u16, mods: ModState) -> 
 /// 所以用 `trim_matches` 精确指定字符，不要换成 `trim_start()` —— 后者会把
 /// 键名里的空格也吃掉（虽然键名不含空格，但语义上不该扩大范围）。
 pub fn extract_wait_key(hotkey: &str) -> &str {
-    let t = hotkey.trim_matches(|c| {
-        matches!(
-            c,
-            ' ' | '#' | '!' | '^' | '+' | '<' | '>' | '*' | '~' | '$'
-        )
-    });
+    let t = hotkey
+        .trim_matches(|c| matches!(c, ' ' | '#' | '!' | '^' | '+' | '<' | '>' | '*' | '~' | '$'));
     match t.find('&') {
         // '&' 是 1 字节，idx+1 落在字符边界上
         Some(idx) => t[idx + 1..].trim(),
@@ -1112,21 +1108,33 @@ mod tests {
     fn key_zero_is_dropped() {
         // 🔴 防边界写错：0 不是合法序号，绝不能变成第一项。
         //    把判断写成「k > 10」时，按 0 会静默执行第一项。
-        let entries = [MenuEntryRef { key: 0, name: "零" }];
-        assert_eq!(build_menu(&entries), None, "0 应被丢弃，一条不剩 ⇒ 不开菜单");
+        let entries = [MenuEntryRef {
+            key: 0, name: "零"
+        }];
+        assert_eq!(
+            build_menu(&entries),
+            None,
+            "0 应被丢弃，一条不剩 ⇒ 不开菜单"
+        );
     }
 
     #[test]
     fn key_ten_is_dropped() {
         // 🔴 防「k > 9 写成 k > 10」：10 是两位数，菜单上按不出来
-        let entries = [MenuEntryRef { key: 10, name: "十" }];
+        let entries = [MenuEntryRef {
+            key: 10,
+            name: "十",
+        }];
         assert_eq!(build_menu(&entries), None);
     }
 
     #[test]
     fn negative_key_is_dropped() {
         // 配置里理论上不会出现负数，但 i32 能表达它就必须被正确拒绝
-        let entries = [MenuEntryRef { key: -1, name: "负" }];
+        let entries = [MenuEntryRef {
+            key: -1,
+            name: "负",
+        }];
         assert_eq!(build_menu(&entries), None);
     }
 
@@ -1135,8 +1143,12 @@ mod tests {
         // 🔴 两个边界值本身必须保留 —— 只测「0 和 10 被丢」无法区分
         //    「边界正确」与「全部丢弃」
         let entries = [
-            MenuEntryRef { key: 1, name: "首" },
-            MenuEntryRef { key: 9, name: "尾" },
+            MenuEntryRef {
+                key: 1, name: "首"
+            },
+            MenuEntryRef {
+                key: 9, name: "尾"
+            },
         ];
         let layout = build_menu(&entries).expect("1 与 9 都合法");
         assert_eq!(layout.items().to_vec(), vec![(1u8, 0usize), (9u8, 1usize)]);
@@ -1148,9 +1160,16 @@ mod tests {
     fn out_of_range_entries_do_not_shift_the_kept_ones() {
         // 中间夹一条非法序号，后面的合法项下标必须仍然指向**原数组位置**
         let entries = [
-            MenuEntryRef { key: 1, name: "甲" },
-            MenuEntryRef { key: 0, name: "非法" },
-            MenuEntryRef { key: 2, name: "乙" },
+            MenuEntryRef {
+                key: 1, name: "甲"
+            },
+            MenuEntryRef {
+                key: 0,
+                name: "非法",
+            },
+            MenuEntryRef {
+                key: 2, name: "乙"
+            },
         ];
         let layout = build_menu(&entries).expect("有两条合法");
         assert_eq!(layout.items().to_vec(), vec![(1u8, 0usize), (2u8, 2usize)]);
@@ -1162,8 +1181,14 @@ mod tests {
         // 对应 AHK 的 RTrim(menuText, 换行)（Menu.ahk:52）—— 末尾多一个换行会让
         // InputTipWindow 的 AutoSize 多算一行高度，底部出现空白条
         let entries = [
-            MenuEntryRef { key: 1, name: "打开" },
-            MenuEntryRef { key: 2, name: "复制" },
+            MenuEntryRef {
+                key: 1,
+                name: "打开",
+            },
+            MenuEntryRef {
+                key: 2,
+                name: "复制",
+            },
         ];
         let layout = build_menu(&entries).expect("两条合法");
         assert_eq!(layout.text(), "1. 打开\n2. 复制");
@@ -1176,8 +1201,12 @@ mod tests {
         //    但 menuText 两行都追加。所以菜单显示两行同序号，按该数字执行**后者**。
         //    生成端不会产生这种数据，但「不可达」不等于「可以随便改」。
         let entries = [
-            MenuEntryRef { key: 1, name: "先" },
-            MenuEntryRef { key: 1, name: "后" },
+            MenuEntryRef {
+                key: 1, name: "先"
+            },
+            MenuEntryRef {
+                key: 1, name: "后"
+            },
         ];
         let layout = build_menu(&entries).expect("有合法项");
         assert_eq!(layout.len(), 1, "映射只有一条（后者覆盖前者）");
@@ -1189,7 +1218,9 @@ mod tests {
     fn lookup_rejects_out_of_range_and_non_numeric_keys() {
         // EndKey 只可能是 1..9 或 Escape，但 lookup 必须对任何输入都有确定行为
         // —— 不能 panic，也不能把 "10" 误解析成 1
-        let entries = [MenuEntryRef { key: 1, name: "甲" }];
+        let entries = [MenuEntryRef {
+            key: 1, name: "甲"
+        }];
         let layout = build_menu(&entries).expect("一条合法");
         assert_eq!(layout.lookup("1"), Some(0));
         assert_eq!(layout.lookup("0"), None);
@@ -1202,8 +1233,14 @@ mod tests {
 
     fn two_item_layout() -> MenuLayout {
         let entries = [
-            MenuEntryRef { key: 1, name: "打开" },
-            MenuEntryRef { key: 2, name: "复制" },
+            MenuEntryRef {
+                key: 1,
+                name: "打开",
+            },
+            MenuEntryRef {
+                key: 2,
+                name: "复制",
+            },
         ];
         build_menu(&entries).expect("两条合法")
     }
@@ -1738,8 +1775,15 @@ mod tests {
         let (win, fade) = open_menu(&mut surface, &layout, &mut gen).expect("窗口应创建");
         assert_eq!(surface.opened.len(), 1);
         assert_eq!(surface.opened[0].0, win);
-        assert_eq!(surface.opened[0].1, layout.text(), "窗口拿到的是渲染好的文本");
-        assert_eq!(surface.opened[0].2, FADE_MIN_ALPHA, "initial_alpha 必须是 0");
+        assert_eq!(
+            surface.opened[0].1,
+            layout.text(),
+            "窗口拿到的是渲染好的文本"
+        );
+        assert_eq!(
+            surface.opened[0].2, FADE_MIN_ALPHA,
+            "initial_alpha 必须是 0"
+        );
         assert_eq!(fade.spec().from, 0);
         assert_eq!(fade.spec().to, FADE_FULL_ALPHA);
         assert!(gen.is_current(fade.spec().seq));
@@ -1874,4 +1918,3 @@ mod tests {
         assert_eq!(surface.hidden, vec![win]);
     }
 }
-
