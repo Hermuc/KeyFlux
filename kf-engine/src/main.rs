@@ -348,11 +348,23 @@ mod win_impl {
                                     //
                                     //    顺序：先让命令框进搜索模式（摘 NOACTIVATE），
                                     //    再由引擎抢前台 + 回读确认。
-                                    let _ = crate::commandbox::activate_search_sync();
-                                    if let Some(box_hwnd) = crate::commandbox::find_command_box() {
-                                        if !crate::commandbox::bring_to_foreground(box_hwnd) {
-                                            println!("  ! 命令框抢前台失败（焦点仍在别处）");
+                                    let r1 = crate::commandbox::activate_search_sync();
+                                    println!("    [focus] 0x404 同步 -> {r1:?}");
+                                    match crate::commandbox::find_command_box() {
+                                        Some(box_hwnd) => {
+                                            let ok =
+                                                crate::commandbox::bring_to_foreground(box_hwnd);
+                                            println!("    [focus] bring_to_foreground -> {ok}");
+                                            if !ok {
+                                                // 诊断：谁还在前台 —— 据此判断是前台锁、窗口站隔离，还是别的。
+                                                if let Some(fg) =
+                                                    crate::commandbox::foreground_hwnd()
+                                                {
+                                                    println!("    [focus] 前台仍是 hwnd={fg:#x}");
+                                                }
+                                            }
                                         }
+                                        None => println!("    [focus] find_command_box -> None"),
                                     }
                                 }
                                 // 🔴 只放行**会产生字符**的键（字母/数字/符号/空格）。

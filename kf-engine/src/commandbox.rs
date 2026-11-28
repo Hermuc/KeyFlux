@@ -372,7 +372,15 @@ pub fn bring_to_foreground(box_hwnd: HWND) -> bool {
     unsafe {
         let _ = SetForegroundWindow(box_hwnd);
     }
-    if wait_foreground(box_hwnd, 20, 20) {
+    // 🔴 预算必须小：本函数在**钩子回调**里同步执行，
+    //    而 `WH_KEYBOARD_LL` 回调跑在安装钩子的线程上 ——
+    //    在这里阻塞 = 键盘卡住（`main.rs:1529` 的注释）。
+    //
+    //    120ms 是实测的激活延迟上界（`CommandDisplay.ahk:189` 说 NOACTIVATE
+    //    窗口激活可能慢一拍）；两层合计 180ms，用户感觉不到，但也不会卡键。
+    //
+    //    Round 99 这里是 20×20 + 10×20 = 600ms —— 失败路径会让键盘停 0.6 秒。
+    if wait_foreground(box_hwnd, 12, 10) {
         return true;
     }
 
@@ -397,7 +405,7 @@ pub fn bring_to_foreground(box_hwnd: HWND) -> bool {
         }
     }
 
-    wait_foreground(box_hwnd, 10, 20)
+    wait_foreground(box_hwnd, 6, 10)
 }
 
 /// 轮询等命令框成为前台窗口。
