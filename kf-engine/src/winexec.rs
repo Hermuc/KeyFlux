@@ -1156,6 +1156,122 @@ impl WinExecutor {
         unsafe { SetCursorPos(pt.x, pt.y) }
             .map_err(|e| ExecError::Platform(format!("SetCursorPos: {e}")))
     }
+    /// 让当前窗口进入拖动状态。
+    ///
+    /// 对应 `type3_window.ahk:9-17`：
+    ///
+    /// ```ahk
+    /// PostMessage("0x0112", "0xF010", 0)   ; WM_SYSCOMMAND / SC_MOVE
+    /// Sleep 50
+    /// SendInput("{Right}")                 ; 触发系统移动循环
+    /// ```
+    ///
+    /// 为什么发 Right：`SC_MOVE` 之后窗口进入「等待方向键」状态，
+    /// 必须有一个方向键输入才会真正开始跟随鼠标。
+    fn make_draggable(&mut self, hwnd: HWND) -> Result<(), ExecError> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            IsIconic, PostMessageW, ShowWindow, SW_RESTORE, WM_SYSCOMMAND,
+        };
+
+        // SAFETY: hwnd 有效。最小化的窗口要先还原，否则拖动无意义。
+        if unsafe { IsIconic(hwnd).as_bool() } {
+            // SAFETY: 同上。
+            unsafe {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            }
+        }
+
+        const SC_MOVE: usize = 0xF010;
+        // SAFETY: PostMessage 不阻塞。
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(SC_MOVE), LPARAM(0));
+        }
+        // AHK 用 Sleep 50 等窗口进入移动状态。这里同样要等 ——
+        // 提前发方向键的话窗口还没进入 SC_MOVE 循环，键会被吞掉。
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        self.send_keys("{Right}")
+    }
+
+    /// 在同应用的多个窗口之间轮换。
+    ///
+    /// 对应 `WindowUtils.ahk:84` 的 `LoopRelatedWindows`：
+    ///
+    /// - 只有一个匹配窗口：已在前台就最小化，否则激活
+    /// - 多个：切到下一个（不是当前前台的那个）
+    ///
+    /// 简化说明：AHK 版接受 `winTitle` 参数做窗口匹配，这里的
+    /// `WindowActionId` 不带参数，所以按**当前窗口的进程**取同类窗口。
+    /// 这与生产配置里的用法一致（CapsLock:*r 就是「在同应用窗口间切换」）。
+    fn loop_related_windows(&mut self, hwnd: HWND) -> Result<(), ExecError> {
+        use windows::core::BOOL;
+        use windows::Win32::Foundation::LPARAM as LP;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetForegroundWindow, IsWindowVisible, ShowWindow, SW_MINIMIZE,
+        };
+
+        let exe = process_exe_name(hwnd);
+        if exe.is_empty() {
+            return Err(ExecError::Platform("取不到进程名".into()));
+        }
+        let fg = unsafe { GetForegroundWindow() };
+
+        struct Ctx {
+            exe: String,
+            fg: HWND,
+            list: Vec<HWND>,
+        }
+
+        unsafe extern "system" fn cb(w: HWND, lp: LP) -> BOOL {
+            // SAFETY: lp 指向 Ctx，生命周期覆盖 EnumWindows。
+            let ctx = unsafe { &mut *(lp.0 as *mut Ctx) };
+            // SAFETY: w 由系统提供。
+            if unsafe { IsWindowVisible(w).as_bool() }
+                && process_exe_name(w).eq_ignore_ascii_case(&ctx.exe)
+            {
+                ctx.list.push(w);
+            }
+            BOOL(1)
+        }
+
+        let mut ctx = Ctx {
+            exe,
+            fg,
+            list: Vec::new(),
+        };
+        // SAFETY: 回调与上下文均在本栈帧内有效。
+        unsafe {
+            let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+        }
+
+        match ctx.list.len() {
+            0 => Err(ExecError::WindowNotFound("同类窗口".into())),
+            1 => {
+                let only = ctx.list[0];
+                if only == ctx.fg {
+                    // 只有一个且已在前台 -> 最小化
+                    // SAFETY: only 来自 EnumWindows，有效。
+                    unsafe {
+                        let _ = ShowWindow(only, SW_MINIMIZE);
+                    }
+                } else {
+                    self.activate_hwnd(only)?;
+                }
+                Ok(())
+            }
+            _ => {
+                // 切到「当前前台之后的那个」，形成轮换
+                let pos = ctx.list.iter().position(|w| *w == ctx.fg).unwrap_or(0);
+                let next = ctx.list[(pos + 1) % ctx.list.len()];
+                self.activate_hwnd(next)
+            }
+        }
+    }
+
+    /// 激活指定窗口（内部用，已校验句柄有效）。
+    fn activate_hwnd(&mut self, hwnd: HWND) -> Result<(), ExecError> {
+        force_foreground(hwnd);
+        Ok(())
+    }
 }
 
 impl Default for WinExecutor {
@@ -1374,6 +1490,8 @@ impl Executor for WinExecutor {
                 // 窗口打回原尺寸 —— AHK 的 ToggleWindowTopMost 不做这件事。
                 self.toggle_topmost(hwnd)
             }
+            WindowActionId::MakeDraggable => self.make_draggable(hwnd),
+            WindowActionId::LoopRelatedWindows => self.loop_related_windows(hwnd),
             WindowActionId::SmartClose => self.smart_close(hwnd),
             WindowActionId::CloseProcesses => self.close_window_processes(hwnd),
             WindowActionId::CloseSameClass => self.close_same_class(hwnd),

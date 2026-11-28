@@ -116,6 +116,8 @@ impl WindowActionId {
                 | Self::MoveToNextMonitor
                 | Self::CloseProcesses
                 | Self::CloseSameClass
+                | Self::MakeDraggable
+                | Self::LoopRelatedWindows
         )
     }
 
@@ -342,11 +344,13 @@ mod tests {
             MoveToNextMonitor,
             CloseProcesses,
             CloseSameClass,
+            MakeDraggable,
+            LoopRelatedWindows,
         ] {
             assert!(a.is_implemented(), "{a:?} 应已实现");
         }
-        // 仍未实现的（见各自动作的文档）
-        for a in [LoopRelatedWindows, MakeDraggable] {
+        // 仍未实现的：这两个需要跨调用持久状态 / 按键时长判定
+        for a in [BindWindow, TaskSwitch] {
             assert!(!a.is_implemented(), "{a:?} 未实现");
         }
     }
