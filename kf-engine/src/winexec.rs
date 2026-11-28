@@ -267,7 +267,7 @@ pub fn activate_window_by_process(process: &str) -> Result<(), ExecError> {
         let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
         // SAFETY: hwnd 由系统提供。
         if !unsafe { IsWindowVisible(hwnd).as_bool() } {
-            return BOOL(1);
+            return windows::core::BOOL(1);
         }
         let exe = process_exe_name(hwnd);
         if exe.eq_ignore_ascii_case(ctx.target) {
@@ -534,7 +534,7 @@ fn find_window(m: &WinMatch) -> Result<Option<windows::Win32::Foundation::HWND>,
         let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
         // SAFETY: hwnd 由系统提供。
         if !unsafe { IsWindowVisible(hwnd).as_bool() } {
-            return BOOL(1); // 继续枚举
+            return windows::core::BOOL(1); // 继续枚举
         }
 
         let mut buf = [0u16; 512];
@@ -552,7 +552,7 @@ fn find_window(m: &WinMatch) -> Result<Option<windows::Win32::Foundation::HWND>,
         let info = kf_core::WindowInfo { title, class, exe };
         if ctx.target.matches(&info) {
             ctx.found = Some(hwnd);
-            return BOOL(0); // 找到即停止
+            return windows::core::BOOL(0); // 找到即停止
         }
         BOOL(1)
     }
@@ -697,6 +697,13 @@ pub struct WinExecutor {
     ///
     /// 主循环每次执行动作前都会覆盖它，所以不会串到下一次。
     pub current_action_id: String,
+    /// 触发本次动作的那次按键的**按下时长**（毫秒）。
+    ///
+    /// `u64::MAX` = 没有有效时长（非热键路径 / 时长已被消费）。
+    ///
+    /// `BindWindow` 靠它区分短按（绑定）与长按（使用绑定），
+    /// 对应 AHK 的 `KeyWait(waitkey, "T0.6")`（`type3_window.ahk:146`）。
+    pub current_hold_ms: u64,
 }
 
 /// 把 `selection_platform::get_selection` 的结果翻译成 `Executor` 的返回类型。
@@ -747,6 +754,7 @@ impl WinExecutor {
             bind: kf_core::windowbind::BindTable::new(),
             bind_guard_until: None,
             current_action_id: String::new(),
+            current_hold_ms: u64::MAX,
         }
     }
 
@@ -769,6 +777,7 @@ impl WinExecutor {
             bind: kf_core::windowbind::BindTable::new(),
             bind_guard_until: None,
             current_action_id: String::new(),
+            current_hold_ms: u64::MAX,
         }
     }
 
@@ -1163,7 +1172,7 @@ impl WinExecutor {
             let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
             // SAFETY: w 由系统提供。
             if !unsafe { IsWindowVisible(w).as_bool() } {
-                return BOOL(1);
+                return windows::core::BOOL(1);
             }
             let matched = if ctx.by_class {
                 let mut b = [0u16; 256];
@@ -1463,6 +1472,81 @@ impl WinExecutor {
             self.current_action_id.as_str()
         }
     }
+
+    /// 使用已有绑定：已激活则最小化，否则激活。
+    ///
+    /// 对应 AHK `type3_window.ahk:155-178`：
+    ///
+    /// ```ahk
+    /// if (windowID && WinExist("ahk_id " windowID)) {
+    ///   if WinActive()
+    ///     WinMinimize
+    ///   else
+    ///     WinActivate(windowID)
+    ///   return
+    /// }
+    /// ```
+    ///
+    /// # 为什么先按句柄找、找不到再按标题
+    ///
+    /// 句柄会因窗口重建而失效（用户关掉再打开同一个程序），
+    /// 标题虽然不唯一但通常够用。原实现就是这个两级顺序。
+    ///
+    /// 两级都找不到时不报错 —— 只提示「请长按绑定窗口」并**清掉失效绑定**，
+    /// 避免用户对着一个永远不工作的键反复按。
+    fn use_window_binding(&mut self, key_id: &str) -> Result<(), ExecError> {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GetForegroundWindow, IsWindow, SetForegroundWindow, ShowWindow, SW_MINIMIZE,
+        };
+
+        let Some(binding) = self.bind.get(key_id).cloned() else {
+            println!("    · 请长按绑定窗口（该键还没有绑定）");
+            return Ok(());
+        };
+
+        // ① 按句柄找。
+        let hwnd = windows::Win32::Foundation::HWND(binding.hwnd as *mut std::ffi::c_void);
+        // SAFETY: IsWindow 只读窗口状态，句柄无效时返回 false 而不是崩。
+        let target = if unsafe { IsWindow(Some(hwnd)) }.as_bool() {
+            Some(hwnd)
+        } else {
+            // ② 句柄失效 → 按标题找。
+            find_window_by_title(&binding.title)
+        };
+
+        let Some(target) = target else {
+            // 两级都失效：清掉绑定，别让用户对着死键按。
+            println!("    · 绑定的窗口已不存在，已清除绑定");
+            self.bind.clear(key_id);
+            return Ok(());
+        };
+
+        if self.dry_run {
+            println!("    [dry-run] use_window_binding hwnd={:?}", target.0);
+            return Ok(());
+        }
+
+        // SAFETY: GetForegroundWindow 无入参。
+        let fg = unsafe { GetForegroundWindow() };
+        let outcome = kf_core::windowbind::use_outcome(fg == target);
+        match outcome {
+            kf_core::windowbind::BindUseOutcome::Minimize => {
+                // SAFETY: target 已被 IsWindow 或标题查找确认有效。
+                unsafe {
+                    let _ = ShowWindow(target, SW_MINIMIZE);
+                }
+                println!("    · 已最小化绑定窗口");
+            }
+            kf_core::windowbind::BindUseOutcome::Activate => {
+                // SAFETY: 同上。
+                unsafe {
+                    let _ = SetForegroundWindow(target);
+                }
+                println!("    · 已激活绑定窗口");
+            }
+        }
+        Ok(())
+    }
 }
 
 impl Default for WinExecutor {
@@ -1687,17 +1771,25 @@ impl Executor for WinExecutor {
             WindowActionId::CloseProcesses => self.close_window_processes(hwnd),
             WindowActionId::CloseSameClass => self.close_same_class(hwnd),
             WindowActionId::BindWindow => {
-                // 🔴 我一开始判断错了：我说「需要从钩子把按键时长传过来」。
-                //    **AHK 不用外部时长** —— 它自己 `KeyWait(waitkey, "T0.6")`
-                //    同步等 0.6 秒（`type3_window.ahk:146`）。所以这里也不需要。
+                // 对应 AHK `type3_window.ahk:141-186` 的 `BindWindow`。
                 //
-                // 本轮只实现「短按 = 绑定」这半边。
-                // 「长按 = 使用」需要知道**是哪个键触发的**，而
-                // `Executor::window_action` 的签名只给 `WindowActionId`。
-                // 与其猜一个 vk 去查键状态（猜错会把长按当短按、反复重绑），
-                // 只做确定的半边；判定逻辑见 `kf_core::windowbind::decide`（有测试）。
-                use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+                // 语义（与原实现一致）：
+                //   短按（< 600ms） → 把当前窗口绑到本热键，然后抑制 2 秒
+                //   长按（≥ 600ms） → 使用已有绑定：已激活则最小化，否则激活
+                //   无绑定时长按    → 提示「请长按绑定窗口」
+                //
+                // 🔴 抑制窗口只作用于**短按**分支。原实现的 `KeyWait(waitkey, "T2")`
+                //    在短按分支 return 之前，长按分支不经过它 —— 因为「使用绑定」
+                //    不是持续动作，抑制它反而会让连按失效。
+                let key_id = self.bind_key_id().to_string();
+                let intent = kf_core::windowbind::intent_for(self.current_hold_ms);
 
+                if intent == kf_core::windowbind::BindIntent::Use {
+                    return self.use_window_binding(&key_id);
+                }
+
+                // ── 短按：绑定当前窗口
+                //
                 // 抑制窗口：长按会持续产生动作，不挡住会每 600ms 重绑一次。
                 // 对应 AHK 的 `KeyWait(waitkey, "T2")`。
                 if let Some(until) = self.bind_guard_until {
@@ -1706,6 +1798,7 @@ impl Executor for WinExecutor {
                     }
                 }
 
+                use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
                 // SAFETY: GetForegroundWindow 无参数、无副作用。
                 let fg = unsafe { GetForegroundWindow() };
                 if fg.0.is_null() {
@@ -1724,17 +1817,6 @@ impl Executor for WinExecutor {
                 };
                 let title = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
 
-                // 键 ID 用**当前动作 ID**（形如 `CapsLock:*t`）。
-                //
-                // 🔴 Round 106 之前这里是占位 `"*"`，结果是**所有 BindWindow 热键
-                //    共用一个绑定槽位** —— 绑了 A 键再绑 B 键，A 的绑定就被覆盖。
-                //    `BindTable` 的文档本来就写着「键是模式:键的完整动作 ID」。
-                //
-                //    空串时退化为 `"*"`：直连测试或非热键路径没有动作 ID，
-                //    至少保证功能可用（而不是写进一个空键）。
-                // 先取出键：直接写 self.bind.bind(self.bind_key_id(), ...) 会同时
-                // 可变借用 self.bind、不可变借用 self，借用检查器拒绝。
-                let key_id = self.bind_key_id().to_string();
                 self.bind.bind(&key_id, fg.0 as isize, &title);
                 self.bind_guard_until = Some(
                     std::time::Instant::now()
@@ -2097,6 +2179,63 @@ pub fn process_exists_by_name(name: &str) -> bool {
     false
 }
 
+/// 按标题找窗口。
+///
+/// 只找**可见**的顶层窗口，且标题**完全相等** —— 用 `Contains` 会把
+/// 「无标题 - 记事本」和「x.txt - 记事本」混起来。
+///
+/// 按标题查找时的上下文（`EnumWindows` 的 `lparam`）。
+///
+/// 提到模块级是因为 `find_window_by_title` 和它的回调都要用 ——
+/// 在两处各定义一次会变成两个不同的类型，指针转换就是未定义行为。
+struct TitleSearchCtx<'a> {
+    title: &'a str,
+    found: Option<windows::Win32::Foundation::HWND>,
+}
+
+/// 找不到返回 `None`。
+fn find_window_by_title(title: &str) -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+
+    if title.is_empty() {
+        return None;
+    }
+
+    let mut ctx = TitleSearchCtx { title, found: None };
+    let ptr = &mut ctx as *mut TitleSearchCtx;
+
+    // SAFETY: ptr 指向本栈帧的 ctx，EnumWindows 同步执行，回调期间 ctx 独占。
+    unsafe {
+        let _ = EnumWindows(Some(enum_title_proc), LPARAM(ptr as isize));
+    }
+    ctx.found
+}
+
+unsafe extern "system" fn enum_title_proc(
+    hwnd: windows::Win32::Foundation::HWND,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::core::BOOL {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowTextW, IsWindowVisible};
+
+    let ctx = &mut *(lparam.0 as *mut TitleSearchCtx);
+
+    if !IsWindowVisible(hwnd).as_bool() {
+        return windows::core::BOOL(1);
+    }
+    let mut buf = [0u16; 512];
+    let n = GetWindowTextW(hwnd, &mut buf);
+    if n <= 0 {
+        return windows::core::BOOL(1);
+    }
+    let t = String::from_utf16_lossy(&buf[..n as usize]);
+    if t == ctx.title {
+        ctx.found = Some(hwnd);
+        return windows::core::BOOL(0); // 找到即停止
+    }
+    windows::core::BOOL(1)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2126,6 +2265,7 @@ mod tests {
             bind: kf_core::windowbind::BindTable::new(),
             bind_guard_until: None,
             current_action_id: String::new(),
+            current_hold_ms: u64::MAX,
         };
         let r = e.mouse_action(MouseAction::MoveUp);
         assert!(
@@ -2145,6 +2285,7 @@ mod tests {
             bind: kf_core::windowbind::BindTable::new(),
             bind_guard_until: None,
             current_action_id: String::new(),
+            current_hold_ms: u64::MAX,
         };
         assert!(e.window_action(WindowActionId::Minimize).is_ok());
     }
@@ -2219,6 +2360,7 @@ mod tests {
             bind: kf_core::windowbind::BindTable::new(),
             bind_guard_until: None,
             current_action_id: String::new(),
+            current_hold_ms: u64::MAX,
         };
         let msg = format!("{:?}", e.get_selection().unwrap_err());
         assert!(
@@ -2285,6 +2427,7 @@ mod tests {
             bind: kf_core::windowbind::BindTable::new(),
             bind_guard_until: None,
             current_action_id: String::new(),
+            current_hold_ms: u64::MAX,
         };
         assert!(e.send_keys("{tab}").is_ok());
         assert!(!is_injecting(), "dry-run 不应置位注入标志");
@@ -2362,5 +2505,52 @@ mod tests {
         e.bind.bind(&k, 999, "B");
         assert_eq!(e.bind.len(), 1);
         assert_eq!(e.bind.get("CapsLock:*t").map(|b| b.hwnd), Some(999));
+    }
+
+    #[test]
+    fn hold_ms_defaults_to_max() {
+        // 非热键路径没有时长 —— 必须是 u64::MAX，不能是 0。
+        // 若是 0，会被 intent_for 判成短按（绑定），把已有绑定覆盖掉。
+        let e = WinExecutor::from_env();
+        assert_eq!(e.current_hold_ms, u64::MAX);
+        assert_eq!(
+            kf_core::windowbind::intent_for(e.current_hold_ms),
+            kf_core::windowbind::BindIntent::Use,
+            "无时长应走「使用」而不是「绑定」"
+        );
+    }
+
+    #[test]
+    fn short_hold_binds_and_long_hold_uses() {
+        // 端到端语义：执行器里的时长直接喂给判定函数。
+        let mut e = WinExecutor::from_env();
+        e.current_hold_ms = 100;
+        assert_eq!(
+            kf_core::windowbind::intent_for(e.current_hold_ms),
+            kf_core::windowbind::BindIntent::Bind
+        );
+        e.current_hold_ms = 700;
+        assert_eq!(
+            kf_core::windowbind::intent_for(e.current_hold_ms),
+            kf_core::windowbind::BindIntent::Use
+        );
+    }
+
+    #[test]
+    fn use_without_binding_does_not_panic() {
+        // 长按但该键从没绑定过 —— 只提示，不报错、不崩。
+        let mut e = WinExecutor::from_env();
+        e.current_action_id = "CapsLock:*t".to_string();
+        assert!(e.use_window_binding("CapsLock:*t").is_ok());
+    }
+
+    #[test]
+    fn stale_binding_is_cleared() {
+        // 绑定的窗口已不存在 → 清掉绑定，别让用户对着死键按。
+        let mut e = WinExecutor::from_env();
+        e.bind.bind("CapsLock:*t", 0xDEAD, "不存在的窗口标题");
+        assert_eq!(e.bind.len(), 1);
+        assert!(e.use_window_binding("CapsLock:*t").is_ok());
+        assert_eq!(e.bind.len(), 0, "失效绑定必须被清掉");
     }
 }

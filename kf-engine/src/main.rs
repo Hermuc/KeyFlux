@@ -110,6 +110,23 @@ static ABBR_CLOSE_REQUESTED: std::sync::atomic::AtomicBool =
 ///   - 用户再次按同一个引导键时，主循环看到它为 true → 关闭并清回 false
 static ABBR_BOX_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// 最近一次按键**抬起时的按下时长**（毫秒）。
+///
+/// # 为什么用原子量而不是队列
+///
+/// 钩子回调算出时长后要交给主线程的动作执行处。钩子回调里**不能加锁**
+/// （`LowLevelHooksTimeout` 会卸载钩子），也不能做跨线程等待，
+/// 所以用 `AtomicU64` 单值传递：写一次、读一次，没有顺序依赖问题。
+///
+/// `u64::MAX` 表示「没有有效时长」（还没收到过 Up，或已被消费）。
+///
+/// # 为什么要消费（读后置 MAX）
+///
+/// 时长只属于**紧接着的那一次**动作。不消费的话，上一次按键的时长会漏到
+/// 下一次 —— 用户短按一次（0.1s）再长按一次（0.8s），如果长按那次没更新，
+/// 就会读到 0.1s 而被当成短按，把已有绑定覆盖掉。
+static LAST_HOLD_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
 mod win_impl {
     use super::*;
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
@@ -400,7 +417,10 @@ mod win_impl {
                             // 🔴 Up 事件本来就不吞键（decide 对 Up 返回 Pass），
                             //    所以这段不影响任何现有拦截行为。
                             if !down {
-                                let _hold_ms = gate.note_up(vk, at);
+                                if let Some(hold) = gate.note_up(vk, at) {
+                                    // 交给动作执行处：`BindWindow` 靠它区分短按/长按。
+                                    LAST_HOLD_MS.store(hold, Ordering::SeqCst);
+                                }
                             }
                             // 🔴 挂起时只放行免疫动作（actions.rs:438 给 valueID 1/2 补 S）。
                             //    否则用户按下挂起键后就再也按不到它，无法恢复。
@@ -2754,6 +2774,8 @@ fn run_action_by_id(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
             // 🔴 执行前告诉执行器「这是哪个热键触发的」。
             //    `BindWindow` 要按动作 ID 分别记绑定，否则所有窗口绑定热键共用一个槽位。
             ex.current_action_id = action_id.to_string();
+            // 读后置 MAX：时长只属于紧接着的这一次动作（见 LAST_HOLD_MS 的注释）。
+            ex.current_hold_ms = LAST_HOLD_MS.swap(u64::MAX, Ordering::SeqCst);
             return plan.execute(&mut ex).map_err(|e| e.to_string());
         }
     }
