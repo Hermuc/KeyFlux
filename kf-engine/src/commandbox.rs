@@ -1,0 +1,161 @@
+//! 命令框驱动：从引擎侧收发 0x4xx 消息。
+//!
+//! # 这不是重写，是接线
+//!
+//! `command-input` crate（8,023 行 / 29 文件）**本来就是 Rust**，
+//! 描述写着「rewritten in Rust. Drop-in replacement」。全部 15 处 AHK
+//! 提及都在注释里，无一处运行时依赖。
+//!
+//! 所以命令框**不需要重写**。缺的是引擎侧：`kf-engine` 此前从不与它通信，
+//! 于是 TypeID 9 的 `EnterCapslockAbbr` / `EnterSemicolonAbbr` 无法工作。
+//!
+//! # 协议来源（冻结，不可改）
+//!
+//! 常量逐条抄自 `command-input/src/config.rs:14-69`，那是权威定义。
+//! `CONTRACTS.md §3.7` 说明 L2 JSON-RPC 已冻结（`-32001` = 权限拒绝）。
+//!
+//! # 🔴 UIPI：引擎与命令框必须同权限运行（2026-11-28 实测）
+//!
+//! 命令框由计划任务以 `RunLevel=Highest` 启动，普通权限的进程向它
+//! `PostMessage`/`SendMessage` 一律得到 `ERROR_ACCESS_DENIED` (5)：
+//!
+//! ```text
+//! show  -> PostMessage(0x0401) 失败: 拒绝访问。 (0x80070005)
+//! ime   -> SendMessage(0x405) 被拒绝 (0x00000005)
+//! ```
+//!
+//! 这不是 bug，是 Windows 的完整性级别隔离（UIPI）。同样的现象在第 15 轮
+//! 钩子链探针里出现过。**唯一解法是让引擎也以高权限运行** ——
+//! 部署时走计划任务（`switch-engine.ps1` 已如此配置），开发时用管理员终端。
+//!
+//! `is_ime_composing` 曾经把 UIPI 的 0 返回值误判成「IME 未组合」，
+//! 那是最危险的失败模式：静默给出错误答案。现在检查 `GetLastError`。
+
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+
+/// 命令框窗口类名（`command-input/src/config.rs` 附近烧录，UTF-16）。
+///
+/// 🔴 这是**编译进 exe 的 Win32 类名**，不是可配置项。
+/// AHK 侧同样硬编码：`core/AbbrInput.ahk:20` 的 `ahk_class MyKeymap_Command_Input`。
+pub const WINDOW_CLASS: &str = "MyKeymap_Command_Input";
+
+/// 0x401 = 显示 + 清空 + show 音效（`config.rs:20`）。
+pub const APP_SHOW: u32 = 0x0401;
+/// 0x402 = 淡出隐藏，不清空（`config.rs:22`）。
+pub const APP_HIDE: u32 = 0x0402;
+/// 0x403 = cancel 音效 + 立即隐藏，不清空（`config.rs:24`）。
+pub const APP_CANCEL: u32 = 0x0403;
+/// 0x404 = 搜索激活：摘除 WS_EX_NOACTIVATE + 前台 + 焦点（`config.rs:31`）。
+pub const APP_SEARCH_ACTIVATE: u32 = 0x0404;
+/// 0x405 = 查询 IME 组合态，LRESULT 1 = 组合中（`config.rs:33`）。
+pub const APP_SEARCH_STATE: u32 = 0x0405;
+
+/// 找到命令框窗口。
+///
+/// 返回 `None` 表示命令框没在运行 —— 调用方应降级，而不是卡住等待。
+/// AHK 的 `CommandDisplay.ahk:181` 用 `WinWait(..., 0.5)` 等 500ms，
+/// 这里不等待：命令框要么在，要么不在，等它出现是调用方的事。
+pub fn find_command_box() -> Option<HWND> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
+
+    let class: Vec<u16> = WINDOW_CLASS
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: class 以 NUL 结尾；第二个参数为 None 表示不限定标题。
+    let hwnd = unsafe { FindWindowW(PCWSTR(class.as_ptr()), None) }.ok()?;
+    if hwnd.0.is_null() {
+        None
+    } else {
+        Some(hwnd)
+    }
+}
+
+/// 向命令框投递一条消息（不等待处理）。
+///
+/// 用 `PostMessage` 而不是 `SendMessage`：AHK 侧同样是 PostMessage
+/// （`CommandDisplay.ahk:179` 注释「SHOW 是跨进程 PostMessage」）。
+/// 阻塞式 SendMessage 会让引擎在命令框处理期间卡住钩子线程 ——
+/// 而钩子线程绝不能阻塞。
+pub fn post(msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+    let hwnd = find_command_box().ok_or_else(|| "命令框未运行".to_string())?;
+    // SAFETY: hwnd 由 FindWindowW 返回且已校验非空；PostMessage 不阻塞。
+    unsafe { PostMessageW(Some(hwnd), msg, WPARAM(wparam), LPARAM(lparam)) }
+        .map_err(|e| format!("PostMessage(0x{msg:04X}) 失败: {e}"))
+}
+
+/// 显示命令框（0x401）。
+pub fn show() -> Result<(), String> {
+    post(APP_SHOW, 0, 0)
+}
+
+/// 隐藏命令框（0x402，不清空）。
+pub fn hide() -> Result<(), String> {
+    post(APP_HIDE, 0, 0)
+}
+
+/// 取消并隐藏命令框（0x403，播 cancel 音效）。
+pub fn cancel() -> Result<(), String> {
+    post(APP_CANCEL, 0, 0)
+}
+
+/// 搜索模式激活（0x404）：让命令框接受 IME 输入。
+pub fn activate_search() -> Result<(), String> {
+    post(APP_SEARCH_ACTIVATE, 0, 0)
+}
+
+/// 查询 IME 是否正在组合（0x405）。
+///
+/// 返回 `true` 表示组合中 —— 此时回车应交给 IME 上屏，不能当作「确认」。
+/// 这是 `CONTRACTS.md` 里 0x405 存在的唯一理由。
+pub fn is_ime_composing() -> Result<bool, String> {
+    use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
+
+    use windows::Win32::Foundation::{GetLastError, SetLastError, WIN32_ERROR};
+
+    let hwnd = find_command_box().ok_or_else(|| "命令框未运行".to_string())?;
+
+    // 🔴 SendMessageW 返回 LRESULT 而不是 Result —— UIPI 拒绝时它返回 0，
+    //    与「IME 未组合」的 0 无法区分。实测：普通权限进程向高权限的命令框
+    //    发 0x405，得到的 0 是**假阳性**，消息根本没送达。
+    //    所以必须先清 LastError、调用后检查它。
+    // SAFETY: SetLastError/GetLastError 无指针参数。
+    unsafe { SetLastError(WIN32_ERROR(0)) };
+    // SAFETY: hwnd 有效。这里**必须**用 SendMessage —— 要拿返回值。
+    //    但只在命令框处理 0x405 时阻塞，该处理是读一个布尔量，实测极快。
+    // 🔴 SendMessageW 的 wparam/lparam 是 Option<...>，与 PostMessageW 不同。
+    let r = unsafe { SendMessageW(hwnd, APP_SEARCH_STATE, Some(WPARAM(0)), Some(LPARAM(0))) };
+    // SAFETY: GetLastError 无参数。
+    let err = unsafe { GetLastError() };
+    if err.0 != 0 {
+        return Err(format!(
+            "SendMessage(0x405) 被拒绝 (0x{:08X}) —— 权限不足？命令框与引擎必须同权限运行",
+            err.0
+        ));
+    }
+    Ok(r.0 == 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn message_constants_match_command_input_crate() {
+        // 逐条对照 command-input/src/config.rs，写错一个值就是另一条消息。
+        assert_eq!(APP_SHOW, 0x0401);
+        assert_eq!(APP_HIDE, 0x0402);
+        assert_eq!(APP_CANCEL, 0x0403);
+        assert_eq!(APP_SEARCH_ACTIVATE, 0x0404);
+        assert_eq!(APP_SEARCH_STATE, 0x0405);
+    }
+
+    #[test]
+    fn window_class_is_exact() {
+        // 类名烧录在 exe 里，写错就是永远找不到窗口。
+        assert_eq!(WINDOW_CLASS, "MyKeymap_Command_Input");
+    }
+}

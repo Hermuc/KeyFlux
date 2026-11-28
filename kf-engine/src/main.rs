@@ -35,6 +35,7 @@ use std::time::{Duration, Instant};
 
 mod audio;
 mod brightness;
+mod commandbox;
 mod runenv;
 mod winexec;
 
@@ -479,6 +480,57 @@ fn run_brightness(spec: &str) -> i32 {
     }
 }
 
+/// `--commandbox` 子命令。返回进程退出码。
+fn run_commandbox(cmd: &str) -> i32 {
+    use commandbox as cb;
+    // find 不需要命令框已在运行；其余都需要。
+    if cmd == "find" {
+        match cb::find_command_box() {
+            Some(h) => {
+                println!("命令框已运行 (hwnd={:?})", h.0);
+                0
+            }
+            None => {
+                println!("命令框未运行（类名 {}）", cb::WINDOW_CLASS);
+                1
+            }
+        }
+    } else {
+        let r = match cmd {
+            "show" => cb::show(),
+            "hide" => cb::hide(),
+            "cancel" => cb::cancel(),
+            "activate" => cb::activate_search(),
+            "ime" => match cb::is_ime_composing() {
+                Ok(true) => {
+                    println!("IME 组合中");
+                    return 0;
+                }
+                Ok(false) => {
+                    println!("IME 未组合");
+                    return 0;
+                }
+                Err(e) => Err(e),
+            },
+            other => {
+                eprintln!("未知子命令: {other}");
+                eprintln!("用法: --commandbox <find|show|hide|cancel|activate|ime>");
+                return 2;
+            }
+        };
+        match r {
+            Ok(()) => {
+                println!("{cmd} 已发送");
+                0
+            }
+            Err(e) => {
+                eprintln!("{cmd} 失败: {e}");
+                3
+            }
+        }
+    }
+}
+
 fn acquire_single_instance() -> Option<windows::Win32::Foundation::HANDLE> {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
@@ -545,6 +597,13 @@ fn main() {
     // 用法：--brightness <list|+N|-N|N>
     if let Some(spec) = arg_value(&args, "--brightness") {
         std::process::exit(run_brightness(&spec));
+    }
+
+    // 命令框探测（独立子命令：不需要配置，不需要钩子）
+    //
+    // 用法：--commandbox <find|show|hide|cancel|activate|ime>
+    if let Some(cmd) = arg_value(&args, "--commandbox") {
+        std::process::exit(run_commandbox(&cmd));
     }
 
     // 1. 加载配置
