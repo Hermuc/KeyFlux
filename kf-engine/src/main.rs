@@ -1215,7 +1215,6 @@ fn main() {
     // 用法：`kf-engine --menu-test`，2 秒后自动按 `2`（模拟用户选择），
     // 打印选中项后退出。加 `--menu-test-wait` 则等人按键。
 
-
     // 2.57 --qs-test：QuickSwitch 对话框层自检。
     //
     // 用途：判别层与读目录层已完整移植并有 24 个单元测试，但**没有调用方** ——
@@ -1232,7 +1231,11 @@ fn main() {
             let title = crate::dialoginspector::window_title(hwnd);
             println!("  hwnd={:?}", hwnd.0);
             println!("    标题: {title}");
-            println!("    分类: {} (可处理={})", kind.name(), kind.is_file_dialog());
+            println!(
+                "    分类: {} (可处理={})",
+                kind.name(),
+                kind.is_file_dialog()
+            );
             if kind.is_file_dialog() {
                 let d = crate::dialoginspector::read_dir(hwnd);
                 match &d.path {
@@ -2748,6 +2751,9 @@ fn run_action_by_id(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
         if format!("{}:{}", km.name, key) == action_id {
             let plan = ActionPlan::from_legacy(act, &host).map_err(|e| e.to_string())?;
             let plan = expand_if_needed(plan)?;
+            // 🔴 执行前告诉执行器「这是哪个热键触发的」。
+            //    `BindWindow` 要按动作 ID 分别记绑定，否则所有窗口绑定热键共用一个槽位。
+            ex.current_action_id = action_id.to_string();
             return plan.execute(&mut ex).map_err(|e| e.to_string());
         }
     }

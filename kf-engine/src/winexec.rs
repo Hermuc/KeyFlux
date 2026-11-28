@@ -683,6 +683,20 @@ pub struct WinExecutor {
     pub bind: kf_core::windowbind::BindTable,
     /// 上次绑定时刻，抑制长按重复触发（AHK `KeyWait(waitkey, "T2")`）。
     pub bind_guard_until: Option<std::time::Instant>,
+    /// 当前正在执行的动作 ID（形如 `CapsLock:*t`）。
+    ///
+    /// # 为什么需要它
+    ///
+    /// `BindWindow` 要按「哪个热键触发的」分别记绑定。而 `Executor::window_action`
+    /// 的签名只给 `WindowActionId`（valueID 14），拿不到触发键 ——
+    /// 于是 Round 103 之前用了占位键 `"*"`，结果是**所有 BindWindow 热键共用一个槽位**：
+    /// 绑了 A 键再绑 B 键，A 的绑定就被覆盖了。
+    ///
+    /// 这里用「执行前设置」而不是改 trait 签名：trait 有 4 个实现 + 多处测试，
+    /// 而真正需要这个值的只有 `BindWindow` 一个分支。
+    ///
+    /// 主循环每次执行动作前都会覆盖它，所以不会串到下一次。
+    pub current_action_id: String,
 }
 
 /// 把 `selection_platform::get_selection` 的结果翻译成 `Executor` 的返回类型。
@@ -732,6 +746,7 @@ impl WinExecutor {
             repeat: FAST_REPEAT,
             bind: kf_core::windowbind::BindTable::new(),
             bind_guard_until: None,
+            current_action_id: String::new(),
         }
     }
 
@@ -753,6 +768,7 @@ impl WinExecutor {
             repeat: FAST_REPEAT,
             bind: kf_core::windowbind::BindTable::new(),
             bind_guard_until: None,
+            current_action_id: String::new(),
         }
     }
 
@@ -1429,6 +1445,24 @@ impl WinExecutor {
         force_foreground(hwnd);
         Ok(())
     }
+    /// `BindWindow` 用的绑定槽位键。
+    ///
+    /// 正常情况返回当前动作 ID（形如 `CapsLock:*t`），让每个热键各绑各的。
+    /// 空串时退化为 `"*"`：直连测试或非热键路径没有动作 ID，
+    /// 至少保证功能可用，而不是写进一个空键。
+    ///
+    /// # 为什么单独抽出来
+    ///
+    /// `BindWindow` 分支需要真实前台窗口才能跑，测不了；
+    /// 而「选哪个键」是纯逻辑，抽出来就能测。
+    /// Round 106 之前的 bug 正是这里写死成 `"*"`。
+    fn bind_key_id(&self) -> &str {
+        if self.current_action_id.is_empty() {
+            "*"
+        } else {
+            self.current_action_id.as_str()
+        }
+    }
 }
 
 impl Default for WinExecutor {
@@ -1690,9 +1724,18 @@ impl Executor for WinExecutor {
                 };
                 let title = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
 
-                // 键 ID 用占位 —— 「是哪个键触发的」由动作层传入，
-                // 本轮 Executor 接口拿不到（见上方说明）。
-                self.bind.bind("*", fg.0 as isize, &title);
+                // 键 ID 用**当前动作 ID**（形如 `CapsLock:*t`）。
+                //
+                // 🔴 Round 106 之前这里是占位 `"*"`，结果是**所有 BindWindow 热键
+                //    共用一个绑定槽位** —— 绑了 A 键再绑 B 键，A 的绑定就被覆盖。
+                //    `BindTable` 的文档本来就写着「键是模式:键的完整动作 ID」。
+                //
+                //    空串时退化为 `"*"`：直连测试或非热键路径没有动作 ID，
+                //    至少保证功能可用（而不是写进一个空键）。
+                // 先取出键：直接写 self.bind.bind(self.bind_key_id(), ...) 会同时
+                // 可变借用 self.bind、不可变借用 self，借用检查器拒绝。
+                let key_id = self.bind_key_id().to_string();
+                self.bind.bind(&key_id, fg.0 as isize, &title);
                 self.bind_guard_until = Some(
                     std::time::Instant::now()
                         + std::time::Duration::from_millis(BIND_REPEAT_GUARD_MS),
@@ -2082,6 +2125,7 @@ mod tests {
             repeat: FAST_REPEAT,
             bind: kf_core::windowbind::BindTable::new(),
             bind_guard_until: None,
+            current_action_id: String::new(),
         };
         let r = e.mouse_action(MouseAction::MoveUp);
         assert!(
@@ -2100,6 +2144,7 @@ mod tests {
             repeat: FAST_REPEAT,
             bind: kf_core::windowbind::BindTable::new(),
             bind_guard_until: None,
+            current_action_id: String::new(),
         };
         assert!(e.window_action(WindowActionId::Minimize).is_ok());
     }
@@ -2173,6 +2218,7 @@ mod tests {
             repeat: FAST_REPEAT,
             bind: kf_core::windowbind::BindTable::new(),
             bind_guard_until: None,
+            current_action_id: String::new(),
         };
         let msg = format!("{:?}", e.get_selection().unwrap_err());
         assert!(
@@ -2238,6 +2284,7 @@ mod tests {
             repeat: FAST_REPEAT,
             bind: kf_core::windowbind::BindTable::new(),
             bind_guard_until: None,
+            current_action_id: String::new(),
         };
         assert!(e.send_keys("{tab}").is_ok());
         assert!(!is_injecting(), "dry-run 不应置位注入标志");
@@ -2270,5 +2317,50 @@ mod tests {
     fn run_dry_run_is_noop() {
         let mut e = WinExecutor::new();
         assert!(e.run("notepad.exe", None).is_ok());
+    }
+
+    #[test]
+    fn bind_key_id_uses_action_id_when_set() {
+        // 🔴 这是 Round 106 修的 bug：之前写死 "*"，
+        //    导致所有 BindWindow 热键共用一个绑定槽位。
+        let mut e = WinExecutor::from_env();
+        e.current_action_id = "CapsLock:*t".to_string();
+        assert_eq!(e.bind_key_id(), "CapsLock:*t");
+    }
+
+    #[test]
+    fn bind_key_id_falls_back_to_star_when_empty() {
+        // 直连测试 / 非热键路径没有动作 ID —— 退化而不是写空键。
+        let e = WinExecutor::from_env();
+        assert_eq!(e.bind_key_id(), "*");
+    }
+
+    #[test]
+    fn different_action_ids_bind_independently() {
+        // 端到端语义：两个热键绑到不同窗口，互不覆盖。
+        let mut e = WinExecutor::from_env();
+        e.current_action_id = "CapsLock:*t".to_string();
+        let k = e.bind_key_id().to_string();
+        e.bind.bind(&k, 111, "A");
+        e.current_action_id = "CapsLock:*y".to_string();
+        let k = e.bind_key_id().to_string();
+        e.bind.bind(&k, 222, "B");
+
+        assert_eq!(e.bind.len(), 2, "两个热键应各占一个槽位");
+        assert_eq!(e.bind.get("CapsLock:*t").map(|b| b.hwnd), Some(111));
+        assert_eq!(e.bind.get("CapsLock:*y").map(|b| b.hwnd), Some(222));
+    }
+
+    #[test]
+    fn same_action_id_rebinds() {
+        // 同一热键再按一次 = 改绑（覆盖），不是新增。
+        let mut e = WinExecutor::from_env();
+        e.current_action_id = "CapsLock:*t".to_string();
+        let k = e.bind_key_id().to_string();
+        e.bind.bind(&k, 111, "A");
+        let k = e.bind_key_id().to_string();
+        e.bind.bind(&k, 999, "B");
+        assert_eq!(e.bind.len(), 1);
+        assert_eq!(e.bind.get("CapsLock:*t").map(|b| b.hwnd), Some(999));
     }
 }
