@@ -331,6 +331,174 @@ pub fn parse_hotkey(value: &serde_json::Value) -> Option<String> {
     Some(hk.to_string())
 }
 
+/// 执行一条规则时需要的宿主能力。
+///
+/// # 为什么是 trait 而不是直接调 Win32
+///
+/// `kf-core` 的红线是「纯逻辑模块可在任何平台单测」。执行要 `ShellExecute`、
+/// 读写注册表、杀进程 —— 全是 Win32。抽成 trait 后，本模块的**分派决策**可以
+/// 用假宿主测，Win32 实现留在 `kf-engine`。
+///
+/// # 与 [`crate::sahandlers::HandlerHost`] 的关系
+///
+/// 本 trait **继承** `HandlerHost`：分派层要用到它提供的注册表、进程、run 能力，
+/// 再补上 `open_url` / `open_bilibili` 需要的「打开 URL」语义。
+///
+/// 实际实现里两者都是 `ShellExecute`，但**语义不同**：`run` 带工作目录（启动程序），
+/// `open_url` 不带（打开链接）。分开命名是为了让调用点的意图可读。
+pub trait ActionHost: crate::sahandlers::HandlerHost {
+    /// 用系统默认程序打开一个 URL。
+    ///
+    /// 对应 AHK 的 `Run(Trim(content))` —— AHK 的 `Run` 对 `http(s)/ftp` 会自动
+    /// 调用默认浏览器（`Execute.ahk:22-23` 的注释明确记录了这一点）。
+    fn open_url(&mut self, url: &str) -> Result<(), String>;
+}
+
+/// 一次执行的结果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Executed {
+    /// 动作已执行。
+    Done,
+    /// 动作名不认识 —— 调用方应提示用户（AHK 是 `Tip("未知动作: " entry.action)`）。
+    UnknownAction(String),
+    /// 执行失败（含宿主返回的错误）。
+    Failed(String),
+}
+
+/// 把 `%selected%` / `{selected}` 替换成选中内容。
+///
+/// # 🔴 两种占位符都要支持
+///
+/// `SelectedAction.ahk:54-55` 明确记录：
+///
+/// > `{selected}` 为规范形, `%selected%` 为兼容形（由 context/SelectionContext.ahk
+/// > 归一处理）
+///
+/// 生产配置的 bilibili 用的是 `%selected%`（兼容形）。只支持规范形会让它失效。
+pub fn substitute_selected(template: &str, selected: &str) -> String {
+    template
+        .replace("%selected%", selected)
+        .replace("{selected}", selected)
+}
+
+/// 判断一段内容是否是注册表路径（`Execute.ahk:26-28` 的正则）。
+///
+/// # 规则
+///
+/// 取**首行**、去首尾空白，匹配：
+///
+/// ```text
+/// ^(HKEY_CLASSES_ROOT|HKEY_CURRENT_USER|HKEY_LOCAL_MACHINE|HKEY_USERS|
+///   HKEY_CURRENT_CONFIG|HKCR|HKCU|HKLM|HKU|HKCC)(\|$)
+/// ```
+///
+/// 大小写不敏感（AHK 的 `i)` 前缀）。
+///
+/// # 🔴 必须检查分隔符
+///
+/// 只比前缀会让 `HKEY_FAKE\x` 或 `HKCRX` 误判。AHK 的 `(\|$)` 正是为此：
+/// 前缀后必须是反斜杠或行尾。
+pub fn is_registry_path(content: &str) -> bool {
+    let first = crate::sahandlers::first_line_trimmed(content);
+    const ROOTS: [&str; 10] = [
+        "HKEY_CLASSES_ROOT",
+        "HKEY_CURRENT_USER",
+        "HKEY_LOCAL_MACHINE",
+        "HKEY_USERS",
+        "HKEY_CURRENT_CONFIG",
+        "HKCR",
+        "HKCU",
+        "HKLM",
+        "HKU",
+        "HKCC",
+    ];
+    for root in ROOTS {
+        if first.len() < root.len() {
+            continue;
+        }
+        // 前缀比较必须大小写不敏感（AHK 的 `i)`）
+        if !first[..root.len()].eq_ignore_ascii_case(root) {
+            continue;
+        }
+        // 前缀之后必须是反斜杠或行尾
+        let rest = &first[root.len()..];
+        if rest.is_empty() || rest.starts_with('\\') {
+            return true;
+        }
+    }
+    false
+}
+
+/// 执行一条已决定要跑的规则。
+///
+/// # 覆盖范围
+///
+/// 只实现**生产配置实际用到的 4 种**（实测 `config.json` 的 4 个 mapping）：
+///
+/// | action | 来源 mapping | 实现 |
+/// |---|---|---|
+/// | `open_url` | `url` | `host.open_url(trim(content))` |
+/// | `open_path` | `path` | 注册表路径 → `open_registry_key`，否则 `run` |
+/// | `magnet_download` | `magnet` | [`crate::sahandlers::download_magnet`] |
+/// | `open_bilibili` | `bilibili` | 替换 `%selected%` 后 `open_url` |
+///
+/// 其余动作（`open_folder`/`open`/`run`/`search`/`send_keys`/`script`/`copy`）
+/// 返回 [`Executed::UnknownAction`] —— **不是遗漏，是刻意**：生产配置不用它们，
+/// 写了也没有验证途径。需要时再补，那时会有对应的配置可以对着测。
+///
+/// # 🔴 `open_path` 的注册表分支
+///
+/// `Execute.ahk:24-31`：`open_path` 不总是打开文件 —— 选中内容是注册表路径时
+/// 转给 `OpenRegistryKey` 定位。这是 2026-09-10 并入的行为。
+///
+/// 少了这个分支，用户复制一个 `HKCU\Control Panel` 按 RShift 会得到
+/// 「找不到文件」，而不是注册表编辑器跳到那个位置。
+pub fn execute<H: ActionHost>(rule: &Rule, content: &str, host: &mut H) -> Executed {
+    let trimmed = content.trim();
+    match rule.action.as_str() {
+        "open_url" => match host.open_url(trimmed) {
+            Ok(()) => Executed::Done,
+            Err(e) => Executed::Failed(e),
+        },
+        "open_path" => {
+            if is_registry_path(content) {
+                match crate::sahandlers::open_registry_key(host, content) {
+                    Ok(_) => Executed::Done,
+                    Err(e) => Executed::Failed(format!("{e:?}")),
+                }
+            } else {
+                // 多文件用换行分隔（SelectedAction.ahk:55），逐个打开。
+                let mut last_err = None;
+                for line in crate::sahandlers::split_selection_lines(content) {
+                    if let Err(e) = host.run(line, None) {
+                        last_err = Some(e);
+                    }
+                }
+                match last_err {
+                    None => Executed::Done,
+                    Some(e) => Executed::Failed(e),
+                }
+            }
+        }
+        "magnet_download" => match crate::sahandlers::download_magnet(host, content) {
+            Ok(_) => Executed::Done,
+            Err(e) => Executed::Failed(format!("{e:?}")),
+        },
+        // bilibili 用 actionValue 里的模板拼 URL（含 %selected%）
+        "open_bilibili" => {
+            if rule.action_value.is_empty() {
+                return Executed::Failed("open_bilibili 缺少 actionValue".to_string());
+            }
+            let url = substitute_selected(&rule.action_value, trimmed);
+            match host.open_url(&url) {
+                Ok(()) => Executed::Done,
+                Err(e) => Executed::Failed(e),
+            }
+        }
+        other => Executed::UnknownAction(other.to_string()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -350,6 +518,231 @@ mod tests {
                 })
                 .collect(),
         }
+    }
+
+    // ---- 执行分派（用假宿主，不碰真实系统）----
+
+    /// 假宿主：记录被调用的动作，不真的执行。
+    #[derive(Default)]
+    struct FakeHost {
+        urls: Vec<String>,
+        runs: Vec<(String, Option<String>)>,
+        reg_writes: Vec<(String, String, String)>,
+        fail_on_run: bool,
+    }
+
+    impl crate::sahandlers::HandlerHost for FakeHost {
+        fn read_registry_string(&mut self, _k: &str, _v: Option<&str>) -> Option<String> {
+            // 报告「已注册 magnet 处理器」，让 download_magnet 走正常路径
+            Some("C:\\x\\magnet.exe \"%1\"".to_string())
+        }
+        fn write_registry_string(&mut self, k: &str, v: &str, val: &str) -> Result<(), String> {
+            self.reg_writes
+                .push((k.to_string(), v.to_string(), val.to_string()));
+            Ok(())
+        }
+        fn process_exists(&mut self, _n: &str) -> bool {
+            false
+        }
+        fn close_process_and_wait(&mut self, _n: &str, _ms: u64) -> bool {
+            true
+        }
+        fn run(&mut self, target: &str, wd: Option<&str>) -> Result<(), String> {
+            if self.fail_on_run {
+                return Err("模拟失败".to_string());
+            }
+            self.runs
+                .push((target.to_string(), wd.map(|s| s.to_string())));
+            Ok(())
+        }
+        fn write_text_file(&mut self, _p: &str, _c: &str) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    impl ActionHost for FakeHost {
+        fn open_url(&mut self, url: &str) -> Result<(), String> {
+            self.urls.push(url.to_string());
+            Ok(())
+        }
+    }
+
+    fn rule(action: &str, action_value: &str) -> Rule {
+        Rule {
+            entry: Entry {
+                match_type: MatchType::TextType,
+                match_value: "x".to_string(),
+                key: 1,
+            },
+            action: action.to_string(),
+            action_value: action_value.to_string(),
+            working_dir: String::new(),
+            name: action.to_string(),
+        }
+    }
+
+    /// 用**真实生产配置的形态**解析，逐项核对。
+    #[test]
+    fn open_url_passes_the_trimmed_content() {
+        let mut h = FakeHost::default();
+        let r = execute(&rule("open_url", ""), "  https://a.com/x  ", &mut h);
+        assert_eq!(r, Executed::Done);
+        assert_eq!(h.urls, vec!["https://a.com/x"]);
+    }
+
+    #[test]
+    fn open_path_runs_each_line_for_multi_file_selection() {
+        // 多文件用换行分隔（SelectedAction.ahk:55）
+        let mut h = FakeHost::default();
+        let r = execute(&rule("open_path", ""), "D:\\a.txt\nD:\\b.txt", &mut h);
+        assert_eq!(r, Executed::Done);
+        assert_eq!(h.runs.len(), 2, "两个文件都要打开");
+    }
+
+    /// 🔴 注册表路径必须转给 open_registry_key，不能当文件打开。
+    #[test]
+    fn open_path_routes_registry_paths_to_the_registry_opener() {
+        let mut h = FakeHost::default();
+        let r = execute(&rule("open_path", ""), r"HKCU\\Control Panel", &mut h);
+        assert_eq!(r, Executed::Done);
+        // 🔴 注册表分支**也会调 run**，但跑的是 regedit.exe 而不是那个路径。
+        //    第一版断言「runs 必须为空」是错的 —— 我误以为 open_registry_key
+        //    不用 run。实际 sahandlers.rs:418 就是 `host.run(REGEDIT_PROCESS)`。
+        assert_eq!(h.runs.len(), 1, "应启动一次 regedit");
+        assert_eq!(
+            h.runs[0].0, "regedit.exe",
+            "跑的必须是 regedit，不是那个路径"
+        );
+        // 且必须写过 LastKey（让 regedit 打开时定位到该键）
+        assert!(!h.reg_writes.is_empty(), "应记录 LastKey");
+    }
+
+    #[test]
+    fn open_bilibili_substitutes_the_template() {
+        let mut h = FakeHost::default();
+        let r = execute(
+            &rule("open_bilibili", "https://www.bilibili.com/video/%selected%"),
+            "BV1xx",
+            &mut h,
+        );
+        assert_eq!(r, Executed::Done);
+        assert_eq!(h.urls, vec!["https://www.bilibili.com/video/BV1xx"]);
+    }
+
+    #[test]
+    fn open_bilibili_without_template_fails_loudly() {
+        // 缺 actionValue 时不能拼出空 URL 然后「成功」
+        let mut h = FakeHost::default();
+        match execute(&rule("open_bilibili", ""), "BV1xx", &mut h) {
+            Executed::Failed(msg) => assert!(msg.contains("actionValue"), "{msg}"),
+            other => panic!("应为失败，实际 {other:?}"),
+        }
+    }
+
+    #[test]
+    fn unimplemented_actions_report_unknown_instead_of_doing_nothing() {
+        // 生产配置不用这些，但不能静默「成功」
+        for a in ["open_folder", "search", "send_keys", "script", "copy"] {
+            let mut h = FakeHost::default();
+            match execute(&rule(a, ""), "x", &mut h) {
+                Executed::UnknownAction(name) => assert_eq!(name, a),
+                other => panic!("{a} 应报 UnknownAction，实际 {other:?}"),
+            }
+            assert!(h.urls.is_empty() && h.runs.is_empty(), "不该有任何副作用");
+        }
+    }
+
+    #[test]
+    fn run_failure_is_reported_not_swallowed() {
+        let mut h = FakeHost {
+            fail_on_run: true,
+            ..Default::default()
+        };
+        match execute(&rule("open_path", ""), "D:\\a.txt", &mut h) {
+            Executed::Failed(msg) => assert!(msg.contains("模拟失败"), "{msg}"),
+            other => panic!("应为失败，实际 {other:?}"),
+        }
+    }
+
+    /// 🔴 两种占位符都要替换。
+    ///
+    /// 生产配置的 bilibili 用 `%selected%`（兼容形），只支持 `{selected}`
+    /// 会让它变成一个字面量 URL，打开 404。
+    #[test]
+    fn substitutes_both_placeholder_forms() {
+        assert_eq!(
+            substitute_selected("https://a/%selected%", "BV1xx"),
+            "https://a/BV1xx"
+        );
+        assert_eq!(
+            substitute_selected("https://a/{selected}", "BV1xx"),
+            "https://a/BV1xx"
+        );
+    }
+
+    #[test]
+    fn substitute_leaves_templates_without_placeholders_alone() {
+        assert_eq!(substitute_selected("https://a/b", "ignored"), "https://a/b");
+    }
+
+    // ---- 注册表路径判定 ----
+
+    #[test]
+    fn recognises_registry_roots() {
+        for p in [
+            r"HKEY_CURRENT_USER\Control Panel",
+            r"HKEY_LOCAL_MACHINE\SOFTWARE",
+            r"HKCR\magnet",
+            r"HKCU\x",
+            r"HKLM\x",
+            r"HKU\x",
+            r"HKCC\x",
+            r"HKEY_CLASSES_ROOT\x",
+            r"HKEY_USERS\x",
+            r"HKEY_CURRENT_CONFIG\x",
+        ] {
+            assert!(is_registry_path(p), "{p} 应识别为注册表路径");
+        }
+    }
+
+    #[test]
+    fn registry_root_alone_is_a_path() {
+        // AHK 的 (\\|$) 允许行尾
+        assert!(is_registry_path("HKCU"));
+    }
+
+    /// 🔴 前缀相同但不是注册表路径 —— 必须靠分隔符排除。
+    #[test]
+    fn prefix_without_separator_is_not_a_registry_path() {
+        for p in ["HKCUX", "HKLMfoo", "HKEY_CURRENT_USERX", "HKEY_FAKE\\x"] {
+            assert!(!is_registry_path(p), "{p} 不是注册表路径");
+        }
+    }
+
+    #[test]
+    fn registry_check_is_case_insensitive() {
+        // AHK 的正则有 i) 前缀
+        assert!(is_registry_path(r"hkcu\x"));
+        assert!(is_registry_path(r"Hkey_Current_User\x"));
+    }
+
+    #[test]
+    fn registry_check_uses_first_line_only() {
+        // Execute.ahk:26 取 StrSplit(content, "`n")[1]
+        assert!(is_registry_path(
+            r"HKCU\x
+D:\other.txt"
+        ));
+        assert!(!is_registry_path(
+            r"D:\file.txt
+HKCU\x"
+        ));
+    }
+
+    #[test]
+    fn plain_path_is_not_registry() {
+        assert!(!is_registry_path(r"D:\a.txt"));
+        assert!(!is_registry_path("https://example.com"));
     }
 
     // ---- 配置解析（Round 72）----
