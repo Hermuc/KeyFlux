@@ -31,6 +31,7 @@
 pub mod abbrchain;
 pub mod abbrsuggest;
 pub mod action;
+pub mod actionlib;
 pub mod actionplan;
 pub mod audiosession;
 pub mod binding;
