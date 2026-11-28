@@ -153,8 +153,32 @@ impl ModeRegistry {
         Some(left)
     }
 
+    /// 查键：**先查当前模式，未命中再回退到全局表**。
+    ///
+    /// # 🔴 回退到全局表是必须的（Round 71 修）
+    ///
+    /// `KeymapManager.ahk:81` 进模式只调 `keymap.Enable(parent)` —— 开的是**该模式
+    /// 自己的**热键；`:91` 出模式只 `keymap.Disable()`。
+    /// `GlobalKeymap` 的热键**从未被 Disable**，所以整个会话期间一直有效。
+    ///
+    /// 原实现只查 `self.current`，进模式后全局热键全部失效。
+    /// 生产配置里 `selectedAction.hotkey = "RShift"` 注册在全局表 ⇒
+    /// **按 CapsLock 进模式后，RShift 选中动作就失灵了**。
+    ///
+    /// # 优先级：模式覆盖全局
+    ///
+    /// 先查当前表，命中即返回。这样模式内可以重绑同一个键覆盖全局行为，
+    /// 与 AHK 的 HotIf 优先级一致（更具体的上下文优先）。
+    ///
+    /// # 为什么 `current == 0` 时不查两次
+    ///
+    /// 那是全局表本身，查一次就够了。
     pub fn lookup(&self, vk: u16, mods: Mods) -> Option<&Binding> {
-        self.tables[self.current].lookup(vk, mods)
+        let hit = self.tables[self.current].lookup(vk, mods);
+        if hit.is_some() || self.current == 0 {
+            return hit;
+        }
+        self.tables[0].lookup(vk, mods)
     }
 
     /// 当前模式是否「未命中就退出并透传」。
@@ -421,6 +445,110 @@ mod tests {
 
     // ── 缺陷 2 的验证：O(1) 模式切换 ──
 
+    /// 🔴 进入模式后，**全局热键仍然有效**（Round 71 补）。
+    ///
+    /// # AHK 的语义
+    ///
+    /// `KeymapManager.ahk:81` 进模式只调 `keymap.Enable(parent)` —— 开的是**该模式
+    /// 自己的**热键；`:91` 出模式只 `keymap.Disable()`。`GlobalKeymap` 的热键
+    /// **从未被 Disable**，所以整个会话期间一直有效。
+    ///
+    /// # 这条测试暴露的真实缺陷
+    ///
+    /// `lookup` 原先只查 `self.current` 一张表，进模式后全局热键全部失效。
+    /// 生产配置里 `selectedAction.hotkey = "RShift"` 注册在全局表 ⇒
+    /// **按 CapsLock 进模式后，RShift 选中动作就失灵了**。
+    ///
+    /// # 为什么之前的 725 个测试没抓到
+    ///
+    /// 实测：给 `lookup` 加上回退后**全部 725 个测试仍然通过** ——
+    /// 没有任何测试同时建立「全局表有条目」+「进入模式」+「查全局键」三个条件。
+    #[test]
+    fn global_binding_still_fires_inside_a_mode() {
+        let mut reg = ModeRegistry::new();
+        let mode = reg.add_mode();
+
+        // 全局表放一个键（模拟 selectedAction.hotkey = RShift）
+        reg.table_mut(0).insert(
+            0xA1,
+            Binding {
+                action_id: "selected_action".to_string(),
+                wildcard: false,
+                require_shift: false,
+                require_ctrl: false,
+                require_alt: false,
+                require_win: false,
+            },
+        );
+        // 模式表放另一个键
+        reg.table_mut(mode).insert(
+            0x46,
+            Binding {
+                action_id: "mode_action".to_string(),
+                wildcard: false,
+                require_shift: false,
+                require_ctrl: false,
+                require_alt: false,
+                require_win: false,
+            },
+        );
+
+        let no_mods = Mods {
+            shift: false,
+            ctrl: false,
+            alt: false,
+            win: false,
+        };
+
+        // 未进模式：全局键有效
+        assert!(
+            reg.lookup(0xA1, no_mods).is_some(),
+            "未进模式时全局键应有效"
+        );
+
+        // 进入模式
+        reg.enter(mode);
+
+        // 🔴 关键断言：模式内全局键**仍然有效**
+        assert!(
+            reg.lookup(0xA1, no_mods).is_some(),
+            "进入模式后全局键必须仍然有效（AHK: GlobalKeymap 从未 Disable）"
+        );
+        // 模式自己的键也有效
+        assert_eq!(
+            reg.lookup(0x46, no_mods).map(|b| b.action_id.as_str()),
+            Some("mode_action")
+        );
+    }
+
+    /// 模式内同名键优先于全局键（局部覆盖全局）。
+    #[test]
+    fn mode_binding_shadows_the_global_one() {
+        let mut reg = ModeRegistry::new();
+        let mode = reg.add_mode();
+        let mk = |id: &str| Binding {
+            action_id: id.to_string(),
+            wildcard: false,
+            require_shift: false,
+            require_ctrl: false,
+            require_alt: false,
+            require_win: false,
+        };
+        reg.table_mut(0).insert(0x46, mk("global_f"));
+        reg.table_mut(mode).insert(0x46, mk("mode_f"));
+        let no_mods = Mods {
+            shift: false,
+            ctrl: false,
+            alt: false,
+            win: false,
+        };
+        reg.enter(mode);
+        assert_eq!(
+            reg.lookup(0x46, no_mods).map(|b| b.action_id.as_str()),
+            Some("mode_f"),
+            "模式内的绑定应覆盖全局的"
+        );
+    }
     #[test]
     fn mode_switch_is_constant_work() {
         let mut reg = ModeRegistry::new();
