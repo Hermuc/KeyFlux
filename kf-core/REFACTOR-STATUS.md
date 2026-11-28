@@ -24,15 +24,29 @@
 
 ## 二、明确缺口（必须补，否则不算彻底）
 
-### 2.1 `samenu`（1,766 行）没有调用方 —— 选中动作菜单不可用
+### ~~2.1 `samenu` 没有调用方~~ ✅ 已接线（Round 90）
 
-`kf-core/src/samenu.rs` 实现了「同组多条 entry 时弹窗按数字选」，
-但**没有任何地方调用它**。
+已接线。三个部分：
 
-当前不触发：生产配置 `selectedAction.mappings` 4 组，每组只有 1 条 entry，
-单条走直执行路径，不进菜单。
+| 文件 | 职责 |
+|---|---|
+| `kf-engine/src/menusurface.rs` | 分层无焦点窗口（GDI 绘制） |
+| `kf-engine/src/actionhost.rs` | `run_menu`：建窗、淡入淡出、接管键盘 |
+| `kf-engine/src/main.rs` | `run_selected_action_menu`：规则 → 条目 → 执行 |
 
-🔴 **用户一加第二条就失效**：会静默执行第一条，不弹选择框。
+实测（`--menu-test`）：
+
+```
+菜单文本:
+1. 第一项 alpha
+2. 第二项 beta
+3. 第三项 gamma
+✓ 选中下标 1（期望 1 = 第二项）
+```
+
+键盘接管方式与 AHK 不同：AHK 阻塞在 `ih.Wait()` + `Suspend(true)`；
+Rust 版在钩子回调里查 `MENU_ACTIVE`，命中就吞键并投进通道（在 `gate.decide` **之前**，
+否则数字会被判成「模式内未命中 ⇒ Pass」漏进前台窗口）。
 
 ### 2.2 `actionlib`（255 行）没有调用方 —— 动作库元数据层未接
 
