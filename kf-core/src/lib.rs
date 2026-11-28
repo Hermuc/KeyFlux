@@ -52,6 +52,7 @@ pub mod hotkey;
 pub mod inject;
 pub mod mouse;
 pub mod mouserepeat;
+pub mod planexpand;
 pub mod platform;
 pub mod resultpayload;
 pub mod runpolicy;

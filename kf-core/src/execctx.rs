@@ -57,6 +57,28 @@ impl Value {
     }
 }
 
+/// AHK `Send()` 的保留前缀，**不是变量**，展开时原样透传。
+///
+/// # 为什么必须特判
+///
+/// `{text}` 是 AHK v2 `Send()` 的语法：它让后面的内容按**字面**发送，
+/// 不解析 `+^#!{}` 等修饰符。生产配置里用了 5 次（实测 `data/config.json`
+/// 的 `keysToSend`）：
+///
+/// ```text
+/// "{text}git add -A; git commit -a -m \"\"; git push origin"
+/// "{text}我爱尼娅! \n{text}( 还 有 大 家 )"
+/// "{text}➤ "
+/// ```
+///
+/// 如果不特判，`expand` 会把它当成未定义变量 `text` 而**报错**，
+/// 这 5 条配置全部失效。实测踩到过：`send_keys_are_not_quoted` 测试
+/// 因此失败。
+///
+/// 🔴 类似的 AHK Send 保留字还有 `{Raw}`、`{Blind}`，但生产配置里
+/// 没出现，等出现再加 —— 不预先臆测。
+pub const SEND_LITERAL_PREFIX: &str = "text";
+
 /// 替换失败的原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExpandError {
@@ -145,6 +167,12 @@ impl ExecContext {
                     return Err(ExpandError::UnclosedBrace);
                 };
                 let name: String = chars[i + 1..close].iter().collect();
+                // 🔴 `{text}` 是 AHK Send 的字面量前缀，原样透传，不当变量
+                if name == SEND_LITERAL_PREFIX {
+                    out.push_str("{text}");
+                    i = close + 1;
+                    continue;
+                }
                 let Some(v) = self.vars.get(&name) else {
                     return Err(ExpandError::UnknownVariable(name));
                 };
@@ -240,6 +268,33 @@ mod tests {
         assert_eq!(
             ctx().expand("{nope}"),
             Err(ExpandError::UnknownVariable("nope".into()))
+        );
+    }
+
+    #[test]
+    fn send_literal_prefix_passes_through() {
+        // 🔴 {text} 是 AHK Send 的字面量前缀，不是变量。
+        //    生产配置用了 5 次，报错会让它们全部失效。
+        assert_eq!(ctx().expand("{text}hello").unwrap(), "{text}hello");
+        assert_eq!(ctx().expand("{text}").unwrap(), "{text}");
+    }
+
+    #[test]
+    fn send_literal_prefix_mixes_with_variables() {
+        // 生产配置的真实形态（bin/behaviors/send_keys/behavior.json:7 建议）
+        let mut c = ExecContext::new();
+        c.set_text("selected", "选中的文字");
+        assert_eq!(c.expand("{text}%selected%").unwrap(), "{text}选中的文字");
+    }
+
+    #[test]
+    fn real_config_keys_to_send_forms() {
+        // data/config.json:2111 的真实形态
+        let mut c = ExecContext::new();
+        c.set_text("selected", "X");
+        assert_eq!(
+            c.expand("{text}我爱尼娅! \n{text}( 还 有 大 家 )").unwrap(),
+            "{text}我爱尼娅! \n{text}( 还 有 大 家 )"
         );
     }
 
