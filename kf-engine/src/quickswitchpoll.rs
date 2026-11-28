@@ -162,6 +162,7 @@ impl PollOutcome {
             PollAction::None => "无变化".to_string(),
             PollAction::HideOverlay => "对话框消失，隐藏浮层".to_string(),
             PollAction::NoteExplorer => "记录资源管理器目录".to_string(),
+            PollAction::ShowOverlay => "显示浮层".to_string(),
             PollAction::Collect => {
                 let dir = self.dialog_dir.as_deref().unwrap_or("(读不到目录)");
                 format!("对话框出现，采集 {dir}，候选 {} 条", self.candidate_count)
@@ -202,6 +203,14 @@ pub fn poll_once(
             action,
             dialog_dir: None,
             // 资源管理器目录要靠 Shell COM 枚举，本层不做 —— 见模块文档。
+            candidate_count: 0,
+        },
+        // 🔴 浮层渲染层（G3）尚未落地。这里**不能**假装成功：
+        //    返回动作让调用方看得见「该显示了」，而不是静默吞掉。
+        //    渲染接上后，这里改为真正建窗口。
+        PollAction::ShowOverlay => PollOutcome {
+            action,
+            dialog_dir: None,
             candidate_count: 0,
         },
         PollAction::HideOverlay | PollAction::None => PollOutcome {

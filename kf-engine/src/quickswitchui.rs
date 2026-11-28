@@ -222,6 +222,16 @@ pub enum PollAction {
     ///
     /// 🔴 **只在句柄跳变时**做 —— 采集含磁盘 IO，每 tick 做会卡。
     Collect,
+    /// 显示浮层（对话框已就位、`autoShow` 打开、浮层尚未显示）。
+    ///
+    /// 🔴 这个变体原先**缺失**，是个真 bug：
+    ///    `tick` 在 `auto_show` 时把 `overlay_visible` 置 `true` 就返回 `None`，
+    ///    等于「标记为已显示，但没有任何东西去显示它」。
+    ///    状态与副作用脱节，浮层永远不会出现 —— 而且日志里一片安静，无从排查。
+    ///
+    ///    AHK 在同一个 tick 里直接调 `_QuickSwitchShowOverlay`
+    ///    （`QuickSwitch.ahk:190-191`），没有「标记状态等别人渲染」这一层。
+    ShowOverlay,
 }
 
 /// 轮询状态。
@@ -274,8 +284,14 @@ impl PollState {
             return PollAction::Collect;
         }
 
+        // 🔴 返回动作，而不是只改状态。
+        //
+        //    早先这里是「置 overlay_visible = true，返回 None」——
+        //    状态说「浮层已显示」，但没有任何代码去显示它。
+        //    调用方拿到 None 也不会做任何事，浮层永远不出现。
         if auto_show && !self.overlay_visible {
             self.overlay_visible = true;
+            return PollAction::ShowOverlay;
         }
 
         PollAction::None
@@ -524,7 +540,9 @@ mod tests {
         // 🔴 采集含磁盘 IO —— 每个 tick 都做会卡顿。
         let mut s = PollState::new();
         s.tick(fg_dlg(100), true);
-        assert_eq!(s.tick(fg_dlg(100), true), PollAction::None);
+        // 第二个 tick 返回 ShowOverlay（浮层还没显示），但**绝不是** Collect。
+        assert_eq!(s.tick(fg_dlg(100), true), PollAction::ShowOverlay);
+        // 第三个 tick：浮层已显示、句柄没变 —— 真正什么都不做。
         assert_eq!(s.tick(fg_dlg(100), true), PollAction::None);
     }
 
@@ -581,6 +599,46 @@ mod tests {
             s.tick(fg_dlg(100), true),
             PollAction::Collect,
             "对话框重新出现要重新采集"
+        );
+    }
+
+    /// 🔴 浮层该显示时必须**返回动作**，不能只改状态。
+    ///
+    /// 早先 `tick` 把 `overlay_visible` 置 true 就返回 `None` ——
+    /// 状态说「已显示」，但没人去显示，浮层永远不出现，日志还一片安静。
+    #[test]
+    fn auto_show_returns_show_overlay_action() {
+        let mut s = PollState::new();
+        assert_eq!(s.tick(fg_dlg(100), true), PollAction::Collect, "首见先采集");
+        assert_eq!(
+            s.tick(fg_dlg(100), true),
+            PollAction::ShowOverlay,
+            "采集完的下一个 tick 必须返回 ShowOverlay，而不是静默标记"
+        );
+        // 已经显示后不再重复返回。
+        assert_eq!(s.tick(fg_dlg(100), true), PollAction::None);
+    }
+
+    /// `autoShow=false` 时永远不返回 `ShowOverlay`。
+    #[test]
+    fn auto_show_false_never_returns_show_overlay() {
+        let mut s = PollState::new();
+        s.tick(fg_dlg(100), false);
+        assert_eq!(s.tick(fg_dlg(100), false), PollAction::None);
+        assert!(!s.overlay_visible());
+    }
+
+    /// 用户关掉浮层后，下一 tick 应再次返回 `ShowOverlay`（自动重开）。
+    #[test]
+    fn reshow_returns_show_overlay_again() {
+        let mut s = PollState::new();
+        s.tick(fg_dlg(100), true);
+        assert_eq!(s.tick(fg_dlg(100), true), PollAction::ShowOverlay);
+        s.mark_overlay_hidden();
+        assert_eq!(
+            s.tick(fg_dlg(100), true),
+            PollAction::ShowOverlay,
+            "隐藏后必须重新给出 ShowOverlay 动作"
         );
     }
 

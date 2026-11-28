@@ -1308,6 +1308,7 @@ fn main() {
                     quickswitchui::PollAction::HideOverlay => "HideOverlay",
                     quickswitchui::PollAction::NoteExplorer => "NoteExplorer",
                     quickswitchui::PollAction::Collect => "Collect",
+                    quickswitchui::PollAction::ShowOverlay => "ShowOverlay",
                 },
                 out.summary()
             );
