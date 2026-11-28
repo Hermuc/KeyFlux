@@ -36,6 +36,7 @@ pub mod binding;
 pub mod brightness;
 pub mod builtincode;
 pub mod chord;
+pub mod commandresolver;
 pub mod config;
 pub mod enginehost;
 pub mod executor;
