@@ -574,6 +574,34 @@ fn run_brightness(spec: &str) -> i32 {
 /// 现在只写一个常量而不是散落字面量，是为了让上面这处扩展有唯一定位点。
 const ABBR_SCOPE: &str = "capslock";
 
+/// `--tip-test` 子命令：显示提示窗若干毫秒后退出。
+///
+/// # 为什么需要它
+///
+/// 提示窗是纯视觉组件。单元测试能验证状态机与几何计算（`kf_core::inputtip`
+/// 的 36 个测试），但**验证不了「字有没有真的画出来」**。
+///
+/// 第一版实现漏了 `DrawTextW`，编译通过、测试全绿、窗口是空的。
+/// 有了这个子命令才能用截图确认。
+fn run_tip_test(hold_ms: u64) -> i32 {
+    let mut state = kf_core::inputtip::TipState::new();
+    let mut renderer = tipwin::WinTipRenderer::with_defaults();
+
+    println!("提示窗测试：在鼠标旁显示 3 行文本，持续 {hold_ms}ms");
+    show_tip(&mut state, &mut renderer, "cw  中文输入\nmd  新建文档\nbili  打开B站", false);
+
+    // 让消息泵转起来 —— 不泵消息就不会收到 WM_PAINT，窗口是白的。
+    let deadline = Instant::now() + std::time::Duration::from_millis(hold_ms);
+    while Instant::now() < deadline {
+        win_impl::pump_once();
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+
+    hide_tip(&mut state, &mut renderer);
+    println!("提示窗测试结束");
+    0
+}
+
 /// 在鼠标旁显示提示文本。
 ///
 /// # 为什么需要它而不是直接调 `tip.show()`
@@ -787,6 +815,17 @@ fn main() {
     // 用法：--commandbox <find|show|hide|cancel|activate|ime>
     if let Some(cmd) = arg_value(&args, "--commandbox") {
         std::process::exit(run_commandbox(&cmd));
+    }
+
+    // 提示窗探测（独立子命令：不需要配置，不需要钩子）
+    //
+    // 用法：--tip-test [毫秒]
+    //
+    // 没有这个子命令时，提示窗的绘制代码**只能编译、无法验证** ——
+    // 而「能编译」和「能显示文字」是两件不同的事（第一版就漏了 DrawTextW）。
+    if let Some(ms) = arg_value(&args, "--tip-test") {
+        let hold: u64 = ms.parse().unwrap_or(2000);
+        std::process::exit(run_tip_test(hold));
     }
 
     // 1. 加载配置
@@ -1009,7 +1048,7 @@ fn main() {
     // 跟随鼠标的提示小窗（多候选提示 / 选中动作菜单复用）。
     // 惰性建窗：构造时不创建任何窗口，首次 show 才建。
     let mut tip = kf_core::inputtip::TipState::new();
-    let mut tip_renderer = tipwin::WinTipRenderer::new();
+    let mut tip_renderer = tipwin::WinTipRenderer::with_defaults();
     let (abbr_table, abbr_registry, abbr_actions) = build_abbr_tables(&cfg);
     println!("  缩写命令: {} 条", abbr_table.len());
     let mut pending_abbr: Option<(String, String, Instant)> = None;

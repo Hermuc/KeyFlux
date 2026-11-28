@@ -111,7 +111,17 @@ pub const FONT_COLOR: u32 = 0x0000_0000;
 /// 浅黄（light goldenrod）。选它是因为在深色和浅色主题下都能看清黑字，
 /// 且与系统 tooltip 的默认底色区分开 —— 用户一眼知道这是 KeyFlux 的提示，
 /// 不是系统的。
-pub const BACK_COLOR: u32 = 0x00FF_FFE0;
+/// 背景色（浅黄）。
+///
+/// # 🔴 字节序：`COLORREF` 是 `0x00BBGGRR`，不是 `0x00RRGGBB`
+///
+/// AHK 的 `BackColor := "ffffe0"` 是 **RGB** 串（`#FFFFE0` = R=FF, G=FF, B=E0）。
+/// 直接把它当成 `COLORREF` 写成 `0x00FF_FFE0` 会得到 `B=FF, G=FF, R=E0`
+/// = `#E0FFFF` —— 浅青，不是浅黄。
+///
+/// 这个错误**编译期无法发现**：两者都是 `u32`，颜色错了只会显示成另一个颜色。
+/// 是靠 `--tip-test` 截图对比 AHK 版才发现的（Round 68）。
+pub const BACK_COLOR: u32 = 0x00E0_FFFF;
 
 /// 一个点（屏幕坐标，逻辑像素）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -210,8 +220,43 @@ impl TipPosition {
 /// 这个窗的浅黄底黑字是用户认得出的标识，不是随便一个值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TipConfig {
-    /// 字号（磅），默认 12。
+    /// 字号（**像素**），默认 16。
+    ///
+    /// # 🔴 单位是像素，不是磅（Round 68 修）
+    ///
+    /// AHK 的 `SetFont("s12")` 里 `s12` 是**磅值**：12pt @ 96DPI = 16px。
+    ///
+    /// 第一版把这个 12 原样存进来当像素用，于是：
+    ///
+    /// | 位置 | 用的是 | 结果 |
+    /// |---|---|---|
+    /// | [`estimate_window_size`](TipConfig::estimate_window_size) | 12px | 3 行算出 44px 高 |
+    /// | `CreateFontW(-16, ..)` | 16px | 3 行实际需要 48px |
+    ///
+    /// ⇒ **第三行被裁掉**（截图实测）。
+    ///
+    /// 改成像素后两处用同一个数，不可能再不一致。AHK 的 12pt 换算成 16px
+    /// 在 [`TipConfig::from_ahk_defaults`] 里做，注释标明来源。
     pub font_size: u32,
+    /// 行高（像素），默认 21。
+    ///
+    /// # 🔴 行高 ≠ 字号（Round 68 实测）
+    ///
+    /// `font_size = 16` 是字体的 **em size**，但 `DrawTextW` 的行距由
+    /// `TEXTMETRIC.tmHeight + tmExternalLeading` 决定，**远大于** em size。
+    ///
+    /// 实测（`System.Drawing.Font('Microsoft YaHei UI', 12).Height`）：
+    ///
+    /// | 量 | 值 |
+    /// |---|---|
+    /// | `Font.Size` | 12pt |
+    /// | `Font.Height` | **21px** |
+    ///
+    /// 第一版用 `font_size` 当行高算，3 行算出 54px 而实际需要 63px ——
+    /// **第三行被裁掉一半**（截图实测两次）。
+    ///
+    /// 所以两个量必须分开：`font_size` 给 `CreateFontW`，`line_height` 给尺寸估算。
+    pub line_height: u32,
     /// 文本内边距 X，默认 2。
     pub margin_x: u32,
     /// 文本内边距 Y，默认 2。
@@ -252,7 +297,12 @@ impl TipConfig {
     /// 这是**手调值，不是计算值**，不要试图「推导」出更好的数字。
     pub fn from_ahk_defaults() -> Self {
         Self {
-            font_size: 12,
+            // AHK `SetFont("s12")` 的 12 是磅值：12pt @ 96DPI = 16px。
+            // 存像素而不是磅，让 estimate 与 CreateFontW 用同一个数。
+            font_size: 16,
+            // 12pt Microsoft YaHei UI 的实测行高（Font.Height = 21px）。
+            // 不是 16 —— 16 是 em size，行距还要加上内部 leading。
+            line_height: 21,
             margin_x: 2,
             margin_y: 2,
             offset_x: 9,
@@ -504,25 +554,45 @@ impl TipConfig {
     /// # 公式
     ///
     /// ```text
-    /// 宽 = max(文本宽 + chrome, 最小宽 + chrome)
-    /// 高 = 字号 + chrome_y
+    /// 宽 = max(最长行的宽 + chrome, 最小宽 + chrome)
+    /// 高 = 行数 * 字号 + chrome_y
     /// chrome = 2*内边距 + 2*边框
     /// ```
     ///
-    /// # 为什么高度用字号而不是行高
+    /// # 🔴 必须按行拆分（Round 68 修）
     ///
-    /// 单行文本控件的高度由字体高度撑开，AHK 的 `AutoSize` 也是这么算的。
-    /// 用 `字号 * 1.2` 之类的行高系数会让窗口比文本高一截 —— 视觉上
-    /// 文字浮在中间偏上，看起来像没对齐。
+    /// 第一版把全部字符累加成宽度、高度只算一行，结果多行文本被算成
+    /// 一个**超宽的单行窗口**：`FuzzyStrategy` 显示的 3 行候选里，
+    /// 只有第一行能看见，其余被裁掉。
+    ///
+    /// 根因是我按「AHK 的 `AutoSize` 也是这么算的」推断 —— 但 AHK 的 `AutoSize`
+    /// 让 **GUI 控件自己撑开**，多行文本控件会自己换行撑高。手写估算必须自己拆行。
+    /// 这是「照抄公式」与「照抄行为」的差别。
+    ///
+    /// # 为什么行高用字号而不是字号*1.2
+    ///
+    /// 用 `字号 * 1.2` 会让窗口比文本高一截 —— 视觉上文字浮在中间偏上。
+    /// 用字号本身与 `DT_VCENTER` 的居中绘制一致。
     ///
     /// 🔴 全部用 `saturating_*`：文本来自用户输入，长度理论上无上限。
     /// 普通 `+` 在 debug 构建里会 panic，在 release 里静默回绕成
     /// 一个极小的宽度 —— 两种都不能接受。
     pub fn estimate_window_size(&self, text: &str) -> Size {
+        // 按行拆分：宽度取**最长行**，高度按**行数**累加。
+        // 空串算 1 行（否则高度是 0，窗口不可见）。
         let mut text_w: u32 = 0;
+        let mut lines: u32 = 1;
+        let mut line_w: u32 = 0;
         for ch in text.chars() {
-            text_w = text_w.saturating_add(self.advance(ch));
+            if ch == '\n' {
+                text_w = text_w.max(line_w);
+                line_w = 0;
+                lines = lines.saturating_add(1);
+            } else {
+                line_w = line_w.saturating_add(self.advance(ch));
+            }
         }
+        text_w = text_w.max(line_w);
 
         let chrome_x = self
             .margin_x
@@ -545,7 +615,9 @@ impl TipConfig {
 
         Size::new(
             text_w.saturating_add(chrome_x).max(min_w),
-            self.font_size.saturating_add(chrome_y),
+            self.line_height
+                .saturating_mul(lines)
+                .saturating_add(chrome_y),
         )
     }
 
@@ -756,6 +828,111 @@ mod tests {
     /// 变异「self.text.pop() -> let _ = self.text.pop()」最初**存活**过。
     ///
     /// 根因：其他测试只检查返回的 TipAction 与 shown 标志，没检查内容本身。
+    /// 🔴 多行文本的高度必须按行数增长。
+    ///
+    /// 这条是补的：原实现高度恒为「一行」，多行候选只有第一行可见。
+    /// 变异「去掉 lines 累乘」会变红。
+    /// 🔴 行高必须大于字号（Round 68 实测）。
+    ///
+    /// 若两者相等，`DrawTextW` 的实际行距（21px）会超过估算（16px），
+    /// 多行文本的最后一行被裁。
+    #[test]
+    fn line_height_exceeds_font_size() {
+        let c = TipConfig::from_ahk_defaults();
+        assert!(
+            c.line_height > c.font_size,
+            "行高 {} 应大于字号 {}",
+            c.line_height,
+            c.font_size
+        );
+        // 实测值：12pt Microsoft YaHei UI = 21px 行高
+        assert_eq!(c.line_height, 21, "实测 Font.Height = 21px");
+    }
+
+    #[test]
+    fn multiline_text_grows_height_by_line_count() {
+        let c = TipConfig::from_ahk_defaults();
+        let one = c.estimate_window_size("a");
+        let three = c.estimate_window_size("a\nb\nc");
+        assert!(
+            three.h > one.h,
+            "3 行应比 1 行高，实际 {} vs {}",
+            three.h,
+            one.h
+        );
+        // 高度差应正好是 2 个字号（多出 2 行）
+        assert_eq!(three.h - one.h, c.line_height * 2);
+    }
+
+    /// 🔴 多行文本的宽度取最长行，不是全部字符之和。
+    ///
+    /// 原实现把所有行拼在一起算宽，3 行 1 字符会得到「3 字符宽」的窗口。
+    #[test]
+    fn multiline_width_uses_longest_line_not_sum() {
+        let c = TipConfig::from_ahk_defaults();
+        let a = c.estimate_window_size("a");
+        let triple = c.estimate_window_size("a\na\na");
+        assert_eq!(
+            a.w, triple.w,
+            "三行各 1 字符，宽度应与单行 1 字符相同"
+        );
+    }
+
+    /// 最长行决定宽度（不是第一行，也不是最后一行）。
+    ///
+    /// 🔴 必须用**超过最小宽度**的文本才测得出差异：
+    ///    `min_width_chars`（默认 23 字符）会把短文本的宽度撑到同一个值，
+    ///    12 个字符的行与 1 个字符的行算出**完全相同**的宽度。
+    ///    第一版测试就栽在这里 —— 它断言 12 字符行更宽，实际两者都是最小宽。
+    #[test]
+    fn width_follows_the_longest_line() {
+        let c = TipConfig::from_ahk_defaults();
+        // 30 个字符，远超 min_width_chars=23
+        let long = "x".repeat(30);
+        let short = c.estimate_window_size("a");
+        let long_mid = c.estimate_window_size(&format!("a\n{long}\na"));
+        assert!(
+            long_mid.w > short.w,
+            "超长行应撑宽窗口：{} vs {}",
+            long_mid.w,
+            short.w
+        );
+    }
+
+    /// 短行差异被最小宽度吸收 —— 这是有意的，不是缺陷。
+    #[test]
+    fn short_lines_are_absorbed_by_min_width() {
+        let c = TipConfig::from_ahk_defaults();
+        let one = c.estimate_window_size("a");
+        let twelve = c.estimate_window_size("a\nbbbbbbbbbbbb\na");
+        assert_eq!(
+            one.w, twelve.w,
+            "12 字符仍在最小宽度内，两者应等宽"
+        );
+    }
+
+    /// 空文本算 1 行，高度不能是 0。
+    #[test]
+    fn empty_text_still_has_one_line_of_height() {
+        let c = TipConfig::from_ahk_defaults();
+        let s = c.estimate_window_size("");
+        assert!(s.h >= c.line_height, "空文本高度至少一个行高，实际 {}", s.h);
+    }
+
+    /// 🔴 背景色必须是浅黄，不是浅青。
+    ///
+    /// `COLORREF` 是 0x00BBGGRR。把 AHK 的 RGB 串 `ffffe0` 直接当 COLORREF 用
+    /// 会得到 #E0FFFF（浅青）。这条测试钉住字节序。
+    #[test]
+    fn back_color_is_pale_yellow_not_cyan() {
+        let c = BACK_COLOR;
+        let r = c & 0xFF;
+        let g = (c >> 8) & 0xFF;
+        let b = (c >> 16) & 0xFF;
+        // AHK: "ffffe0" = R=FF G=FF B=E0
+        assert_eq!((r, g, b), (0xFF, 0xFF, 0xE0), "应为浅黄 #FFFFE0");
+    }
+
     #[test]
     fn backspace_actually_removes_last_char() {
         let mut st = TipState::new();
@@ -788,13 +965,17 @@ mod tests {
         // 逐个点名断言，不用 TipConfig::default() == from_ahk_defaults()
         // 这种自反断言 —— 那样改坏默认值也测不出。
         let c = TipConfig::from_ahk_defaults();
-        assert_eq!(c.font_size, 12, "InputTipWindow.ahk:8 fontSize := 12");
+        // AHK 的 12 是磅值，换算成像素是 16（96 DPI）
+        assert_eq!(c.font_size, 16, "InputTipWindow.ahk:8 s12 → 12pt = 16px");
         assert_eq!(c.margin_x, 2, ":8 marginX := 2");
         assert_eq!(c.margin_y, 2, ":8 marginY := 2");
         assert_eq!(c.offset_x, 9, ":8 offsetX := 9");
         assert_eq!(c.offset_y, 7, ":8 offsetY := 7");
         assert_eq!(c.font_color, 0x0000_0000, ":10 FontColor := 000000");
-        assert_eq!(c.back_color, 0x00FF_FFE0, ":12 BackColor := ffffe0");
+        // 🔴 `COLORREF` 是 0x00BBGGRR，AHK 的 "ffffe0" 是 RGB 串。
+        //    直接写 0x00FF_FFE0 会得到 #E0FFFF（浅青）而不是 #FFFFE0（浅黄）。
+        //    原测试固化的是错误字节序，Round 68 靠截图发现并改正。
+        assert_eq!(c.back_color, 0x00E0_FFFF, ":12 BackColor := ffffe0 (RGB→COLORREF)");
         assert_eq!(FONT_FAMILY, "Microsoft YaHei UI", ":19");
         assert!(c.dwm_composition_required);
     }
@@ -1109,13 +1290,16 @@ mod tests {
     }
 
     #[test]
-    fn height_ignores_text_length() {
-        // 单行文本，高度只由字号 + 内边距决定
+    fn height_ignores_text_length_within_one_line() {
+        // 单行文本：长度不影响高度，只由**行高** + 内边距决定。
+        //
+        // 🔴 原断言用的是 `font_size`，而 font_size(16) 是 em size，
+        //    不是行高(21)。两者混用正是「第三行被裁」的根因，Round 68 改正。
         let c = TipConfig::from_ahk_defaults();
         let a = c.estimate_window_size("a");
         let b = c.estimate_window_size(&"a".repeat(500));
-        assert_eq!(a.h, b.h, "高度与文本长度无关");
-        assert_eq!(a.h, c.font_size + c.margin_y * 2 + c.border * 2);
+        assert_eq!(a.h, b.h, "同一行内，高度与文本长度无关");
+        assert_eq!(a.h, c.line_height + c.margin_y * 2 + c.border * 2);
     }
 
     #[test]

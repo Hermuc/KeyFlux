@@ -33,7 +33,12 @@ use kf_core::inputtip::{TipPosition, TipRenderer};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject, HBRUSH};
+use windows::Win32::Graphics::Gdi::{
+    CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, SelectObject, SetBkMode,
+    SetTextColor, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DT_CENTER, DT_NOPREFIX,
+    DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, FW_NORMAL, HBRUSH,
+    CLIP_DEFAULT_PRECIS, DEFAULT_PITCH, OUT_DEFAULT_PRECIS, TRANSPARENT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, RegisterClassW, SetWindowPos,
     ShowWindow, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
@@ -43,6 +48,29 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// 窗口类名。**必须唯一** —— 与其他窗口类撞名会让 `RegisterClassW` 失败。
 const CLASS_NAME: &str = "KeyFluxTipWindow";
 
+/// 待绘制的文本。
+///
+/// # 为什么用全局而不是 `GWLP_USERDATA`
+///
+/// `wndproc` 是 `extern "system"` 静态函数，拿不到 `self`。
+/// `GWLP_USERDATA` 是标准解法，但它要求把 `*mut WinTipRenderer` 存进窗口，
+/// 于是**窗口生命周期必须严格短于渲染器**，且 `Drop` 里要先清指针 ——
+/// 顺序错了就是 use-after-free。
+///
+/// 提示窗是**进程内单例**（`FuzzyStrategy` 与 `SelectedAction.Menu` 各自持一个，
+/// 但从不同时显示）。用一把 `Mutex<String>` 换掉整个指针生命周期问题，
+/// 代价是一次加锁 —— 这在 `WM_PAINT` 里可以忽略（绘制本就比加锁慢几个数量级）。
+///
+/// 🔴 这个设计**只对单例成立**。若将来出现两个提示窗同时可见，必须改回 USERDATA。
+static CURRENT_TEXT: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// 当前字号（像素）。与 [`CURRENT_TEXT`] 同款单例前提。
+///
+/// 🔴 必须与 `kf_core::inputtip::TipConfig::font_size` 一致 ——
+///    不一致会让 `estimate_window_size` 算出的高度与实际字体不符，
+///    表现为最后一行被裁（Round 68 实测：12pt 被当 12px 用，3 行裁掉 1 行）。
+static CURRENT_FONT_PX: std::sync::Mutex<u32> = std::sync::Mutex::new(16);
+
 /// 提示窗渲染器。
 ///
 /// 持有窗口句柄；`Drop` 时销毁。
@@ -51,16 +79,24 @@ pub struct WinTipRenderer {
     // 背景画刷要跨 WM_PAINT 存活，否则每帧新建会泄漏 GDI 对象。
     brush: Option<HBRUSH>,
     registered: bool,
+    // 字号（像素）。来自 TipConfig::font_size，由调用方在 new() 时传入。
+    font_px: u32,
 }
 
 impl WinTipRenderer {
     /// 新建渲染器（尚未创建窗口 —— 首次 `show` 时惰性创建）。
-    pub fn new() -> Self {
+    pub fn new(font_px: u32) -> Self {
         Self {
             hwnd: None,
             brush: None,
             registered: false,
+            font_px,
         }
+    }
+
+    /// 用 AHK 默认字号新建。
+    pub fn with_defaults() -> Self {
+        Self::new(kf_core::inputtip::TipConfig::from_ahk_defaults().font_size)
     }
 
     /// 确保窗口类已注册（进程内只需一次）。
@@ -138,7 +174,7 @@ impl WinTipRenderer {
 
 impl Default for WinTipRenderer {
     fn default() -> Self {
-        Self::new()
+        Self::with_defaults()
     }
 }
 
@@ -163,9 +199,17 @@ impl TipRenderer for WinTipRenderer {
             // 文本重绘由 WM_PAINT 处理；这里只需触发一次重绘。
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, true);
         }
-        // text 由 WM_PAINT 通过 GetWindowTextW 读取 —— 但那需要窗口自绘文本。
-        // 简化：文本存到窗口标题（SetWindowTextW），绘制时再读。
-        let _ = text;
+        // 写入待绘制文本，再触发重绘。顺序不能反：先 InvalidateRect 后写文本，
+        // WM_PAINT 可能在文本写入前就到达，画出来是上一次的内容。
+        if let Ok(mut slot) = CURRENT_TEXT.lock() {
+            *slot = text.to_string();
+        }
+        if let Ok(mut f) = CURRENT_FONT_PX.lock() {
+            *f = self.font_px;
+        }
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, true);
+        }
     }
 
     fn reposition(&mut self, pos: TipPosition) {
@@ -237,19 +281,87 @@ pub fn mouse_pos() -> kf_core::inputtip::Point {
 
 /// 窗口过程。
 ///
-/// 当前只处理 `WM_PAINT`（擦背景），其余交给默认处理。
+/// 处理 `WM_PAINT` 绘制文本，其余交给默认处理。
 ///
-/// 🔴 文本绘制未实现：`kf_core::inputtip` 的 `TipRenderer` 接口只给了位置与文本，
-///    真正画字需要 `DrawTextW` + 字体对象，那是下一步。当前窗口会显示为一块
-///    浅黄矩形 —— **这是已知缺口，不是完成状态**。
+/// # 绘制流程（对应 `InputTipWindow.ahk:22` 的 `gui.Add("text", "Center", data)`）
+///
+/// 1. `BeginPaint` 取设备上下文
+/// 2. 建字体（每次绘制新建 + 删除 —— 缓存在 `WinTipRenderer.font` 会与这里重复持有）
+/// 3. `SetBkMode(TRANSPARENT)` —— 否则文字背景是白色方块，盖住浅黄底
+/// 4. `DrawTextW` 居中绘制
+/// 5. `EndPaint`
+///
+/// 🔴 **必须调 `BeginPaint`/`EndPaint`**，不能只用 `GetDC`。
+///    缺了 `BeginPaint`，窗口的更新区域永远不被清空 ⇒ `WM_PAINT` 无限重发 ⇒
+///    引擎主循环卡死（表现为整个程序假挂）。
 unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    match msg {
-        WM_PAINT => {
-            // 交给 DefWindowProc 用类背景刷擦除；文本绘制待实现。
-            unsafe { DefWindowProcW(hwnd, msg, w, l) }
+    use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+
+    if msg == WM_PAINT {
+        unsafe {
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !hdc.is_invalid() {
+                // 浅黄背景。窗口类没设 hbrBackground，所以这里必须自己填，
+                // 否则更新区是随机的（未定义内容）。
+                let brush = CreateSolidBrush(COLORREF(0x00FF_FFE0));
+                let old_brush = SelectObject(hdc, brush.into());
+                let _ = windows::Win32::Graphics::Gdi::FillRect(hdc, &ps.rcPaint, brush);
+                SelectObject(hdc, old_brush);
+                let _ = DeleteObject(brush.into());
+
+                // 文字。字号 12pt ≈ 16px（96 DPI 下 1pt = 4/3 px）。
+                let name: Vec<u16> = kf_core::inputtip::FONT_FAMILY
+                    .encode_utf16()
+                    .chain(std::iter::once(0))
+                    .collect();
+                let font_px = CURRENT_FONT_PX.lock().map(|f| *f).unwrap_or(16) as i32;
+                let font = CreateFontW(
+                    -font_px, // 负值 = 字符高度（正值是单元格高度，会让行距异常）
+                    0,
+                    0,
+                    0,
+                    FW_NORMAL.0 as i32,
+                    0,
+                    0,
+                    0,
+                    DEFAULT_CHARSET,
+                    OUT_DEFAULT_PRECIS,
+                    CLIP_DEFAULT_PRECIS,
+                    CLEARTYPE_QUALITY,
+                    // 两个都是 newtype(u8)，要先取底层值才能按位或（FF_ 高 4 位 | PITCH_ 低 4 位）。
+                    u32::from(FF_DONTCARE.0 | DEFAULT_PITCH.0),
+                    PCWSTR(name.as_ptr()),
+                );
+                let old_font = SelectObject(hdc, font.into());
+
+                // 🔴 TRANSPARENT：不设它文字背景是白块
+                SetBkMode(hdc, TRANSPARENT);
+                SetTextColor(hdc, COLORREF(kf_core::inputtip::FONT_COLOR));
+
+                let text = CURRENT_TEXT
+                    .lock()
+                    .map(|s| s.clone())
+                    .unwrap_or_default();
+                if !text.is_empty() {
+                    let mut wide: Vec<u16> = text.encode_utf16().collect();
+                    let mut rect = ps.rcPaint;
+                    DrawTextW(
+                        hdc,
+                        &mut wide,
+                        &mut rect,
+                        DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX,
+                    );
+                }
+
+                SelectObject(hdc, old_font);
+                let _ = DeleteObject(font.into());
+            }
+            let _ = EndPaint(hwnd, &ps);
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+        return LRESULT(0);
     }
+    unsafe { DefWindowProcW(hwnd, msg, w, l) }
 }
 
 #[cfg(test)]
@@ -266,14 +378,14 @@ mod tests {
     #[test]
     fn renderer_construction_does_not_create_a_window() {
         // 惰性创建：构造时不该建窗（否则引擎启动就闪一个窗）
-        let r = WinTipRenderer::new();
+        let r = WinTipRenderer::with_defaults();
         assert!(r.hwnd.is_none());
     }
 
     #[test]
     fn hide_on_uncreated_window_is_safe() {
         // 未建窗就调 hide 不该 panic 或崩溃
-        let mut r = WinTipRenderer::new();
+        let mut r = WinTipRenderer::with_defaults();
         r.hide();
         r.reposition(kf_core::inputtip::TipPosition::new(0, 0, 10, 10));
     }
