@@ -91,7 +91,7 @@ pub fn expand_plan(plan: &ActionPlan, ctx: &ExecContext) -> Result<ActionPlan, E
             };
             Ok(ActionPlan::ActivateOrRun {
                 target: t,
-                args: a,
+                args: drop_if_empty_arg(a),
                 win_match: win_match.clone(),
             })
         }
@@ -107,6 +107,59 @@ pub fn expand_plan(plan: &ActionPlan, ctx: &ExecContext) -> Result<ActionPlan, E
         // 其余变体不含模板，原样返回
         other => Ok(other.clone()),
     }
+}
+
+/// 展开后只剩一个空引号参数时，丢掉整个参数。
+///
+/// # 这是实测发现的行为缺陷，不是推测
+///
+/// 生产用例是 `wt.exe` 的 `args: "-d \"{selected}\""`。用户没选中任何东西时，
+/// 展开结果是 `-d ""`。
+///
+/// **实测**（2026-11-28，本机）：
+///
+/// ```text
+/// Start-Process wt.exe -ArgumentList '-d','""'
+/// → 立即退出，exit code 0
+/// ```
+///
+/// 也就是说：用户按下 `CapsLock+W`，**终端不打开，也没有任何提示**。
+/// 用户会以为快捷键坏了。
+///
+/// 而 `wt.exe` 不带 `-d` 时的默认行为是在当前目录打开 —— 那才是用户想要的。
+///
+/// # 判定口径
+///
+/// 判定口径（实测确定，不是猜的）：
+///
+/// 生产用例的 `args` 模板是 `-d "{selected}"`，展开后是 `-d ""`。
+/// 所以要处理的是**形如 `<开关> ""` 的参数**，而不是整个 `args` 恰好是 `""`。
+///
+/// 🔴 我第一版写的就是「整个 args == \"\"」才丢，测试立刻失败：
+///    实际值是 `-d ""`，判不出来。
+///
+/// # 为什么只处理「开关 + 空引号」这一种形态
+///
+/// 不通用地解析命令行（那要引号规则、转义规则，且各程序不同）。
+/// 只认实测到的这一种：`<不含空格的开关> ""`。
+///
+/// - `--title=""` 不匹配（`=` 后跟引号，不是空格分隔），保持原样
+/// - `-d "a b"` 不匹配（引号内非空），保持原样
+fn drop_if_empty_arg(args: Option<String>) -> Option<String> {
+    let Some(a) = args.as_deref() else {
+        return args;
+    };
+    // 整个参数就是空引号对
+    if a == "\"\"" || a == "''" {
+        return None;
+    }
+    // 形如 `-d ""`：开关 + 空格 + 空引号对，且只有一段
+    if let Some(switch) = a.strip_suffix(" \"\"").or_else(|| a.strip_suffix(" ''")) {
+        if !switch.is_empty() && !switch.contains(' ') {
+            return None;
+        }
+    }
+    args
 }
 
 /// 这个计划里是否含任何占位符（`{name}` 或 `%name%`）。
@@ -244,6 +297,63 @@ mod tests {
             action: crate::sysaction::SystemAction::LockScreen,
         };
         assert_eq!(expand_plan(&p, &ctx()).unwrap(), p);
+    }
+
+    #[test]
+    fn empty_quoted_arg_is_dropped() {
+        // 🔴 实测：wt.exe -d "" 立即退出 code 0，终端根本不打开。
+        //    生产用例正是 -d "{selected}"，没选中时必须丢掉整个参数。
+        let mut c = ExecContext::new();
+        c.set_text("selected", "");
+        let out = expand_plan(&activate("wt.exe", Some("-d \"{selected}\"")), &c).unwrap();
+        match out {
+            ActionPlan::ActivateOrRun { args, .. } => {
+                assert_eq!(args, None, "空选中时必须丢掉 -d \"\" 整个参数");
+            }
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn non_empty_quoted_arg_is_kept() {
+        let mut c = ExecContext::new();
+        c.set_text("selected", "C:\\dir");
+        let out = expand_plan(&activate("wt.exe", Some("-d \"{selected}\"")), &c).unwrap();
+        match out {
+            ActionPlan::ActivateOrRun { args, .. } => {
+                assert_eq!(args.as_deref(), Some("-d \"C:\\dir\""));
+            }
+            _ => panic!(),
+        }
+    }
+
+    #[test]
+    fn multi_word_prefix_is_not_dropped() {
+        // 🔴 放宽「开关不含空格」的判定时这条会变红。
+        //    理由：`--foo bar ""` 里的 `""` 可能是某个开关的合法值，
+        //    整个参数不该丢。只有**单段开关 + 空引号**才确定是占位符展开的产物。
+        assert_eq!(
+            drop_if_empty_arg(Some("--foo bar \"\"".into())),
+            Some("--foo bar \"\"".into())
+        );
+    }
+
+    #[test]
+    fn other_empty_args_are_not_dropped() {
+        // 🔴 --title="" 是合法的（设空标题），不能丢
+        let mut c = ExecContext::new();
+        c.set_text("selected", "");
+        let out = expand_plan(&activate("app.exe", Some("--title=\"{selected}\"")), &c).unwrap();
+        match out {
+            ActionPlan::ActivateOrRun { args, .. } => {
+                assert_eq!(
+                    args.as_deref(),
+                    Some("--title=\"\""),
+                    "不能丢掉含其他内容的参数"
+                );
+            }
+            _ => panic!(),
+        }
     }
 
     #[test]

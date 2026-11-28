@@ -1593,6 +1593,11 @@ fn run_exec_test(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
         if format!("{}:{}", km.name, key) == action_id {
             let plan = ActionPlan::from_legacy(act, &host).map_err(|e| e.to_string())?;
             println!("  plan = {plan:?}");
+            // 🔴 与 run_action_by_id 保持一致：exec-test 是用户验证动作的入口，
+            //    不展开的话 `{selected}` 会原样传给程序（wt.exe -d "{selected}"），
+            //    用户看到的「执行成功」和真实热键行为不符。
+            let plan = expand_if_needed(plan)?;
+            println!("  expanded = {plan:?}");
             // 移动类动作：KF_HOLD_MS>0 时走长按加速路径，验证状态机
             let hold: u64 = std::env::var("KF_HOLD_MS")
                 .ok()
