@@ -168,9 +168,18 @@ impl InputSession {
             | AbbrOutcome::FuzzyExecute { scope, command } => {
                 // 命中：进入 Ending，等延迟后执行
                 self.state = SessionState::Ending {
-                    pending: (scope, command),
+                    pending: (scope.clone(), command.clone()),
                 };
-                CharEffect::Continue
+                // 🔴 必须返回 `Pending`，不能返回 `Continue`。
+                //
+                // `main.rs` 只在收到 `Pending` 时才设置 `pending_abbr`，
+                // 而执行逻辑读的正是 `pending_abbr`。返回 `Continue` 的后果是：
+                // 状态进了 `Ending`，但**没有任何人安排执行** ——
+                // 用户输入完整缩写后，命令框收起、什么都不发生。
+                //
+                // 实测：`CharEffect::Pending` 曾经只出现在枚举定义里，
+                // 从未被任何代码返回过。
+                CharEffect::Pending { scope, command }
             }
             AbbrOutcome::Suggest { candidates } => {
                 // 建议层接管：保持 Active，继续累积
@@ -287,6 +296,61 @@ mod tests {
         s.cancel();
         assert_eq!(s.state(), &SessionState::Idle);
         assert_eq!(s.end(), None, "取消后不该有残留命令");
+    }
+
+    /// 🔴 命中必须**返回 `Pending`**，不能只改状态。
+    ///
+    /// # 这个测试为什么重要
+    ///
+    /// 原来的测试全都只断言 `state()`（状态进了 `Ending`），
+    /// 而 `push_char` 返回的是 `CharEffect::Continue`。
+    ///
+    /// `main.rs` 只在收到 `Pending` 时才设置 `pending_abbr`，
+    /// 执行逻辑读的正是 `pending_abbr` —— 于是：
+    ///
+    /// - 状态正确（`Ending`）
+    /// - 测试全绿
+    /// - **用户输入完整缩写后什么都不发生**
+    ///
+    /// 实测确认：`CharEffect::Pending` 曾只出现在枚举定义里，从未被返回过。
+    #[test]
+    fn exact_match_returns_pending_not_continue() {
+        let (t, r) = setup(&["cw"]);
+        let mut s = InputSession::new("capslock");
+        s.begin(0);
+        // 输入 `c` 时建议层已经给出候选（`cw`），这不是命中 ——
+        // 建议层只显示候选，会话保持 Active 继续累积。
+        match s.push_char('c', &t, &r) {
+            CharEffect::ShowCandidates(c) => {
+                assert_eq!(c.len(), 1, "应给出 cw 这一条候选");
+            }
+            other => panic!("首个字符应是候选而非命中，实际 {other:?}"),
+        }
+        assert!(s.is_active(), "建议层不结束会话");
+        match s.push_char('w', &t, &r) {
+            CharEffect::Pending { command, .. } => {
+                assert_eq!(command, "cw", "命中的命令要带回来");
+            }
+            other => panic!("命中必须返回 Pending，实际 {other:?} —— 调用方不会安排执行"),
+        }
+    }
+
+    /// 返回的 `Pending` 与 `end()` 取出的命令必须是同一条。
+    ///
+    /// 两条路径各走各的会漂移：`Pending` 用来安排执行，`end()` 用来取出执行，
+    /// 不一致的话用户看到「执行了 A」而实际执行 B。
+    #[test]
+    fn pending_agrees_with_end() {
+        let (t, r) = setup(&["cw"]);
+        let mut s = InputSession::new("capslock");
+        s.begin(0);
+        s.push_char('c', &t, &r);
+        let from_effect = match s.push_char('w', &t, &r) {
+            CharEffect::Pending { command, .. } => command,
+            other => panic!("应返回 Pending，实际 {other:?}"),
+        };
+        let from_end = s.end().expect("end() 应取出待执行命令");
+        assert_eq!(from_effect, from_end.1, "两个入口必须一致");
     }
 
     #[test]
