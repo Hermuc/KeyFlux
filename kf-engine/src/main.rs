@@ -32,9 +32,14 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+mod winexec;
+
+use kf_core::actionplan::ActionPlan;
 use kf_core::binding::BindingPlan;
 use kf_core::config::legacy::LegacyConfig;
+use kf_core::expr::{EvalError, Host, Value};
 use kf_core::hotkey::{KeyEvent, LeaderMachine, ModeRegistry, Mods, StackChange};
+use kf_core::platform::{FolderResolver, KnownFolder};
 
 #[cfg(windows)]
 mod win_impl {
@@ -94,6 +99,11 @@ mod win_impl {
     unsafe extern "system" fn kb_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
         unsafe {
             if ncode >= 0 {
+                // 🔴 回环防护：Rust 的 SendInput 不会卸载钩子，我们自己发出的键
+                //    会被这里收到。不拦就会「注入 → 判定 → 再注入」无限循环。
+                if super::winexec::is_injecting() {
+                    return CallNextHookEx(None, ncode, wparam, lparam);
+                }
                 let data = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
                 let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let is_up = matches!(wparam.0 as u32, WM_KEYUP | WM_SYSKEYUP);
@@ -231,6 +241,20 @@ fn main() {
             .map(|m| m.bindings.len())
             .unwrap_or(0);
         println!("    [{idx}] {name}: {n} 个子热键");
+    }
+
+    // 2.4 --exec-test：只执行**一个**指定动作，验证执行器。
+    //     这是第一次让 Rust 真的操作系统，所以整条路径默认 dry-run：
+    //       必须 KF_EXEC_DRY=0 才真正执行；输入注入还需 KF_ALLOW_INPUT=1。
+    if let Some(action_id) = arg_value(&args, "--exec-test") {
+        match run_exec_test(&action_id, &cfg) {
+            Ok(()) => println!("  exec-test 完成"),
+            Err(e) => {
+                eprintln!("  exec-test 失败: {e}");
+                std::process::exit(4);
+            }
+        }
+        return;
     }
 
     // 2.5 dry-run：只加载配置 + 建表，不装钩子，打印摘要后退出。
@@ -380,6 +404,110 @@ fn main() {
 
     win_impl::uninstall(hook);
     println!("钩子已卸载，退出。");
+}
+
+/// 接真实 Windows 的表达式求值宿主。
+struct RealHost {
+    working_dir: std::path::PathBuf,
+    folders: Box<dyn FolderResolver>,
+}
+
+impl RealHost {
+    fn new() -> Self {
+        #[cfg(windows)]
+        let folders: Box<dyn FolderResolver> = Box::new(kf_core::platform::WinFolderResolver);
+        #[cfg(not(windows))]
+        let folders: Box<dyn FolderResolver> = Box::new(NoopFolders);
+        Self {
+            working_dir: std::env::current_dir().unwrap_or_default(),
+            folders,
+        }
+    }
+}
+
+#[cfg(not(windows))]
+struct NoopFolders;
+#[cfg(not(windows))]
+impl FolderResolver for NoopFolders {
+    fn resolve(&self, _f: KnownFolder) -> Option<std::path::PathBuf> {
+        None
+    }
+}
+
+impl Host for RealHost {
+    fn builtin_var(&self, name: &str) -> Option<String> {
+        match name {
+            "A_WorkingDir" => Some(self.working_dir.to_string_lossy().into_owned()),
+            "A_Desktop" => self
+                .folders
+                .resolve(KnownFolder::Desktop)
+                .map(|p| p.to_string_lossy().into_owned()),
+            "A_MyDocuments" => self
+                .folders
+                .resolve(KnownFolder::Documents)
+                .map(|p| p.to_string_lossy().into_owned()),
+            // 时间类：用 Win32 GetLocalTime（chrono 不在依赖里）
+            "A_YYYY" | "A_MM" | "A_DD" | "A_Hour" | "A_Min" => {
+                let st = local_time();
+                Some(match name {
+                    "A_YYYY" => format!("{:04}", st.0),
+                    "A_MM" => format!("{:02}", st.1),
+                    "A_DD" => format!("{:02}", st.2),
+                    "A_Hour" => format!("{:02}", st.3),
+                    _ => format!("{:02}", st.4),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    fn call(&self, name: &str, args: &[Value]) -> Result<Value, EvalError> {
+        // 这两个是 TypeID 8 的 ahkCode 里用到的宿主函数。
+        // 阶段 2 只**记录**调用，真正执行留给后续动作实现。
+        match name {
+            "CenterAndResizeWindow" => {
+                println!("    [host] CenterAndResizeWindow({args:?})");
+                Ok(Value::Str(String::new()))
+            }
+            "ProcessExistSendKeyOrRun" => {
+                println!("    [host] ProcessExistSendKeyOrRun({args:?})");
+                Ok(Value::Str(String::new()))
+            }
+            _ => Err(EvalError::UnknownFunc(name.to_string())),
+        }
+    }
+}
+
+/// 本地时间 (年, 月, 日, 时, 分)。
+#[cfg(windows)]
+fn local_time() -> (u16, u16, u16, u16, u16) {
+    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
+    (st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute)
+}
+
+#[cfg(not(windows))]
+fn local_time() -> (u16, u16, u16, u16, u16) {
+    (1970, 1, 1, 0, 0)
+}
+
+/// 执行单个动作（受控验证）。
+fn run_exec_test(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
+    let mut ex = winexec::WinExecutor::from_env();
+    println!(
+        "  exec-test {action_id}  (allow_input={} dry_run={})",
+        ex.allow_input, ex.dry_run
+    );
+
+    let host = RealHost::new();
+    for (km, key, act) in cfg.all_actions() {
+        let id = format!("{}:{}", km.name, key);
+        if id == action_id {
+            let plan = ActionPlan::from_legacy(act, &host).map_err(|e| e.to_string())?;
+            println!("  plan = {plan:?}");
+            return plan.execute(&mut ex).map_err(|e| e.to_string());
+        }
+    }
+    Err(format!("找不动作: {action_id}"))
 }
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {

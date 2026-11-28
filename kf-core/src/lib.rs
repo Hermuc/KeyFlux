@@ -44,6 +44,7 @@ pub use action::{Action, ActionContext, ActionError, ActionRegistry, ActionSourc
 pub use actionplan::{ActionPlan, PlanError};
 pub use binding::{BindingPlan, LoadedBinding, LoadedMode, SkipReason, Skipped};
 pub use chord::{parse_ahk_hotkey, Device, ParsedHotkey};
+pub use config::migrate::WinMatch;
 pub use executor::{ExecError, Executor};
 pub use expr::{eval, lex, parse, Expr, Host, Value};
 pub use hotkey::{
