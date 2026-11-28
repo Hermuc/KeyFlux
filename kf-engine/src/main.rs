@@ -206,7 +206,27 @@ mod win_impl {
                             } else {
                                 kf_core::hotkey::KeyEvent::Up { vk, at_ms: at }
                             };
+                            // ── 按键时长记账
+                            //
+                            // 🔴 在 decide 之前记按下：decide 可能返回 Swallow 提前
+                            //    返回，但按下时刻仍必须记下，否则 Up 时算不出时长。
+                            //
+                            //    顺序不能反 —— 先 decide 再 note_down 会让
+                            //    「吞掉的键」永远没有按下记录，BindWindow 就永远
+                            //    只走短按分支。
+                            if down {
+                                gate.note_down(vk, at);
+                            }
                             let d = gate.decide(ev, current_mods());
+                            // 抬起时算时长。**结果暂不使用** —— BindWindow 的
+                            // 动作接线尚未完成（见 winexec.rs 里 BindWindow 分支）。
+                            // 这里先把数据采集接通，动作层接线时直接用。
+                            //
+                            // 🔴 Up 事件本来就不吞键（decide 对 Up 返回 Pass），
+                            //    所以这段不影响任何现有拦截行为。
+                            if !down {
+                                let _hold_ms = gate.note_up(vk, at);
+                            }
                             // 🔴 挂起时只放行免疫动作（actions.rs:438 给 valueID 1/2 补 S）。
                             //    否则用户按下挂起键后就再也按不到它，无法恢复。
                             if is_suspended() {
