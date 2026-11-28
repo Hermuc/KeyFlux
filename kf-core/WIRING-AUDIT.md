@@ -82,6 +82,30 @@
 | `actionlib` 整个模块 | **保留，但记录风险** | 见下 |
 | `textmatch::ascii_lower` | 保留 `pub` | 它是 `SPECS` 语义的一部分，探针可能要用 |
 
+### 3.0 决策落地（Round 98）：**删除 `actionlib`**，不接线
+
+原方案 A（让 `config-ui-reactor` 依赖 `kf-core`）经核实**不可行**，理由有二：
+
+**① `kf-core` 不是零依赖。** 它依赖 `windows = "=0.62.2"`（6 个 feature，
+含 COM / Shell / DataExchange / Memory / Input），还有 `serde` + `serde_json`。
+面板为了用一份 255 行的纯数据表，要拖进整个 `windows` crate —— 而面板自己已经用了
+`windows-sys`，两套 Win32 绑定并存。
+
+**② 面板的实现更强，不是等价物。** `config-ui-reactor/src/services/action_editor.rs:57` 的
+`ACTION_TYPES` 是 `(id, label_key, hide_in_abbr)` 三元组：
+
+```rust
+(0, "200", false), (1, "201", false), ..., (4, "204", true), (5, "205", true), ...
+```
+
+- `label_key` 是**本地化键**，支持中英文切换；`actionlib` 是硬编码中文 `label`
+- 第三位 `hide_in_abbr` 让缩写语境过滤掉 4/5；`actionlib` 没有这个概念
+
+所以两者**不可互换**，`actionlib` 是一份更弱的重复定义。
+
+**结论：删除。** `kf-core` 少 255 行 + 10 个自测（832 → 822）。
+引擎按 ID 分派执行，从来不需要「这个类型叫什么名字」；面板需要，且已经有了更好的。
+
 ### 3.1 `actionlib` 的真实风险（已核实，不是推测）
 
 实测的 crate 依赖关系（`Cargo.toml` 逐个查）：
