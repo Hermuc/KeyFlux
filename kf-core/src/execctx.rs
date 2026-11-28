@@ -79,6 +79,121 @@ impl Value {
 /// 没出现，等出现再加 —— 不预先臆测。
 pub const SEND_LITERAL_PREFIX: &str = "text";
 
+/// AHK `Send()` 的**按键名**，不是变量，展开时原样透传。
+///
+/// # 为什么这份清单必须存在
+///
+/// 上面 `SEND_LITERAL_PREFIX` 的注释说「生产配置里没出现，等出现再加」。
+/// **Round 85 全量扫描证明它们出现了** —— 81 条启用动作里 7 条因此失败：
+///
+/// ```text
+///   CapsLock:*0       UnknownVariable("home")
+///   F 模式:*m         UnknownVariable("blind")
+///   F 模式:*p         UnknownVariable("tab")
+///   Command:edge      UnknownVariable("enter")
+///   Command:tm        UnknownVariable("esc")
+///   F 模式:*w         UnknownVariable("backspace")
+/// ```
+///
+/// # 两层职责的边界
+///
+/// `sendseq.rs` 是**发送层**，它认识 `{home}` / `{tab}` / `{enter}` 等
+/// 按键名并翻译成 KeyDown/KeyUp。展开器是**变量层**，只管 `{selected}`
+/// 这类要替换的值。
+///
+/// 展开器把按键名当变量报错，等于越权处理了发送层的事 —— 而且必然处理错，
+/// 因为它不知道该按哪个键。
+///
+/// # 清单来源
+///
+/// 取自 `sendseq.rs` 已支持的命名键（实测覆盖生产配置的全部 7 条失败项）。
+/// 新增按键名时**两处都要加**，否则又是一次「展开器报未知变量」。
+pub const SEND_KEY_NAMES: &[&str] = &[
+    // 编辑键
+    "backspace",
+    "delete",
+    "del",
+    "insert",
+    "ins",
+    "enter",
+    "return",
+    "tab",
+    "space",
+    "esc",
+    "escape",
+    // 方向键
+    "left",
+    "right",
+    "up",
+    "down",
+    "home",
+    "end",
+    "pgup",
+    "pgdn",
+    // 修饰符（Send 里也可写作 {ctrl} 等）
+    "ctrl",
+    "control",
+    "alt",
+    "shift",
+    "lwin",
+    "rwin",
+    "win",
+    // 功能键
+    "f1",
+    "f2",
+    "f3",
+    "f4",
+    "f5",
+    "f6",
+    "f7",
+    "f8",
+    "f9",
+    "f10",
+    "f11",
+    "f12",
+    // 鼠标键（Send 里也能发）
+    "lbutton",
+    "rbutton",
+    "mbutton",
+    "xbutton1",
+    "xbutton2",
+    // Send 的保留前缀
+    "blind",
+    "raw",
+];
+
+/// 是否是 AHK Send 的按键名（大小写不敏感）。
+///
+/// AHK 的 Send 语法对按键名大小写不敏感：`{Enter}` 与 `{enter}` 等价。
+///
+/// # 三类都算按键名
+///
+/// 1. **命名键** —— `{enter}` / `{tab}` / `{xbutton1}` 等，见 [`SEND_KEY_NAMES`]
+/// 2. **单字符键** —— `{f}` / `{j}` / `{3}`。AHK Send 里 `{x}` 表示按 X 键，
+///    而 `x` 本身表示输入字符 x。实测生产配置用了 `{blind}{f}` 和 `{j}`。
+/// 3. **带计数的键** —— `{left 47}` 形式。这里只判名字部分，计数由发送层解析。
+///
+/// # 为什么单字符也要算
+///
+/// 单字符**不是变量**，但也**不是任意字符都算** —— 只有 `chord` 认识的
+/// 字母数字才映射到 VK。这里按「单字母数字」放行，其余仍走变量查找。
+pub fn is_send_key_name(name: &str) -> bool {
+    // `{left 47}` —— 只取空格前的名字部分
+    let head = name.split_whitespace().next().unwrap_or("");
+    if head.is_empty() {
+        return false;
+    }
+    // 单字符：只有字母数字才是按键（`chord::key_name_to_vk_inner` 的口径）
+    if head.chars().count() == 1 {
+        return head
+            .chars()
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric());
+    }
+    let lower = head.to_ascii_lowercase();
+    SEND_KEY_NAMES.iter().any(|k| *k == lower)
+}
+
 /// 替换失败的原因。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExpandError {
@@ -173,12 +288,38 @@ impl ExecContext {
                     i = close + 1;
                     continue;
                 }
-                let Some(v) = self.vars.get(&name) else {
-                    return Err(ExpandError::UnknownVariable(name));
-                };
-                out.push_str(&v.render());
-                i = close + 1;
-                continue;
+                // 🔴 **先查变量表，查不到才当按键名**。顺序不能反。
+                //
+                // `{q}` 可能是变量（生产配置里 `search {q}` 就是），
+                // `{f}` 是按键（`{blind}{f}` 输入字母 f）。
+                // **两者名字形态无法区分** —— 都是单字符。
+                //
+                // 所以：变量优先。用户定义了 `q` 就该展开成它的值；
+                // 没定义才交给发送层当按键。
+                //
+                // 反过来（按键优先）会让 `search {q}` 变成「按 q 键」，
+                // 实测就是这么炸的：`expands_braces_form` 得到 `search {q}`
+                // 而不是 `search rust`。
+                if let Some(v) = self.vars.get(&name) {
+                    out.push_str(&v.render());
+                    i = close + 1;
+                    continue;
+                }
+                // 变量表里没有 —— 是 AHK Send 的按键名吗？
+                //
+                // `{home}` / `{tab}` / `{enter}` / `{f}` 是**发送层**的语法，
+                // 由 `sendseq.rs` 翻译成 KeyDown/KeyUp。展开器把它们当
+                // 未知变量报错，等于越权处理了别人的事，而且必然处理错。
+                //
+                // 实测：81 条启用动作里 7 条因此失败（Round 85）。
+                if is_send_key_name(&name) {
+                    out.push('{');
+                    out.push_str(&name);
+                    out.push('}');
+                    i = close + 1;
+                    continue;
+                }
+                return Err(ExpandError::UnknownVariable(name));
             }
 
             // ── %name%（兼容形）
@@ -277,6 +418,95 @@ mod tests {
         //    生产配置用了 5 次，报错会让它们全部失效。
         assert_eq!(ctx().expand("{text}hello").unwrap(), "{text}hello");
         assert_eq!(ctx().expand("{text}").unwrap(), "{text}");
+    }
+
+    /// 🔴 AHK Send 的按键名必须原样透传，不能被当成变量。
+    ///
+    /// # 这个测试对应的真实缺陷
+    ///
+    /// Round 85 全量扫描 81 条启用动作，7 条失败：
+    /// `{home}` / `{blind}` / `{tab}` / `{enter}` / `{esc}` / `{backspace}`
+    /// 全被报成 `UnknownVariable`。
+    ///
+    /// 这些是**发送层**（`sendseq.rs`）认识的按键名，展开器不该碰。
+    #[test]
+    fn send_key_names_pass_through() {
+        let c = ctx();
+        // 生产配置里实际出现的六个
+        assert_eq!(c.expand("{home}").unwrap(), "{home}");
+        assert_eq!(c.expand("{blind}").unwrap(), "{blind}");
+        assert_eq!(c.expand("{tab}").unwrap(), "{tab}");
+        assert_eq!(c.expand("{enter}").unwrap(), "{enter}");
+        assert_eq!(c.expand("{esc}").unwrap(), "{esc}");
+        assert_eq!(c.expand("{backspace}").unwrap(), "{backspace}");
+    }
+
+    /// 🔴 **变量优先于按键名** —— 顺序反了会让变量被当成按键。
+    ///
+    /// `{q}` 与 `{f}` 形态完全相同（都是单字符），无法从名字区分。
+    /// 唯一可靠的判据是**用户有没有定义这个变量**。
+    ///
+    /// 实测踩到过：按键名优先时 `search {q}` 展开成 `search {q}`
+    /// 而不是 `search rust` —— 用户定义的变量被静默丢弃。
+    #[test]
+    fn defined_variable_wins_over_key_name() {
+        let c = ctx();
+        // `q` 已定义（ctx() 里设的），必须展开成值
+        assert_eq!(c.expand("{q}").unwrap(), "rust");
+        // `f` 未定义，必须是按键名原样透传
+        assert_eq!(c.expand("{f}").unwrap(), "{f}");
+        // 同一串里两种都要对
+        assert_eq!(c.expand("{q}{f}").unwrap(), "rust{f}");
+    }
+
+    /// 单字符数字也是按键名（`{3}` = 按数字 3）。
+    #[test]
+    fn single_digit_is_a_key_name() {
+        let c = ctx();
+        assert_eq!(c.expand("{3}").unwrap(), "{3}");
+    }
+
+    /// 鼠标键也透传。
+    #[test]
+    fn mouse_button_names_pass_through() {
+        let c = ctx();
+        assert_eq!(c.expand("{xbutton1}").unwrap(), "{xbutton1}");
+    }
+
+    /// 带计数的键名（`{left 47}`）也透传。
+    #[test]
+    fn key_name_with_count_passes_through() {
+        let c = ctx();
+        assert_eq!(c.expand("{left 47}").unwrap(), "{left 47}");
+    }
+
+    /// 大小写不敏感 —— AHK 的 Send 语法如此。
+    #[test]
+    fn send_key_names_are_case_insensitive() {
+        let c = ctx();
+        assert_eq!(c.expand("{Enter}").unwrap(), "{Enter}");
+        assert_eq!(c.expand("{TAB}").unwrap(), "{TAB}");
+    }
+
+    /// 按键名与变量混在一串时，各自正确处理。
+    #[test]
+    fn key_names_and_variables_mix() {
+        let mut c = ctx();
+        c.set_text("selected", "C:\\tmp");
+        assert_eq!(
+            c.expand("{text}{selected}{enter}").unwrap(),
+            "{text}C:\\tmp{enter}"
+        );
+    }
+
+    /// 未知的 `{xxx}` 仍然报错 —— 不能因为放行按键名就放行一切。
+    #[test]
+    fn unknown_variable_still_fails() {
+        let c = ctx();
+        assert!(matches!(
+            c.expand("{notakey}"),
+            Err(ExpandError::UnknownVariable(_))
+        ));
     }
 
     #[test]
