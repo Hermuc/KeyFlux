@@ -185,6 +185,107 @@ pub fn anchor_rect(dlg: Rect, work: Rect, spec: LayoutSpec) -> PanelRect {
         placement: Placement::Fallback,
     }
 }
+
+// ── 轮询状态机 ─────────────────────────────────────────────
+//
+// 对应 `QuickSwitch.ahk:166-217` 的 `_QuickSwitchPoll`。
+//
+// 这一层是**纯逻辑**：给定「前台窗口 + 是否是文件对话框 + 句柄」，
+// 决定「要不要采集、要不要显示浮层」。Win32 枚举在外面。
+
+/// 一次轮询看到的前台状态。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Foreground {
+    /// 前台窗口句柄（0 = 没有前台窗口）。
+    pub hwnd: isize,
+    /// 是不是文件对话框（`#32770` 且签名匹配）。
+    pub is_file_dialog: bool,
+    /// 是不是资源管理器窗口（`CabinetWClass` / `ExploreWClass`）。
+    pub is_explorer: bool,
+}
+
+/// 轮询要做的事。
+///
+/// 每一项对应原实现的一个分支，不是笼统的「更新」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PollAction {
+    /// 什么都不做。
+    None,
+    /// 隐藏浮层（对话框消失）。
+    HideOverlay,
+    /// 记录资源管理器当前目录到历史。
+    ///
+    /// 🔴 **只在句柄变化时**做 —— 每 tick 都枚举 Shell 会明显卡顿
+    /// （原实现的设计 D6，`QuickSwitch.ahk:183-187`）。
+    NoteExplorer,
+    /// 新对话框出现：采集一次（读目录 + 载历史 + 排序）。
+    ///
+    /// 🔴 **只在句柄跳变时**做 —— 采集含磁盘 IO，每 tick 做会卡。
+    Collect,
+}
+
+/// 轮询状态。
+///
+/// 跨 tick 保留的部分，对应 `QSSTATE` 的几个字段。
+#[derive(Debug, Default)]
+pub struct PollState {
+    dialog_hwnd: isize,
+    last_explorer_fg: isize,
+    overlay_visible: bool,
+}
+
+impl PollState {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn overlay_visible(&self) -> bool {
+        self.overlay_visible
+    }
+
+    pub fn dialog_hwnd(&self) -> isize {
+        self.dialog_hwnd
+    }
+
+    /// 推进一个 tick，返回该做的事。
+    ///
+    /// `auto_show` 来自设置 `autoShow`（默认 true）。
+    pub fn tick(&mut self, fg: Foreground, auto_show: bool) -> PollAction {
+        if !fg.is_file_dialog {
+            let mut act = PollAction::None;
+            if self.overlay_visible {
+                self.overlay_visible = false;
+                act = PollAction::HideOverlay;
+            }
+            self.dialog_hwnd = 0;
+
+            if fg.is_explorer && fg.hwnd != self.last_explorer_fg {
+                self.last_explorer_fg = fg.hwnd;
+                if act == PollAction::None {
+                    act = PollAction::NoteExplorer;
+                }
+            }
+            return act;
+        }
+
+        if self.dialog_hwnd != fg.hwnd {
+            self.dialog_hwnd = fg.hwnd;
+            self.overlay_visible = false;
+            return PollAction::Collect;
+        }
+
+        if auto_show && !self.overlay_visible {
+            self.overlay_visible = true;
+        }
+
+        PollAction::None
+    }
+
+    /// 标记浮层已隐藏（用户点了关闭、或跳转完成）。
+    pub fn mark_overlay_hidden(&mut self) {
+        self.overlay_visible = false;
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -387,5 +488,120 @@ mod tests {
                 want
             );
         }
+    }
+    fn fg_dlg(hwnd: isize) -> Foreground {
+        Foreground {
+            hwnd,
+            is_file_dialog: true,
+            is_explorer: false,
+        }
+    }
+
+    fn fg_explorer(hwnd: isize) -> Foreground {
+        Foreground {
+            hwnd,
+            is_file_dialog: false,
+            is_explorer: true,
+        }
+    }
+
+    fn fg_other(hwnd: isize) -> Foreground {
+        Foreground {
+            hwnd,
+            is_file_dialog: false,
+            is_explorer: false,
+        }
+    }
+
+    #[test]
+    fn new_dialog_triggers_collect() {
+        let mut s = PollState::new();
+        assert_eq!(s.tick(fg_dlg(100), true), PollAction::Collect);
+    }
+
+    #[test]
+    fn same_dialog_does_not_collect_again() {
+        // 🔴 采集含磁盘 IO —— 每个 tick 都做会卡顿。
+        let mut s = PollState::new();
+        s.tick(fg_dlg(100), true);
+        assert_eq!(s.tick(fg_dlg(100), true), PollAction::None);
+        assert_eq!(s.tick(fg_dlg(100), true), PollAction::None);
+    }
+
+    #[test]
+    fn dialog_switch_triggers_collect() {
+        // 用户关掉一个对话框又打开另一个 —— 句柄变了，必须重新采集。
+        let mut s = PollState::new();
+        s.tick(fg_dlg(100), true);
+        assert_eq!(s.tick(fg_dlg(200), true), PollAction::Collect);
+    }
+
+    #[test]
+    fn explorer_note_only_on_handle_change() {
+        // 🔴 每 tick 枚举 Shell 会明显卡顿（原实现设计 D6）。
+        let mut s = PollState::new();
+        assert_eq!(s.tick(fg_explorer(50), true), PollAction::NoteExplorer);
+        assert_eq!(s.tick(fg_explorer(50), true), PollAction::None);
+        assert_eq!(s.tick(fg_explorer(51), true), PollAction::NoteExplorer);
+    }
+
+    #[test]
+    fn dialog_disappearing_hides_overlay() {
+        let mut s = PollState::new();
+        s.tick(fg_dlg(100), true);
+        s.tick(fg_dlg(100), true); // 标记 overlay_visible
+        assert!(s.overlay_visible());
+        assert_eq!(s.tick(fg_other(0), true), PollAction::HideOverlay);
+        assert!(!s.overlay_visible());
+    }
+
+    #[test]
+    fn hide_overlay_wins_over_note_explorer() {
+        // 同一 tick 只能返回一个动作；隐藏浮层优先。
+        let mut s = PollState::new();
+        s.tick(fg_dlg(100), true);
+        s.tick(fg_dlg(100), true);
+        assert_eq!(s.tick(fg_explorer(77), true), PollAction::HideOverlay);
+    }
+
+    #[test]
+    fn auto_show_false_does_not_mark_visible() {
+        let mut s = PollState::new();
+        s.tick(fg_dlg(100), false);
+        s.tick(fg_dlg(100), false);
+        assert!(!s.overlay_visible(), "autoShow=false 不应标记浮层已显示");
+    }
+
+    #[test]
+    fn dialog_after_other_window_collects() {
+        let mut s = PollState::new();
+        s.tick(fg_dlg(100), true);
+        s.tick(fg_other(0), true);
+        assert_eq!(
+            s.tick(fg_dlg(100), true),
+            PollAction::Collect,
+            "对话框重新出现要重新采集"
+        );
+    }
+
+    #[test]
+    fn mark_overlay_hidden_allows_reshow() {
+        let mut s = PollState::new();
+        s.tick(fg_dlg(100), true);
+        s.tick(fg_dlg(100), true);
+        assert!(s.overlay_visible());
+        s.mark_overlay_hidden();
+        assert!(!s.overlay_visible());
+        s.tick(fg_dlg(100), true);
+        assert!(s.overlay_visible(), "隐藏后下一 tick 应重新显示");
+    }
+
+    #[test]
+    fn dialog_hwnd_resets_when_gone() {
+        let mut s = PollState::new();
+        s.tick(fg_dlg(100), true);
+        assert_eq!(s.dialog_hwnd(), 100);
+        s.tick(fg_other(0), true);
+        assert_eq!(s.dialog_hwnd(), 0);
     }
 }

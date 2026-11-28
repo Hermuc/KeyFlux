@@ -95,8 +95,6 @@ pub const NOTICE_MAGNET_NO_HANDLER: &str = "magnet_no_handler";
 /// 文案键：注册表路径无法定位（`Handlers.ahk:59`）。
 pub const NOTICE_REGISTRY_OPEN_FAILED: &str = "registry_open_failed";
 
-/// 临时脚本文件名（`Handlers.ahk:106` 的 `data\selected_action_cache.ahk`）。
-pub const SCRIPT_FILE_NAME: &str = "selected_action_cache.ahk";
 
 /// 外部副作用的注入点。
 ///
