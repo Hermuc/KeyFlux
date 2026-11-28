@@ -98,6 +98,24 @@ pub struct LegacyAction {
     /// TypeID 1：是否后台运行
     #[serde(default, rename = "runInBackground")]
     pub run_in_background: bool,
+    /// 触发条件类型（0 = 无守卫；1..=5 语义同 `MatchWinTitleCondition`）。
+    ///
+    /// 对应 AHK `KeymapManager.ahk:31` 的 `conditionType := winTitle ? 3 : 0`
+    /// 与 `CommandResolver.ahk:14` 的注释：「0 = 无守卫; 1-5 语义同
+    /// MatchWinTitleCondition」。
+    ///
+    /// # 🔴 这个字段曾经缺失，后果是「错误生效」而非「不生效」
+    ///
+    /// 实测生产配置：259 个动作的 `windowGroupID` 全是 0，`conditionType` 只出现在
+    /// `options.windowGroups` 里，**当前没有任何动作依赖守卫**，所以缺它无害。
+    ///
+    /// 但用户一旦在设置面板给某动作设了窗口条件：
+    ///   - 缺字段 → serde 静默丢弃 → 动作在**所有**窗口触发
+    ///   - 用户看到「我只设了 Chrome 生效，结果哪儿都生效」
+    ///
+    /// 这类「多做」比「不做」更难发现，所以即使当前不触发也要建模。
+    #[serde(default, rename = "conditionType")]
+    pub condition_type: i64,
 }
 
 /// 全局选项。只建模重构需要的部分。
