@@ -569,6 +569,39 @@ mod tests {
     ///
     /// 实测：给 `lookup` 加上回退后**全部 725 个测试仍然通过** ——
     /// 没有任何测试同时建立「全局表有条目」+「进入模式」+「查全局键」三个条件。
+    /// 🔴 `current_index` 与 `depth` 不是同一个数。
+    ///
+    /// 这条是补的：变异「current_index 返回 stack.len()」时**测试仍全绿**，
+    /// 说明没有任何测试区分两者。
+    ///
+    /// 为什么必须区分：`mode_names` 是按**表下标**索引的，不是按深度。
+    /// 用错会让模式名显示成 `?`（Round 76 实测踩到）。
+    #[test]
+    fn current_index_is_not_depth() {
+        let mut reg = ModeRegistry::new();
+        // 初始：只有全局表，index 0，depth 1 —— 两者就不相等
+        assert_eq!(reg.current_index(), 0);
+        assert_eq!(reg.depth(), 1, "全局表就是 depth 1");
+
+        let a = reg.add_mode();
+        let b = reg.add_mode();
+        // 先进 a 再进 b：depth = 3，但 current 是 b 的下标 = 2。
+        //
+        // 🔴 第一版直接 `enter(b)`（跳过 a），那时 depth=2 而 b 的下标也是 2，
+        //    两者碰巧相等，`assert_ne!` 失败 —— 是我构造的场景不对，
+        //    不是代码错。嵌套两层才看得出区别。
+        reg.enter(a);
+        reg.enter(b);
+        assert_eq!(reg.current_index(), b, "current 应是表下标");
+        assert_eq!(reg.depth(), 3, "depth 是栈深度");
+        assert_ne!(reg.current_index(), reg.depth(), "嵌套两层才区分得开");
+
+        // 退一层：current 回到 a，depth 回到 2
+        reg.exit();
+        assert_eq!(reg.current_index(), a);
+        assert_eq!(reg.depth(), 2);
+    }
+
     #[test]
     fn global_binding_still_fires_inside_a_mode() {
         let mut reg = ModeRegistry::new();

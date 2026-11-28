@@ -1120,7 +1120,24 @@ fn main() {
     let mut events = EventBus::new();
     // 拦截模式下 GATE 自己推进状态机，主循环看不到 `StackChange`。
     // 这里记住上一次的深度，靠深度变化推断「模式进出」。
-    let mut last_depth = 0usize;
+    // 最近一次进入的模式名。
+    //
+    // 🔴 退出时**必须用它**，不能现查 `gate_current_mode_index()`：
+    //    退出时 registry 已经把 current 弹回 0，而 mode_names 只登记了
+    //    index >= 1 的模式 ⇒ 现查必然拿到 "?"（Round 76 实测踩到）。
+    let mut last_mode_name = String::from("?");
+    // 🔴 初值必须是 GATE 的**实际初始深度**，不能写 0。
+    //
+    // 全局表就是 index 0，`ModeRegistry::new()` 的 stack 已经是 [0]，
+    // depth 初始为 1。写成 0 会让第一个按键误报「进入模式 ? (深度 1)」——
+    // 实测踩到过。
+    //
+    // 非拦截模式下走 shadow 分支，这个值用不到。
+    let mut last_depth = if intercept_requested {
+        win_impl::gate_depth()
+    } else {
+        0
+    };
     // 一个最小订阅者：把事件打到 stdout。
     //
     // 🔴 存在的意义是**证明总线真的被调用**，而不是让代码看起来完整。
@@ -1378,9 +1395,13 @@ fn main() {
                 if depth != last_depth {
                     let entering = depth > last_depth;
                     last_depth = depth;
-                    let name = win_impl::gate_current_mode_index()
-                        .and_then(|i| mode_names.get(&i).cloned())
-                        .unwrap_or_else(|| "?".to_string());
+                    // 进入：现查当前模式名并记住；退出：用记住的那个。
+                    if entering {
+                        last_mode_name = win_impl::gate_current_mode_index()
+                            .and_then(|i| mode_names.get(&i).cloned())
+                            .unwrap_or_else(|| "?".to_string());
+                    }
+                    let name = last_mode_name.clone();
                     println!(
                         "  -> {}模式 {} (深度 {depth})",
                         if entering { "进入" } else { "退出" },
@@ -1869,7 +1890,13 @@ fn run_selected_action_with(cfg: &LegacyConfig, events: &mut EventBus) -> Result
 
     let selection = match kf_core::selection_platform::get_selection() {
         Ok(o) => o.selection,
-        Err(e) => return Err(format!("取选中内容失败: {e:?}")),
+        // 🔴 取不到选中内容**不是错误**（Round 76 实测修）：
+        //    用户按了热键但没选中任何东西，是正常操作。
+        //    AHK 的 `SelectionContext.Get()` 失败时也是直接 return，不提示。
+        //
+        //    第一版返回 Err，用户在空选区按 RShift 会看到「执行失败」——
+        //    一个从未出错的功能看起来坏了。
+        Err(_) => return Ok(()),
     };
     if selection.content.trim().is_empty() {
         // 空选区：什么也不做（AHK 同款）
