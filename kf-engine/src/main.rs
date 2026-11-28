@@ -38,6 +38,7 @@ mod audio;
 mod brightness;
 mod commandbox;
 mod keychar;
+mod pluginhost;
 mod regkey;
 mod runenv;
 mod tipwin;
@@ -1168,6 +1169,39 @@ fn main() {
     let mut tip_renderer = tipwin::WinTipRenderer::with_defaults();
     let (abbr_table, abbr_registry, abbr_actions) = build_abbr_tables(&cfg);
     println!("  缩写命令: {} 条", abbr_table.len());
+
+    // ── 插件加载（方案 A：编译进主程序）
+    //
+    // 🔴 必须在事件总线建好之后：`register` / `load_entry` 会发
+    //    `plugin_loaded` / `plugin_error` 事件。
+    //
+    // 插件目录与配置同源：`<config 所在目录>/plugins`。
+    // 找不到目录不是错误 —— 用户可能没装任何插件。
+    {
+        let plugins_dir = std::path::Path::new(&config_path)
+            .parent()
+            .map(|p| p.join("plugins"))
+            .unwrap_or_else(|| std::path::PathBuf::from("plugins"));
+        let mut plugin_mgr = kf_core::pluginmgr::PluginManager::new();
+        let mut plugin_host = pluginhost::EnginePluginHost::new();
+        let report =
+            pluginhost::load_all(&plugins_dir, &mut plugin_mgr, &mut plugin_host, &mut events);
+        println!("  {}", report.summary());
+        for id in &report.loaded {
+            println!("    ✓ 插件 [{id}]");
+        }
+        // 失败必须逐条打印 —— 静默失败的插件用户查不到原因
+        for (id, why) in &report.failed {
+            if id.is_empty() {
+                println!("    ✗ {why}");
+            } else {
+                println!("    ✗ 插件 [{id}]: {why}");
+            }
+        }
+        for w in plugin_host.take_warnings() {
+            println!("    · {w}");
+        }
+    }
     let mut pending_abbr: Option<(String, String, Instant)> = None;
     // 动作线程请求开启缩写会话时置位（钩子回调不能直接动命令框）
     // 会话由 EnterCapslockAbbr 触发，见下方主循环。
