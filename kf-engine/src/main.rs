@@ -37,6 +37,7 @@ mod actionhost;
 mod audio;
 mod brightness;
 mod commandbox;
+mod keychar;
 mod regkey;
 mod runenv;
 mod tipwin;
@@ -1374,6 +1375,24 @@ fn main() {
         while processed < MAX_BATCH {
             let Ok(raw) = rx.try_recv() else { break };
             processed += 1;
+
+            // ── 字符回显：vk -> char，推进会话通道
+            //
+            // 🔴 转换必须在这里（主循环），不能在钩子回调：
+            //    `ToUnicodeEx` 会查键盘布局与状态，可能触碰布局 DLL，
+            //    而低级钩子回调阻塞会被系统卸载（LowLevelHooksTimeout）。
+            //    钩子只推 vk（RawEvent），这里转字符。
+            //
+            // 只在会话活跃时转 —— 会话外没有接收方，转了也没用。
+            //
+            // 只处理按下：抬起不产生字符。
+            if raw.down && abbr_session.is_active() {
+                if let Some(tx) = SESSION_CHAR.get() {
+                    if let Some(ch) = keychar::vk_to_char(raw.vk) {
+                        let _ = tx.send(ch);
+                    }
+                }
+            }
 
             let mods = win_impl::current_mods();
             let at_ms = started.elapsed().as_millis() as u64;
