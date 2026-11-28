@@ -157,6 +157,57 @@ impl ModeRegistry {
     pub fn table_count(&self) -> usize {
         self.tables.len()
     }
+
+    /// 把状态机输出应用到模式栈。
+    ///
+    /// 返回值描述**实际发生了什么**，调用方可据此记日志或断言。
+    ///
+    /// 🔴 关键：`ExitMode` 携带的 `mode` 是**期望退出**的模式。若栈顶不是它，
+    /// 说明状态机与栈已失步（例如漏了一次 Enter）。此时仍然弹栈以免卡死，
+    /// 但通过 [`StackChange::Exited`] 的 `expected != actual` 暴露出来，
+    /// 而不是静默地把错误的模式弹掉。
+    pub fn apply(&mut self, outcome: KeyOutcome) -> StackChange {
+        match outcome {
+            KeyOutcome::EnterMode { mode } => {
+                // enter 对「已锁定模式」会返回 Err，此处模式栈没有锁定概念，
+                // 但保留返回值以便将来接入锁定时不丢信息。
+                self.enter(mode);
+                StackChange::Entered(mode)
+            }
+            KeyOutcome::ExitMode { mode, single_press } => {
+                let actual = self.exit();
+                StackChange::Exited {
+                    expected: mode,
+                    actual,
+                    single_press,
+                }
+            }
+            _ => StackChange::None,
+        }
+    }
+}
+
+/// [`ModeRegistry::apply`] 的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StackChange {
+    /// 没有改变栈
+    None,
+    /// 进入了某个模式
+    Entered(usize),
+    /// 退出了某个模式。`expected` 是状态机想要的，`actual` 是栈顶真实弹出的。
+    /// 两者不等 = 失步，调用方应告警。
+    Exited {
+        expected: usize,
+        actual: Option<usize>,
+        single_press: bool,
+    },
+}
+
+impl StackChange {
+    /// 是否发生了「期望与实际不一致」的失步。
+    pub fn is_desync(&self) -> bool {
+        matches!(self, StackChange::Exited { expected, actual, .. } if *actual != Some(*expected))
+    }
 }
 
 impl Default for ModeRegistry {
@@ -632,6 +683,88 @@ mod tests {
                 single_press: true
             }
         );
+    }
+
+    // ── ModeRegistry::apply 的测试（kf-engine 依赖它维护模式栈）──
+
+    #[test]
+    fn apply_enter_pushes_mode() {
+        let mut reg = ModeRegistry::new();
+        let m = reg.add_mode();
+        let change = reg.apply(KeyOutcome::EnterMode { mode: m });
+        assert_eq!(change, StackChange::Entered(m));
+        assert_eq!(reg.depth(), 2);
+        assert!(!change.is_desync());
+    }
+
+    #[test]
+    fn apply_exit_with_matching_mode_is_clean() {
+        let mut reg = ModeRegistry::new();
+        let m = reg.add_mode();
+        reg.apply(KeyOutcome::EnterMode { mode: m });
+        let change = reg.apply(KeyOutcome::ExitMode {
+            mode: m,
+            single_press: true,
+        });
+        assert_eq!(
+            change,
+            StackChange::Exited {
+                expected: m,
+                actual: Some(m),
+                single_press: true
+            }
+        );
+        assert!(!change.is_desync());
+        assert_eq!(reg.depth(), 1);
+    }
+
+    #[test]
+    fn apply_exit_with_wrong_mode_reports_desync() {
+        // 这是 Critical bug 的回归测试：
+        // 若状态机说「退出模式 7」但栈顶是模式 3，必须能检测出来，
+        // 而不是静默把 3 弹掉。
+        let mut reg = ModeRegistry::new();
+        let m3 = reg.add_mode();
+        let m7 = reg.add_mode();
+        reg.apply(KeyOutcome::EnterMode { mode: m3 });
+        let change = reg.apply(KeyOutcome::ExitMode {
+            mode: m7,
+            single_press: false,
+        });
+        assert!(
+            change.is_desync(),
+            "期望退出 {m7} 实际退出 {m3}，必须判为失步"
+        );
+        // 仍然弹栈以免卡死
+        assert_eq!(reg.depth(), 1);
+    }
+
+    #[test]
+    fn apply_exit_on_global_stack_does_not_underflow() {
+        let mut reg = ModeRegistry::new();
+        let change = reg.apply(KeyOutcome::ExitMode {
+            mode: 5,
+            single_press: false,
+        });
+        // 全局栈不可弹出
+        assert_eq!(
+            change,
+            StackChange::Exited {
+                expected: 5,
+                actual: None,
+                single_press: false
+            }
+        );
+        assert!(change.is_desync());
+        assert_eq!(reg.depth(), 1);
+    }
+
+    #[test]
+    fn apply_passthrough_changes_nothing() {
+        let mut reg = ModeRegistry::new();
+        assert_eq!(reg.apply(KeyOutcome::PassThrough), StackChange::None);
+        assert_eq!(reg.apply(KeyOutcome::Swallow), StackChange::None);
+        assert_eq!(reg.depth(), 1);
     }
 
     #[test]

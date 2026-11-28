@@ -39,6 +39,8 @@ pub mod platform;
 pub use action::{Action, ActionContext, ActionError, ActionRegistry, ActionSource};
 pub use chord::{parse_ahk_hotkey, ParsedHotkey};
 pub use expr::{eval, lex, parse, Expr, Host, Value};
-pub use hotkey::{Binding, KeyEvent, KeyOutcome, LeaderMachine, ModeRegistry, ModeTable, Mods};
+pub use hotkey::{
+    Binding, KeyEvent, KeyOutcome, LeaderMachine, ModeRegistry, ModeTable, Mods, StackChange,
+};
 pub use mouse::{MouseAction, MouseSpeed};
 pub use platform::{FolderResolver, KnownFolder};

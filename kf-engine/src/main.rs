@@ -35,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use kf_core::chord::{is_pseudo_hotkey, parse_ahk_hotkey};
 use kf_core::config::legacy::LegacyConfig;
-use kf_core::hotkey::{KeyEvent, KeyOutcome, LeaderMachine, ModeRegistry, Mods};
+use kf_core::hotkey::{KeyEvent, LeaderMachine, ModeRegistry, Mods, StackChange};
 
 #[cfg(windows)]
 mod win_impl {
@@ -239,7 +239,7 @@ fn main() {
     // 3. 装钩子
     let (tx, rx) = mpsc::channel::<win_impl::RawEvent>();
     // 钩子 handle 必须存活到进程退出；进程结束时系统自动卸载，无需显式 Unhook
-    let _hook = match win_impl::install(tx) {
+    let hook = match win_impl::install(tx) {
         Ok(h) => h,
         Err(e) => {
             eprintln!("安装钩子失败: {e}");
@@ -248,23 +248,34 @@ fn main() {
     };
     println!("钩子已安装。按 Ctrl+C 退出。所有按键都会被记录但**不会**被拦截。");
 
-    // 4. 日志文件
+    // 4. 日志文件（缓冲写：每秒 flush 一次，避免每键一次系统调用拖慢消费）
     let mut log_file = log_path.and_then(|p| std::fs::File::create(&p).ok());
+    let mut pending: Vec<String> = Vec::new();
+    let mut last_flush = Instant::now();
 
     let started = Instant::now();
-    let base_ms = {
-        // 用一个单调起点换算 data.time（系统 tick），避免依赖开机时长
-        // 这里只用于日志排序，不参与判定
-        0u64
-    };
 
     // 5. 事件循环（Ctrl+C 退出）
     win_impl::install_ctrl_handler();
-    let mut last_tick: u64 = 0;
+    // None = 还没收到过事件。用 Option 而不是 0，是因为 raw.time_ms 是
+    // 系统开机以来的 tick —— 初始值 0 会让第一个事件的 gap 显示成「开机时长」
+    // （实测 8305437ms ≈ 2.3 小时），把真正有意义的按键间隔淹没掉。
+    let mut last_tick: Option<u64> = None;
+
     while win_impl::running() {
+        // 先泵消息 —— 钩子必须靠消息泵才能持续收到回调
         win_impl::pump_once();
 
-        while let Ok(raw) = rx.try_recv() {
+        // 🔴 每轮最多处理 MAX_BATCH 个事件：
+        //    若写成 `while let Ok(..) = rx.try_recv()`，打字时事件不断，
+        //    这个内层循环可以长时间不返回，饿死上面的消息泵，
+        //    进而让系统判定钩子超时并静默卸载。
+        const MAX_BATCH: usize = 64;
+        let mut processed = 0usize;
+        while processed < MAX_BATCH {
+            let Ok(raw) = rx.try_recv() else { break };
+            processed += 1;
+
             let mods = win_impl::current_mods();
             let at_ms = started.elapsed().as_millis() as u64;
             let ev = if raw.down {
@@ -273,14 +284,15 @@ fn main() {
                 KeyEvent::Up { vk: raw.vk, at_ms }
             };
             let outcome = leader.on_event(ev);
-            let _ = base_ms;
 
-            // 查表：看当前模式下这个 vk 命中什么
+            // 查表必须在 apply 之前：表示「按这个键时，当前模式里它绑了什么」
             let hit = registry.lookup(raw.vk, mods);
 
-            // 系统 tick 间隔：用于观察按键节奏（也可与 AHK 日志对齐）
-            let gap = raw.time_ms.saturating_sub(last_tick);
-            last_tick = raw.time_ms;
+            let gap = match last_tick {
+                Some(prev) => raw.time_ms.saturating_sub(prev),
+                None => 0, // 首个事件没有「上一个」，显示 0 而不是开机时长
+            };
+            last_tick = Some(raw.time_ms);
             let line = format!(
                 "[{:>8}ms +{:>4}ms] {} vk=0x{:02X} mods={}{}{}{} hit={:?} outcome={:?}",
                 started.elapsed().as_millis(),
@@ -295,48 +307,70 @@ fn main() {
                 outcome
             );
             println!("{line}");
-            if let Some(f) = log_file.as_mut() {
-                let _ = writeln!(f, "{line}");
-                let _ = f.flush();
-            }
+            pending.push(line);
 
-            // 应用模式切换（影子模式也要维护栈，否则判定不准）
-            apply_outcome(&outcome, &mut registry, &mode_names);
+            // 应用模式切换，并检测状态机与栈是否失步
+            let change = registry.apply(outcome);
+            if change.is_desync() {
+                let warn = format!("  !! 失步（状态机与模式栈不一致）: {change:?}");
+                println!("{warn}");
+                pending.push(warn);
+            } else {
+                match change {
+                    StackChange::Entered(m) => {
+                        let msg = format!(
+                            "  -> 进入模式 {} (深度 {})",
+                            mode_names.get(&m).map(|s| s.as_str()).unwrap_or("?"),
+                            registry.depth()
+                        );
+                        println!("{msg}");
+                        pending.push(msg);
+                    }
+                    StackChange::Exited {
+                        expected,
+                        single_press,
+                        ..
+                    } => {
+                        let msg = format!(
+                            "  -> 退出模式 {} (single_press={}) 深度 {}",
+                            mode_names.get(&expected).map(|s| s.as_str()).unwrap_or("?"),
+                            single_press,
+                            registry.depth()
+                        );
+                        println!("{msg}");
+                        pending.push(msg);
+                    }
+                    StackChange::None => {}
+                }
+            }
+        }
+
+        // 每秒最多 flush 一次，避免每键一次 write+flush 系统调用
+        if last_flush.elapsed() >= Duration::from_secs(1) {
+            if let Some(f) = log_file.as_mut() {
+                for l in pending.drain(..) {
+                    let _ = writeln!(f, "{l}");
+                }
+                let _ = f.flush();
+            } else {
+                pending.clear();
+            }
+            last_flush = Instant::now();
         }
 
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    win_impl::uninstall(_hook);
-    println!("钩子已卸载，退出。");
-}
-
-/// 把状态机输出应用到模式栈（影子模式下只影响后续判定，不影响真实系统）。
-fn apply_outcome(
-    outcome: &KeyOutcome,
-    registry: &mut ModeRegistry,
-    names: &HashMap<usize, String>,
-) {
-    match outcome {
-        KeyOutcome::EnterMode { mode } => {
-            registry.enter(*mode);
-            println!(
-                "  -> 进入模式 {} (深度 {})",
-                names.get(mode).map(|s| s.as_str()).unwrap_or("?"),
-                registry.depth()
-            );
+    // 退出前把剩余日志刷完
+    if let Some(f) = log_file.as_mut() {
+        for l in pending.drain(..) {
+            let _ = writeln!(f, "{l}");
         }
-        KeyOutcome::ExitMode { mode, single_press } => {
-            registry.exit();
-            println!(
-                "  -> 退出模式 {} (single_press={}) 深度 {}",
-                names.get(mode).map(|s| s.as_str()).unwrap_or("?"),
-                single_press,
-                registry.depth()
-            );
-        }
-        _ => {}
+        let _ = f.flush();
     }
+
+    win_impl::uninstall(hook);
+    println!("钩子已卸载，退出。");
 }
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
