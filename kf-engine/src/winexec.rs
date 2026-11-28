@@ -19,6 +19,7 @@ use kf_core::mouse::{MouseAction, MouseSpeed};
 use kf_core::sendseq::{parse_keys_to_send, InputOp, SendStep};
 use kf_core::winaction::WindowActionId;
 use kf_core::WinMatch;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 
 /// 实测生产配置 `options.mouse` 的 fast 档：single=110 repeat=70 delay1=0.13s delay2=0.01s。
 const FAST_REPEAT: kf_core::mouserepeat::RepeatSpec = kf_core::mouserepeat::RepeatSpec {
@@ -871,7 +872,6 @@ impl WinExecutor {
         ))
     }
 
-    /// 真正注入一批 INPUT。
     fn inject(&mut self, ops: &[InputOp]) -> Result<(), ExecError> {
         use windows::Win32::UI::Input::KeyboardAndMouse::SendInput;
 
@@ -903,6 +903,127 @@ impl WinExecutor {
                     chunk.len()
                 )));
             }
+        }
+        Ok(())
+    }
+
+    fn close_window_processes(&mut self, hwnd: HWND) -> Result<(), ExecError> {
+        let exe = process_exe_name(hwnd);
+        if exe.is_empty() {
+            return Err(ExecError::Platform("取不到进程名".into()));
+        }
+        // 🔴 AHK 的注释：删了 explorer 会导致桌面白屏，改走「关同类窗口」
+        if exe.eq_ignore_ascii_case("explorer.exe") {
+            return self.close_same_class(hwnd);
+        }
+        // taskkill 是系统自带，不需要额外依赖
+        let mut cmd = std::process::Command::new("taskkill");
+        cmd.args(["/f", "/im", &exe]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|e| ExecError::Platform(format!("taskkill {exe}: {e}")))
+    }
+
+    /// 对应 `type3_window.ahk:182-197`。
+    fn close_same_class(&mut self, hwnd: HWND) -> Result<(), ExecError> {
+        use windows::core::BOOL;
+        use windows::Win32::Foundation::LPARAM;
+        use windows::Win32::UI::WindowsAndMessaging::{
+            EnumWindows, GetClassNameW, IsWindowVisible, PostMessageW, WM_CLOSE,
+        };
+
+        let exe = process_exe_name(hwnd);
+        let mut cbuf = [0u16; 256];
+        // SAFETY: cbuf 足够大。
+        let cn = unsafe { GetClassNameW(hwnd, &mut cbuf) };
+        let want_class = String::from_utf16_lossy(&cbuf[..cn.max(0) as usize]);
+        let by_class = exe.eq_ignore_ascii_case("explorer.exe");
+
+        struct Ctx {
+            exe: String,
+            class: String,
+            by_class: bool,
+            closed: usize,
+        }
+
+        unsafe extern "system" fn cb(w: HWND, lparam: LPARAM) -> BOOL {
+            // SAFETY: lparam 是 Ctx 指针，生命周期覆盖 EnumWindows。
+            let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
+            // SAFETY: w 由系统提供。
+            if !unsafe { IsWindowVisible(w).as_bool() } {
+                return BOOL(1);
+            }
+            let matched = if ctx.by_class {
+                let mut b = [0u16; 256];
+                // SAFETY: b 足够大。
+                let n = unsafe { GetClassNameW(w, &mut b) };
+                String::from_utf16_lossy(&b[..n.max(0) as usize]) == ctx.class
+            } else {
+                process_exe_name(w).eq_ignore_ascii_case(&ctx.exe)
+            };
+            if matched {
+                // SAFETY: w 有效；PostMessage 不阻塞。
+                unsafe {
+                    let _ = PostMessageW(Some(w), WM_CLOSE, WPARAM(0), LPARAM(0));
+                }
+                ctx.closed += 1;
+            }
+            BOOL(1)
+        }
+
+        let mut ctx = Ctx {
+            exe,
+            class: want_class,
+            by_class,
+            closed: 0,
+        };
+        // SAFETY: 回调与上下文均在本栈帧内有效。
+        unsafe {
+            let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+        }
+        if ctx.closed == 0 {
+            return Err(ExecError::WindowNotFound("同类窗口".into()));
+        }
+        Ok(())
+    }
+
+    /// 智能关闭：按窗口类型选不同方式。
+    ///
+    /// 对应 `type3_window.ahk:22-38`。三档策略不是随意定的：
+    ///
+    /// | 情况 | 做法 | 为什么 |
+    /// |---|---|---|
+    /// | VS 主窗 | `Ctrl+F4` | 只关当前文档，不退出 IDE |
+    /// | `ApplicationFrameWindow` / explorer | `Alt+F4` | UWP 与资源管理器不响应 `WM_CLOSE` |
+    /// | 其它 | `PostMessage(WM_SYSCOMMAND, SC_CLOSE)` | 最温和，让程序自己决定 |
+    fn smart_close(&mut self, hwnd: HWND) -> Result<(), ExecError> {
+        use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, PostMessageW, WM_SYSCOMMAND};
+
+        let exe = process_exe_name(hwnd);
+        let mut cbuf = [0u16; 256];
+        // SAFETY: cbuf 足够大；返回值为写入字符数。
+        let cn = unsafe { GetClassNameW(hwnd, &mut cbuf) };
+        let class = String::from_utf16_lossy(&cbuf[..cn.max(0) as usize]);
+
+        // VS：只关当前文档
+        if exe.eq_ignore_ascii_case("devenv.exe") {
+            return self.send_keys("^{F4}");
+        }
+        // UWP / 资源管理器：不响应 WM_CLOSE，必须走系统热键
+        if class == "ApplicationFrameWindow" || exe.eq_ignore_ascii_case("explorer.exe") {
+            return self.send_keys("!{F4}");
+        }
+        // 其它：最温和的关闭请求
+        const SC_CLOSE: usize = 0xF060;
+        // SAFETY: hwnd 有效；PostMessage 不阻塞。
+        unsafe {
+            let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(SC_CLOSE), LPARAM(0));
         }
         Ok(())
     }
@@ -1046,10 +1167,6 @@ impl Executor for WinExecutor {
     }
 
     fn window_action(&mut self, action: WindowActionId) -> Result<(), ExecError> {
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GetForegroundWindow, ShowWindow, SW_MAXIMIZE, SW_MINIMIZE,
-        };
-
         if self.dry_run {
             println!("    [dry-run] window_action {action:?}");
             return Ok(());
@@ -1057,6 +1174,18 @@ impl Executor for WinExecutor {
         if !action.is_implemented() {
             return Err(ExecError::NotImplemented("window_action (not ported yet)"));
         }
+
+        // 🔴 4 个动作靠**发送系统热键**实现（AHK 也是这么做的，
+        //    见 type3_window.ahk:199-213）。它们不需要活动窗口，
+        //    而且虚拟桌面切换没有公开 API，发热键是唯一稳定做法。
+        if action.sends_system_hotkey() {
+            let seq = action
+                .hotkey_sequence()
+                .ok_or(ExecError::NotImplemented("hotkey_sequence"))?;
+            return self.send_keys(seq);
+        }
+
+        use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, ShowWindow};
 
         // SAFETY: GetForegroundWindow 无入参；返回空句柄时下面显式报错。
         let hwnd = unsafe { GetForegroundWindow() };
@@ -1066,12 +1195,16 @@ impl Executor for WinExecutor {
 
         match action {
             WindowActionId::Minimize => {
+                use windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE;
+                // SAFETY: hwnd 来自 GetForegroundWindow，已校验非空。
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_MINIMIZE);
                 }
                 Ok(())
             }
             WindowActionId::Maximize => {
+                use windows::Win32::UI::WindowsAndMessaging::SW_MAXIMIZE;
+                // SAFETY: 同上。
                 unsafe {
                     let _ = ShowWindow(hwnd, SW_MAXIMIZE);
                 }
@@ -1085,6 +1218,9 @@ impl Executor for WinExecutor {
                 // 窗口打回原尺寸 —— AHK 的 ToggleWindowTopMost 不做这件事。
                 self.toggle_topmost(hwnd)
             }
+            WindowActionId::SmartClose => self.smart_close(hwnd),
+            WindowActionId::CloseProcesses => self.close_window_processes(hwnd),
+            WindowActionId::CloseSameClass => self.close_same_class(hwnd),
             _ => Err(ExecError::NotImplemented("window_action (not ported yet)")),
         }
     }

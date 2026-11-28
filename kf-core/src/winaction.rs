@@ -109,6 +109,54 @@ impl WindowActionId {
                 | Self::Center1200x800
                 | Self::Center1370x930
                 | Self::ToggleTopMost
+                | Self::SmartClose
+                | Self::GoToLastWindow
+                | Self::PrevDesktop
+                | Self::NextDesktop
+                | Self::MoveToNextMonitor
+                | Self::CloseProcesses
+                | Self::CloseSameClass
+        )
+    }
+
+    /// 该动作在 AHK 里是靠**发送系统热键**实现的。
+    ///
+    /// 依据 `bin/lib/actions/builtins/type3_window.ahk:199-213`：
+    ///
+    /// | 动作 | AHK 实现 |
+    /// |---|---|
+    /// | `GoToLastWindow` | `Send("!{tab}")` |
+    /// | `GoToPreviousVirtualDesktop` | `Send("^#{left}")` |
+    /// | `GoToNextVirtualDesktop` | `Send("^#{right}")` |
+    /// | `MoveWindowToNextMonitor` | `Send("#+{right}")` |
+    ///
+    /// 🔴 这**不是**偷懒：虚拟桌面切换没有公开 Win32 API，
+    /// `IVirtualDesktopManagerInternal` 是未公开 COM 接口，
+    /// 每个 Windows 版本 GUID 都变。发系统热键是**唯一稳定**的做法，
+    /// AHK 这么做是有原因的，我们照做。
+    pub fn sends_system_hotkey(&self) -> bool {
+        matches!(
+            self,
+            Self::GoToLastWindow | Self::PrevDesktop | Self::NextDesktop | Self::MoveToNextMonitor
+        )
+    }
+
+    /// 该动作需要的按键序列（`sends_system_hotkey` 为真时才有）。
+    pub fn hotkey_sequence(&self) -> Option<&'static str> {
+        match self {
+            Self::GoToLastWindow => Some("!{tab}"),
+            Self::PrevDesktop => Some("^#{left}"),
+            Self::NextDesktop => Some("^#{right}"),
+            Self::MoveToNextMonitor => Some("#+{right}"),
+            _ => None,
+        }
+    }
+
+    /// 该动作是否需要「当前活动窗口」作为输入。
+    pub fn needs_active_window(&self) -> bool {
+        !matches!(
+            self,
+            Self::GoToLastWindow | Self::PrevDesktop | Self::NextDesktop | Self::MoveToNextMonitor
         )
     }
 }
@@ -204,14 +252,8 @@ mod tests {
         assert_eq!(WindowActionId::Minimize.center_size(), None);
     }
 
-    #[test]
-    fn implemented_set_is_explicit() {
-        assert!(WindowActionId::Minimize.is_implemented());
-        assert!(WindowActionId::Maximize.is_implemented());
-        assert!(WindowActionId::ToggleTopMost.is_implemented());
-        assert!(!WindowActionId::SmartClose.is_implemented());
-        assert!(!WindowActionId::PrevDesktop.is_implemented());
-    }
+    // 已实现集合由 window_action_implemented_set_is_exact 逐个点名断言，
+    // 那个测试覆盖更精确：任何单个变体漂移都会红。
 
     // ── 窗口匹配语义 ──
 
@@ -282,5 +324,79 @@ mod tests {
         let m = WinMatch::parse("酷安 ahk_exe");
         assert!(m.matches(&win("酷安 - 应用市场", "Any", "coolapk.exe")));
         assert!(!m.matches(&win("别的窗口", "Any", "other.exe")));
+    }
+    #[test]
+    fn window_action_implemented_set_is_exact() {
+        // 逐个点名，不用 is_implemented() 反推 —— 否则改一处永远测不出。
+        use WindowActionId::*;
+        for a in [
+            Minimize,
+            Maximize,
+            Center1200x800,
+            Center1370x930,
+            ToggleTopMost,
+            SmartClose,
+            GoToLastWindow,
+            PrevDesktop,
+            NextDesktop,
+            MoveToNextMonitor,
+            CloseProcesses,
+            CloseSameClass,
+        ] {
+            assert!(a.is_implemented(), "{a:?} 应已实现");
+        }
+        // 仍未实现的（见各自动作的文档）
+        for a in [LoopRelatedWindows, MakeDraggable] {
+            assert!(!a.is_implemented(), "{a:?} 未实现");
+        }
+    }
+
+    #[test]
+    fn only_four_actions_send_system_hotkeys() {
+        use WindowActionId::*;
+        // 依据 type3_window.ahk:199-213 —— 这四个就是 Send() 一行。
+        assert!(GoToLastWindow.sends_system_hotkey());
+        assert!(PrevDesktop.sends_system_hotkey());
+        assert!(NextDesktop.sends_system_hotkey());
+        assert!(MoveToNextMonitor.sends_system_hotkey());
+        for a in [
+            Minimize,
+            Maximize,
+            SmartClose,
+            CloseProcesses,
+            CloseSameClass,
+            ToggleTopMost,
+        ] {
+            assert!(!a.sends_system_hotkey(), "{a:?} 不是发系统热键");
+        }
+    }
+
+    #[test]
+    fn hotkey_sequences_match_ahk_exactly() {
+        use WindowActionId::*;
+        // 逐字对齐 type3_window.ahk:199-213，写错一个修饰符就是另一个功能。
+        assert_eq!(GoToLastWindow.hotkey_sequence(), Some("!{tab}"));
+        assert_eq!(PrevDesktop.hotkey_sequence(), Some("^#{left}"));
+        assert_eq!(NextDesktop.hotkey_sequence(), Some("^#{right}"));
+        assert_eq!(MoveToNextMonitor.hotkey_sequence(), Some("#+{right}"));
+        assert_eq!(Minimize.hotkey_sequence(), None);
+    }
+
+    #[test]
+    fn only_hotkey_actions_skip_the_active_window_check() {
+        use WindowActionId::*;
+        // 发系统热键的动作不依赖当前窗口；其余都要。
+        for a in [GoToLastWindow, PrevDesktop, NextDesktop, MoveToNextMonitor] {
+            assert!(!a.needs_active_window(), "{a:?} 不需要活动窗口");
+        }
+        for a in [
+            Minimize,
+            Maximize,
+            SmartClose,
+            CloseProcesses,
+            CloseSameClass,
+        ] {
+            assert!(a.needs_active_window(), "{a:?} 需要活动窗口");
+        }
     }
 }
