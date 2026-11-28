@@ -31,6 +31,8 @@ windows = { version = "=0.62.2", features = [
     # 选中动作的 open_path 分支要读 LastKey 并启动 regedit（sahandlers.rs）。
     "Win32_System_Registry",
     "Win32_System_Shutdown",
+  # MultiByteToWideChar：地址栏 ANSI 文本按系统代码页解码（中文路径必需）
+  "Win32_Globalization",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_UI_Input_KeyboardAndMouse",
