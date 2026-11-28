@@ -1,9 +1,13 @@
 # 把计划任务 KeyFlux 从 AHK 版切到 Rust 版，或切回。
 #
-# 用法（需要管理员）：
+# 用法（切换需要管理员，Status 不需要）：
 #   .\switch-engine.ps1 -To Rust
 #   .\switch-engine.ps1 -To Ahk
-#   .\switch-engine.ps1 -Status
+#   .\switch-engine.ps1 -To Status      # 默认值，可省略
+#
+# 🔴 早期这里写的是 `-Status`，但参数名是 `-To` ——
+#    照文档敲会得到「找不到与参数名称 Status 匹配的参数」。
+#    文档必须和实现一致，否则它比没有文档更浪费时间。
 #
 # 🔴 为什么必须原子切换：
 #   kf-core/HOOK-CHAIN.md 实测证明，两个拦截型低级键盘钩子不能共存 ——
@@ -43,8 +47,15 @@ function Show-Status {
 
   $t = schtasks /Query /TN $TaskName /XML 2>$null
   if ($LASTEXITCODE -eq 0) {
-    $cmd = if ($t -match '<Command>(.*?)</Command>') { $Matches[1] } else { '?' }
-    $arg = if ($t -match '<Arguments>(.*?)</Arguments>') { $Matches[1] } else { '?' }
+    # 🔴 必须先把输出拼成**一个**字符串。
+    #
+    # `schtasks /XML` 返回的是字符串数组（每行一个元素）。
+    # 对数组用 `-match` 会返回匹配的**元素数组**，而 `$Matches` 只反映
+    # 最后一次匹配 —— 实测结果是 `不能为空数组建立索引`，
+    # 整个 Status 模式崩掉，且报错和真正的原因毫无关系。
+    $xml = ($t | Out-String)
+    $cmd = if ($xml -match '<Command>(.*?)</Command>') { $Matches[1] } else { '?' }
+    $arg = if ($xml -match '<Arguments>(.*?)</Arguments>') { $Matches[1] } else { '（无参数）' }
     Write-Host "  计划任务: $cmd $arg"
   } else {
     Write-Host '  计划任务: 查询失败（需管理员）' -ForegroundColor Yellow
@@ -67,6 +78,37 @@ function Set-TaskToRust {
     throw "Rust 引擎不存在: $RustExe`n先构建: cargo build --release --manifest-path D:\Repos\KeyFlux-source\kf-engine\Cargo.toml"
   }
   if (-not (Test-Path $Config)) { throw "配置不存在: $Config" }
+
+  # 🔴 补齐引擎的**同目录依赖** —— 不补就等于砍掉一半功能。
+  #
+  # `cargo build` 只产出 kf-engine.exe，但引擎运行时要两个同目录的东西：
+  #
+  #   1. `KeyFlux-CommandInput.exe` —— 命令框。缺了它 `ensure_running()`
+  #      失败，缩写会话（CapsLock 弹框、字符回显、候选）**全部空转**。
+  #   2. `font\font.ttf` —— 命令框字体。缺了它命令框起不来或回落系统字体。
+  #
+  # 实测：`target\release\` 里只有 kf-engine.exe，直接切过去会看到
+  # `! 命令框不存在: ...\target\release\KeyFlux-CommandInput.exe`。
+  $rustDir = Split-Path $RustExe -Parent
+  $srcBin = 'D:\PortableApps\KeyFlux-compiled\bin'
+  foreach ($name in @('KeyFlux-CommandInput.exe')) {
+    $dst = Join-Path $rustDir $name
+    if (-not (Test-Path $dst)) {
+      $src = Join-Path $srcBin $name
+      if (Test-Path $src) {
+        Copy-Item $src $dst -Force
+        Write-Host "  补齐依赖: $name"
+      } else {
+        Write-Host "  ⚠ 找不到 $name（源 $src 不存在）—— 缩写会话将不可用" -ForegroundColor Yellow
+      }
+    }
+  }
+  $srcFont = Join-Path $srcBin 'font'
+  $dstFont = Join-Path $rustDir 'font'
+  if ((Test-Path $srcFont) -and -not (Test-Path $dstFont)) {
+    Copy-Item $srcFont $dstFont -Recurse -Force
+    Write-Host '  补齐依赖: font\'
+  }
 
   # 与 AHK 版同样的形态：cmd.exe /c if exist <exe> start "" <exe> <args>
   # 这样任务属性里能直接看到完整命令行，便于回滚时比对。
