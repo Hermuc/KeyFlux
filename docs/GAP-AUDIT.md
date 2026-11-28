@@ -3,6 +3,29 @@
 > 生成于 2026-11-28。方法：全仓 ripgrep 交叉核对每个模块的**生产调用方**，
 > 逐项标注证据（文件:行号）。判据不是「有没有写」，而是「生产路径上有没有用到」。
 
+## 当前状态（2026-11-29 更新）
+
+**高危项全部清零。引擎运行时已不需要 `AutoHotkey64.exe`。**
+
+| 项 | 状态 | 证据 |
+|---|---|---|
+| H1 两个动作依赖 AHK | ✅ 已消除 | 见下方「H1 已消除」 |
+| H2 浮层未渲染 | ✅ 已消除 | 见下方「H2 已消除」 |
+
+实测方式：把 `bin\AutoHotkey64.exe` 改名移走，然后——
+
+1. 引擎正常启动，`logs\engine_error.log` 无新增；
+2. `--exec-test Abbreviation:dq` → `plan = BuiltinCode { code: AlignComment }`；
+3. `--exec-test Abbreviation:fz` → `plan = BuiltinCode { code: CollectText }`；
+4. `--collect-text` 建窗、收集两行文本、按空格写回剪贴板，标题变
+   「已把收集到的 2 行挪入剪切板」。
+
+配置里**已无任何指向 `.ahk` 或 `AutoHotkey64.exe` 的动作**（用 JSON 递归遍历核实）。
+
+`bin\*.ahk` 七个文件仍在，按 G6 的定义「.ahk 可保留作参考，但引擎不再调用」——
+它们现在确实是纯参考物，删除与否不影响功能。其中 `Launcher` / `MiscTools` /
+`WindowSpy` 三个在配置里引用 **0 次**，也没有被其他 ahk 引用。
+
 ## 分级标准
 
 | 级别 | 含义 |
@@ -120,20 +143,45 @@ AHK 原实现是 `DlgJumpTo(hwnd, path)`，在对话框内跳转。
 
 **结论**：数引用必须匹配**真实调用形态**（`::mod::`），不能只匹配标识符。
 否则会把「有调用」误判成「死代码」，进而误删可用代码。
-### H1 进展
+### H1 已消除
 
-| 动作 | 状态 |
-|---|---|
-| `semicolon/dq` 对齐代码注释 | ✅ 已内建化（`58faf50`），不再需要 AHK |
-| `semicolon/fz` 收集文本 | ⏸ 本轮不做，理由见下 |
+| 动作 | 状态 | 提交 |
+|---|---|---|
+| `semicolon/dq` 对齐代码注释 | ✅ 已内建化 | `58faf50` |
+| `semicolon/fz` 收集文本 | ✅ 已内建化 | `41ea2de` |
 
-**为什么 CollectText 不在本轮范围**：
+两者都**没有改配置**：生产树的 `data/config.json` 是活真源，不属于本仓库
+可改写的东西。做法是让 `actionplan` 从既有配置里**识别**出这两个形态，
+映射到 `BuiltinCode`（见 `actionplan.rs:recognize_ahk_script_action`）。
 
-它不是「一条动作」，而是一个**独立常驻 GUI 程序**：
-`OnClipboardChange` 监听剪贴板、`WM_KEYDOWN` 处理空格/C/Esc、
-动态增删文本行、退出时把收集结果写回剪贴板。
+CollectText 的实现要点（`kf-engine/src/collecttext.rs`）：
 
-把它内建化需要一个新的窗口类 + 剪贴板监听线程 + 生命周期管理，
-与「审计并修高危」的目标不同量级。留作独立任务。
+- **独立进程**：引擎启动自己（`--collect-text`）。它是常驻窗口，内联跑会
+  阻塞主循环、让键盘钩子停摆。原实现也是独立进程，形态保持不变。
+- **剪贴板监听**用 `AddClipboardFormatListener` + `WM_CLIPBOARDUPDATE`，
+  不轮询。
+- **剪贴板读写复用 `winexec`**：`windows` crate 不导出 `CF_UNICODETEXT`，
+  手抄常量 13 是「永远读不到文本」的静默故障。
+- **子命令放在横幅与配置加载之前**：放配置之后会让它去找 exe 旁的
+  `data/config.json` 并以 os error 3 退出；放横幅之后会打印
+  「kf-engine —— 影子记录器」，对收集器窗口是误导。
 
-⚠️ 在它内建化之前，`AutoHotkey64.exe` **不能删**（C7 的退场步骤 2 仍受阻）。
+### H2 已消除
+
+`kf-engine/src/quickswitchoverlay.rs`（512 行）实现了窗口层：
+`WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST`，
+`SW_SHOWNOACTIVATE` 显示，GDI 自绘。`poll_once` 的 `ShowOverlay` 现在
+带候选；点击经窗口自己的 `wndproc` 收回行号，主循环 `take_click` 取走，
+成功跳转即隐藏。
+
+实测（真实 `OpenFileDialog`）：`EnumWindows` 找到
+`KeyFlux_QuickSwitchOverlay` 于 `(784,31) 420x220`，截图显示八条候选，
+路径左对齐、次数右对齐灰字。
+
+两个只在真机暴露的坑，记在这里防复发：
+
+1. **窗口可见、矩形正确，内容是错的**。`WM_PAINT` 投递到线程消息队列，
+   自检路径没有消息泵 ⇒ `paint` 从未被调用，读回的是背后终端的像素。
+   主循环本来有泵，所以只有自检中招。
+2. **颜色常量按 RGB 写，Windows 要 COLORREF**（`0x00BBGGRR`）。
+   自检拿 RGB 比 BGR 像素，永远「背景色未命中」，而绘制一直是对的。
