@@ -349,6 +349,19 @@ pub fn wait_for_window(m: &kf_core::WinMatch, ms: u64) -> bool {
 
 /// 用 ShellExecute 打开 target（支持 .lnk / 文件夹 / 网址 / exe）。
 pub fn shell_execute(target: &str, args: Option<&str>) -> Result<(), String> {
+    shell_execute_in(target, args, "")
+}
+
+/// 同 [`shell_execute`]，但显式指定**工作目录**。
+///
+/// # 为什么需要它
+///
+/// `KeyFlux.Settings.exe` 以**相对路径**找同级的 `settings.exe` 作后端
+/// （AHK 侧 `Functions.ahk:126` 也是这么调的：`Run(exe, A_ScriptDir)`）。
+/// 工作目录留空时，ShellExecute 用调用者自己的 cwd —— 引擎是从计划任务
+/// 起的，cwd 是 `D:\PortableApps\KeyFlux-compiled`，不是 `bin`，
+/// 于是 GUI 找不到后端。
+pub fn shell_execute_in(target: &str, args: Option<&str>, workdir: &str) -> Result<(), String> {
     use windows::core::PCWSTR;
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
@@ -359,6 +372,11 @@ pub fn shell_execute(target: &str, args: Option<&str>) -> Result<(), String> {
     let file = wide(target);
     let params = args.map(wide);
     let op = wide("open");
+    let cwd = if workdir.is_empty() {
+        None
+    } else {
+        Some(wide(workdir))
+    };
     // SAFETY: 所有宽字符串在调用期间存活。
     let ret = unsafe {
         ShellExecuteW(
@@ -368,7 +386,8 @@ pub fn shell_execute(target: &str, args: Option<&str>) -> Result<(), String> {
             params
                 .as_ref()
                 .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
-            PCWSTR::null(),
+            cwd.as_ref()
+                .map_or(PCWSTR::null(), |c| PCWSTR(c.as_ptr())),
             SW_SHOWNORMAL,
         )
     };
@@ -1051,6 +1070,24 @@ impl WinExecutor {
                 )));
             }
         }
+
+        // 🔴 `SendInput` 是**异步**的：它把事件放进系统输入队列就返回了。
+        //
+        // 注入的按键稍后才到达我们自己的 `WH_KEYBOARD_LL` 回调。如果 guard
+        // 在这之前就 drop 了，`is_injecting()` 会返回 false，钩子把这批按键
+        // 当成**用户按键**重新判定 ——
+        //
+        //   `f` 是 F 模式引导键 → 判为 blocks → 吞掉
+        //   → 而吞掉的正是「为了把 f 还给用户」而发出的那个 f
+        //
+        // 用户现象：按 f 什么都不出来，日志却写「▶ 执行 [F 模式:singlePress] 完成」。
+        //
+        // 让 guard 多活一小段，覆盖事件从系统队列回到我们回调的窗口。
+        //
+        // 🔴 为什么是 30ms 而不是 0：AHK 用 `SendMode "Event"` + 钩子自动卸载
+        //    解决同一问题（`KeyFlux.ahk:39`）。我们没法卸载钩子（那是整个引擎
+        //    的命脉），只能靠计数窗口。低级钩子投递延迟在毫秒级，30ms 有余量。
+        std::thread::sleep(std::time::Duration::from_millis(30));
         Ok(())
     }
 

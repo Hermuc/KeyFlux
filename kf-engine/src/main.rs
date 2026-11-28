@@ -1561,20 +1561,38 @@ fn main() {
                 }
                 tray::TrayCommand::Settings => {
                     println!("  -> 托盘请求打开设置");
-                    // 设置面板与配置同目录：`<config 目录>/../bin/settings.exe`
-                    let settings = std::path::Path::new(&config_path)
+                    // 🔴 GUI 是 `bin\ui\KeyFlux.Settings.exe`，**不是** `bin\settings.exe`。
+                    //
+                    // `settings.exe` 是命令行工具（`GenerateScripts` / `DumpPlan` 那些），
+                    // 直接运行会立刻退出、什么都不显示 —— 实测就是这样，
+                    // 用户点「设置」看不到任何反应。
+                    //
+                    // AHK 侧同样指向 ui 版（`Functions.ahk:119-127`）：
+                    //   Run('"' A_ScriptDir '\ui\KeyFlux.Settings.exe"', A_ScriptDir)
+                    let bin = std::path::Path::new(&config_path)
                         .parent()
                         .and_then(|p| p.parent())
-                        .map(|p| p.join("bin").join("settings.exe"));
-                    match settings {
-                        Some(p) if p.exists() => {
-                            if let Err(e) = winexec::shell_execute(&p.to_string_lossy(), None) {
-                                println!("  ✗ 打开设置失败: {e}");
+                        .map(|p| p.join("bin"));
+                    match bin {
+                        Some(dir) => {
+                            let gui = dir.join("ui").join("KeyFlux.Settings.exe");
+                            if gui.exists() {
+                                // 工作目录设 bin：GUI 以相对路径找 settings.exe 作后端
+                                if let Err(e) = winexec::shell_execute_in(
+                                    &gui.to_string_lossy(),
+                                    None,
+                                    &dir.to_string_lossy(),
+                                ) {
+                                    println!("  ✗ 打开设置失败: {e}");
+                                }
+                            } else {
+                                println!(
+                                    "  ✗ 找不到设置面板: {}（AHK 侧同名，见 Functions.ahk:119）",
+                                    gui.display()
+                                );
                             }
                         }
-                        _ => println!(
-                            "  ✗ 找不到设置程序（期望 <配置目录>/../bin/settings.exe）"
-                        ),
+                        None => println!("  ✗ 无法从配置路径推出 bin 目录"),
                     }
                 }
                 tray::TrayCommand::Exit => {
