@@ -1061,14 +1061,37 @@ fn run_commandbox(cmd: &str) -> i32 {
     }
 }
 
-fn acquire_single_instance() -> Option<windows::Win32::Foundation::HANDLE> {
+/// 单实例获取结果。
+///
+/// 🔴 三态而不是 `Option`：早先 `None` 同时表示「已有实例」与「创建失败」，
+///    调用方只能二选一处理，于是权限问题被报成「已有引擎在运行」。
+///    这两种情况的用户动作完全不同 —— 一个该退出，一个该继续。
+enum SingleInstance {
+    /// 拿到互斥体，本进程是唯一实例。
+    Acquired(windows::Win32::Foundation::HANDLE),
+    /// 确实已有实例在跑（`ERROR_ALREADY_EXISTS`）。
+    AlreadyRunning,
+    /// 创建互斥体失败（权限、句柄耗尽等）。保护不可用，但**不代表**有实例。
+    Unavailable,
+}
+
+fn acquire_single_instance() -> SingleInstance {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows::Win32::System::Threading::CreateMutexW;
 
-    // 名字带 Global\ 前缀：跨会话可见，避免「用户 A 跑着，用户 B 也能起一个」。
-    // 对单用户桌面工具这已足够；若要严格限制到本会话，去掉 Global\ 即可。
-    let name: Vec<u16> = "Global\\KeyFlux-Rust-Engine-v1"
+    // 🔴 **不加 `Global\` 前缀**。
+    //
+    //    早先用 `Global\\KeyFlux-Rust-Engine-v1`，理由「跨会话可见，
+    //    避免用户 A 跑着、用户 B 也能起一个」。实测代价太大：
+    //    `Global\` 需要 `SeCreateGlobalPrivilege`，**非管理员会话创建直接失败**，
+    //    于是每次普通权限启动都打印「单实例保护不可用」，
+    //    紧接着又打印「已有实例在运行」—— 两条互相矛盾，而且 `--exec-test`
+    //    这类调试入口根本跑不起来（实测 `IsAdmin: False` 下必现）。
+    //
+    //    本机会话内的互斥已经足够：KeyFlux 是单用户桌面工具，
+    //    引擎由计划任务以固定用户启动，不存在「两个用户各跑一个」的场景。
+    let name: Vec<u16> = "Local\\KeyFlux-Rust-Engine-v1"
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -1081,15 +1104,22 @@ fn acquire_single_instance() -> Option<windows::Win32::Foundation::HANDLE> {
             if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
                 // 已有实例：关掉自己刚拿到的句柄，返回 None
                 let _ = unsafe { windows::Win32::Foundation::CloseHandle(h) };
-                None
+                SingleInstance::AlreadyRunning
             } else {
-                Some(h)
+                SingleInstance::Acquired(h)
             }
         }
-        Err(_) => {
-            // 创建失败（极罕见）：不阻止启动，但要说清楚
-            eprintln!("警告: 单实例保护不可用（CreateMutexW 失败）");
-            None
+        Err(e) => {
+            // 🔴 创建失败**不等于**已有实例在跑。
+            //
+            //    早先这里返回 `None`，而调用方把 `None` 一律当成
+            //    「已有实例」并直接退出 —— 于是权限问题会伪装成
+            //    「已经有引擎在运行」，用户永远查不到真正原因。
+            //    现在把失败原因打出来，并继续启动（单实例保护是加固，
+            //    不是功能前提；没有它顶多多实例风险，不该整个程序起不来）。
+            eprintln!("警告: 单实例保护不可用（CreateMutexW 失败: {e}）");
+            eprintln!("      继续启动，但请勿同时运行多个引擎实例。");
+            SingleInstance::Unavailable
         }
     }
 }
@@ -1098,13 +1128,16 @@ fn main() {
     // 🔴 必须在做任何事之前：两个实例会互相踩踏钩子链（见 kf-core/HOOK-CHAIN.md）。
     //    句柄绑定到 `_instance_guard` 的生命周期，进程结束才释放。
     let _instance_guard = match acquire_single_instance() {
-        Some(h) => h,
-        None => {
+        SingleInstance::Acquired(h) => Some(h),
+        // 🔴 只有这一种情况该退出：确实已有实例。
+        SingleInstance::AlreadyRunning => {
             eprintln!("错误: 已有 kf-engine 实例在运行。");
             eprintln!("      两个实例会各自安装低级键盘钩子，按 HOOK-CHAIN.md 的实测，");
             eprintln!("      后装的先进链且吞键会截断链 —— 行为不可预测。");
             std::process::exit(4);
         }
+        // 保护不可用：已经打过警告，继续跑（见 acquire_single_instance 的注释）。
+        SingleInstance::Unavailable => None,
     };
 
     let args: Vec<String> = std::env::args().collect();
