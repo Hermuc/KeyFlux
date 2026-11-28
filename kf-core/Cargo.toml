@@ -27,8 +27,20 @@ windows = { version = "=0.62.2", features = [
     "Win32_Foundation",
     "Win32_System_Com",
     "Win32_UI_Shell",
+    # 剪贴板全格式快照（clipboard.rs）：EnumClipboardFormats / GetClipboardData /
+    # SetClipboardData / GlobalLock / GlobalAlloc 都在这些 feature 下。
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
 ] }
 
 [profile.release]
 lto = true
 codegen-units = 1
+
+[dev-dependencies]
+# example 里直接调 windows crate 做剪贴板写入/清空
+windows = { version = "=0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+] }
