@@ -37,6 +37,7 @@ mod audio;
 mod brightness;
 mod commandbox;
 mod runenv;
+mod tipwin;
 mod winexec;
 
 use kf_core::actionplan::ActionPlan;
@@ -573,6 +574,37 @@ fn run_brightness(spec: &str) -> i32 {
 /// 现在只写一个常量而不是散落字面量，是为了让上面这处扩展有唯一定位点。
 const ABBR_SCOPE: &str = "capslock";
 
+/// 在鼠标旁显示提示文本。
+///
+/// # 为什么需要它而不是直接调 `tip.show()`
+///
+/// `TipState::show` 需要**鼠标位置与屏幕尺寸**，而那两个值只有引擎知道
+/// （`GetCursorPos` / `GetSystemMetrics`）。把这个样板收在一处，调用点只看意图。
+///
+/// # 🔴 失败不打断调用方
+///
+/// 提示窗是**辅助显示**：建不出来、位置算错，都不该让命令框会话失败。
+/// 这与 AHK 的 `try ... catch as e { _log(...) }` 一致（`FuzzyStrategy.ahk:313-316`）。
+fn show_tip(
+    state: &mut kf_core::inputtip::TipState,
+    renderer: &mut tipwin::WinTipRenderer,
+    text: &str,
+    addition: bool,
+) {
+    let mouse = tipwin::mouse_pos();
+    let screen = tipwin::screen_size();
+    match state.show(text, addition, mouse, screen) {
+        Ok(action) => kf_core::inputtip::apply(renderer, &action, state.text()),
+        Err(e) => println!("  ! 提示窗未显示: {e:?}"),
+    }
+}
+
+/// 收起提示窗（幂等）。
+fn hide_tip(state: &mut kf_core::inputtip::TipState, renderer: &mut tipwin::WinTipRenderer) {
+    let action = state.hide();
+    kf_core::inputtip::apply(renderer, &action, "");
+}
+
 /// 命令框会话结束时恢复 IME 守卫链。
 ///
 /// # 为什么单独抽成函数
@@ -974,6 +1006,10 @@ fn main() {
     let mut ime_guard = kf_core::imeguard::CommandImeGuard::new();
     // 会话期间的字符回显策略。会话外无意义，故初值与 Deliver 无关。
     let mut echo_mode = kf_core::echo::EchoMode::Deliver;
+    // 跟随鼠标的提示小窗（多候选提示 / 选中动作菜单复用）。
+    // 惰性建窗：构造时不创建任何窗口，首次 show 才建。
+    let mut tip = kf_core::inputtip::TipState::new();
+    let mut tip_renderer = tipwin::WinTipRenderer::new();
     let (abbr_table, abbr_registry, abbr_actions) = build_abbr_tables(&cfg);
     println!("  缩写命令: {} 条", abbr_table.len());
     let mut pending_abbr: Option<(String, String, Instant)> = None;
@@ -1075,6 +1111,15 @@ fn main() {
                         if let Err(e) = commandbox::post_results(&payload) {
                             println!("  ✗ 显示候选失败: {e}");
                         }
+                        // 跟随鼠标的多行候选提示（FuzzyStrategy.ahk:305-327 同款）。
+                        // 与命令框的结果表是**两个不同的显示面**：命令框显示匹配到的
+                        // 命令，提示窗显示候选缩写本身。
+                        let text = cands
+                            .iter()
+                            .map(|c| c.command.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        show_tip(&mut tip, &mut tip_renderer, &text, false);
                     }
                     kf_core::session::CharEffect::Pending { scope, command } => {
                         pending_abbr = Some((
@@ -1114,6 +1159,8 @@ fn main() {
                     let _ = commandbox::hide();
                     abbr_session.end();
                     end_ime_session(&mut ime_host, &mut ime_guard);
+                    // 提示窗与会话同生共死：留着会在下次会话里显示过期候选。
+                    hide_tip(&mut tip, &mut tip_renderer);
                 }
             }
         }
