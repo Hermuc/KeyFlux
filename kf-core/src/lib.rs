@@ -98,6 +98,7 @@ pub mod sadispatch;
 pub mod sahandlers;
 pub mod samenu;
 pub mod scripthost;
+pub mod selectedaction;
 pub mod selection;
 pub mod selection_get;
 pub mod selection_platform;
