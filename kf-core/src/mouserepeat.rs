@@ -116,6 +116,65 @@ impl RepeatSession {
     }
 }
 
+/// 跟踪「按住某个键」的完整生命周期。
+///
+/// # 为什么单独一层
+///
+/// [`RepeatSession`] 只知道「时间到了该移动多少」，不知道「哪个键在按住」、
+/// 「什么时候该结束」。钩子路径需要后者：按下启动、松开清空。
+///
+/// 这一层是**纯逻辑**，不碰 Win32，因此可以完整单测。
+#[derive(Debug, Default)]
+pub struct HoldTracker {
+    /// 当前按住的键（鼠标 vk 或键盘 vk）及其会话
+    active: Option<(u16, RepeatSession)>,
+}
+
+impl HoldTracker {
+    pub fn new() -> Self {
+        Self { active: None }
+    }
+
+    /// 按下 `vk`，开始一次长按。返回**第一次移动**（立即发出）。
+    ///
+    /// 若已有别的键在按住，直接替换 —— AHK 的 `KeyWait` 也只等当前这一个。
+    pub fn press(&mut self, vk: u16, dir: Direction, spec: RepeatSpec, now_ms: u64) -> MoveStep {
+        let mut sess = RepeatSession::start(spec, dir, now_ms);
+        let step = sess.tick(now_ms);
+        self.active = Some((vk, sess));
+        step
+    }
+
+    /// 松开 `vk`。只有松开的键与当前按住的一致才结束会话。
+    ///
+    /// 🔴 不能无条件清空：用户可能同时按住两个键，
+    ///    先松开的那个不该终止另一个的长按。
+    pub fn release(&mut self, vk: u16) {
+        if matches!(&self.active, Some((held, _)) if *held == vk) {
+            self.active = None;
+        }
+    }
+
+    /// 推进到 `now_ms`。返回该发出的移动（若有）。
+    pub fn tick(&mut self, now_ms: u64) -> Option<MoveStep> {
+        let (_, sess) = self.active.as_mut()?;
+        match sess.tick(now_ms) {
+            MoveStep::Move { dx, dy } => Some(MoveStep::Move { dx, dy }),
+            MoveStep::Idle => None,
+        }
+    }
+
+    /// 当前是否有键在按住。
+    pub fn is_active(&self) -> bool {
+        self.active.is_some()
+    }
+
+    /// 当前按住的键（用于日志/调试）。
+    pub fn held(&self) -> Option<u16> {
+        self.active.as_ref().map(|(vk, _)| *vk)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -216,5 +275,93 @@ mod tests {
         };
         let mut s = RepeatSession::start(slow, Direction::UP, 0);
         assert_eq!(s.tick(0), MoveStep::Move { dx: 0, dy: -10 });
+    }
+
+    // ── HoldTracker ──
+
+    const VK_I: u16 = 0x49;
+    const VK_K: u16 = 0x4B;
+
+    #[test]
+    fn press_emits_first_move_immediately() {
+        let mut t = HoldTracker::new();
+        assert_eq!(
+            t.press(VK_I, Direction::UP, fast(), 0),
+            MoveStep::Move { dx: 0, dy: -110 }
+        );
+        assert!(t.is_active());
+        assert_eq!(t.held(), Some(VK_I));
+    }
+
+    #[test]
+    fn tick_before_delay1_is_none() {
+        let mut t = HoldTracker::new();
+        t.press(VK_I, Direction::UP, fast(), 0);
+        assert_eq!(t.tick(100), None);
+    }
+
+    #[test]
+    fn tick_after_delay1_returns_repeat_move() {
+        let mut t = HoldTracker::new();
+        t.press(VK_I, Direction::UP, fast(), 0);
+        assert_eq!(t.tick(130), Some(MoveStep::Move { dx: 0, dy: -70 }));
+    }
+
+    #[test]
+    fn release_stops_the_session() {
+        let mut t = HoldTracker::new();
+        t.press(VK_I, Direction::UP, fast(), 0);
+        t.release(VK_I);
+        assert!(!t.is_active());
+        assert_eq!(t.tick(500), None, "松开后不该再移动");
+    }
+
+    #[test]
+    fn releasing_a_different_key_does_not_stop_the_hold() {
+        // 🔴 用户可能同时按住两个键，先松开的那个不该终止另一个
+        let mut t = HoldTracker::new();
+        t.press(VK_I, Direction::UP, fast(), 0);
+        t.release(VK_K);
+        assert!(t.is_active(), "松开别的键不该终止长按");
+        assert_eq!(t.held(), Some(VK_I));
+    }
+
+    #[test]
+    fn pressing_another_key_replaces_the_session() {
+        let mut t = HoldTracker::new();
+        t.press(VK_I, Direction::UP, fast(), 0);
+        assert_eq!(
+            t.press(VK_K, Direction::DOWN, fast(), 200),
+            MoveStep::Move { dx: 0, dy: 110 }
+        );
+        assert_eq!(t.held(), Some(VK_K), "新按的键接管");
+    }
+
+    #[test]
+    fn tick_without_press_is_none() {
+        let mut t = HoldTracker::new();
+        assert_eq!(t.tick(0), None);
+        assert_eq!(t.tick(1000), None);
+    }
+
+    #[test]
+    fn full_hold_then_release_produces_moves_then_stops() {
+        let mut t = HoldTracker::new();
+        t.press(VK_I, Direction::RIGHT, fast(), 0);
+        let mut moves = 0;
+        for ms in 0..=300u64 {
+            if t.tick(ms).is_some() {
+                moves += 1;
+            }
+        }
+        assert!(moves > 10, "300ms 内应有多次移动，实际 {moves}");
+        t.release(VK_I);
+        let mut after = 0;
+        for ms in 301..=600u64 {
+            if t.tick(ms).is_some() {
+                after += 1;
+            }
+        }
+        assert_eq!(after, 0, "松开后不该再有任何移动");
     }
 }

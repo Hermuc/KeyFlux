@@ -56,8 +56,9 @@ mod win_impl {
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, PeekMessageW, SetWindowsHookExW, TranslateMessage,
         UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_REMOVE,
-        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_MBUTTONDOWN,
-        WM_RBUTTONDOWN, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN,
+        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+        WM_XBUTTONDOWN,
     };
 
     /// 🔴 拦截判定器。钩子回调里同步访问，所以必须是全局的。
@@ -87,6 +88,9 @@ mod win_impl {
     /// 回调里**绝不能**执行动作：SendInput/ShellExecute 都可能阻塞，
     /// 而低级钩子回调阻塞会被系统直接卸载钩子（LowLevelHooksTimeout）。
     static ACTIONS: OnceLock<Sender<String>> = OnceLock::new();
+
+    /// 鼠标按下/抬起事件（vk + 是否按下），供长按跟踪用。
+    static MOUSE_DOWN: OnceLock<Sender<(u16, Option<String>)>> = OnceLock::new();
 
     /// 钩子线程 → 主线程的事件。
     #[derive(Debug, Clone, Copy)]
@@ -252,12 +256,41 @@ mod win_impl {
                                     let _ = q.send(action.to_string());
                                 }
                             }
+                            // 长按跟踪：按下启动会话，主循环负责推进
+                            if let Some(h) = MOUSE_DOWN.get() {
+                                let _ = h.send((vk_of(b), d.action_id().map(|s| s.to_string())));
+                            }
                             return LRESULT(1);
                         }
                     }
                 }
             }
+            // 抬起事件：结束长按（必须在 INTERCEPT 判断之外，否则松开收不到）
+            if ncode >= 0 {
+                if let Some(b) = match wparam.0 as u32 {
+                    WM_LBUTTONUP => Some(kf_core::gate::MouseButton::Left),
+                    WM_RBUTTONUP => Some(kf_core::gate::MouseButton::Right),
+                    WM_MBUTTONUP => Some(kf_core::gate::MouseButton::Middle),
+                    _ => None,
+                } {
+                    if let Some(h) = MOUSE_DOWN.get() {
+                        let _ = h.send((vk_of(b), None));
+                    }
+                }
+            }
             CallNextHookEx(None, ncode, wparam, lparam)
+        }
+    }
+
+    /// 鼠标按钮 → 与 `BindingPlan` 一致的 vk。
+    pub fn vk_of(b: kf_core::gate::MouseButton) -> u16 {
+        use kf_core::gate::MouseButton as M;
+        match b {
+            M::Left => 0x01,
+            M::Right => 0x02,
+            M::Middle => 0x04,
+            M::X1 => 0x05,
+            M::X2 => 0x06,
         }
     }
 
@@ -283,9 +316,14 @@ mod win_impl {
     }
 
     /// 安装钩子。返回需要保持存活的 HHOOK。
-    pub fn install(tx: Sender<RawEvent>, actions: Sender<String>) -> Result<HHOOK, String> {
+    pub fn install(
+        tx: Sender<RawEvent>,
+        actions: Sender<String>,
+        mouse: Sender<(u16, Option<String>)>,
+    ) -> Result<HHOOK, String> {
         let _ = TX.set(tx);
         let _ = ACTIONS.set(actions);
+        let _ = MOUSE_DOWN.set(mouse);
         unsafe {
             let hmod = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
             let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), Some(hmod.into()), 0)
@@ -436,8 +474,10 @@ fn main() {
     let (tx, rx) = mpsc::channel::<win_impl::RawEvent>();
     // 钩子回调只往这里塞「要执行的动作 id」，执行在下面的循环里做
     let (atx, arx) = mpsc::channel::<String>();
+    // 鼠标按下/抬起（vk）—— 供长按跟踪
+    let (mtx, mrx) = mpsc::channel::<(u16, Option<String>)>();
     // 钩子 handle 必须存活到进程退出；进程结束时系统自动卸载，无需显式 Unhook
-    let hook = match win_impl::install(tx, atx) {
+    let hook = match win_impl::install(tx, atx, mtx) {
         Ok(h) => h,
         Err(e) => {
             eprintln!("安装钩子失败: {e}");
@@ -480,6 +520,11 @@ fn main() {
     // 系统开机以来的 tick —— 初始值 0 会让第一个事件的 gap 显示成「开机时长」
     // （实测 8305437ms ≈ 2.3 小时），把真正有意义的按键间隔淹没掉。
     let mut last_tick: Option<u64> = None;
+    // 长按跟踪器。钩子只投递「哪个鼠标键动了」，这里负责推进状态机。
+    let mut holds = kf_core::mouserepeat::HoldTracker::new();
+    // 执行器：长按注入要用它，构造一次复用
+    let mut exec = winexec::WinExecutor::from_env();
+    exec.scroll_lines = cfg.options.scroll.once_line_count_value();
 
     while win_impl::running() {
         // 先泵消息 —— 钩子必须靠消息泵才能持续收到回调
@@ -498,6 +543,45 @@ fn main() {
                 match run_action_by_id(&action_id, &cfg) {
                     Ok(()) => println!("  ▶ 执行 [{action_id}] 完成"),
                     Err(e) => println!("  ✗ 执行 [{action_id}] 失败: {e}"),
+                }
+            }
+        }
+
+        // ── 长按推进
+        //
+        // 每轮循环按真实时间推进状态机。这里**不 sleep**：主循环本身
+        // 由 pump_once 的 PeekMessage 节奏驱动，加 sleep 会拖慢按键响应。
+        {
+            // 先处理鼠标按下/抬起
+            const MAX_MOUSE: usize = 16;
+            let mut mn = 0;
+            while mn < MAX_MOUSE {
+                let Ok((vk, action_id)) = mrx.try_recv() else {
+                    break;
+                };
+                mn += 1;
+                match action_id {
+                    // 按下且命中移动类动作 → 启动长按
+                    Some(id) => {
+                        if let Some(dir) = move_direction_of(&id, &cfg) {
+                            let now = started.elapsed().as_millis() as u64;
+                            match holds.press(vk, dir, exec.repeat, now) {
+                                kf_core::mouserepeat::MoveStep::Move { dx, dy } => {
+                                    let _ = exec.inject_mouse_move(dx, dy);
+                                }
+                                kf_core::mouserepeat::MoveStep::Idle => {}
+                            }
+                        }
+                    }
+                    // 抬起 → 结束
+                    None => holds.release(vk),
+                }
+            }
+            // 再按时间推进当前会话
+            if holds.is_active() {
+                let now = started.elapsed().as_millis() as u64;
+                if let Some(kf_core::mouserepeat::MoveStep::Move { dx, dy }) = holds.tick(now) {
+                    let _ = exec.inject_mouse_move(dx, dy);
                 }
             }
         }
@@ -698,6 +782,35 @@ fn local_time() -> (u16, u16, u16, u16, u16) {
 }
 
 /// 执行单个动作（受控验证）。
+/// 动作 id → 长按移动方向。非移动类返回 None。
+///
+/// 只认 4 个方向：AHK 的 `_moveMouse` 只对上下左右做加速
+/// （`KeymapManager.ahk:484-487`），滚动和点击都是单次。
+fn move_direction_of(
+    action_id: &str,
+    cfg: &LegacyConfig,
+) -> Option<kf_core::mouserepeat::Direction> {
+    use kf_core::mouse::MouseAction;
+    use kf_core::mouserepeat::Direction;
+    let host = RealHost::new();
+    for (km, key, act) in cfg.all_actions() {
+        if format!("{}:{}", km.name, key) == action_id {
+            let plan = ActionPlan::from_legacy(act, &host).ok()?;
+            if let ActionPlan::MouseAction { action } = plan {
+                return match action {
+                    MouseAction::MoveUp => Some(Direction::UP),
+                    MouseAction::MoveDown => Some(Direction::DOWN),
+                    MouseAction::MoveLeft => Some(Direction::LEFT),
+                    MouseAction::MoveRight => Some(Direction::RIGHT),
+                    _ => None,
+                };
+            }
+            return None;
+        }
+    }
+    None
+}
+
 /// 按 id 找到动作并执行。**不含任何打印**（钩子热路径上调用）。
 fn run_action_by_id(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
     let mut ex = winexec::WinExecutor::from_env();

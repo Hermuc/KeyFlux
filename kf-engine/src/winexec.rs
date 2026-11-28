@@ -378,7 +378,7 @@ impl WinExecutor {
     }
 
     /// 相对移动鼠标 (dx, dy)。
-    fn inject_mouse_move(&mut self, dx: i32, dy: i32) -> Result<(), ExecError> {
+    pub(crate) fn inject_mouse_move(&mut self, dx: i32, dy: i32) -> Result<(), ExecError> {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
             SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT,
         };
