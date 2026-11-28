@@ -138,7 +138,7 @@ pub struct WindowGroup {
 ///
 /// 🔴 **注意**：配置里所有数值字段都是**字符串**（如 `"fastSingle": "110"`），
 /// 因为它们是设置面板输入框的原始文本。用 `i32` 接会导致整份配置解析失败。
-/// 用 [`MouseOptions::fast_speed`] 等便捷方法取数值。
+/// 用 `MouseOptions::fast_speed` 等便捷方法取数值。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MouseOptions {
     /// 执行后是否保持鼠标模式（bool）

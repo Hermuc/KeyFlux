@@ -17,13 +17,35 @@
 //! | [`config`] | 旧配置解析 + 字段迁移 | `data/config.json` |
 //! | [`platform`] | 平台能力抽象（trait，无实现） | 无 |
 //!
+//! 完整模块清单见下方 `pub mod` 列表（41 个）。上表只列最早落地的六个，
+//! 不再逐个维护 —— 曾经因为漏更新它而误判过「某个模块不存在」。
+//!
+//! ## 与 AHK 的对应关系（按 AHK 模块索引）
+//!
+//! | AHK 模块 | Rust 对应 |
+//! |---|---|
+//! | `core/KeymapManager.ahk` | [`hotkey`] |
+//! | `core/Functions.ahk` | 分散到 [`sysaction`] / [`winaction`] |
+//! | `core/WindowUtils.ahk` | [`winaction`] |
+//! | `core/EventBus.ahk` | [`eventbus`] |
+//! | `core/ImeInputHost.ahk` | [`imehost`] |
+//! | `core/translation.ahk` | [`translation`] |
+//! | `core/Programs.ahk` | [`runpolicy`] |
+//! | `commands/FuzzyStrategy.ahk` | [`fuzzy`] |
+//! | `commands/CommandResolver.ahk` | [`commandresolver`] |
+//! | `commands/AbbrSuggest.ahk` | [`abbrsuggest`] |
+//! | `context/SelectionContext.ahk` | [`selection_platform`] + [`execctx`] |
+//! | `rules/SelectedAction/Matching.ahk` | [`textmatch`] |
+//! | `actions/builtins/type1~9` | [`actionplan`] |
+//! | `Monitor.ahk` | [`brightness`] + [`audiosession`] |
+//!
 //! ## 设计红线
 //!
 //! 1. **钩子回调零阻塞**：见 [`hotkey::LeaderMachine`] —— AHK 的 `KeyWait` 是阻塞的，
 //!    直接移植会让整个系统键盘卡死（`KeymapManager.ahk:338`）。
 //! 2. **模式切换 O(1)**：见 [`hotkey::ModeRegistry`] —— AHK 每次进模式要遍历全部热键
 //!    逐个 `Hotkey(..., "On")`（`KeymapManager.ahk:379-392`）。
-//! 3. **不猜文本键**：见 [`hotkey::HookPolicy`] —— AHK 的 IME 透传方案是「全部放行，
+//! 3. **不猜文本键**：见 `hotkey::HookPolicy` —— AHK 的 IME 透传方案是「全部放行，
 //!    只吞结束键」，不判断某键是否产生文本（`CONTRACTS.md:910-913`）。
 
 #![forbid(unsafe_op_in_unsafe_fn)]

@@ -5,7 +5,7 @@
 //! 执行器必须调用 Win32（SendInput / ShellExecute / SetForegroundWindow），
 //! 那部分无法在 CI 上跑。把「**该调用什么**」与「**怎么调用**」分开之后：
 //!
-//! - 调度逻辑（本文件）100% 纯逻辑，可用 [`MockExecutor`] 单测
+//! - 调度逻辑（本文件）100% 纯逻辑，可用 `MockExecutor` 单测
 //! - 平台实现（[`crate::executor::Executor`] 的实现）只剩薄薄一层 Win32 胶水
 //!
 //! # 与 AHK 行为的对齐范围

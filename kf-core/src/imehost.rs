@@ -39,11 +39,11 @@
 //!
 //! | AHK | 本模块 |
 //! |---|---|
-//! | `static Enabled` | [`ImeInputHost::enabled`] |
-//! | `static InSession` | [`ImeInputHost::in_session`] |
+//! | `static Enabled` | `ImeInputHost::enabled` |
+//! | `static InSession` | `ImeInputHost::in_session` |
 //! | `CommandDisplay.SuppressKeycap` | [`SessionEffect::suppress_keycap`]（**由调用方写回**） |
-//! | `OnSessionBegin/OnSessionEnd` | [`ImeInputHost::on_session_begin`] / [`on_session_end`] |
-//! | `OnChar/OnKey => false` | [`ImeInputHost::on_char`] / [`on_key`] |
+//! | `OnSessionBegin/OnSessionEnd` | [`ImeInputHost::on_session_begin`] / `on_session_end` |
+//! | `OnChar/OnKey => false` | [`ImeInputHost::on_char`] / `on_key` |
 //!
 //! 🔴 **`SuppressKeycap` 不作为本结构体字段**：它属于显示层（`CommandDisplay`）。
 //! 这里只**产出**要写回的值，不持有它。理由是单一职责 —— 本模块退役时，显示层
