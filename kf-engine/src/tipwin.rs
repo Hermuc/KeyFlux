@@ -34,10 +34,9 @@ use kf_core::inputtip::{TipPosition, TipRenderer};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, SelectObject, SetBkMode,
-    SetTextColor, CLEARTYPE_QUALITY, DEFAULT_CHARSET, DT_CENTER, DT_NOPREFIX,
-    DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, FW_NORMAL, HBRUSH,
-    CLIP_DEFAULT_PRECIS, DEFAULT_PITCH, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, SelectObject, SetBkMode, SetTextColor,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_NOPREFIX,
+    DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, FW_NORMAL, HBRUSH, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, RegisterClassW, SetWindowPos,
@@ -339,10 +338,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 SetBkMode(hdc, TRANSPARENT);
                 SetTextColor(hdc, COLORREF(kf_core::inputtip::FONT_COLOR));
 
-                let text = CURRENT_TEXT
-                    .lock()
-                    .map(|s| s.clone())
-                    .unwrap_or_default();
+                let text = CURRENT_TEXT.lock().map(|s| s.clone()).unwrap_or_default();
                 if !text.is_empty() {
                     let mut wide: Vec<u16> = text.encode_utf16().collect();
                     let mut rect = ps.rcPaint;
