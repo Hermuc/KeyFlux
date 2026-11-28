@@ -1602,7 +1602,22 @@ fn main() {
         //   `is_active()` 为 true，用它会把刚弹出的框立刻关掉（实测句柄恒 0）。
         if ABBR_BOX_VISIBLE.load(std::sync::atomic::Ordering::SeqCst) && win_impl::gate_depth() <= 1
         {
-            let _ = commandbox::hide();
+            // 🔴 用 `cancel()`（0x403）而不是 `hide()`（0x402）。
+            //
+            //    用户反馈「关闭时没有音效，应该和弹出时的不同」。协议里这两条
+            //    消息本来就有区别（`command-input/src/protocol.rs:230-240`）：
+            //
+            //      0x402 HideFade   → 淡出隐藏，**无音效**
+            //      0x403 CancelHide → **cancel 音效** + 立即隐藏 + 收起列表
+            //
+            //    AHK 侧的分工（`type9_keyflux.ahk:77-96`）：
+            //      EndKey（Esc / 用户取消）→ CANCEL_COMMAND_INPUT，有音效
+            //      普通收尾（命中执行完）  → HIDE_COMMAND_INPUT，无音效
+            //
+            //    再按一次 CapsLock 的意图是「我不要了」—— 语义上等于取消，走 cancel。
+            //    AHK 里这个动作不存在（它阻塞在 `Wait()` 里，再按 CapsLock 进不来），
+            //    所以这条路径的语义由我们定义。
+            let _ = commandbox::cancel();
             abbr_session.end();
             // IME 与提示窗的收尾交给既有的 `ABBR_CLOSE_REQUESTED` 路径 ——
             // 它们需要 `ImeInputHost` / `TipState` 的可变借用，这里拿不到。

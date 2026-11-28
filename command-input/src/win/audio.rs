@@ -54,12 +54,33 @@ impl SoundBackend for WinmmSound {
         // 返回值不检查: PlaySound 失败本就静默 (SND_NODEFAULT), R24
         // SAFETY: PlaySoundW 只读一个 NUL 结尾宽字符串（不保留指针）；`path` 在构造期
         // 已保证末尾为 0（wide_path 链上 `once(0)`），且借用覆盖整个调用期间。
-        unsafe {
-            let _ = PlaySoundW(
+        let ok = unsafe {
+            PlaySoundW(
                 windows::core::PCWSTR::from_raw(path.as_ptr()),
                 None,
                 SND_FILENAME | SND_ASYNC | SND_NODEFAULT,
+            )
+        };
+        // 🔴 诊断开关（Round 89g）：`KF_DEBUG_SOUND=1` 时把结果写日志。
+        //
+        //    默认静默是 R24 的刻意设计（缺文件不该打断用户），但代价是
+        //    「没声音」时无从判断是路径错、设备忙、还是会话不对。
+        //    正常路径只有一次 env 查询，开销可忽略。
+        if std::env::var("KF_DEBUG_SOUND").as_deref() == Ok("1") {
+            let shown = String::from_utf16_lossy(&path[..path.len().saturating_sub(1)]);
+            let line = format!(
+                "[sound] key={key:?} ok={} exists={} path={shown}\n",
+                ok.as_bool(),
+                std::path::Path::new(&shown).is_file()
             );
+            if let Ok(mut f) = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(std::env::temp_dir().join("kf-sound-debug.log"))
+            {
+                use std::io::Write;
+                let _ = f.write_all(line.as_bytes());
+            }
         }
     }
 }
