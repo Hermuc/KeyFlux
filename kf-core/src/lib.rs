@@ -43,6 +43,7 @@ pub mod clipboard_win;
 pub mod commandresolver;
 pub mod config;
 pub mod enginehost;
+pub mod eventbus;
 pub mod execctx;
 pub mod executor;
 pub mod expr;
