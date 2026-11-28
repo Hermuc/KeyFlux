@@ -1,0 +1,2 @@
+# Rust 构建产物不入库（与 command-input/.gitignore、devtools/.gitignore 同一约定）
+/target

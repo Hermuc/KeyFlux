@@ -1,0 +1,357 @@
+//! 旧版 `config.json` 的解析模型。
+//!
+//! 字段名一律用 `snake_case`，通过 `#[serde(rename = ...)]` 映射到 JSON 的 camelCase。
+//! 所有可选字段带 `#[serde(default)]` —— 缺失即默认，永不失败。
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+/// 一份完整的旧版配置。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LegacyConfig {
+    /// 模式列表（实测生产配置 16 个）
+    #[serde(default)]
+    pub keymaps: Vec<LegacyKeymap>,
+    /// 全局选项
+    #[serde(default)]
+    pub options: Options,
+    /// 文件分组（`KeyFlux-compiled` 版独有，仓库版无）
+    #[serde(default, rename = "fileGroups")]
+    pub file_groups: Vec<FileGroup>,
+    /// 选中动作配置（结构未完全确认，原样保留）〔待确认〕
+    #[serde(default, rename = "selectedAction")]
+    pub selected_action: serde_json::Value,
+    /// 原始 JSON —— 保留所有未建模字段，保证零信息丢失
+    #[serde(skip)]
+    pub raw: serde_json::Value,
+}
+
+/// 一个模式（对应 AHK `Keymap`）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LegacyKeymap {
+    /// 模式 ID
+    #[serde(default)]
+    pub id: Option<i64>,
+    /// 模式名（如 `CapsLock`、`J 模式`）
+    #[serde(default)]
+    pub name: String,
+    /// 是否启用
+    #[serde(default = "default_true")]
+    pub enable: bool,
+    /// 引导键（如 `*CapsLock`）；特殊值 `customHotkeys`/`capslockAbbr`/`semicolonAbbr`/`settings`
+    #[serde(default)]
+    pub hotkey: String,
+    /// 父模式 ID
+    #[serde(default, rename = "parentID")]
+    pub parent_id: Option<i64>,
+    /// 延迟（毫秒）。实测 JSON 类型为 int。
+    #[serde(default)]
+    pub delay: Option<i64>,
+    /// 在哪些窗口禁用
+    #[serde(default, rename = "disableAt")]
+    pub disable_at: Option<String>,
+    /// 子热键表：键名 → 动作列表（同名键可有多个条件分支）
+    #[serde(default)]
+    pub hotkeys: BTreeMap<String, Vec<LegacyAction>>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// 一个动作配置项（对应 AHK 的 `actionTypeID` 分派）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct LegacyAction {
+    /// 窗口组 ID（实测全为 0 = 不使用窗口组）
+    #[serde(default, rename = "windowGroupID")]
+    pub window_group_id: i32,
+    /// 动作类型 1..=9，见 `config-ui-reactor/src/generator/actions.rs`
+    #[serde(default, rename = "actionTypeID")]
+    pub action_type_id: i64,
+    /// 动作子类型（TypeID 4 的鼠标方向、TypeID 2 的系统动作等）
+    #[serde(default, rename = "actionValueID")]
+    pub action_value_id: Option<i64>,
+    /// 注释（常为 `label:N` 占位）
+    #[serde(default)]
+    pub comment: Option<String>,
+    /// 窗口匹配条件（AHK winTitle 语法）
+    #[serde(default, rename = "winTitle")]
+    pub win_title: Option<String>,
+    /// TypeID 1：目标程序/路径（可能是 `ahk-expression:` 前缀）
+    #[serde(default)]
+    pub target: Option<String>,
+    /// TypeID 1：命令行参数
+    #[serde(default)]
+    pub args: Option<String>,
+    /// TypeID 6：要发送的按键序列（可能是 `ahk-expression:` 前缀）
+    #[serde(default, rename = "keysToSend")]
+    pub keys_to_send: Option<String>,
+    /// TypeID 5：重映射目标键
+    #[serde(default, rename = "remapToKey")]
+    pub remap_to_key: Option<String>,
+    /// TypeID 8：内联 AHK 代码
+    #[serde(default, rename = "ahkCode")]
+    pub ahk_code: Option<String>,
+    /// TypeID 1：是否检测隐藏窗口
+    #[serde(default, rename = "detectHiddenWindow")]
+    pub detect_hidden_window: bool,
+    /// TypeID 1：是否后台运行
+    #[serde(default, rename = "runInBackground")]
+    pub run_in_background: bool,
+}
+
+/// 全局选项。只建模重构需要的部分。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Options {
+    /// 窗口组定义（实测 4 个，但 `windowGroupID` 引用全为 0）
+    #[serde(default, rename = "windowGroups")]
+    pub window_groups: Vec<WindowGroup>,
+    /// 鼠标速度参数
+    #[serde(default)]
+    pub mouse: MouseOptions,
+    /// 滚轮参数
+    #[serde(default)]
+    pub scroll: ScrollOptions,
+    /// 语言
+    #[serde(default)]
+    pub language: String,
+    /// 配置版本
+    #[serde(default, rename = "keyfluxVersion")]
+    pub version: String,
+}
+
+/// 窗口组定义。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WindowGroup {
+    /// 组 ID（-1 = 排除组）
+    #[serde(default)]
+    pub id: i32,
+    /// 显示名
+    #[serde(default)]
+    pub name: String,
+    /// 匹配规则（多行，每行一个 winTitle）
+    #[serde(default)]
+    pub value: Option<String>,
+}
+
+/// 鼠标参数（实测 `options.mouse`）。
+///
+/// 🔴 **注意**：配置里所有数值字段都是**字符串**（如 `"fastSingle": "110"`），
+/// 因为它们是设置面板输入框的原始文本。用 `i32` 接会导致整份配置解析失败。
+/// 用 [`MouseOptions::fast_speed`] 等便捷方法取数值。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MouseOptions {
+    /// 执行后是否保持鼠标模式（bool）
+    #[serde(default, rename = "keepMouseMode")]
+    pub keep_mouse_mode: bool,
+    /// 快速档单次移动像素（**字符串**）
+    #[serde(default = "d_fast_single", rename = "fastSingle")]
+    pub fast_single: String,
+    /// 快速档重复移动像素（**字符串**）
+    #[serde(default = "d_fast_repeat", rename = "fastRepeat")]
+    pub fast_repeat: String,
+    /// 慢速档单次移动像素（**字符串**）
+    #[serde(default = "d_slow_single", rename = "slowSingle")]
+    pub slow_single: String,
+    /// 慢速档重复移动像素（**字符串**）
+    #[serde(default = "d_slow_repeat", rename = "slowRepeat")]
+    pub slow_repeat: String,
+    /// 首次重复前等待（秒，**字符串**）
+    #[serde(default = "d_delay1", rename = "delay1")]
+    pub delay1: String,
+    /// 后续重复间隔（秒，**字符串**）
+    #[serde(default = "d_delay2", rename = "delay2")]
+    pub delay2: String,
+}
+
+impl Default for MouseOptions {
+    fn default() -> Self {
+        Self {
+            keep_mouse_mode: false,
+            fast_single: d_fast_single(),
+            fast_repeat: d_fast_repeat(),
+            slow_single: d_slow_single(),
+            slow_repeat: d_slow_repeat(),
+            delay1: d_delay1(),
+            delay2: d_delay2(),
+        }
+    }
+}
+
+impl MouseOptions {
+    /// 解析为 [`crate::mouse::MouseSpeed`]。解析失败回落到实测默认值。
+    pub fn speed(&self, fast: bool) -> crate::mouse::MouseSpeed {
+        let (s, r) = if fast {
+            (&self.fast_single, &self.fast_repeat)
+        } else {
+            (&self.slow_single, &self.slow_repeat)
+        };
+        crate::mouse::MouseSpeed {
+            single_px: s.parse().unwrap_or(if fast { 110 } else { 10 }),
+            repeat_px: r.parse().unwrap_or(if fast { 70 } else { 13 }),
+            delay1_s: self.delay1.parse().unwrap_or(0.13),
+            delay2_s: self.delay2.parse().unwrap_or(0.01),
+        }
+    }
+}
+
+fn d_fast_single() -> String {
+    "110".into()
+}
+fn d_fast_repeat() -> String {
+    "70".into()
+}
+fn d_slow_single() -> String {
+    "10".into()
+}
+fn d_slow_repeat() -> String {
+    "13".into()
+}
+fn d_delay1() -> String {
+    "0.13".into()
+}
+fn d_delay2() -> String {
+    "0.01".into()
+}
+
+/// 滚轮参数。数值同样是**字符串**。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScrollOptions {
+    /// 首次重复前等待（**字符串**）
+    #[serde(default = "d_scroll_delay1", rename = "delay1")]
+    pub delay1: String,
+    /// 后续重复间隔（**字符串**）
+    #[serde(default = "d_scroll_delay2", rename = "delay2")]
+    pub delay2: String,
+    /// 每格滚动行数（**字符串**）
+    #[serde(default = "d_once_line", rename = "onceLineCount")]
+    pub once_line_count: String,
+}
+
+impl Default for ScrollOptions {
+    fn default() -> Self {
+        Self {
+            delay1: d_scroll_delay1(),
+            delay2: d_scroll_delay2(),
+            once_line_count: d_once_line(),
+        }
+    }
+}
+
+impl ScrollOptions {
+    /// 每格滚动行数（解析失败回落 1）。
+    pub fn once_line_count_value(&self) -> i32 {
+        self.once_line_count.parse().unwrap_or(1)
+    }
+}
+
+fn d_scroll_delay1() -> String {
+    "0.2".into()
+}
+fn d_scroll_delay2() -> String {
+    "0.03".into()
+}
+fn d_once_line() -> String {
+    "1".into()
+}
+/// 文件分组（`KeyFlux-compiled` 版独有）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct FileGroup {
+    /// 内部名
+    #[serde(default)]
+    pub name: String,
+    /// 显示名
+    #[serde(default)]
+    pub label: String,
+    /// 扩展名列表（不含点）
+    #[serde(default)]
+    pub exts: Vec<String>,
+}
+
+impl LegacyConfig {
+    /// 从 JSON 字符串解析。**永不 panic**：解析失败返回 `Err`，字段缺失取默认值。
+    pub fn from_json(s: &str) -> Result<Self, serde_json::Error> {
+        let raw: serde_json::Value = serde_json::from_str(s)?;
+        let mut cfg: LegacyConfig = serde_json::from_value(raw.clone())?;
+        cfg.raw = raw;
+        Ok(cfg)
+    }
+
+    /// 统计叶子字段总数（用于验收「613 字段」）。
+    pub fn count_leaves(&self) -> usize {
+        fn walk(v: &serde_json::Value) -> usize {
+            match v {
+                serde_json::Value::Object(m) => m.values().map(walk).sum(),
+                serde_json::Value::Array(a) => a.iter().map(walk).sum(),
+                _ => 1,
+            }
+        }
+        walk(&self.raw)
+    }
+
+    /// 所有动作的迭代器。
+    pub fn all_actions(&self) -> impl Iterator<Item = (&LegacyKeymap, &String, &LegacyAction)> {
+        self.keymaps.iter().flat_map(|km| {
+            km.hotkeys
+                .iter()
+                .flat_map(move |(key, acts)| acts.iter().map(move |a| (km, key, a)))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_minimal_config() {
+        let cfg = LegacyConfig::from_json(r#"{"keymaps":[],"options":{}}"#).unwrap();
+        assert!(cfg.keymaps.is_empty());
+    }
+
+    #[test]
+    fn missing_fields_use_defaults_not_error() {
+        // 只有 keymaps，没有 options / fileGroups / selectedAction
+        let cfg = LegacyConfig::from_json(r#"{"keymaps":[{"name":"X","hotkey":"*x"}]}"#).unwrap();
+        assert_eq!(cfg.keymaps.len(), 1);
+        assert_eq!(cfg.keymaps[0].name, "X");
+        assert!(cfg.keymaps[0].enable, "enable 默认应为 true");
+        assert_eq!(
+            cfg.options.mouse.fast_single, "110",
+            "鼠标默认值应来自实测配置（字符串）"
+        );
+    }
+
+    #[test]
+    fn unknown_fields_are_preserved_in_raw() {
+        let cfg = LegacyConfig::from_json(r#"{"keymaps":[],"options":{},"futureField":{"a":1}}"#)
+            .unwrap();
+        assert!(cfg.raw.get("futureField").is_some(), "未知字段必须保留");
+    }
+
+    #[test]
+    fn numeric_fields_written_as_strings_parse_correctly() {
+        // 🔴 这是真实配置的形态：所有数值都是字符串
+        // 曾经因为把 fastSingle 声明为 i32 导致整份 61KB 配置解析失败
+        let cfg = LegacyConfig::from_json(
+            r#"{"keymaps":[],"options":{"mouse":{"fastSingle":"110","fastRepeat":"70","slowSingle":"10","slowRepeat":"13"},"scroll":{"onceLineCount":"1"}}}"#,
+        )
+        .unwrap();
+        assert_eq!(cfg.options.mouse.fast_single, "110");
+        assert_eq!(cfg.options.mouse.speed(true).single_px, 110);
+        assert_eq!(cfg.options.mouse.speed(false).single_px, 10);
+        assert_eq!(cfg.options.scroll.once_line_count_value(), 1);
+    }
+
+    #[test]
+    fn count_leaves_works() {
+        let cfg = LegacyConfig::from_json(r#"{"a":1,"b":{"c":2}}"#).unwrap();
+        assert_eq!(cfg.count_leaves(), 2);
+    }
+
+    #[test]
+    fn invalid_json_returns_err_not_panic() {
+        assert!(LegacyConfig::from_json("not json").is_err());
+        assert!(LegacyConfig::from_json("{").is_err());
+    }
+}

@@ -1,0 +1,34 @@
+# kf-core —— KeyFlux Rust 重构的纯逻辑层。
+#
+# 设计约束（见 D:\Repos\KeyFlux-source-refactor-plan.md §4.4）：
+#   1. **零 Win32 依赖的模块必须能在任何平台单测**（expr / hotkey_state / config）
+#   2. Win32 相关（Currently: Known Folder 解析）隔离在 `#[cfg(windows)]` 后，
+#      非 Windows 平台自动降级，保证 CI 可在 Linux 上跑纯逻辑测试
+#   3. 不引入 async、不引入 tokio —— 钩子回调要求极低延迟
+#
+# 本 crate 尚未接入任何现有构建路径（阶段 0 = 纯新增，零风险）。
+
+[package]
+name = "kf-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.79"
+description = "KeyFlux pure-logic core: expression engine, hotkey state machine, config migration"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+
+# Win32 只在 Windows 上编译；非 Windows 平台用 trait mock 测试纯逻辑。
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_UI_Shell",
+] }
+
+[profile.release]
+lto = true
+codegen-units = 1

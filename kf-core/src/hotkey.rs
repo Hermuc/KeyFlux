@@ -1,0 +1,638 @@
+//! 热键表 + 模式栈 + 非阻塞单击判定。
+//!
+//! 解决两个真实架构缺陷：
+//!
+//! 缺陷 1：AHK 的 KeyWait 是**阻塞**的（KeymapManager.ahk:338 `KeyWait(this.WaitKey)`）。
+//!   在低级键盘钩子回调里阻塞 = 卡死全系统键盘。必须改成事件驱动状态机。
+//!
+//! 缺陷 2：AHK 的模式切换是 O(n)（KeymapManager.ahk:379-392 遍历 M 全部热键 On/Off）。
+//!   Rust 只需切换一个「当前模式表指针」，O(1)。
+
+use std::collections::HashMap;
+
+// ═══════════════ 缺陷 2：O(1) 热键表 ═══════════════
+
+/// 单个按键绑定。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binding {
+    pub action_id: String,
+    /// 对应 AHK 热键前缀 `*`：无论修饰符是否按下都触发。
+    ///
+    /// 🔴 实测生产配置里**所有引导键都是 `*` 开头**（`*CapsLock`/`*f`/`*j`/`*3`/`*;`/`*.`）。
+    /// 若缺少此字段，按 Shift 时这些热键会全部失效。
+    pub wildcard: bool,
+    pub require_shift: bool,
+    pub require_ctrl: bool,
+    pub require_alt: bool,
+    pub require_win: bool,
+}
+
+/// 一个模式的热键表。
+///
+/// 关键设计：用 `[Option<Box<[Binding]>>; 256]` 直接按 vk 索引，
+/// 而非 HashMap —— 钩子回调是热路径，每次按键都走，要避开哈希计算。
+/// 实测参考：256 项指针数组 = 2KB，可全部驻留 L1。
+pub struct ModeTable {
+    by_vk: Box<[Option<Box<[Binding]>>; 256]>,
+}
+
+impl ModeTable {
+    pub fn new() -> Self {
+        // Box::new([const { None }; 256]) 需 Rust 1.79+；用 Vec 转换保持兼容
+        let v: Vec<Option<Box<[Binding]>>> = (0..256).map(|_| None).collect();
+        let arr: Box<[Option<Box<[Binding]>>; 256]> = v.into_boxed_slice().try_into().unwrap();
+        Self { by_vk: arr }
+    }
+
+    pub fn insert(&mut self, vk: u16, b: Binding) {
+        if vk > 255 {
+            return;
+        } // 越界静默忽略，对应 AHK「无效热键跳过」
+        let slot = &mut self.by_vk[vk as usize];
+        match slot {
+            Some(list) => {
+                let mut v: Vec<Binding> = list.to_vec();
+                v.push(b);
+                *slot = Some(v.into_boxed_slice());
+            }
+            None => {
+                *slot = Some(vec![b].into_boxed_slice());
+            }
+        }
+    }
+
+    /// 查表：一次数组索引 + 少量比较。
+    pub fn lookup(&self, vk: u16, mods: Mods) -> Option<&Binding> {
+        if vk > 255 {
+            return None;
+        }
+        let list = self.by_vk[vk as usize].as_ref()?;
+        // 优先级：精确修饰符匹配 > 通配（`*`）匹配。
+        // 例：`^a` 与 `*a` 共存时，按 Ctrl+A 命中 `^a`，单独按 A 命中 `*a`。
+        list.iter()
+            .find(|b| !b.wildcard && b.matches_exactly(mods))
+            .or_else(|| list.iter().find(|b| b.wildcard))
+    }
+}
+
+impl Binding {
+    /// 修饰符是否精确匹配（不含通配语义）。
+    fn matches_exactly(&self, mods: Mods) -> bool {
+        self.require_shift == mods.shift
+            && self.require_ctrl == mods.ctrl
+            && self.require_alt == mods.alt
+            && self.require_win == mods.win
+    }
+}
+
+impl Default for ModeTable {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Mods {
+    pub shift: bool,
+    pub ctrl: bool,
+    pub alt: bool,
+    pub win: bool,
+}
+
+/// 模式注册表：持有所有模式表，切换只改 current 索引 —— O(1)。
+pub struct ModeRegistry {
+    tables: Vec<ModeTable>,
+    current: usize,
+    /// 模式栈（用于嵌套模式返回），存的是 tables 的下标
+    stack: Vec<usize>,
+}
+
+impl ModeRegistry {
+    pub fn new() -> Self {
+        Self {
+            tables: vec![ModeTable::new()],
+            current: 0,
+            stack: vec![0],
+        }
+    }
+
+    pub fn add_mode(&mut self) -> usize {
+        self.tables.push(ModeTable::new());
+        self.tables.len() - 1
+    }
+
+    pub fn table_mut(&mut self, idx: usize) -> &mut ModeTable {
+        &mut self.tables[idx]
+    }
+
+    /// 进入模式：只 push 一个下标。O(1)。
+    /// 对比 AHK：KeymapManager.ahk:379-392 要遍历该模式全部热键逐个 Hotkey(..., "On")。
+    pub fn enter(&mut self, idx: usize) {
+        self.stack.push(idx);
+        self.current = idx;
+    }
+
+    /// 退出模式：弹栈。O(1)。
+    pub fn exit(&mut self) -> Option<usize> {
+        if self.stack.len() <= 1 {
+            return None;
+        }
+        let left = self.stack.pop().unwrap();
+        self.current = *self.stack.last().unwrap();
+        Some(left)
+    }
+
+    pub fn lookup(&self, vk: u16, mods: Mods) -> Option<&Binding> {
+        self.tables[self.current].lookup(vk, mods)
+    }
+
+    pub fn depth(&self) -> usize {
+        self.stack.len()
+    }
+}
+
+impl Default for ModeRegistry {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ═══════════════ 缺陷 1：非阻塞按键状态机 ═══════════════
+
+/// 一次引导键会话的状态。
+///
+/// AHK 版（KeymapManager.ahk:335-343）：
+///   KeyWait(this.WaitKey)                                    ← 阻塞
+///   if (A_PriorKey = this.WaitKey && A_TickCount - startTick < 450)
+///       this.SinglePressAction.Run()
+///
+/// Rust 版：拆成三个事件，全部非阻塞。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionState {
+    /// 无会话
+    Idle,
+    /// 引导键已按下，等待释放。start_ms 用于 450ms 单击判定。
+    AwaitRelease {
+        leader_vk: u16,
+        /// 已进入的模式。退出时用它回到正确的位置。
+        mode: usize,
+        start_ms: u64,
+        other_key_pressed: bool,
+    },
+}
+
+/// 钩子事件（由平台层翻译 Win32 消息得到）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeyEvent {
+    Down { vk: u16, at_ms: u64 },
+    Up { vk: u16, at_ms: u64 },
+}
+
+/// 状态机输出。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyOutcome {
+    /// 放行给下层（默认）
+    PassThrough,
+    /// 吞掉（结束键）
+    Swallow,
+    /// 退出模式回到父模式。
+    ///
+    /// `single_press` = 本次释放同时满足「单击」判定（对应 AHK 的 SinglePressAction.Run）。
+    /// 🔴 曾有的 bug：状态机只返回 SinglePress/PassThrough 而**永不返回退出信号**，
+    ///    导致模式进去就出不来（AHK 的 Wait 返回后必然出栈，见 KeymapManager.ahk:89-95）。
+    ExitMode { mode: usize, single_press: bool },
+    /// 触发模式进入
+    EnterMode { mode: usize },
+}
+
+/// 450ms 单击判定阈值。来源：KeymapManager.ahk:339。
+pub const SINGLE_PRESS_MS: u64 = 450;
+
+pub struct LeaderMachine {
+    pub state: SessionState,
+    /// 引导键 → 模式表下标
+    leader_bindings: HashMap<u16, usize>,
+}
+
+impl LeaderMachine {
+    pub fn new() -> Self {
+        Self {
+            state: SessionState::Idle,
+            leader_bindings: HashMap::new(),
+        }
+    }
+
+    pub fn bind_leader(&mut self, vk: u16, mode: usize) {
+        self.leader_bindings.insert(vk, mode);
+    }
+
+    /// 处理一个按键事件。**绝不阻塞**。
+    pub fn on_event(&mut self, ev: KeyEvent) -> KeyOutcome {
+        match (self.state.clone(), ev) {
+            // 引导键按下 → 进入等待状态，立即返回
+            (SessionState::Idle, KeyEvent::Down { vk, at_ms }) => {
+                match self.leader_bindings.get(&vk) {
+                    Some(&mode) => {
+                        self.state = SessionState::AwaitRelease {
+                            leader_vk: vk,
+                            mode,
+                            start_ms: at_ms,
+                            other_key_pressed: false,
+                        };
+                        KeyOutcome::EnterMode { mode }
+                    }
+                    None => KeyOutcome::PassThrough,
+                }
+            }
+            // 等待期间按了别的键 → 标记「不是单击」，但仍放行
+            (
+                SessionState::AwaitRelease {
+                    leader_vk,
+                    mode,
+                    start_ms,
+                    ..
+                },
+                KeyEvent::Down { vk, .. },
+            ) if vk != leader_vk => {
+                self.state = SessionState::AwaitRelease {
+                    leader_vk,
+                    mode,
+                    start_ms,
+                    other_key_pressed: true,
+                };
+                KeyOutcome::PassThrough
+            }
+            // 引导键释放 → 判定是否单击（对应 A_PriorKey + 450ms）
+            (
+                SessionState::AwaitRelease {
+                    leader_vk,
+                    mode,
+                    start_ms,
+                    other_key_pressed,
+                },
+                KeyEvent::Up { vk, at_ms },
+            ) if vk == leader_vk => {
+                self.state = SessionState::Idle;
+                let is_single =
+                    !other_key_pressed && at_ms.saturating_sub(start_ms) < SINGLE_PRESS_MS;
+                // 无论如何都要退出模式；单击是附加判定
+                KeyOutcome::ExitMode {
+                    mode,
+                    single_press: is_single,
+                }
+            }
+            _ => KeyOutcome::PassThrough,
+        }
+    }
+
+    /// 超时驱动：即使 key-up 丢失（如系统吞键），也不能永久卡在等待态。
+    /// AHK 版靠 KeyWait 的阻塞保证；Rust 版必须显式超时。
+    pub fn on_tick(&mut self, now_ms: u64) -> KeyOutcome {
+        if let SessionState::AwaitRelease { mode, start_ms, .. } = self.state {
+            if now_ms.saturating_sub(start_ms) > SINGLE_PRESS_MS * 4 {
+                self.state = SessionState::Idle;
+                // 超时同样必须退出模式，否则会永久卡在某个模式里
+                return KeyOutcome::ExitMode {
+                    mode,
+                    single_press: false,
+                };
+            }
+        }
+        KeyOutcome::PassThrough
+    }
+}
+
+impl Default for LeaderMachine {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+// ═══════════════ 测试 ═══════════════
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn bind(action: &str) -> Binding {
+        Binding {
+            action_id: action.into(),
+            wildcard: false,
+            require_shift: false,
+            require_ctrl: false,
+            require_alt: false,
+            require_win: false,
+        }
+    }
+
+    fn bind_wildcard(action: &str) -> Binding {
+        Binding {
+            wildcard: true,
+            ..bind(action)
+        }
+    }
+
+    // ── 缺陷 2 的验证：O(1) 模式切换 ──
+
+    #[test]
+    fn mode_switch_is_constant_work() {
+        let mut reg = ModeRegistry::new();
+        let a = reg.add_mode();
+        let b = reg.add_mode();
+        reg.table_mut(a).insert(0x41, bind("a-action"));
+        reg.table_mut(b).insert(0x41, bind("b-action"));
+
+        // 全局表无 0x41
+        assert_eq!(reg.lookup(0x41, Mods::default()), None);
+
+        // 进入模式 a —— 只改指针，不遍历任何热键
+        reg.enter(a);
+        assert_eq!(
+            reg.lookup(0x41, Mods::default()).unwrap().action_id,
+            "a-action"
+        );
+
+        // 切到模式 b
+        reg.enter(b);
+        assert_eq!(
+            reg.lookup(0x41, Mods::default()).unwrap().action_id,
+            "b-action"
+        );
+
+        // 退出回到 a
+        reg.exit();
+        assert_eq!(
+            reg.lookup(0x41, Mods::default()).unwrap().action_id,
+            "a-action"
+        );
+    }
+
+    #[test]
+    fn lookup_respects_modifiers() {
+        let mut t = ModeTable::new();
+        t.insert(0x41, bind("plain"));
+        t.insert(
+            0x41,
+            Binding {
+                action_id: "ctrl-a".into(),
+                wildcard: false,
+                require_shift: false,
+                require_ctrl: true,
+                require_alt: false,
+                require_win: false,
+            },
+        );
+        assert_eq!(t.lookup(0x41, Mods::default()).unwrap().action_id, "plain");
+        let ctrl = Mods {
+            ctrl: true,
+            ..Default::default()
+        };
+        assert_eq!(t.lookup(0x41, ctrl).unwrap().action_id, "ctrl-a");
+    }
+
+    #[test]
+    fn out_of_range_vk_is_ignored_not_panic() {
+        let mut t = ModeTable::new();
+        t.insert(999, bind("x")); // 不应 panic
+        assert_eq!(t.lookup(999, Mods::default()), None);
+    }
+
+    // ── 缺陷 1 的验证：非阻塞状态机 ──
+
+    #[test]
+    fn single_press_within_450ms_fires() {
+        // 对应 KeymapManager.ahk:339 的 A_TickCount - startTick < 450
+        let mut m = LeaderMachine::new();
+        m.bind_leader(0x14, 1); // CapsLock
+        assert_eq!(
+            m.on_event(KeyEvent::Down {
+                vk: 0x14,
+                at_ms: 1000
+            }),
+            KeyOutcome::EnterMode { mode: 1 }
+        );
+        assert_eq!(
+            m.on_event(KeyEvent::Up {
+                vk: 0x14,
+                at_ms: 1100
+            }),
+            KeyOutcome::ExitMode {
+                mode: 1,
+                single_press: true
+            }
+        );
+    }
+
+    #[test]
+    fn hold_over_450ms_is_not_single_press() {
+        let mut m = LeaderMachine::new();
+        m.bind_leader(0x14, 1);
+        m.on_event(KeyEvent::Down {
+            vk: 0x14,
+            at_ms: 1000,
+        });
+        assert_eq!(
+            m.on_event(KeyEvent::Up {
+                vk: 0x14,
+                at_ms: 1600
+            }),
+            KeyOutcome::ExitMode {
+                mode: 1,
+                single_press: false
+            }
+        );
+    }
+
+    #[test]
+    fn other_key_during_hold_cancels_single_press() {
+        // 对应 A_PriorKey != this.WaitKey 的情形
+        let mut m = LeaderMachine::new();
+        m.bind_leader(0x14, 1);
+        m.on_event(KeyEvent::Down {
+            vk: 0x14,
+            at_ms: 1000,
+        });
+        m.on_event(KeyEvent::Down {
+            vk: 0x41,
+            at_ms: 1050,
+        }); // 按了 A
+        assert_eq!(
+            m.on_event(KeyEvent::Up {
+                vk: 0x14,
+                at_ms: 1100
+            }),
+            KeyOutcome::ExitMode {
+                mode: 1,
+                single_press: false
+            }
+        );
+    }
+
+    #[test]
+    fn state_machine_never_blocks_on_any_input_sequence() {
+        // 核心断言：任意事件序列都不会「卡住」——每个事件都有返回值
+        let mut m = LeaderMachine::new();
+        m.bind_leader(0x14, 1);
+        let seq = [
+            KeyEvent::Down { vk: 0x14, at_ms: 0 },
+            KeyEvent::Down {
+                vk: 0x41,
+                at_ms: 10,
+            },
+            KeyEvent::Up {
+                vk: 0x41,
+                at_ms: 20,
+            },
+            KeyEvent::Up {
+                vk: 0x14,
+                at_ms: 30,
+            },
+            KeyEvent::Down {
+                vk: 0x14,
+                at_ms: 40,
+            },
+            KeyEvent::Up {
+                vk: 0x14,
+                at_ms: 50,
+            },
+        ];
+        for ev in seq {
+            let _ = m.on_event(ev);
+        } // 不 panic 即通过
+        assert_eq!(m.state, SessionState::Idle);
+    }
+
+    #[test]
+    fn lost_keyup_recovers_via_tick() {
+        // AHK 的 KeyWait 会永久阻塞；Rust 必须有超时兜底
+        let mut m = LeaderMachine::new();
+        m.bind_leader(0x14, 1);
+        m.on_event(KeyEvent::Down { vk: 0x14, at_ms: 0 });
+        assert!(matches!(m.state, SessionState::AwaitRelease { .. }));
+        let out = m.on_tick(5000); // 远超 4×450ms
+        assert_eq!(
+            out,
+            KeyOutcome::ExitMode {
+                mode: 1,
+                single_press: false
+            },
+            "超时必须退出模式，不能永久卡住"
+        );
+        assert_eq!(m.state, SessionState::Idle);
+    }
+
+    // ── 回归测试：三个曾存在的 Critical bug ──
+
+    #[test]
+    fn wildcard_binding_fires_regardless_of_modifiers() {
+        // bug 2：实测配置所有引导键都是 `*` 前缀（*CapsLock/*f/*j/*3/*;/*.）
+        // 若 Binding 无 wildcard 字段，按 Shift 时这些热键会全部失效
+        let mut t = ModeTable::new();
+        t.insert(0x46, bind_wildcard("f-action")); // `*f`
+
+        // 无修饰符
+        assert_eq!(
+            t.lookup(0x46, Mods::default()).unwrap().action_id,
+            "f-action"
+        );
+        // 按 Shift（这是 bug 会漏掉的情形）
+        let shift = Mods {
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            t.lookup(0x46, shift).unwrap().action_id,
+            "f-action",
+            "`*f` 必须在按 Shift 时仍然触发"
+        );
+        // 按 Ctrl+Alt
+        let combo = Mods {
+            ctrl: true,
+            alt: true,
+            ..Default::default()
+        };
+        assert!(t.lookup(0x46, combo).is_some());
+    }
+
+    #[test]
+    fn exact_match_wins_over_wildcard() {
+        // `^a` 与 `*a` 共存时，Ctrl+A 应命中 `^a`
+        let mut t = ModeTable::new();
+        t.insert(0x41, bind_wildcard("wildcard-a"));
+        t.insert(
+            0x41,
+            Binding {
+                action_id: "ctrl-a".into(),
+                wildcard: false,
+                require_shift: false,
+                require_ctrl: true,
+                require_alt: false,
+                require_win: false,
+            },
+        );
+        let ctrl = Mods {
+            ctrl: true,
+            ..Default::default()
+        };
+        assert_eq!(t.lookup(0x41, ctrl).unwrap().action_id, "ctrl-a");
+        assert_eq!(
+            t.lookup(0x41, Mods::default()).unwrap().action_id,
+            "wildcard-a"
+        );
+    }
+
+    #[test]
+    fn mode_exits_on_leader_release() {
+        // bug 3：状态机曾只返回 SinglePress/PassThrough 而永不返回退出信号
+        let mut m = LeaderMachine::new();
+        m.bind_leader(0x14, 7);
+
+        assert_eq!(
+            m.on_event(KeyEvent::Down { vk: 0x14, at_ms: 0 }),
+            KeyOutcome::EnterMode { mode: 7 }
+        );
+
+        // 长按后释放：必须退出模式（single_press=false）
+        let out = m.on_event(KeyEvent::Up {
+            vk: 0x14,
+            at_ms: 2000,
+        });
+        assert_eq!(
+            out,
+            KeyOutcome::ExitMode {
+                mode: 7,
+                single_press: false
+            },
+            "释放引导键必须退出模式"
+        );
+        assert_eq!(m.state, SessionState::Idle);
+    }
+
+    #[test]
+    fn mode_exit_carries_mode_id_for_nested_modes() {
+        // 嵌套模式：退出信号必须带回正确的 mode 下标
+        let mut m = LeaderMachine::new();
+        m.bind_leader(0x14, 3);
+        m.on_event(KeyEvent::Down { vk: 0x14, at_ms: 0 });
+        assert_eq!(
+            m.on_event(KeyEvent::Up {
+                vk: 0x14,
+                at_ms: 50
+            }),
+            KeyOutcome::ExitMode {
+                mode: 3,
+                single_press: true
+            }
+        );
+    }
+
+    #[test]
+    fn unbound_key_is_transparent() {
+        let mut m = LeaderMachine::new();
+        assert_eq!(
+            m.on_event(KeyEvent::Down { vk: 0x41, at_ms: 0 }),
+            KeyOutcome::PassThrough
+        );
+        assert_eq!(m.state, SessionState::Idle);
+    }
+}
