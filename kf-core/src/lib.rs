@@ -29,6 +29,7 @@
 #![forbid(unsafe_op_in_unsafe_fn)]
 
 pub mod action;
+pub mod chord;
 pub mod config;
 pub mod expr;
 pub mod hotkey;
@@ -36,6 +37,7 @@ pub mod mouse;
 pub mod platform;
 
 pub use action::{Action, ActionContext, ActionError, ActionRegistry, ActionSource};
+pub use chord::{parse_ahk_hotkey, ParsedHotkey};
 pub use expr::{eval, lex, parse, Expr, Host, Value};
 pub use hotkey::{Binding, KeyEvent, KeyOutcome, LeaderMachine, ModeRegistry, ModeTable, Mods};
 pub use mouse::{MouseAction, MouseSpeed};

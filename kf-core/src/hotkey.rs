@@ -149,6 +149,14 @@ impl ModeRegistry {
     pub fn depth(&self) -> usize {
         self.stack.len()
     }
+
+    /// 已注册的模式表总数（含初始的全局表）。
+    ///
+    /// 与 [`Self::depth`] 的区别：`depth` 是**栈深度**（当前嵌套了几层），
+    /// `table_count` 是**表数量**（一共建了几个模式）。混用会导致日志误导。
+    pub fn table_count(&self) -> usize {
+        self.tables.len()
+    }
 }
 
 impl Default for ModeRegistry {

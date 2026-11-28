@@ -1,0 +1,353 @@
+//! KeyFlux Rust 引擎 —— 阶段 1：**影子记录器**。
+//!
+//! # 这个程序做什么
+//!
+//! 1. 加载真实 `config.json`，用 `kf-core` 建热键表
+//! 2. 装 `WH_KEYBOARD_LL` 全局低级键盘钩子
+//! 3. **只记录，绝不拦截** —— 钩子回调永远返回 `CallNextHookEx`
+//! 4. 把「按键 + 热键表判定结果」写入日志，供与 AHK 实际行为比对
+//!
+//! # 安全保证（阶段 1 的全部意义就在于此）
+//!
+//! - 回调内**零阻塞**：只推无锁 channel，不查配置、不做 IO、不加锁
+//! - 回调**永远** `CallNextHookEx`：即使判定命中也只记录，不吞键
+//! - 进程退出即卸载钩子（系统自动回收），不会残留
+//!
+//! # 用法
+//!
+//! ```text
+//! kf-engine.exe --config <path-to-config.json> [--log <path>]
+//! ```
+//!
+//! 默认 config = 当前目录的 `../data/config.json`。
+//!
+//! # 已知限制（刻意为之）
+//!
+//! - 不处理鼠标钩子（`MouseKeymap` 相关本轮不验证）
+//! - 不实现窗口条件（`winTitle` / `windowGroupID`）——判定只看 vk + 修饰符
+//! - 不执行动作，只报告「会命中哪个动作」
+
+use std::collections::HashMap;
+use std::io::Write;
+use std::sync::mpsc::{self, Sender};
+use std::sync::OnceLock;
+use std::time::{Duration, Instant};
+
+use kf_core::chord::{is_pseudo_hotkey, parse_ahk_hotkey};
+use kf_core::config::legacy::LegacyConfig;
+use kf_core::hotkey::{KeyEvent, KeyOutcome, LeaderMachine, ModeRegistry, Mods};
+
+#[cfg(windows)]
+mod win_impl {
+    use super::*;
+    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+    use windows::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_C_EVENT};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CallNextHookEx, DispatchMessageW, PeekMessageW, SetWindowsHookExW, TranslateMessage,
+        UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, PM_REMOVE, WH_KEYBOARD_LL, WM_KEYDOWN,
+        WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    };
+
+    /// 钩子线程 → 主线程的事件。
+    #[derive(Debug, Clone, Copy)]
+    pub struct RawEvent {
+        pub vk: u16,
+        pub down: bool,
+        /// 系统消息时间戳（毫秒）
+        pub time_ms: u64,
+    }
+
+    static TX: OnceLock<Sender<RawEvent>> = OnceLock::new();
+
+    /// 退出标志。Ctrl+C 时置 false，主循环据此退出并卸载钩子。
+    pub static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+    /// Ctrl+C 处理器：只置标志，不做清理（清理在主循环退出后做）。
+    unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> windows::core::BOOL {
+        use std::sync::atomic::Ordering;
+        RUNNING.store(false, Ordering::SeqCst);
+        let _ = CTRL_C_EVENT; // 保留常量导入，说明只处理 Ctrl+C 语义
+        windows::core::BOOL(1)
+    }
+
+    /// 注册 Ctrl+C 处理器。
+    pub fn install_ctrl_handler() {
+        unsafe {
+            let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
+        }
+    }
+
+    /// 是否仍在运行。
+    pub fn running() -> bool {
+        RUNNING.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 低级键盘钩子回调。
+    ///
+    /// 🔴 三条铁律：
+    ///   1. **绝不阻塞** —— 只做一次 channel send（unbounded/无锁）
+    ///   2. **绝不吞键** —— 无条件 `CallNextHookEx`
+    ///   3. **绝不 panic** —— 任何 `unsafe` 读取都在 ncode>=0 守卫内
+    unsafe extern "system" fn kb_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        unsafe {
+            if ncode >= 0 {
+                let data = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+                let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+                let is_up = matches!(wparam.0 as u32, WM_KEYUP | WM_SYSKEYUP);
+                if down || is_up {
+                    if let Some(tx) = TX.get() {
+                        // send 失败（主线程已退出）也无所谓，忽略即可
+                        let _ = tx.send(RawEvent {
+                            vk: data.vkCode as u16,
+                            down,
+                            time_ms: data.time as u64,
+                        });
+                    }
+                }
+            }
+            // 🔴 永远放行 —— 这是阶段 1「零风险」的核心
+            CallNextHookEx(None, ncode, wparam, lparam)
+        }
+    }
+
+    /// 读取当前修饰符状态。
+    ///
+    /// 用 `GetAsyncKeyState` 而非解析事件流，因为它反映的是**此刻**的真实状态，
+    /// 不受漏事件影响。
+    pub fn current_mods() -> Mods {
+        unsafe {
+            let down = |vk: i32| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
+            Mods {
+                shift: down(VK_SHIFT.0 as i32),
+                ctrl: down(VK_CONTROL.0 as i32),
+                alt: down(VK_MENU.0 as i32),
+                win: down(VK_LWIN.0 as i32) || down(VK_RWIN.0 as i32),
+            }
+        }
+    }
+
+    /// 安装钩子。返回需要保持存活的 HHOOK。
+    pub fn install(tx: Sender<RawEvent>) -> Result<HHOOK, String> {
+        let _ = TX.set(tx);
+        unsafe {
+            let hmod = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
+            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), Some(hmod.into()), 0)
+                .map_err(|e| format!("SetWindowsHookExW: {e}"))?;
+            Ok(hook)
+        }
+    }
+
+    /// 卸载钩子。
+    pub fn uninstall(hook: HHOOK) {
+        unsafe {
+            let _ = UnhookWindowsHookEx(hook);
+        }
+    }
+
+    /// 抽一次消息队列（钩子需要消息泵才工作）。
+    pub fn pump_once() {
+        unsafe {
+            let mut msg = MSG::default();
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+    }
+}
+
+// ───────────────────────── 主程序 ─────────────────────────
+
+fn main() {
+    let args: Vec<String> = std::env::args().collect();
+    let config_path = arg_value(&args, "--config").unwrap_or_else(|| {
+        let mut p = std::env::current_exe().unwrap_or_default();
+        p.pop();
+        p.push("data");
+        p.push("config.json");
+        p.to_string_lossy().into_owned()
+    });
+    let log_path = arg_value(&args, "--log");
+
+    println!("kf-engine (shadow recorder) —— 只记录，不拦截");
+    println!("config: {config_path}");
+
+    // 1. 加载配置
+    let text = match std::fs::read_to_string(&config_path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("读取配置失败: {e}");
+            std::process::exit(2);
+        }
+    };
+    let cfg = match LegacyConfig::from_json(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("解析配置失败: {e}");
+            std::process::exit(2);
+        }
+    };
+    println!(
+        "已加载: {} 个模式, {} 个叶子字段",
+        cfg.keymaps.len(),
+        cfg.count_leaves()
+    );
+
+    // 2. 建热键表
+    let mut registry = ModeRegistry::new();
+    let mut leader = LeaderMachine::new();
+    let mut mode_names: HashMap<usize, String> = HashMap::new();
+    // 模式 0 是全局表；为每个真实 keymap 分配一个下标
+    for km in cfg.keymaps.iter() {
+        if km.hotkey.is_empty() || is_pseudo_hotkey(&km.hotkey) {
+            continue;
+        }
+        match parse_ahk_hotkey(&km.hotkey) {
+            Ok(parsed) => {
+                let idx = registry.add_mode();
+                registry.table_mut(idx).insert(
+                    parsed.vk,
+                    parsed.to_binding(format!("leader:{}:{}", km.name, km.hotkey)),
+                );
+                leader.bind_leader(parsed.vk, idx);
+                mode_names.insert(idx, km.name.clone());
+                println!(
+                    "  模式[{idx}] {:?} -> vk=0x{:02X} wildcard={}",
+                    km.name, parsed.vk, parsed.wildcard
+                );
+            }
+            Err(e) => println!("  跳过 {:?} / {}: {e}", km.name, km.hotkey),
+        }
+    }
+
+    // 2.5 dry-run：只加载配置 + 建表，不装钩子，打印摘要后退出。
+    //     用途：验证配置可解析、热键可解析，且**零副作用**（不碰键盘）。
+    if args.iter().any(|a| a == "--dry-run") {
+        println!(
+            "
+--dry-run: 配置与热键表均已就绪，不安装钩子。"
+        );
+        println!("  模式表数: {}", registry.table_count());
+        println!("  dry-run 通过。");
+        return;
+    }
+
+    // 3. 装钩子
+    let (tx, rx) = mpsc::channel::<win_impl::RawEvent>();
+    // 钩子 handle 必须存活到进程退出；进程结束时系统自动卸载，无需显式 Unhook
+    let _hook = match win_impl::install(tx) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("安装钩子失败: {e}");
+            std::process::exit(3);
+        }
+    };
+    println!("钩子已安装。按 Ctrl+C 退出。所有按键都会被记录但**不会**被拦截。");
+
+    // 4. 日志文件
+    let mut log_file = log_path.and_then(|p| std::fs::File::create(&p).ok());
+
+    let started = Instant::now();
+    let base_ms = {
+        // 用一个单调起点换算 data.time（系统 tick），避免依赖开机时长
+        // 这里只用于日志排序，不参与判定
+        0u64
+    };
+
+    // 5. 事件循环（Ctrl+C 退出）
+    win_impl::install_ctrl_handler();
+    let mut last_tick: u64 = 0;
+    while win_impl::running() {
+        win_impl::pump_once();
+
+        while let Ok(raw) = rx.try_recv() {
+            let mods = win_impl::current_mods();
+            let at_ms = started.elapsed().as_millis() as u64;
+            let ev = if raw.down {
+                KeyEvent::Down { vk: raw.vk, at_ms }
+            } else {
+                KeyEvent::Up { vk: raw.vk, at_ms }
+            };
+            let outcome = leader.on_event(ev);
+            let _ = base_ms;
+
+            // 查表：看当前模式下这个 vk 命中什么
+            let hit = registry.lookup(raw.vk, mods);
+
+            // 系统 tick 间隔：用于观察按键节奏（也可与 AHK 日志对齐）
+            let gap = raw.time_ms.saturating_sub(last_tick);
+            last_tick = raw.time_ms;
+            let line = format!(
+                "[{:>8}ms +{:>4}ms] {} vk=0x{:02X} mods={}{}{}{} hit={:?} outcome={:?}",
+                started.elapsed().as_millis(),
+                gap,
+                if raw.down { "DOWN" } else { "UP  " },
+                raw.vk,
+                if mods.ctrl { "C" } else { "-" },
+                if mods.alt { "A" } else { "-" },
+                if mods.shift { "S" } else { "-" },
+                if mods.win { "W" } else { "-" },
+                hit.map(|b| b.action_id.as_str()),
+                outcome
+            );
+            println!("{line}");
+            if let Some(f) = log_file.as_mut() {
+                let _ = writeln!(f, "{line}");
+                let _ = f.flush();
+            }
+
+            // 应用模式切换（影子模式也要维护栈，否则判定不准）
+            apply_outcome(&outcome, &mut registry, &mode_names);
+        }
+
+        std::thread::sleep(Duration::from_millis(5));
+    }
+
+    win_impl::uninstall(_hook);
+    println!("钩子已卸载，退出。");
+}
+
+/// 把状态机输出应用到模式栈（影子模式下只影响后续判定，不影响真实系统）。
+fn apply_outcome(
+    outcome: &KeyOutcome,
+    registry: &mut ModeRegistry,
+    names: &HashMap<usize, String>,
+) {
+    match outcome {
+        KeyOutcome::EnterMode { mode } => {
+            registry.enter(*mode);
+            println!(
+                "  -> 进入模式 {} (深度 {})",
+                names.get(mode).map(|s| s.as_str()).unwrap_or("?"),
+                registry.depth()
+            );
+        }
+        KeyOutcome::ExitMode { mode, single_press } => {
+            registry.exit();
+            println!(
+                "  -> 退出模式 {} (single_press={}) 深度 {}",
+                names.get(mode).map(|s| s.as_str()).unwrap_or("?"),
+                single_press,
+                registry.depth()
+            );
+        }
+        _ => {}
+    }
+}
+
+fn arg_value(args: &[String], flag: &str) -> Option<String> {
+    args.iter()
+        .position(|a| a == flag)
+        .and_then(|i| args.get(i + 1))
+        .cloned()
+}
+
+#[cfg(not(windows))]
+fn main() {
+    eprintln!("kf-engine 目前只支持 Windows");
+    std::process::exit(1);
+}

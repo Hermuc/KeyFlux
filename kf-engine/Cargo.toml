@@ -1,0 +1,32 @@
+# kf-engine —— KeyFlux Rust 引擎（阶段 1：影子记录器）。
+#
+# 本阶段目标：装低级键盘钩子但**绝不拦截**，把「按键序列 + 热键表判定结果」
+# 写入日志，供与 AHK 实际行为逐事件比对。
+#
+# 安全保证：
+#   1. 钩子回调**永远**返回 CallNextHookEx —— 不吞任何键
+#   2. 回调内不做 IO、不查配置、不加锁 —— 只推无锁 channel
+#   3. Ctrl+C 可随时退出，退出时显式卸载钩子
+
+[package]
+name = "kf-engine"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.79"
+description = "KeyFlux Rust engine - stage 1 shadow recorder"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+kf-core = { path = "../kf-core" }
+serde_json = "1.0"
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_System_Console",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_WindowsAndMessaging",
+] }
