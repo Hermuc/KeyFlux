@@ -322,9 +322,36 @@ mod win_impl {
                             //    （`handle_esearch_key`），它们不能落到命令框里，
                             //    否则命令框会把它当输入。
                             if ESEARCH_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
-                                // 控制键交给引擎判定，其余放行。
-                                let is_nav = matches!(vk, 0x0D | 0x1B | 0x26 | 0x28 | 0x08);
-                                if !is_nav {
+                                // 🔴 抢前台必须在**放行之前**做，且必须在钩子回调里。
+                                //
+                                //    两个理由叠在一起：
+                                //      1. `SetForegroundWindow` 有前台锁 —— 只有**当前前台进程**调用
+                                //         才生效。钩子回调正是那个时刻（刚收到用户按键）；主循环晚
+                                //         了几毫秒，锁已失效，调用静默失败。
+                                //      2. 字符键下面会 `return CallNextHookEx` **立即放行** ——
+                                //         抢前台若写在那之后，字符键永远走不到。
+                                //
+                                //    实测证据：命令框 `IsWindowVisible=True` 但没有焦点，放行的字符
+                                //    落到了别的前台窗口。AHK 版也在钩子里调 `SetForegroundWindow`
+                                //    （`EverythingHost.ahk:448-451`）。
+                                //
+                                //    只做一次：`swap(false)` 语义保证。
+                                if ESEARCH_NEEDS_FOCUS
+                                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                                {
+                                    let _ = crate::commandbox::activate_search();
+                                }
+                                // 🔴 只放行**会产生字符**的键（字母/数字/符号/空格）。
+                                //
+                                //    不能用「排除几个导航键」的黑名单写法 —— Round 93 就是这么写的，
+                                //    is_nav 漏了 CapsLock，结果**搜索模式下按 CapsLock 关不掉命令框**
+                                //    （用户实际踩到）。黑名单天然会漏，白名单才是对的。
+                                //
+                                //    交给引擎的键：
+                                //      · CapsLock —— 再次按下 = 关闭命令框（ABBR_BOX_VISIBLE 分支）
+                                //      · Esc / 回车 / ↑↓ / 退格 —— 搜索会话自己处理（handle_esearch_key）
+                                //      · 修饰键 / F 键 / 其它 —— 引擎原有语义
+                                if keychar::vk_to_char(vk).is_some() {
                                     return CallNextHookEx(None, ncode, wparam, lparam);
                                 }
                             }
@@ -1159,6 +1186,39 @@ fn main() {
     //
     // 用法：`kf-engine --menu-test`，2 秒后自动按 `2`（模拟用户选择），
     // 打印选中项后退出。加 `--menu-test-wait` 则等人按键。
+
+    // 2.56 --box-test：命令框连通性自检。
+    //
+    // 用途：`find_command_box()` 走 `FindWindowW`，而探针用 `EnumWindows` 能看到
+    // 窗口却 `FindWindowW` 找不到 —— 这种「窗口存在但查不到」必须由**引擎自己**
+    // 判定，跨进程探针分不清是权限、窗口站还是类名不匹配。
+    //
+    // 输出：句柄、`WM_GETTEXTLENGTH` 返回值、一次真实 `WM_GETTEXT` 读回。
+    if args.iter().any(|a| a == "--box-test") {
+        println!("=== 命令框连通性自检 ===");
+        match commandbox::find_command_box() {
+            Some(h) => {
+                println!("  find_command_box -> hwnd={:?}", h.0);
+                let text = commandbox::read_box_text(h);
+                println!("  read_box_text    -> {:?}", text);
+            }
+            None => {
+                println!("  find_command_box -> None（FindWindowW 查不到）");
+                println!("  尝试启动命令框...");
+                match commandbox::ensure_running() {
+                    Ok(()) => println!("  ensure_running -> Ok"),
+                    Err(e) => println!("  ensure_running -> Err({e})"),
+                }
+                // 给它 2 秒建窗
+                std::thread::sleep(std::time::Duration::from_millis(2000));
+                match commandbox::find_command_box() {
+                    Some(h) => println!("  重试 -> hwnd={:?}", h.0),
+                    None => println!("  重试 -> 仍然 None"),
+                }
+            }
+        }
+        return;
+    }
     if args.iter().any(|a| a == "--menu-test") {
         use kf_core::samenu::{build_menu, MenuEntryRef};
         let refs = [
@@ -2891,6 +2951,14 @@ static ESEARCH_SESSION: std::sync::Mutex<Option<kf_core::esession::Session>> =
 ///    漏同步的后果：搜索模式不放行物理键 → 命令框收不到字符 → 检索词永远为空。
 static ESEARCH_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// 「下一次按键时要抢前台」—— 给钩子回调用的**一次性**标志。
+///
+/// 🔴 `SetForegroundWindow` 有前台锁：只有当前前台进程调用才生效。
+///    主循环发 0x404 时锁已失效（实测：命令框可见但没焦点，字符落到别处）。
+///    必须趁钩子回调那一刻（刚收到用户按键）发。
+static ESEARCH_NEEDS_FOCUS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// 当前搜索结果（供 ↑↓ 导航与回车打开）。
 static ESEARCH_HITS: std::sync::Mutex<Vec<searchbridge::Hit>> = std::sync::Mutex::new(Vec::new());
 
@@ -2933,8 +3001,10 @@ fn handle_esearch_char(ch: char) -> Option<()> {
     match intent {
         kf_core::esession::Intent::EnterSearch => {
             // 进搜索模式：激活命令框（摘 NOACTIVATE、自取前台焦点）、置徽标。
-            let _ = commandbox::activate_search();
             let _ = commandbox::post(commandbox::APP_BADGE_SHOW, 0, 0);
+            // 🔴 不在这里调 `activate_search()` —— 前台锁已失效，调用静默失败。
+            //    置标志，让**钩子回调**在下一次按键时发（那时本进程是前台）。
+            ESEARCH_NEEDS_FOCUS.store(true, std::sync::atomic::Ordering::SeqCst);
             // 同步给钩子：从这一刻起放行物理键，让命令框自己收字符。
             ESEARCH_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
             println!("  · Everything 搜索模式");
@@ -3148,6 +3218,19 @@ fn handle_esearch_key(vk: u16) -> bool {
         }
         kf_core::esession::Intent::OpenSelected => {
             esearch_open_selected();
+            true
+        }
+        kf_core::esession::Intent::Cancel => {
+            // Esc：结束搜索会话 + 关命令框（带 cancel 音效）。
+            //
+            // 🔴 必须在这里做，不能「交给引擎」—— 引擎没有 EndKey 机制，
+            //    生产配置的 CapsLock 模式也没有 Escape 子热键（实测 31 条里没有），
+            //    交出去就是死键。详见 `kf_core::esession::Intent::Cancel`。
+            println!("  · Everything 搜索取消（Esc）");
+            esearch_end();
+            let _ = commandbox::cancel();
+            ABBR_CLOSE_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+            ABBR_BOX_VISIBLE.store(false, std::sync::atomic::Ordering::SeqCst);
             true
         }
         _ => true,

@@ -112,22 +112,78 @@ es.exe -n 3 "*.txt"  → Error 8: Everything IPC not found
 Rust 版若不放行则命令框收不到字符；放行后主循环又转发一份就双份。
 两处必须同时改对，只改一处都是错的。
 
-### 2.4.2 搜索模式的真机验证受阻于权限
+### 2.4.2 搜索模式的真机验证受阻于**前台锁**，不是权限
 
-引擎通过计划任务运行在 `RunLevel=Highest`（高完整性），
-而探针脚本是普通权限。UIPI 会拦掉低完整性进程向高完整性窗口的
-`SetForegroundWindow` / `SetFocus`，命令框拿不到焦点 → 字符落到别处。
+Round 93 更正了 Round 92 的判断：不是 UIPI 权限问题，是 `SetForegroundWindow` 的**前台锁**。
 
-实测确认：
+规则：只有**当前前台进程**调用 `SetForegroundWindow` 才生效。
+
+实测证据链：
 
 ```text
-管理员: False
-前台进程: marktext   ← 字符落到了这里，不是命令框
-引擎日志: · Everything 搜索模式   ← 触发键与状态机工作正常
+引擎自检 --box-test：
+  find_command_box -> hwnd=0x150c56      ← 引擎自己能找到，不是权限问题
+  read_box_text    -> ""                  ← 读回通道正常
+
+命令框状态：
+  IsWindowVisible -> True                ← 可见，0x401 生效
+  前台窗口是命令框 -> False               ← 但没焦点
 ```
 
-所以「命令框收不到 abc」**不是代码 bug，是探针权限不足**。
-要真机验证必须在计划任务里跑探针（同完整性），本轮未做。
+为什么探针测不出来：探针用 `keybd_event` 注入按键，真实前台是别的窗口，
+引擎收到钩子回调时本进程**不持有前台锁**，`SetForegroundWindow` 静默失败。
+真人在键盘上按键时，前台就是用户正在用的窗口，行为不同。
+
+因此 `activate_search()` 放在哪里都有这个问题 —— 已改为在**钩子回调里**
+（`ESEARCH_NEEDS_FOCUS` + `swap`）调用，这是能拿到前台锁的最早时刻，
+与 AHK 版（`EverythingHost.ahk:448-451` 直接在钩子里调 `SetForegroundWindow`）一致。
+
+🔴 **该路径在自动化探针下无法验证，必须由用户手动按 CapsLock 实测。**
+
+### 2.4.3 Round 93 修的第 8 个 bug：抢前台在放行之后
+
+Round 92 把抢前台写在字符放行**之后**：
+
+```rust
+if ESEARCH_ACTIVE { if !is_nav { return CallNextHookEx(...); } }  // ← 字符键在这里就 return 了
+if ESEARCH_ACTIVE { if NEEDS_FOCUS.swap(false) { activate_search(); } }  // ← 永远走不到
+```
+
+字符键永远不会到达抢前台那段。已重排为：先抢前台，再放行。
+
+### 2.4.4 旧结论的更正
+
+Round 92 写的「UIPI 拦截」是**错误判断**，已作废：
+
+- 探针与引擎同为普通权限（`管理员: False` 对两边都成立）
+- 引擎自检 `--box-test` 能正常拿到句柄与读回文本
+- 真正原因是前台锁 + 探针无法模拟真人前台状态
+
+### 2.4.6 Round 94 修的第 9、10 个 bug
+
+**#9 黑名单漏键（用户实际踩到）**
+
+Round 93 的搜索模式放行用了黑名单：
+
+```rust
+let is_nav = matches!(vk, 0x0D | 0x1B | 0x26 | 0x28 | 0x08);
+if !is_nav { return CallNextHookEx(...); }
+```
+
+漏了 CapsLock —— **搜索模式下按 CapsLock 关不掉命令框**。
+已改白名单：`if keychar::vk_to_char(vk).is_some() { 放行 }`。
+黑名单天然会漏，白名单才是对的。
+
+**#10 Esc 是死键**
+
+`esession.rs` 原注释：「Esc 交给引擎（EndKey 会让整个会话结束）」。
+那是 **AHK 的假设** —— AHK 用 `InputHook` 的 EndKeys，Esc 让 `ih.Wait()` 返回。
+
+实测：`kf-engine` / `kf-core` 里**没有 EndKey 机制**；生产配置的 CapsLock 模式
+31 个子热键里**也没有 Escape**（`*, *. */ *0 *; *a..*z singlePress`）。
+
+所以「交给引擎」= Esc 变成死键。已改为 `Intent::Cancel`，搜索层自己收：
+结束会话 + `commandbox::cancel()`（带音效）+ 置 `ABBR_CLOSE_REQUESTED`。
 
 ### 2.5 自动拉起 Everything 未实现
 

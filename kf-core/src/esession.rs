@@ -79,6 +79,18 @@ pub enum Intent {
     OpenSelected,
     /// 收起结果列表。
     HideResults,
+    /// 用户按 Esc 取消整个会话（关命令框 + 结束搜索模式）。
+    ///
+    /// # 为什么搜索层必须自己处理 Esc
+    ///
+    /// 原注释写「Esc 交给引擎（EndKey 会让整个会话结束）」—— 那是 **AHK 的假设**。
+    /// AHK 用 InputHook 的 EndKeys 机制，Esc 会让 ih.Wait() 返回；
+    /// Rust 引擎**没有 EndKey 机制**（kf-engine / kf-core 里搜不到），
+    /// 而生产配置的 CapsLock 模式 31 个子热键里**也没有 Escape**
+    /// （实测 config.json：*a..*z / singlePress / *, *. */ *0 *;）。
+    ///
+    /// 所以「交给引擎」= Esc 变成死键，命令框关不掉。搜索层自己收。
+    Cancel,
 }
 
 /// Everything 搜索会话。
@@ -216,8 +228,8 @@ impl Session {
             // ↑ / ↓：移动高亮
             0x26 => Some(Intent::Move(-1)),
             0x28 => Some(Intent::Move(1)),
-            // Esc 交给引擎（EndKey 会让整个会话结束）
-            0x1B => None,
+            // Esc 由搜索层收（引擎没有 EndKey 机制，见 Intent::Cancel 的注释）。
+            0x1B => Some(Intent::Cancel),
             // 退格：交给命令框，检索词经轮询同步
             0x08 => Some(Intent::Swallow),
             _ => None,
@@ -409,8 +421,8 @@ mod tests {
         assert_eq!(s.on_key(0x0D), Some(Intent::OpenSelected));
         assert_eq!(s.on_key(0x26), Some(Intent::Move(-1)));
         assert_eq!(s.on_key(0x28), Some(Intent::Move(1)));
-        // Esc 交给引擎（EndKey 结束整个会话）
-        assert_eq!(s.on_key(0x1B), None);
+        // Esc 由搜索层收 —— 引擎没有 EndKey 机制，交给它就是死键。
+        assert_eq!(s.on_key(0x1B), Some(Intent::Cancel));
     }
 
     #[test]
