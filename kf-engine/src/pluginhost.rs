@@ -275,6 +275,26 @@ pub fn esearch_channel() -> Option<&'static ChannelInfo> {
 ///
 /// 两个路径都在部署树里，却互不相认。历史是用户攒出来的资产，
 /// 迁移时读不到等于清空 —— 比「卸载残留」严重得多。
+/// 从插件设置读一个布尔值。
+///
+/// 约定与 AHK 一致（`QuickSwitch.ahk:73-75`）：值只有字面 `"true"` 算真，
+/// 其余（`"false"`、空、乱写）一律假；**键不存在**返回 `None`，
+/// 让调用方自己决定默认值 —— 默认值属于调用方语义，不该在这里写死。
+///
+/// 读盘/解析失败也返回 `None`：插件设置损坏不该让引擎报错退出。
+pub fn read_bool_setting(
+    settings: &std::path::Path,
+    scope_id: &str,
+    key: &str,
+) -> Option<bool> {
+    use kf_core::pluginconfig::{FsStore, PluginConfig, PluginScope};
+
+    let scope = PluginScope::new(scope_id).ok()?;
+    let cfg = PluginConfig::new(FsStore::new(settings));
+    let v = cfg.get(&scope, key).ok()??;
+    Some(v.trim() == "true")
+}
+
 /// 供主循环复用：QuickSwitch 历史文件路径。
 ///
 /// 🔴 必须走同一个函数，不能在两处各拼一次路径 ——
@@ -308,19 +328,43 @@ fn settings_path(plugins_dir: &std::path::Path) -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from(kf_core::pluginconfig::FILE_NAME))
 }
 
-/// `goto` 的动作体：读历史 → 按推荐排序 → 打开第一条。
+/// `goto` 的动作体：找对话框 → 读历史 → 按推荐排序 → **在对话框内跳到第一条**。
 ///
-/// # 为什么现在只能做到「打开第一条」
+/// # 🔴 这里曾经走错方向
+///
+/// 早先实现是 `open_folder(&top.path)` —— `ShellExecute` 打开一个新的资源管理器窗口。
+/// 那**不是** QuickSwitch 的行为：用户按这个热键时正在文件对话框里，
+/// 期望的是「这个对话框跳到上次用的目录」，而不是桌面上多弹一个窗口。
+///
+/// AHK 原实现（`QuickSwitch.ahk:326-355` 的 `QuickSwitchRun`）走的是
+/// `_QuickSwitchDoJump(h, target)` → `DlgJumpTo(hwnd, path)`，
+/// 全文件没有任何 `Run(` / `ShellExecute` / `explorer.exe`。
+///
+/// 而 `dialoginspector::jump_to` 早就完整移植了（双闸门、Alt+D 回退 Ctrl+L、
+/// 焦点确认、SendInput），却一直没有调用方 —— 写好的安全跳转没人用，
+/// 用的是一条行为不对的捷径。
+///
+/// # 为什么现在只能做到「跳第一条」
 ///
 /// 完整语义是「弹出候选列表让用户选」，而候选列表需要 UI 层
-/// （AHK 的 `QuickSwitchUI.ahk` 7,361 B，Win32 绘制）。
+/// （AHK 的 `QuickSwitchUI.ahk` 7,361 B，Win32 绘制，尚未移植）。
 ///
-/// 🔴 但「打开最常用的一条」是**真实可用**的行为，不是占位：
+/// 🔴 但「跳最常用的一条」是**真实可用**的行为，不是占位：
 ///    用户按一次就跳到最可能的目录。等 UI 层移植后，
 ///    这里改成「弹出列表」即可，排序逻辑不用动。
 fn quick_switch_goto(hist: &std::path::Path, settings: &std::path::Path) -> Result<(), String> {
     use kf_core::quickswitch::{history, rank};
 
+    // ── 先读历史，再找对话框。
+    //
+    // 🔴 顺序是「先历史、后对话框」，与 AHK 的「先对话框」相反，这是刻意的：
+    //
+    //    两个条件都缺时，报哪个错更有用？「还没有切换历史」——
+    //    那是用户能自己解决的状态（先去用一次 QuickSwitch），
+    //    而「不在文件对话框」只是说明当前时机不对，重按即可。
+    //
+    //    更实际的理由：历史检查与窗口无关，可以脱离 GUI 测试；
+    //    反过来（先查对话框）会让「没历史」这条路径在测试里永远走不到。
     let (store, diag) = history::load(hist);
     if diag.bad_lines > 0 {
         println!("    · 历史文件有 {} 行损坏，已跳过", diag.bad_lines);
@@ -328,6 +372,14 @@ fn quick_switch_goto(hist: &std::path::Path, settings: &std::path::Path) -> Resu
     if store.is_empty() {
         return Err("还没有切换历史：先用过一次才会有记录".to_string());
     }
+
+    // ── 找目标对话框。
+    //
+    // 必须**同时**满足「类是 #32770」与「签名判别是文件对话框」，
+    // 否则 `Alt+D` 会落到用户正在用的别的程序上（见 [`current_file_dialog`]）。
+    let hwnd = current_file_dialog().ok_or_else(|| {
+        "当前前台不是文件对话框：QuickSwitch 只在这个对话框里跳转".to_string()
+    })?;
 
     let now = now_unix();
     let ranked = rank::rank_recent(&store, None, now, &rank::ZhText, month_day);
@@ -337,7 +389,7 @@ fn quick_switch_goto(hist: &std::path::Path, settings: &std::path::Path) -> Resu
         "    · 目标 [{}]（{}，访问 {} 次）",
         top.path, top.relative_time, top.count
     );
-    let opened = open_folder(&top.path);
+    let opened = jump_in_dialog(hwnd, &top.path);
 
     // 🔴 记录这次访问 —— 这是**唯一**写入历史的地方。
     //
@@ -429,9 +481,71 @@ fn month_day(ts: i64) -> String {
     format!("{:02}-{:02}", month + 1, rest + 1)
 }
 
-/// 在资源管理器里打开目录。
-fn open_folder(path: &str) -> Result<(), String> {
-    crate::winexec::shell_execute(path, None).map_err(|e| format!("打开目录失败 {path}: {e}"))
+/// 当前前台的**文件对话框**句柄（不是就不返回）。
+///
+/// # 为什么要两道判据
+///
+/// 只看 `#32770` 不够：系统属性页、确认框、错误弹窗都是 `#32770`。
+/// 在那种窗口上发 `Alt+D` 会把地址栏输入打到别处，甚至触发意外操作。
+/// `classify_window` 做的是**签名控件**判别（`Edit id=1148` 等），
+/// 正是为了排除这类误判（见 `dialoginspector` 的模块文档）。
+fn current_file_dialog() -> Option<windows::Win32::Foundation::HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
+
+    // SAFETY: GetForegroundWindow 无入参、无副作用。
+    let hwnd = unsafe { GetForegroundWindow() };
+    if hwnd.0.is_null() {
+        return None;
+    }
+
+    let mut buf = [0u16; 256];
+    // SAFETY: buf 是本栈的 256 个 u16，长度如实传入。
+    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if n <= 0 {
+        return None;
+    }
+    if String::from_utf16_lossy(&buf[..n as usize]) != "#32770" {
+        return None;
+    }
+
+    if crate::dialoginspector::classify_window(hwnd).is_file_dialog() {
+        Some(hwnd)
+    } else {
+        None
+    }
+}
+
+/// 在对话框内跳到目标目录。
+///
+/// # 为什么失败要分类报出来
+///
+/// 五种失败对用户意味着完全不同的事：
+///
+/// - `dir_missing`：那个目录被删了/改名了 —— 用户该从历史里剔除它
+/// - `win_inactive`：对话框不在前台了 —— 用户切走了，重按一次即可
+/// - `focus_fail`：地址栏没抢到焦点 —— 环境问题，值得记日志
+/// - `send_error`：注入按键失败 —— 权限或钩子问题
+///
+/// 糊成一句「跳转失败」等于没报。AHK 也按 `reason` 分类
+/// （`QuickSwitch.ahk:414-417` 只对 `dir_missing` 弹提示）。
+fn jump_in_dialog(hwnd: windows::Win32::Foundation::HWND, path: &str) -> Result<(), String> {
+    match crate::dialoginspector::jump_to(hwnd, path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            let why = match e {
+                crate::dialoginspector::JumpError::DirMissing => {
+                    "目录已不存在（建议从历史里去掉）"
+                }
+                crate::dialoginspector::JumpError::WindowInactive => {
+                    "对话框已不在前台（重按一次）"
+                }
+                crate::dialoginspector::JumpError::FocusFail => "地址栏没抢到焦点",
+                crate::dialoginspector::JumpError::SendError => "注入按键失败",
+                crate::dialoginspector::JumpError::Empty => "目标路径为空",
+            };
+            Err(format!("跳转失败 [{}] {why}: {path}", e.reason()))
+        }
+    }
 }
 
 fn quick_switch_main(
@@ -706,6 +820,46 @@ mod tests {
             host.run_entry("QuickSwitchMain", &api).is_ok(),
             "quick_switch 的入口名必须已注册"
         );
+    }
+
+    /// `read_bool_setting` 只认字面 `"true"`，键不存在返回 `None`。
+    ///
+    /// 🔴 键不存在与「值为 false」必须区分：前者让调用方用自己的默认值
+    ///    （`autoShow` 默认 true），后者是用户明确关掉了。
+    ///    混为一谈会让默认值静默失效 —— 用户没配过就得到「关」。
+    #[test]
+    fn read_bool_setting_distinguishes_missing_from_false() {
+        let dir = std::env::temp_dir().join("kf_bool_setting_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("plugin-settings.json");
+
+        // 1. 文件不存在 —— 一律 None。
+        assert_eq!(read_bool_setting(&p, "quick_switch", "autoShow"), None);
+
+        // 2. 键不存在 —— None。
+        //    🔴 存储是**扁平**键 `"<scope>:<key>"`（见 `pluginconfig::full_key`），
+        //    不是嵌套对象 —— 我第一版按嵌套写，测试立刻红了。
+        std::fs::write(&p, r#"{"other:key":"x"}"#).unwrap();
+        assert_eq!(read_bool_setting(&p, "quick_switch", "autoShow"), None);
+
+        // 3. 明确的 false —— Some(false)，不能当 None。
+        std::fs::write(&p, r#"{"quick_switch:autoShow":"false"}"#).unwrap();
+        assert_eq!(
+            read_bool_setting(&p, "quick_switch", "autoShow"),
+            Some(false),
+            "明确的 false 必须与「没配过」区分开"
+        );
+
+        // 4. true。
+        std::fs::write(&p, r#"{"quick_switch:autoShow":"true"}"#).unwrap();
+        assert_eq!(read_bool_setting(&p, "quick_switch", "autoShow"), Some(true));
+
+        // 5. 乱写的值 —— 按 false（与 AHK 的 `v = "true"` 判定一致）。
+        std::fs::write(&p, r#"{"quick_switch:autoShow":"yes"}"#).unwrap();
+        assert_eq!(read_bool_setting(&p, "quick_switch", "autoShow"), Some(false));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `month_day` 必须给出合法的 `MM-dd`，不能溢出成 `13-xxxxx`。

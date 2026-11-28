@@ -1645,6 +1645,11 @@ fn main() {
     let mut qs_state = quickswitchui::PollState::new();
     // 历史文件与 `goto` 动作同源（见 `pluginhost::history_path`）。
     let qs_history = pluginhost::quick_switch_history_path(&plugins_dir);
+    // `autoShow`：默认 true（`QuickSwitch.ahk:49`）。
+    // 🔴 读不到就按默认 —— 浮层不显示是用户能立刻察觉的退化，
+    //    而配置缺失/写错是偶发的；不该因此让整个功能静默关闭。
+    let qs_auto_show = pluginhost::read_bool_setting(&settings_path, "quick_switch", "autoShow")
+        .unwrap_or(true);
 
     // 🔴 目录要交给宿主：插件动作要读写自己的数据文件（如 history.tsv），
     //    而 `run_entry` 只有 `ApiView`（权限信息），拿不到路径。
@@ -2344,13 +2349,12 @@ fn main() {
         // 🔴 这里只做「到点了吗」的判断（每轮 5ms 一次，很便宜）；
         //    真正的采样与采集按 800ms 节拍跑。
         if qs_poll.should_poll(Instant::now()) {
-            // autoShow 取自插件设置，默认 true（`QuickSwitch.ahk:49`）。
-            // 🔴 读不到就当 true：浮层不显示是用户能立刻察觉的退化，
-            //    而配置读失败是偶发的 —— 宁可按默认行为工作。
-            let auto_show = true;
+            // `autoShow` 在启动时读一次（见上方 `qs_auto_show`）。
+            // 🔴 不在这里每 800ms 读配置文件：那是周期性磁盘 IO，
+            //    而设置改动本来就要重载引擎才生效（与其他设置一致）。
             let outcome = quickswitchpoll::poll_once(
                 &mut qs_state,
-                auto_show,
+                qs_auto_show,
                 Some(qs_history.as_path()),
             );
             if outcome.is_notable() {
