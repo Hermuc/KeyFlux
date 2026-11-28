@@ -37,6 +37,23 @@ pub enum Decision {
         /// 动作 id（`Binding::action_id`）
         action_id: String,
     },
+    /// 吞掉，退出模式**并**执行该模式的 `singlePress` 动作。
+    ///
+    /// # 为什么要单独一个变体
+    ///
+    /// 引导键单击要同时做两件事：退出模式、执行 `singlePress` 动作。
+    /// 用 `SwallowAndRun` 表达不了「也退出模式」（那个变体不碰模式栈），
+    /// 而调用方再补一次 `exit()` 会把栈多弹一层。
+    ///
+    /// # 对应 AHK
+    ///
+    /// `KeymapManager.ahk:339-341`：`KeyWait` 返回后若 `A_PriorKey` 是自己
+    /// 且未超 450ms，调 `SinglePressAction.Run()`；模式出栈由外层 `Activate` 的
+    /// `finally` 负责 —— 两件事在同一击里完成。
+    SwallowExitAndRun {
+        /// 该模式的 `singlePress` 动作 id。空串 = 该模式没配，只退出不执行。
+        action_id: String,
+    },
 }
 
 impl Decision {
@@ -46,9 +63,19 @@ impl Decision {
     }
 
     /// 要执行的动作 id。
+    ///
+    /// 空串视为「无动作」—— `SwallowExitAndRun` 在模式未配 `singlePress` 时
+    /// 也会产生，此时只退出不执行。
     pub fn action_id(&self) -> Option<&str> {
         match self {
             Decision::SwallowAndRun { action_id } => Some(action_id),
+            Decision::SwallowExitAndRun { action_id } => {
+                if action_id.is_empty() {
+                    None
+                } else {
+                    Some(action_id)
+                }
+            }
             _ => None,
         }
     }
@@ -95,6 +122,15 @@ pub struct Gate {
     ///
     /// 内存 256 * 8 = 2KB，常驻 L1。
     down_at: [u64; 256],
+    /// 表下标 → 模式名。装配时由引擎填入。
+    ///
+    /// # 为什么 Gate 自己存一份
+    ///
+    /// 引导键单击要拼出 `"<模式名>:singlePress"` 这个动作 id，
+    /// 而 `ModeRegistry` 只存绑定、不存名字（名字是配置概念，注册表不关心）。
+    ///
+    /// 没有名字就只能生成 `":singlePress"` —— 永远匹配不到任何动作。
+    pub mode_names: std::collections::HashMap<usize, String>,
 }
 
 impl Gate {
@@ -105,6 +141,7 @@ impl Gate {
             in_mode: false,
             exit_and_forward: false,
             down_at: [0; 256],
+            mode_names: std::collections::HashMap::new(),
         }
     }
 
@@ -162,9 +199,23 @@ impl Gate {
                 self.in_mode = true;
                 return Decision::Swallow;
             }
-            KeyOutcome::ExitMode { .. } => {
+            KeyOutcome::ExitMode { single_press, .. } => {
+                // 🔴 退出前先取模式名 —— exit() 之后 current 已弹回全局表，
+                //    那时再查 mode_names 只能拿到 "?"（Round 76 踩过）。
+                let mode_name = self.mode_names.get(&self.registry.current_index()).cloned();
                 self.registry.exit();
                 self.in_mode = self.registry.depth() > 1;
+
+                // 单击判定通过 → 执行该模式的 singlePress 动作。
+                //
+                // 🔴 非单击（长按 / 期间按了别的键）只退出，不执行。
+                //    这是 AHK `A_PriorKey = WaitKey && < 450ms` 的等价判定。
+                if *single_press {
+                    let action_id = mode_name
+                        .map(|n| format!("{n}:singlePress"))
+                        .unwrap_or_default();
+                    return Decision::SwallowExitAndRun { action_id };
+                }
                 return Decision::Swallow;
             }
             KeyOutcome::Swallow => return Decision::Swallow,
@@ -277,6 +328,151 @@ mod tests {
     }
     fn up(vk: u16, at: u64) -> KeyEvent {
         KeyEvent::Up { vk, at_ms: at }
+    }
+
+    /// 无修饰键的 `Mods`。多数测试只关心 vk，不关心修饰状态。
+    fn no_mods() -> Mods {
+        Mods {
+            shift: false,
+            ctrl: false,
+            alt: false,
+            win: false,
+        }
+    }
+
+    // ---- 引导键单击 → singlePress 动作（Round 80）----
+
+    /// 🔴 单击必须同时做两件事：退出模式 + 执行 `singlePress` 动作。
+    ///
+    /// 这条是补的：Round 78 我以为 `singlePress` 没实现，实际是
+    /// `gate.rs:165` 用 `ExitMode { .. }` 把 `single_press` 字段**丢弃**了。
+    /// 单击判定（`hotkey.rs:493`）一直是对的，只是没人消费它。
+    #[test]
+    fn single_press_produces_an_action_not_just_an_exit() {
+        let mut g = Gate::new();
+        let mode = g.registry.add_mode();
+        g.mode_names.insert(mode, "CapsLock".to_string());
+        g.leader.bind_leader(0x14, mode); // CapsLock
+
+        // 按下引导键
+        let d1 = g.decide(
+            KeyEvent::Down {
+                vk: 0x14,
+                at_ms: 1000,
+            },
+            no_mods(),
+        );
+        assert!(d1.blocks(), "引导键按下应被吞掉");
+
+        // 100ms 后松开 —— 期间没按别的键 ⇒ 单击
+        let d2 = g.decide(
+            KeyEvent::Up {
+                vk: 0x14,
+                at_ms: 1100,
+            },
+            no_mods(),
+        );
+        assert!(d2.blocks(), "松开也应吞掉");
+        assert_eq!(
+            d2.action_id(),
+            Some("CapsLock:singlePress"),
+            "单击必须产出 singlePress 动作 id，而不是空"
+        );
+        assert!(
+            matches!(d2, Decision::SwallowExitAndRun { .. }),
+            "必须是新变体"
+        );
+
+        // 模式确实退出了
+        assert_eq!(g.registry.depth(), 1, "单击后应退出模式");
+    }
+
+    /// 长按（超过 450ms）不是单击 ⇒ 只退出，不执行动作。
+    #[test]
+    fn long_hold_exits_without_an_action() {
+        let mut g = Gate::new();
+        let mode = g.registry.add_mode();
+        g.mode_names.insert(mode, "CapsLock".to_string());
+        g.leader.bind_leader(0x14, mode);
+
+        g.decide(
+            KeyEvent::Down {
+                vk: 0x14,
+                at_ms: 1000,
+            },
+            no_mods(),
+        );
+        // 600ms 后松开 ⇒ 不是单击
+        let d = g.decide(
+            KeyEvent::Up {
+                vk: 0x14,
+                at_ms: 1600,
+            },
+            no_mods(),
+        );
+        assert_eq!(d.action_id(), None, "长按不该执行 singlePress");
+        assert!(matches!(d, Decision::Swallow), "长按只退出");
+        assert_eq!(g.registry.depth(), 1);
+    }
+
+    /// 等待期间按了别的键 ⇒ 不是单击。
+    #[test]
+    fn other_key_during_hold_cancels_the_action() {
+        let mut g = Gate::new();
+        let mode = g.registry.add_mode();
+        g.mode_names.insert(mode, "CapsLock".to_string());
+        g.leader.bind_leader(0x14, mode);
+
+        g.decide(
+            KeyEvent::Down {
+                vk: 0x14,
+                at_ms: 1000,
+            },
+            no_mods(),
+        );
+        // 中途按了 A
+        g.decide(
+            KeyEvent::Down {
+                vk: 0x41,
+                at_ms: 1050,
+            },
+            no_mods(),
+        );
+        let d = g.decide(
+            KeyEvent::Up {
+                vk: 0x14,
+                at_ms: 1100,
+            },
+            no_mods(),
+        );
+        assert_eq!(d.action_id(), None, "期间按了别的键就不是单击");
+    }
+
+    /// 🔴 模式名缺失时只退出，不产出 `":singlePress"`。
+    ///
+    /// 拼出空名的动作 id 会永远匹配不到任何动作 —— 静默失效。
+    #[test]
+    fn missing_mode_name_yields_no_action() {
+        let mut g = Gate::new();
+        let mode = g.registry.add_mode();
+        // 故意不填 mode_names
+        g.leader.bind_leader(0x14, mode);
+
+        g.decide(
+            KeyEvent::Down {
+                vk: 0x14,
+                at_ms: 1000,
+            },
+            no_mods(),
+        );
+        let d = g.decide(
+            KeyEvent::Up {
+                vk: 0x14,
+                at_ms: 1100,
+            },
+            no_mods(),
+        );
+        assert_eq!(d.action_id(), None, "没有模式名就不该产出动作");
     }
 
     #[test]

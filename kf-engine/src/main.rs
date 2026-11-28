@@ -1007,6 +1007,12 @@ fn main() {
         let mut gate = Gate::new();
         gate.registry = registry;
         gate.leader = leader;
+        // 🔴 必须把模式名表交给 GATE（Round 80）。
+        //
+        // 引导键单击要拼出 `"<模式名>:singlePress"` 这个动作 id。
+        // 没有名字只能生成 `":singlePress"` —— 永远匹配不到任何动作，
+        // 用户按 CapsLock 不会有任何反应，且**没有任何报错**。
+        gate.mode_names = mode_names.clone();
         win_impl::set_gate(gate);
         win_impl::INTERCEPT.store(true, std::sync::atomic::Ordering::SeqCst);
         println!("  ⚠ 拦截模式已启用：命中的键会被吞掉。按住 Esc 2 秒可强制退出。");

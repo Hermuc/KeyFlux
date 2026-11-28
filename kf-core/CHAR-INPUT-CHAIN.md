@@ -5,31 +5,84 @@
 > 实测现象：拦截模式下按 CapsLock 进模式后立刻退出；再按 a b c 完全无反应
 > （无字符回显、无候选显示）。
 
-## 断点 1：`singlePress` 被有意跳过 —— 会话永远开不起来
+## 断点 1：`singlePress` 的**单击判定**没实现（不是「跳过」）
 
-`binding.rs:105` 与 `:159` 两处都把 `singlePress` 标成 `SkipReason::SinglePress`：
+### 🔴 先纠正一个我自己的错误
 
-```rust
-if key == "singlePress" {
-    plan.skipped.push(Skipped { reason: SkipReason::SinglePress });
-    continue;
+Round 78 我写过「生产配置里 0 个 `typeID 9`，CapsLock 也没有 `singlePress` 字段」。
+**这是错的。** 我当时只查了 `km.get("keys")`，而真实字段名是 `hotkeys`。
+
+实际：**全配置 7 处 `typeID 9`**，其中：
+
+| 路径 | actionValueID |
+|---|---|
+| `keymaps[0]/hotkeys/singlePress[0]` | 6 = `EnterCapslockAbbr` |
+| `keymaps[5]/hotkeys/*/[0]` | 8 |
+| `keymaps[12]/hotkeys/!'[0]` | 2 |
+| `keymaps[12]/hotkeys/!+'[0]` | 1 |
+| `keymaps[12]/hotkeys/#+F23[0]` | 7 |
+| `keymaps[13]/hotkeys/ex[0]` | 3 |
+| `keymaps[13]/hotkeys/se[0]` | 4 |
+
+`keymaps[0]` 就是 `CapsLock` 模式。**缩写功能是配置里真实存在的功能。**
+
+### `binding.rs` 跳过它是对的
+
+`binding.rs:105` / `:159` 把 `singlePress` 标成 `SkipReason::SinglePress` 并 `continue`。
+
+**这不是缺陷。** 因为 `singlePress` **本来就不是一个热键** —— 它是引导键的单击语义。
+AHK 的注册路径（`KeymapManager.ahk:292`）根本不建热键，而是塞进 `SinglePressAction` 列表：
+
+```ahk
+if hotkeyName = "singlePress" {
+  this.SinglePressAction.Add(conditionType, winTitle, wrapper.Bind("singlePress"))
+  return          ; 不建 _Hotkey
 }
 ```
 
-所以**引擎从不注册 `singlePress`**，`EnterCapslockAbbr` 也就从不执行。
+所以「跳过注册」与 AHK 一致。真正缺的是**执行侧**。
 
-### 这不是缺陷，是未实现
+### 真正缺的是单击判定
 
-跳过是**显式**的、有专门的 `SkipReason` 枚举值，启动日志也会打印
-`跳过 [CapsLock] singlePress : SinglePress`。作者知道这里没做。
+`KeymapManager.ahk:335-343`（非鼠标引导键）：
 
-### 生产配置里也没有它
+```ahk
+Wait(startTick) {
+  KeyWait(this.WaitKey)                                    ; 等引导键松开
+  if (A_PriorKey = this.WaitKey && (A_TickCount - startTick < 450)) {
+    this.SinglePressAction.Run()
+  }
+}
+```
 
-遍历 16 个模式的 `keys`，**0 个 `typeID 9`**，`CapsLock` 模式也没有 `singlePress` 字段。
+三个条件缺一不可：
 
-⚠️ 待确认：出厂配置不配 `singlePress`，是「用户自己加」还是「这一版就没这功能」。
-AHK 侧 `EnterCapslockAbbr` 是 typeID 9 内置动作，配置里没有它就不可能被调用 ——
-**说明这份配置在 AHK 版里也开不出缩写会话**。需要对照 AHK 版实机确认。
+| 条件 | 含义 |
+|---|---|
+| `KeyWait(WaitKey)` | 引导键已松开 |
+| `A_PriorKey = WaitKey` | 从按下到松开之间**没按过别的键** |
+| `A_TickCount - startTick < 450` | 450ms 内 |
+
+Rust 侧 `ModeRegistry` 已有 `StackChange::Exited { single_press, .. }` 字段 ——
+**字段存在，但没有代码给它赋值**。这就是缺口。
+
+### 鼠标引导键的额外条件
+
+`:344-370` 对鼠标按钮另有判定：移动超过 10px 就不算单击（兼容鼠标手势软件），
+而是把按键补发给系统。
+
+## 结论修正
+
+| 环节 | 状态 |
+|---|---|
+| `vk → char` | ✅ 已实现 |
+| 字符推进 `SESSION_CHAR` | ✅ 已接线 |
+| `singlePress` 注册 | ✅ **正确跳过**（它不是热键） |
+| **单击判定（450ms + 无中间按键）** | ❌ **未实现** |
+| `EnterCapslockAbbr` 执行 | ⚠️ `sysaction.rs` 有，`winexec.rs` 有写入端，但没人触发 |
+
+**下一步是实现单击判定**，判据就是上面三条 + 鼠标的 10px。
+不需要再问用户 —— 缩写功能确认在用，配置里确实有，AHK 行为已从源码读清。
 
 ## 断点 2：`SESSION_CHAR` 没有发送端
 
