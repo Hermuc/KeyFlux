@@ -118,6 +118,7 @@ impl WindowActionId {
                 | Self::CloseSameClass
                 | Self::MakeDraggable
                 | Self::LoopRelatedWindows
+                | Self::TaskSwitch
         )
     }
 
@@ -139,7 +140,11 @@ impl WindowActionId {
     pub fn sends_system_hotkey(&self) -> bool {
         matches!(
             self,
-            Self::GoToLastWindow | Self::PrevDesktop | Self::NextDesktop | Self::MoveToNextMonitor
+            Self::GoToLastWindow
+                | Self::PrevDesktop
+                | Self::NextDesktop
+                | Self::MoveToNextMonitor
+                | Self::TaskSwitch
         )
     }
 
@@ -346,23 +351,24 @@ mod tests {
             CloseSameClass,
             MakeDraggable,
             LoopRelatedWindows,
+            TaskSwitch,
         ] {
             assert!(a.is_implemented(), "{a:?} 应已实现");
         }
-        // 仍未实现的：这两个需要跨调用持久状态 / 按键时长判定
-        for a in [BindWindow, TaskSwitch] {
-            assert!(!a.is_implemented(), "{a:?} 未实现");
-        }
+        // 只剩这一个：需要跨调用持久状态 + 按键时长判定
+        assert!(!BindWindow.is_implemented(), "BindWindow 未实现");
     }
 
     #[test]
-    fn only_four_actions_send_system_hotkeys() {
+    fn five_actions_send_system_hotkeys() {
         use WindowActionId::*;
-        // 依据 type3_window.ahk:199-213 —— 这四个就是 Send() 一行。
+        // 依据 type3_window.ahk:199-213 与 actions.rs:154 —— 这五个就是 Send() 一行。
         assert!(GoToLastWindow.sends_system_hotkey());
         assert!(PrevDesktop.sends_system_hotkey());
         assert!(NextDesktop.sends_system_hotkey());
         assert!(MoveToNextMonitor.sends_system_hotkey());
+        // actions.rs:154: `km.Map("{hotkey}", _ => Send("^!{{tab}}"), taskSwitch{ctx})`
+        assert!(TaskSwitch.sends_system_hotkey());
         for a in [
             Minimize,
             Maximize,

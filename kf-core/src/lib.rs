@@ -56,6 +56,7 @@ pub mod session;
 pub mod sysaction;
 pub mod textfeature;
 pub mod winaction;
+pub mod windowbind;
 
 pub use action::{Action, ActionContext, ActionError, ActionRegistry, ActionSource};
 pub use actionplan::{ActionPlan, PlanError};
