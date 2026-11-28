@@ -36,6 +36,7 @@ pub mod chord;
 pub mod config;
 pub mod executor;
 pub mod expr;
+pub mod gate;
 pub mod hotkey;
 pub mod mouse;
 pub mod platform;
@@ -53,6 +54,7 @@ pub use chord::{parse_ahk_hotkey, Device, ParsedHotkey};
 pub use config::migrate::WinMatch;
 pub use executor::{ExecError, Executor};
 pub use expr::{eval, lex, parse, Expr, Host, Value};
+pub use gate::{Decision, Gate};
 pub use hotkey::{
     Binding, KeyEvent, KeyOutcome, LeaderMachine, ModeRegistry, ModeTable, Mods, StackChange,
 };

@@ -28,6 +28,7 @@
 //! - 不执行动作，只报告「会命中哪个动作」
 
 use std::io::Write;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
@@ -38,6 +39,7 @@ use kf_core::actionplan::ActionPlan;
 use kf_core::binding::BindingPlan;
 use kf_core::config::legacy::LegacyConfig;
 use kf_core::expr::{EvalError, Host, Value};
+use kf_core::gate::Gate;
 use kf_core::hotkey::{KeyEvent, LeaderMachine, ModeRegistry, Mods, StackChange};
 use kf_core::platform::{FolderResolver, KnownFolder};
 
@@ -47,6 +49,7 @@ mod win_impl {
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_C_EVENT};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::SystemInformation::GetTickCount64;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
@@ -55,6 +58,34 @@ mod win_impl {
         UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, PM_REMOVE, WH_KEYBOARD_LL, WM_KEYDOWN,
         WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
     };
+
+    /// 🔴 拦截判定器。钩子回调里同步访问，所以必须是全局的。
+    ///
+    /// 为什么不用 channel：拦截决定必须**当场**做出（返回 1 还是 CallNextHookEx），
+    /// 不能「先放行、事后再补」。
+    ///
+    /// 为什么不用 Mutex：低级钩子回调里加锁 = 可能卡死全系统键盘。
+    /// 这里改用「回调线程独占」的约定：GATE 只被钩子回调线程访问。
+    /// 主线程只读 `GATE_ACTIVE` 这个原子量。
+    static mut GATE: Option<Gate> = None;
+
+    /// 是否启用拦截。默认 **false** —— 阶段 3 的门禁。
+    ///
+    /// 必须显式 `--intercept` 才打开；关掉时行为与阶段 1 完全一致（只记录不拦）。
+    pub static INTERCEPT: AtomicBool = AtomicBool::new(false);
+
+    /// 看门狗：连续按住 Esc 超过这个时长就强制退出进程，卸载钩子。
+    ///
+    /// 🔴 这是「键盘被自己的钩子锁死」的唯一逃生通道。
+    /// 阈值取 2 秒：正常按 Esc 不会按住这么久，而用户惊慌时第一反应就是狂按 Esc。
+    const PANIC_ESC_MS: u64 = 2000;
+    static ESC_DOWN_SINCE: AtomicU64 = AtomicU64::new(0);
+
+    /// 待执行动作队列（钩子回调 → 主线程）。
+    ///
+    /// 回调里**绝不能**执行动作：SendInput/ShellExecute 都可能阻塞，
+    /// 而低级钩子回调阻塞会被系统直接卸载钩子（LowLevelHooksTimeout）。
+    static ACTIONS: OnceLock<Sender<String>> = OnceLock::new();
 
     /// 钩子线程 → 主线程的事件。
     #[derive(Debug, Clone, Copy)]
@@ -108,17 +139,62 @@ mod win_impl {
                 let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let is_up = matches!(wparam.0 as u32, WM_KEYUP | WM_SYSKEYUP);
                 if down || is_up {
+                    let vk = data.vkCode as u16;
+                    let at = data.time as u64;
+
+                    // ── 看门狗：Esc 按住超过阈值 → 直接退出进程（系统自动卸载钩子）
+                    //
+                    // 🔴 这是「键盘被自己的钩子锁死」的唯一逃生通道。
+                    //    用 GetTickCount 而非 KBDLLHOOKSTRUCT.time：后者是事件时间戳，
+                    //    在长按重复时会被系统按重复间隔刷新，不能反映「按住多久」。
+                    if vk == 0x1B {
+                        if down {
+                            let now = GetTickCount64();
+                            let since = ESC_DOWN_SINCE.load(Ordering::Relaxed);
+                            if since == 0 {
+                                ESC_DOWN_SINCE.store(now, Ordering::Relaxed);
+                            } else if now.saturating_sub(since) >= PANIC_ESC_MS {
+                                // 逃生：立刻结束进程，钩子由系统回收
+                                std::process::exit(9);
+                            }
+                        } else {
+                            ESC_DOWN_SINCE.store(0, Ordering::Relaxed);
+                        }
+                    }
+
                     if let Some(tx) = TX.get() {
                         // send 失败（主线程已退出）也无所谓，忽略即可
                         let _ = tx.send(RawEvent {
-                            vk: data.vkCode as u16,
+                            vk,
                             down,
-                            time_ms: data.time as u64,
+                            time_ms: at,
                         });
+                    }
+
+                    // ── 拦截判定（仅 --intercept 时）
+                    if INTERCEPT.load(Ordering::Relaxed) {
+                        if let Some(gate) = (&raw mut GATE).as_mut().and_then(|g| g.as_mut()) {
+                            let ev = if down {
+                                kf_core::hotkey::KeyEvent::Down { vk, at_ms: at }
+                            } else {
+                                kf_core::hotkey::KeyEvent::Up { vk, at_ms: at }
+                            };
+                            let d = gate.decide(ev, current_mods());
+                            if d.blocks() {
+                                if let Some(action) = d.action_id() {
+                                    // 动作执行必须**离开**钩子回调：这里只排队
+                                    if let Some(q) = ACTIONS.get() {
+                                        let _ = q.send(action.to_string());
+                                    }
+                                }
+                                // 🔴 吞掉：返回 1，不调用 CallNextHookEx
+                                return LRESULT(1);
+                            }
+                        }
                     }
                 }
             }
-            // 🔴 永远放行 —— 这是阶段 1「零风险」的核心
+            // 未命中或未启用拦截 → 放行
             CallNextHookEx(None, ncode, wparam, lparam)
         }
     }
@@ -139,9 +215,22 @@ mod win_impl {
         }
     }
 
+    /// 移交拦截判定器并打开拦截开关。
+    ///
+    /// # Safety 前提
+    ///
+    /// 必须在**装钩子之前**调用：之后 GATE 只被钩子回调线程访问，
+    /// 不再有任何写操作，因此不存在数据竞争。
+    pub fn set_gate(gate: Gate) {
+        unsafe {
+            GATE = Some(gate);
+        }
+    }
+
     /// 安装钩子。返回需要保持存活的 HHOOK。
-    pub fn install(tx: Sender<RawEvent>) -> Result<HHOOK, String> {
+    pub fn install(tx: Sender<RawEvent>, actions: Sender<String>) -> Result<HHOOK, String> {
         let _ = TX.set(tx);
+        let _ = ACTIONS.set(actions);
         unsafe {
             let hmod = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
             let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), Some(hmod.into()), 0)
@@ -269,17 +358,43 @@ fn main() {
         return;
     }
 
+    // 2.6 --intercept：真正接管。默认关闭，必须显式打开。
+    //
+    //     🔴 一旦打开，未命中的键仍然放行，但命中的键会被吞掉。
+    //     逃生通道：连续按住 Esc 2 秒 → 进程退出 → 系统自动卸载钩子。
+    let intercept = args.iter().any(|a| a == "--intercept");
+    // 拦截模式下 registry/leader 的所有权移交给 GATE，主循环改用另一条路径
+    let mut shadow: Option<(ModeRegistry, LeaderMachine)> = None;
+    if intercept {
+        let mut gate = Gate::new();
+        gate.registry = registry;
+        gate.leader = leader;
+        win_impl::set_gate(gate);
+        win_impl::INTERCEPT.store(true, std::sync::atomic::Ordering::SeqCst);
+        println!("  ⚠ 拦截模式已启用：命中的键会被吞掉。按住 Esc 2 秒可强制退出。");
+    } else {
+        shadow = Some((registry, leader));
+        println!("  拦截模式未启用（只记录不拦截）。加 --intercept 打开。");
+    }
+
     // 3. 装钩子
     let (tx, rx) = mpsc::channel::<win_impl::RawEvent>();
+    // 钩子回调只往这里塞「要执行的动作 id」，执行在下面的循环里做
+    let (atx, arx) = mpsc::channel::<String>();
     // 钩子 handle 必须存活到进程退出；进程结束时系统自动卸载，无需显式 Unhook
-    let hook = match win_impl::install(tx) {
+    let hook = match win_impl::install(tx, atx) {
         Ok(h) => h,
         Err(e) => {
             eprintln!("安装钩子失败: {e}");
             std::process::exit(3);
         }
     };
-    println!("钩子已安装。按 Ctrl+C 退出。所有按键都会被记录但**不会**被拦截。");
+    if intercept {
+        println!("钩子已安装（**拦截模式**）。命中的键会被吞掉；未命中的键正常放行。");
+        println!("按 Ctrl+C 退出，或按住 Esc 2 秒强制退出。");
+    } else {
+        println!("钩子已安装。按 Ctrl+C 退出。所有按键都会被记录但**不会**被拦截。");
+    }
 
     // 4. 日志文件（缓冲写：每秒 flush 一次，避免每键一次系统调用拖慢消费）
     let mut log_file = log_path.and_then(|p| std::fs::File::create(&p).ok());
@@ -299,6 +414,23 @@ fn main() {
         // 先泵消息 —— 钩子必须靠消息泵才能持续收到回调
         win_impl::pump_once();
 
+        // ── 执行钩子排队过来的动作
+        //
+        // 🔴 必须在这里做，不能在钩子回调里：SendInput / ShellExecute 都可能阻塞，
+        //    而低级钩子回调阻塞会被系统直接卸载钩子（LowLevelHooksTimeout）。
+        {
+            const MAX_ACTIONS: usize = 8;
+            let mut n = 0;
+            while n < MAX_ACTIONS {
+                let Ok(action_id) = arx.try_recv() else { break };
+                n += 1;
+                match run_action_by_id(&action_id, &cfg) {
+                    Ok(()) => println!("  ▶ 执行 [{action_id}] 完成"),
+                    Err(e) => println!("  ✗ 执行 [{action_id}] 失败: {e}"),
+                }
+            }
+        }
+
         // 🔴 每轮最多处理 MAX_BATCH 个事件：
         //    若写成 `while let Ok(..) = rx.try_recv()`，打字时事件不断，
         //    这个内层循环可以长时间不返回，饿死上面的消息泵，
@@ -316,10 +448,14 @@ fn main() {
             } else {
                 KeyEvent::Up { vk: raw.vk, at_ms }
             };
-            let outcome = leader.on_event(ev);
+            // 拦截模式下 registry/leader 归 GATE 所有，主循环只记原始事件
+            let Some((reg, lead)) = shadow.as_mut() else {
+                continue;
+            };
+            let outcome = lead.on_event(ev);
 
             // 查表必须在 apply 之前：表示「按这个键时，当前模式里它绑了什么」
-            let hit = registry.lookup(raw.vk, mods);
+            let hit = reg.lookup(raw.vk, mods);
 
             let gap = match last_tick {
                 Some(prev) => raw.time_ms.saturating_sub(prev),
@@ -343,7 +479,7 @@ fn main() {
             pending.push(line);
 
             // 应用模式切换，并检测状态机与栈是否失步
-            let change = registry.apply(outcome);
+            let change = reg.apply(outcome);
             if change.is_desync() {
                 let warn = format!("  !! 失步（状态机与模式栈不一致）: {change:?}");
                 println!("{warn}");
@@ -354,7 +490,7 @@ fn main() {
                         let msg = format!(
                             "  -> 进入模式 {} (深度 {})",
                             mode_names.get(&m).map(|s| s.as_str()).unwrap_or("?"),
-                            registry.depth()
+                            reg.depth()
                         );
                         println!("{msg}");
                         pending.push(msg);
@@ -368,7 +504,7 @@ fn main() {
                             "  -> 退出模式 {} (single_press={}) 深度 {}",
                             mode_names.get(&expected).map(|s| s.as_str()).unwrap_or("?"),
                             single_press,
-                            registry.depth()
+                            reg.depth()
                         );
                         println!("{msg}");
                         pending.push(msg);
@@ -491,19 +627,30 @@ fn local_time() -> (u16, u16, u16, u16, u16) {
 }
 
 /// 执行单个动作（受控验证）。
+/// 按 id 找到动作并执行。**不含任何打印**（钩子热路径上调用）。
+fn run_action_by_id(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
+    let mut ex = winexec::WinExecutor::from_env();
+    ex.scroll_lines = cfg.options.scroll.once_line_count_value();
+    let host = RealHost::new();
+    for (km, key, act) in cfg.all_actions() {
+        if format!("{}:{}", km.name, key) == action_id {
+            let plan = ActionPlan::from_legacy(act, &host).map_err(|e| e.to_string())?;
+            return plan.execute(&mut ex).map_err(|e| e.to_string());
+        }
+    }
+    Err(format!("找不动作: {action_id}"))
+}
+
 fn run_exec_test(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
     let mut ex = winexec::WinExecutor::from_env();
-    // 滚动行数来自 options.scroll.onceLineCount（实测默认 1）
     ex.scroll_lines = cfg.options.scroll.once_line_count_value();
     println!(
         "  exec-test {action_id}  (allow_input={} dry_run={})",
         ex.allow_input, ex.dry_run
     );
-
     let host = RealHost::new();
     for (km, key, act) in cfg.all_actions() {
-        let id = format!("{}:{}", km.name, key);
-        if id == action_id {
+        if format!("{}:{}", km.name, key) == action_id {
             let plan = ActionPlan::from_legacy(act, &host).map_err(|e| e.to_string())?;
             println!("  plan = {plan:?}");
             return plan.execute(&mut ex).map_err(|e| e.to_string());
