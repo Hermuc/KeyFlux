@@ -340,6 +340,83 @@ pub fn activate_search_sync() -> Result<(), String> {
     Ok(())
 }
 
+/// 把命令框带到前台，并确认焦点真的在它身上。
+///
+/// # 为什么必须由**引擎**调用，不能让命令框自己做
+///
+/// `SetForegroundWindow` 有前台锁：只有**持有最近输入事件的进程**才有豁免。
+///
+/// AHK 版的注释把这条说得很透（`EverythingHost.ahk:440-445`）：
+///
+/// > 引擎的输入钩子收到了最近输入事件 ⇒ 引擎调 `SetForegroundWindow` 有权成功；
+/// > 而命令框自身进程从未收到输入 ⇒ 它自己的 `SetForegroundWindow` 会被前台锁拒绝。
+/// > （2026-10-04 用户实测「输入不了文字」的根因：0x404 只摘了 NOACTIVATE，
+/// >  但框进程的前台锁豁免不存在，SetForegroundWindow 静默失败 → 键盘继续流向原窗口）
+///
+/// 所以 0x404 里命令框自己调 `SetForegroundWindow`（`wndproc.rs:385`）注定失败 ——
+/// 这与同步还是异步无关，是**调用者用错了进程**。
+///
+/// # 三层兜底（对应 `CommandDisplay.ahk:172-206`）
+///
+/// 1. `SetForegroundWindow` —— 引擎在钩子回调里调用，有前台锁豁免
+/// 2. `AttachThreadInput` + `SetFocus` —— 不受前台激活锁限制，跨线程强制焦点
+/// 3. 回读确认 —— 用 `GetForegroundWindow` 验证，不假设成功
+///
+/// 返回 `true` 表示焦点已确认在命令框。
+pub fn bring_to_foreground(box_hwnd: HWND) -> bool {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, SetForegroundWindow};
+
+    // ── 第 1 层：SetForegroundWindow
+    unsafe {
+        let _ = SetForegroundWindow(box_hwnd);
+    }
+    if wait_foreground(box_hwnd, 20, 20) {
+        return true;
+    }
+
+    // ── 第 2 层：AttachThreadInput + SetFocus
+    //
+    // 不受前台激活锁限制：把本线程的输入队列附加到命令框线程，
+    // 此时 SetFocus 才允许跨线程设置焦点。用完立即 detach ——
+    // 不 detach 会让两个线程共享输入队列，键鼠事件会串。
+    unsafe {
+        let mut pid = 0u32;
+        let target_tid = GetWindowThreadProcessId(box_hwnd, Some(&mut pid));
+        let cur_tid = GetCurrentThreadId();
+        if target_tid != 0 && target_tid != cur_tid {
+            let attached = AttachThreadInput(cur_tid, target_tid, true).as_bool();
+            if attached {
+                let _ = SetFocus(Some(box_hwnd));
+                let _ = AttachThreadInput(cur_tid, target_tid, false);
+            }
+        } else {
+            // 同线程（不该发生：命令框是独立进程），直接 SetFocus。
+            let _ = SetFocus(Some(box_hwnd));
+        }
+    }
+
+    wait_foreground(box_hwnd, 10, 20)
+}
+
+/// 轮询等命令框成为前台窗口。
+///
+/// `tries` 次 × `interval_ms` 毫秒。NOACTIVATE 窗口的激活可能慢一拍
+/// （`CommandDisplay.ahk:189` 的注释），所以要等而不是假设立即成功。
+fn wait_foreground(box_hwnd: HWND, tries: u32, interval_ms: u64) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    for _ in 0..tries {
+        if unsafe { GetForegroundWindow() } == box_hwnd {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(interval_ms));
+    }
+    // 最后一次回读：循环里已经 sleep 过，这里不再等。
+    let fg = unsafe { GetForegroundWindow() };
+    fg == box_hwnd
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

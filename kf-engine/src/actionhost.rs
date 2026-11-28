@@ -131,7 +131,6 @@ fn run_with_dir(target: &str, dir: &str) -> Result<(), String> {
     result
 }
 
-
 /// 弹菜单让用户按序号选一条规则，返回选中的下标。
 ///
 /// 对应 AHK `SelectedAction._RunMenu`（`Menu.ahk:10-120`）。
@@ -225,8 +224,6 @@ pub fn run_menu(layout: &kf_core::samenu::MenuLayout) -> Option<usize> {
 
     chosen
 }
-
-
 
 #[cfg(test)]
 mod tests {

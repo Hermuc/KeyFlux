@@ -339,7 +339,21 @@ mod win_impl {
                                 if ESEARCH_NEEDS_FOCUS
                                     .swap(false, std::sync::atomic::Ordering::SeqCst)
                                 {
+                                    // 🔴 抢前台必须由**引擎**做，不能让命令框自己做。
+                                    //
+                                    //    `SetForegroundWindow` 的前台锁只豁免「持有最近输入事件的进程」
+                                    //    = 引擎（它的钩子刚收到按键）。命令框进程从未收到输入，它自己调
+                                    //    必然被拒 —— 这与同步/异步无关，是**调用者用错了进程**。
+                                    //    AHK 版的注释记录了这次真机实测（`EverythingHost.ahk:440-445`）。
+                                    //
+                                    //    顺序：先让命令框进搜索模式（摘 NOACTIVATE），
+                                    //    再由引擎抢前台 + 回读确认。
                                     let _ = crate::commandbox::activate_search_sync();
+                                    if let Some(box_hwnd) = crate::commandbox::find_command_box() {
+                                        if !crate::commandbox::bring_to_foreground(box_hwnd) {
+                                            println!("  ! 命令框抢前台失败（焦点仍在别处）");
+                                        }
+                                    }
                                 }
                                 // 🔴 只放行**会产生字符**的键（字母/数字/符号/空格）。
                                 //

@@ -236,6 +236,46 @@ std::thread::spawn(move || {
 只在钩子回调里 `swap(false)` 消费。用户进搜索后没打字就关命令框，
 标志残留 `true`，下次进搜索会白抢一次前台。`esearch_end()` 里补上清除。
 
+### 2.4.9 Round 97 修的第 15 个 bug：抢前台用错了进程
+
+这是搜索焦点问题的**真正根因**，前四轮（92-96）全在错的层面打转。
+
+`SetForegroundWindow` 的前台锁只豁免**持有最近输入事件的进程**。
+
+我一直把 `SetForegroundWindow` 放在**命令框进程**的 0x404 处理里
+（`command-input/src/wndproc.rs:385`）。命令框进程从未收到键盘输入，
+它自己调必然被前台锁拒绝 —— **与同步/异步无关，是调用者用错了进程**。
+
+AHK 版的注释把这条记录得很清楚（`EverythingHost.ahk:440-445`）：
+
+> 引擎的输入钩子收到了最近输入事件 ⇒ 引擎调 `SetForegroundWindow` 有权成功；
+> 而命令框自身进程从未收到输入 ⇒ 它自己的 `SetForegroundWindow` 会被前台锁拒绝。
+> （2026-10-04 用户实测「输入不了文字」的根因）
+
+## 修法：引擎侧三层兜底
+
+新增 `commandbox::bring_to_foreground()`，对应 `CommandDisplay.ahk:172-206`：
+
+1. `SetForegroundWindow` —— 引擎在钩子回调里调用，有前台锁豁免
+2. `AttachThreadInput` + `SetFocus` —— 不受前台激活锁限制，跨线程强制焦点
+3. `GetForegroundWindow` 回读确认 —— 不假设成功，失败会打印日志
+
+🔴 `AttachThreadInput` 用完必须 detach，否则两个线程共享输入队列、键鼠事件会串。
+
+## 我在这件事上浪费了四轮
+
+| 轮次 | 我以为的根因 | 实际 |
+|---|---|---|
+| 92 | UIPI 权限 | 探针权限不足（误判） |
+| 93 | 黑名单漏键 | 真 bug，但不是焦点问题 |
+| 94 | 抢前台在 return 之后 | 真 bug，但不是焦点问题 |
+| 95 | PostMessage 异步 | 真 bug，但不是焦点问题 |
+| 96 | 状态量复位 | 真 bug，但不是焦点问题 |
+| **97** | **调用者进程错了** | **真根因** |
+
+教训：连续多次「修了但症状不变」时，说明找错了层。应该去读**原实现是怎么做的**，
+而不是继续在自己的实现里找。AHK 的注释里写着答案，我从第一轮就该去读它。
+
 ### 2.5 自动拉起 Everything 未实现
 
 `ChannelInfo.everything_exe` 探到了但没用 —— `-startup` 静默拉起 + 轮询探活
