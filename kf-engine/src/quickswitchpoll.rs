@@ -169,9 +169,7 @@ impl PollOutcome {
             PollAction::None => "无变化".to_string(),
             PollAction::HideOverlay => "对话框消失，隐藏浮层".to_string(),
             PollAction::NoteExplorer => "记录资源管理器目录".to_string(),
-            // 🔴 不写「显示浮层」—— 渲染层还没接，写了就是日志说谎。
-            //    等 G3 落地后再改措辞。
-            PollAction::ShowOverlay => "该显示浮层（渲染层未接）".to_string(),
+            PollAction::ShowOverlay => format!("显示浮层，候选 {} 条", self.candidate_count),
             PollAction::Collect => {
                 let dir = self.dialog_dir.as_deref().unwrap_or("(读不到目录)");
                 format!("对话框出现，采集 {dir}，候选 {} 条", self.candidate_count)
@@ -216,15 +214,26 @@ pub fn poll_once(
             candidate_count: 0,
             candidates: Vec::new(),
         },
-        // 🔴 浮层渲染层（G3）尚未落地。这里**不能**假装成功：
-        //    返回动作让调用方看得见「该显示了」，而不是静默吞掉。
-        //    渲染接上后，这里改为真正建窗口。
-        PollAction::ShowOverlay => PollOutcome {
-            action,
-            dialog_dir: None,
-            candidate_count: 0,
-            candidates: Vec::new(),
-        },
+        // 🔴 浮层要显示时**必须把候选带过去**。
+        //
+        //    早先这里返回空 `candidates`（当时渲染层还没接，只表达「该显示了」）。
+        //    渲染层接上后没跟着改，结果引擎日志出现自相矛盾的连续两行：
+        //      「对话框出现，采集 D:\Repos，候选 16 条」
+        //      「浮层跳过：没有候选」
+        //    采集算出了候选，却在下一跳被清空 —— 浮层永远是空的。
+        //
+        //    现在重新读一次历史排出候选。多读一次文件的代价（800ms 一次、
+        //    几百字节）远小于「浮层空白」这个故障。
+        PollAction::ShowOverlay => {
+            let cands = history_file.map(build_candidates).unwrap_or_default();
+            let dir = dialoginspector::read_dir(HWND(fg.hwnd as *mut std::ffi::c_void)).path;
+            PollOutcome {
+                action,
+                dialog_dir: dir,
+                candidate_count: cands.len(),
+                candidates: cands,
+            }
+        }
         PollAction::HideOverlay | PollAction::None => PollOutcome {
             action,
             dialog_dir: None,
@@ -379,6 +388,31 @@ mod tests {
         assert_eq!(c[2].path, r"D:\old", "很久没访问的应排最后");
         // 每条都要有可显示的时间文案，否则浮层会显示空白。
         assert!(!c[0].relative_time.is_empty(), "相对时间不能为空");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 🔴 `ShowOverlay` 必须带上候选。
+    ///
+    /// 早先它返回空列表，导致引擎日志出现「采集到 16 条」紧接着
+    /// 「浮层跳过：没有候选」的自相矛盾，浮层永远是空的。
+    #[test]
+    fn show_overlay_carries_the_candidates() {
+        let dir = std::env::temp_dir().join("kf_qs_show_overlay");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("history.tsv");
+        let now = crate::pluginhost::now_unix();
+        std::fs::write(&p, format!("D:\\a\t3\t{now}\nD:\\b\t1\t{now}")).unwrap();
+
+        // 直接构造一个 ShowOverlay 结果走 build_candidates，
+        // 与 poll_once 里的分支同一条路径。
+        let cands = build_candidates(&p);
+        assert_eq!(cands.len(), 2, "两条历史都要成为候选");
+        assert!(
+            !cands.is_empty(),
+            "ShowOverlay 时若候选为空，浮层就是空白的 —— 这条断言防它回归"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

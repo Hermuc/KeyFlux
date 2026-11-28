@@ -411,7 +411,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             if !hdc.is_invalid() {
-                paint(hdc, &ps);
+                let w = PANEL.lock().ok().and_then(|p| *p).map(|p| p.w).unwrap_or(400);
+                paint(hdc, &ps, w);
                 let _ = EndPaint(hwnd, &ps);
             }
         }
@@ -465,7 +466,7 @@ fn hit_row(px: i32, py: i32) -> Option<usize> {
 }
 
 /// 实际绘制：底色 + 每行文本。
-unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, ps: &PAINTSTRUCT) {
+unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, ps: &PAINTSTRUCT, panel_w: i32) {
 
     let spec = SPEC.lock().ok().and_then(|s| *s).unwrap_or_default();
     let rows = ROWS.lock().map(|r| r.clone()).unwrap_or_default();
@@ -521,23 +522,43 @@ unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, ps: &PAINTSTRUCT) {
             let _ = DeleteObject(hb.into());
         }
 
+        // 🔴 行文本是 `<路径>\t<附加信息>`，必须**分开画**。
+        //
+        //    早先整行交给 `DrawTextW`，制表符被画成零宽，
+        //    结果 `D:\UserData\Downloads30 次 · 1 小时前` ——
+        //    路径和次数粘在一起，看起来像路径的一部分。
+        //
+        //    现在按 `\t` 切开：路径用主色画左边，附加信息用灰字画右边。
+        let (main, extra) = match text.split_once('\t') {
+            Some((a, b)) => (a, b),
+            None => (text.as_str(), ""),
+        };
+
+        // 左侧：路径，占大头。
         SetTextColor(hdc, COLORREF(TEXT));
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        let mut wide: Vec<u16> = main.encode_utf16().collect();
         let mut rc = RECT {
             left: 8,
             top: y + 2,
-            right: 4096,
+            right: panel_w - 96,
             bottom: y + spec.row_h,
         };
         // DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS
-        // 🔴 不能同时用 DT_CALCRECT 与 DT_END_ELLIPSIS（同用宽度无意义）。
-        DrawTextW(
-            hdc,
-            &mut wide,
-            &mut rc,
-            // DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS
-            DRAW_TEXT_FORMAT(0x0020 | 0x0004 | 0x8000),
-        );
+        DrawTextW(hdc, &mut wide, &mut rc, DRAW_TEXT_FORMAT(0x0020 | 0x0004 | 0x8000));
+
+        // 右侧：附加信息，灰字，右对齐。
+        if !extra.is_empty() {
+            SetTextColor(hdc, COLORREF(TEXT_DIM));
+            let mut w2: Vec<u16> = extra.encode_utf16().collect();
+            let mut rc2 = RECT {
+                left: panel_w - 96,
+                top: y + 2,
+                right: panel_w - 6,
+                bottom: y + spec.row_h,
+            };
+            // DT_SINGLELINE | DT_VCENTER | DT_RIGHT
+            DrawTextW(hdc, &mut w2, &mut rc2, DRAW_TEXT_FORMAT(0x0020 | 0x0004 | 0x0002));
+        }
     }
 
     SelectObject(hdc, old_font);
