@@ -309,6 +309,26 @@ mod win_impl {
                                 return LRESULT(1);
                             }
 
+                            // 🔴 Everything 搜索模式下**放行物理键**。
+                            //
+                            //    AHK 版靠 `EverythingHost.UnlockForSearch(ih)` 让物理键
+                            //    透传到命令框（`EverythingSession.ahk:188`），框内文本是
+                            //    检索词唯一真源，引擎靠 WM_GETTEXT 轮询读回。
+                            //
+                            //    Rust 版若不在这里放行，钩子会把字符吞掉，命令框一个字符
+                            //    都收不到 —— 检索词永远是空的，搜索结果永远是空的。
+                            //
+                            //    只放行**字符键**：↑↓/回车/Esc 由搜索会话自己处理
+                            //    （`handle_esearch_key`），它们不能落到命令框里，
+                            //    否则命令框会把它当输入。
+                            if ESEARCH_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
+                                // 控制键交给引擎判定，其余放行。
+                                let is_nav = matches!(vk, 0x0D | 0x1B | 0x26 | 0x28 | 0x08);
+                                if !is_nav {
+                                    return CallNextHookEx(None, ncode, wparam, lparam);
+                                }
+                            }
+
                             let d = gate.decide(ev, current_mods());
                             // 诊断开关：`KF_DEBUG_DECIDE=1` 时打印每次判定的结果。
                             //
@@ -1236,6 +1256,7 @@ fn main() {
     let (mtx, mrx) = mpsc::channel::<(u16, Option<String>)>(); // 命令框输入会话的字符通道
     let (stx, srx) = mpsc::channel::<char>();
     let _ = SESSION_CHAR.set(stx);
+    esearch_init_channel();
     // 🔴 先记录钩子线程 —— 之后的热重载要靠它判断能否安全替换 GATE。
     //    必须在 install 之前：install 之后回调随时可能触发。
     win_impl::record_hook_thread();
@@ -1779,6 +1800,23 @@ fn main() {
             }
         }
 
+        // ── Everything 搜索：检索词轮询
+        //
+        // 对应 AHK 的 `_SyncQuery`（`EverythingSession.ahk:460`，SetTimer 40ms）。
+        // 命令框自己持有输入缓冲，引擎靠 WM_GETTEXT 读回 —— 不轮询的话
+        // 用户打字后结果列表不更新。
+        //
+        // 🔴 必须门控：主循环每 5ms 一轮（=200 次/秒），而 `find_command_box()`
+        //    走 `FindWindowW`（系统调用，遍历窗口链）。无脑每轮查 = 每秒 200 次
+        //    系统调用，纯浪费。只在搜索模式真的活跃时才查。
+        // 收后台查询的结果（非阻塞）。
+        esearch_drain_results();
+        if esearch_is_active() {
+            if let Some(box_hwnd) = commandbox::find_command_box() {
+                esearch_poll(box_hwnd);
+            }
+        }
+
         // ── 命令框输入会话
         //
         // 缩写输入是跨多次按键的过程，状态在 InputSession 里。
@@ -1787,15 +1825,6 @@ fn main() {
         // 🔴 命中后**不立即执行**：终止字符要经 EchoTerminalChar 补投，
         //    需要 1~2 个绘制周期才上屏（用户实测「最后一个字母不显示」）。
         //    故记下待执行时间，到点再跑 —— 主循环每轮都在跑，天然是定时器。
-        // ── Everything 搜索：检索词轮询
-        //
-        // 对应 AHK 的 `_SyncQuery`（`EverythingSession.ahk:460`，SetTimer 40ms）。
-        // 命令框自己持有输入缓冲，引擎靠 WM_GETTEXT 读回 —— 不轮询的话
-        // 用户打字后结果列表不更新。
-        if let Some(box_hwnd) = commandbox::find_command_box() {
-            esearch_poll(box_hwnd);
-        }
-
         {
             const MAX_CHARS: usize = 32;
             let mut cn = 0;
@@ -1953,9 +1982,16 @@ fn main() {
                 // 而用户此刻的意图是「在搜索结果里选一项」。
                 if handle_esearch_key(raw.vk) {
                     // 搜索层消费了，跳过缩写与热键处理。
-                } else if let Some(tx) = SESSION_CHAR.get() {
-                    if let Some(ch) = keychar::vk_to_char(raw.vk) {
-                        let _ = tx.send(ch);
+                } else if !esearch_is_active() {
+                    // 🔴 搜索模式活跃时**不再转发字符**。
+                    //
+                    //    钩子在搜索模式下放行物理键（见 `kb_proc` 里的
+                    //    `ESEARCH_ACTIVE` 分支），字符已经由命令框原生接收。
+                    //    这里再发一份会变成双份输入 —— 用户打 `a` 出现 `aa`。
+                    if let Some(tx) = SESSION_CHAR.get() {
+                        if let Some(ch) = keychar::vk_to_char(raw.vk) {
+                            let _ = tx.send(ch);
+                        }
                     }
                 }
             }
@@ -2848,6 +2884,13 @@ fn run_selected_action_menu(
 static ESEARCH_SESSION: std::sync::Mutex<Option<kf_core::esession::Session>> =
     std::sync::Mutex::new(None);
 
+/// 搜索模式是否活跃 —— **给钩子回调用的原子镜像**。
+///
+/// 🔴 钩子回调不能加锁（`WH_KEYBOARD_LL` 回调里拿锁会阻塞键盘，见 GATE 的约束）。
+///    所以会话状态变了之后必须把 `is_active()` 同步到这个原子量。
+///    漏同步的后果：搜索模式不放行物理键 → 命令框收不到字符 → 检索词永远为空。
+static ESEARCH_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// 当前搜索结果（供 ↑↓ 导航与回车打开）。
 static ESEARCH_HITS: std::sync::Mutex<Vec<searchbridge::Hit>> = std::sync::Mutex::new(Vec::new());
 
@@ -2865,6 +2908,7 @@ fn esearch_begin() {
 
 /// 会话结束时调用。
 fn esearch_end() {
+    ESEARCH_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
     if let Ok(mut g) = ESEARCH_SESSION.lock() {
         if let Some(s) = g.as_mut() {
             s.end();
@@ -2891,6 +2935,8 @@ fn handle_esearch_char(ch: char) -> Option<()> {
             // 进搜索模式：激活命令框（摘 NOACTIVATE、自取前台焦点）、置徽标。
             let _ = commandbox::activate_search();
             let _ = commandbox::post(commandbox::APP_BADGE_SHOW, 0, 0);
+            // 同步给钩子：从这一刻起放行物理键，让命令框自己收字符。
+            ESEARCH_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
             println!("  · Everything 搜索模式");
             Some(())
         }
@@ -2909,6 +2955,14 @@ fn handle_esearch_char(ch: char) -> Option<()> {
 /// 对应 AHK 的 `_SyncQuery`（`EverythingSession.ahk:460`，40ms 一次）。
 /// 不轮询的话用户打字后列表不更新。
 fn esearch_poll(box_hwnd: HWND) {
+    // 🔴 先读文本，**不持锁**。
+    //
+    //    `read_box_text` 是跨进程 `SendMessageW`（WM_GETTEXT），命令框忙时要等。
+    //    持锁读会把锁占住几百毫秒 —— 而 `esearch_drain_results` 与
+    //    `handle_esearch_key` 都要拿同一把锁，等于把主循环也堵住。
+    //    读文本不需要会话状态，先做完再进锁。
+    let text = commandbox::read_box_text(box_hwnd);
+
     let Ok(mut g) = ESEARCH_SESSION.lock() else {
         return;
     };
@@ -2918,7 +2972,6 @@ fn esearch_poll(box_hwnd: HWND) {
     if !s.is_active() {
         return;
     }
-    let text = commandbox::read_box_text(box_hwnd);
     let Some(intent) = s.on_query_synced(&text) else {
         return;
     };
@@ -2927,20 +2980,66 @@ fn esearch_poll(box_hwnd: HWND) {
     }
 
     let query = s.query().to_string();
-    drop(g); // 释放锁再查询（查询可能要几十毫秒）
+    drop(g);
 
-    let hits = esearch_run_query(box_hwnd, &query);
-    let n = hits.len();
+    // 🔴 查询必须放后台线程 —— 这条主循环就是装钩子的那个线程。
+    //
+    //    Windows 的 WH_KEYBOARD_LL 回调跑在**安装钩子的线程**上，
+    //    而本循环靠 `pump_once()` 泵消息才能收到回调（见 1529 行的注释）。
+    //    在主循环里同步查 = 钩子停摆：
+    //
+    //      · 0x40C 桥失败要等 3.5s 超时（`searchbridge::SEND_TIMEOUT_MS`）
+    //      · es.exe 子进程启动约 130ms（`EverythingPrewarm.ahk:5` 实测）
+    //
+    //    用户感受是「打字卡住」。所以查询走后台，结果回投通道。
+    esearch_spawn_query(box_hwnd, query);
+}
 
-    if let Ok(mut h) = ESEARCH_HITS.lock() {
-        *h = hits;
+/// 后台查询一次，结果投回 `ESEARCH_RESULT_TX`。
+///
+/// 同一时刻只允许一个在飞：用户快速打字时不该排一队 `es.exe`。
+fn esearch_spawn_query(box_hwnd: HWND, query: String) {
+    use std::sync::atomic::Ordering;
+
+    // 已有查询在飞 → 跳过本次。下一次轮询（5ms 后）会再试，
+    // 且那时检索词已经是最新的 —— 丢弃中间态是对的。
+    if ESEARCH_BUSY.swap(true, Ordering::SeqCst) {
+        return;
     }
-    if let Ok(mut g) = ESEARCH_SESSION.lock() {
-        if let Some(s) = g.as_mut() {
-            s.set_results(n);
+    let tx = ESEARCH_RESULT_TX.get().cloned();
+    // HWND 内部是 *mut c_void，不实现 Send —— 转成 isize 传过去，
+    // 线程里再转回来。句柄本身跨线程使用是安全的（窗口句柄是进程级的）。
+    let raw = box_hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let box_hwnd = HWND(raw as *mut std::ffi::c_void);
+        let hits = esearch_run_query(box_hwnd, &query);
+        if let Some(tx) = tx {
+            let _ = tx.send(hits);
         }
+        ESEARCH_BUSY.store(false, Ordering::SeqCst);
+    });
+}
+
+/// 收后台查询的结果。主循环每轮调一次（非阻塞）。
+fn esearch_drain_results() {
+    let Some(rx) = ESEARCH_RESULT_RX.get() else {
+        return;
+    };
+    let Ok(rx) = rx.lock() else {
+        return;
+    };
+    while let Ok(hits) = rx.try_recv() {
+        let n = hits.len();
+        if let Ok(mut h) = ESEARCH_HITS.lock() {
+            *h = hits;
+        }
+        if let Ok(mut g) = ESEARCH_SESSION.lock() {
+            if let Some(s) = g.as_mut() {
+                s.set_results(n);
+            }
+        }
+        esearch_push_results();
     }
-    esearch_push_results();
 }
 
 /// 执行一次查询：先试 0x40C 桥，失败回落 `es.exe`。
@@ -2952,26 +3051,31 @@ fn esearch_run_query(box_hwnd: HWND, query: &str) -> Vec<searchbridge::Hit> {
 
     // 通道 1：0x40C 桥（~12ms，命令框内嵌 Everything 客户端）
     let payload = searchbridge::encode_query(query, kf_core::esession::MAX_RESULTS, 0, false);
-    if let Ok(hits) = searchbridge::query(box_hwnd, 0, &payload) {
-        if std::env::var("KF_DEBUG_ESEARCH").as_deref() == Ok("1") {
-            println!("    [esearch] 桥 {} 条", hits.len());
+    // 🔴 桥失败要**记下原因**再回落 —— 它是首选通道，静默吞掉会让
+    //    「搜索没结果」完全无从排查（SND_NODEFAULT 那类静默失败我们已经踩过）。
+    let bridge_err = match searchbridge::query(box_hwnd, 0, &payload) {
+        Ok(hits) => {
+            esearch_debug(&format!("桥 {} 条", hits.len()));
+            return hits;
         }
-        return hits;
-    }
+        Err(e) => e,
+    };
+    esearch_debug(&format!("桥失败（{bridge_err}），回落 es.exe"));
 
     // 通道 2：es.exe 子进程（~130ms）
     let Some(ch) = pluginhost::esearch_channel() else {
+        esearch_debug("通道信息未初始化");
         return Vec::new();
     };
     let Some(es) = ch.es_exe.as_ref() else {
-        println!("  ✗ Everything 搜索不可用：桥失败且找不到 es.exe");
+        esearch_debug(&format!(
+            "Everything 搜索不可用：桥失败（{bridge_err}）且找不到 es.exe"
+        ));
         return Vec::new();
     };
     match kf_core::esearch::query_es(es, query, kf_core::esession::MAX_RESULTS) {
         Ok(rows) => {
-            if std::env::var("KF_DEBUG_ESEARCH").as_deref() == Ok("1") {
-                println!("    [esearch] es.exe {} 条", rows.len());
-            }
+            esearch_debug(&format!("es.exe {} 条", rows.len()));
             rows.into_iter()
                 .map(|(name, path, is_folder)| searchbridge::Hit {
                     name,
@@ -2981,7 +3085,7 @@ fn esearch_run_query(box_hwnd: HWND, query: &str) -> Vec<searchbridge::Hit> {
                 .collect()
         }
         Err(e) => {
-            println!("  ✗ es.exe 查询失败: {e}");
+            esearch_debug(&format!("es.exe 查询失败: {e}"));
             Vec::new()
         }
     }
@@ -2989,15 +3093,21 @@ fn esearch_run_query(box_hwnd: HWND, query: &str) -> Vec<searchbridge::Hit> {
 
 /// 把当前结果推给命令框（0x004A WM_COPYDATA，KFR3 载荷）。
 fn esearch_push_results() {
-    let (hits, sel) = {
-        let h = ESEARCH_HITS.lock().ok();
-        let g = ESEARCH_SESSION.lock().ok();
-        let sel = g
-            .as_ref()
-            .and_then(|g| g.as_ref().map(|s| s.selected()))
-            .unwrap_or(0);
-        (h.map(|h| h.clone()).unwrap_or_default(), sel)
-    };
+    // 🔴 锁顺序必须是 SESSION → HITS，全局统一。
+    //
+    //    `esearch_open_selected` 先锁 SESSION 再锁 HITS。若这里反过来，
+    //    两个线程同时进入就是经典死锁（各持一把、等对方那把）。
+    //    两次锁各自独立作用域，不嵌套持有。
+    let sel = ESEARCH_SESSION
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.selected()))
+        .unwrap_or(0);
+    let hits = ESEARCH_HITS
+        .lock()
+        .ok()
+        .map(|h| h.clone())
+        .unwrap_or_default();
     let payload = searchbridge::hits_to_payload(&hits, sel);
     if let Err(e) = commandbox::post_results(&payload) {
         println!("  ✗ 推送搜索结果失败: {e}");
@@ -3079,4 +3189,42 @@ fn esearch_open_selected() {
     }
     esearch_end();
     let _ = commandbox::cancel();
+}
+
+/// 搜索模式是否活跃（轮询门控用）。
+///
+/// 主循环每 5ms 一轮，`find_command_box()` 走系统调用 —— 不能无脑每轮查。
+/// 这个判定本身只是一次原子读 + 一次 `is_active()`，代价可忽略。
+fn esearch_is_active() -> bool {
+    ESEARCH_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// 后台查询的结果通道。
+static ESEARCH_RESULT_TX: std::sync::OnceLock<std::sync::mpsc::Sender<Vec<searchbridge::Hit>>> =
+    std::sync::OnceLock::new();
+/// `Receiver` 不是 `Sync`，不能直接放 static —— 包一层 `Mutex`。
+///
+/// 主循环是唯一消费者，锁竞争为零。
+static ESEARCH_RESULT_RX: std::sync::OnceLock<
+    std::sync::Mutex<std::sync::mpsc::Receiver<Vec<searchbridge::Hit>>>,
+> = std::sync::OnceLock::new();
+
+/// 是否有查询在飞。防止快速打字时排一队 `es.exe` 子进程。
+static ESEARCH_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 初始化结果通道（进程启动一次）。
+fn esearch_init_channel() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let _ = ESEARCH_RESULT_TX.set(tx);
+    let _ = ESEARCH_RESULT_RX.set(std::sync::Mutex::new(rx));
+}
+
+/// 搜索路径的诊断输出（`KF_DEBUG_ESEARCH=1` 时可见）。
+///
+/// 为什么不用裸 `println!`：搜索查询跑在**后台线程**，它的 stdout 与主循环
+/// 交错，日志会乱序；而且平时不该刷屏。统一走这个函数，排查时开开关即可。
+fn esearch_debug(msg: &str) {
+    if std::env::var("KF_DEBUG_ESEARCH").as_deref() == Ok("1") {
+        println!("    [esearch] {msg}");
+    }
 }
