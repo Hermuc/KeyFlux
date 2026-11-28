@@ -449,6 +449,305 @@ fn decode_ansi(bytes: &[u8]) -> String {
 fn is_dir(path: &str) -> bool {
     std::path::Path::new(path).is_dir()
 }
+
+/// 跳转失败的原因。
+///
+/// 与 `DialogInspector.ahk:154` 的 `reason` 枚举一一对应。
+/// 每一项都对应一个**必须拒绝**的具体条件，不是笼统的「失败了」。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JumpError {
+    /// 路径为空。
+    Empty,
+    /// 路径不是已存在的目录。
+    ///
+    /// 🔴 这是第一道闸门。原实现记了一次真实事故（`DialogInspector.ahk:159`）：
+    /// 在**保存**对话框里输入非目录路径，会真的执行保存。所以路径必须是目录。
+    DirMissing,
+    /// 对话框已不在前台。
+    ///
+    /// 🔴 第二道闸门：否则 `Alt+D` 会落到别的窗口，把地址栏输入打到用户
+    /// 正在用的程序里。
+    WindowInactive,
+    /// `Alt+D` / `Ctrl+L` 都没能把焦点移到地址栏。
+    FocusFail,
+    /// 发送按键时出错。
+    SendError,
+}
+
+impl JumpError {
+    /// 诊断用名字（与 AHK 的 reason 字符串一致）。
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::DirMissing => "dir_missing",
+            Self::WindowInactive => "win_inactive",
+            Self::FocusFail => "focus_fail",
+            Self::SendError => "send_error",
+        }
+    }
+}
+
+/// 跳转到指定目录。
+///
+/// # 三条安全红线（全部来自原实现的实测结论）
+///
+/// 1. **全程零 Esc**。浮层关闭绝不依赖 Esc —— 用户可能正在对话框里打字，
+///    误发 Esc 会把用户填的内容清掉。
+/// 2. **发键前双闸门**：`is_dir(path)` 且窗口仍在前台。
+/// 3. **`SendText` 真实注入**，禁用控件直写。
+///    原实现在阶段 0 实测过控件直写（`WM_SETTEXT`）**静默无效** ——
+///    地址栏的编辑框不响应，看起来成功但目录没变。
+///
+/// # 为什么跳转要在 `Alt+D` 之后 `Sleep`
+///
+/// `Alt+D` 只是把焦点移到地址栏，地址栏的内容是**异步**选中的。
+/// 立刻 `SendText` 会追加而不是替换。原实现等 120ms（`DialogInspector.ahk:175`）。
+pub fn jump_to(hwnd: HWND, path: &str) -> Result<(), JumpError> {
+    // ── 闸门①：路径必须是已存在的目录。
+    if path.is_empty() {
+        return Err(JumpError::Empty);
+    }
+    if !is_dir(path) {
+        return Err(JumpError::DirMissing);
+    }
+
+    // ── 闸门②：对话框必须仍是前台。
+    if !is_foreground(hwnd) {
+        return Err(JumpError::WindowInactive);
+    }
+
+    // ── 聚焦地址栏：Alt+D 首选，Ctrl+L 回退。
+    if !focus_address_bar(hwnd) {
+        return Err(JumpError::FocusFail);
+    }
+
+    // ── 真实注入路径文本。
+    if send_text(path).is_err() {
+        return Err(JumpError::SendError);
+    }
+
+    // ── TOCTOU 复核：发 Enter 之前再确认一次窗口还在前台。
+    //    两次检查之间用户可能切走了窗口，那时 Enter 会落到别处。
+    if !is_foreground(hwnd) {
+        return Err(JumpError::WindowInactive);
+    }
+
+    // ── 确认跳转。
+    send_keys("{ENTER}").map_err(|_| JumpError::SendError)
+}
+
+/// 窗口是否是当前前台窗口。
+fn is_foreground(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    // SAFETY: GetForegroundWindow 无入参。
+    unsafe { GetForegroundWindow() == hwnd }
+}
+
+/// 把焦点移到地址栏。
+///
+/// `Alt+D` 是文件对话框的标准快捷键；某些第三方对话框不响应，
+/// 回退 `Ctrl+L`（原实现 `DialogInspector.ahk:174-182`）。
+///
+/// 返回 `true` 表示**焦点确实移到了某个子控件**，而不只是「键发出去了」。
+fn focus_address_bar(hwnd: HWND) -> bool {
+    if send_keys("{ALT}d").is_err() {
+        return false;
+    }
+    sleep_ms(120);
+    if has_focus_child(hwnd) {
+        return true;
+    }
+    // 回退路径。
+    if send_keys("{CTRL}l").is_err() {
+        return false;
+    }
+    sleep_ms(120);
+    has_focus_child(hwnd)
+}
+
+/// 对话框线程是否持有键盘焦点在某个子控件上。
+///
+/// 对应 AHK 的 `ControlGetFocus`。用它而不是盲信「键发出去了」——
+/// 如果 `Alt+D` 被对话框忽略，焦点还在文件名框，这时 SendText 会把
+/// 路径打进文件名框，用户点「保存」就保存成那个名字了。
+fn has_focus_child(hwnd: HWND) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::GetGUIThreadInfo;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, GUITHREADINFO};
+
+    let mut pid = 0u32;
+    // SAFETY: hwnd 有效，pid 可写。
+    let tid = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if tid == 0 {
+        return false;
+    }
+    let mut info = GUITHREADINFO {
+        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: cbSize 已按文档填写。
+    if unsafe { GetGUIThreadInfo(tid, &mut info) }.is_err() {
+        return false;
+    }
+    !info.hwndFocus.0.is_null()
+}
+
+/// 毫秒级等待。
+fn sleep_ms(ms: u64) {
+    std::thread::sleep(std::time::Duration::from_millis(ms));
+}
+
+/// 发送一个键（含修饰键）。
+///
+/// # 为什么不用 `winexec::send_keys`
+///
+/// 那个是 `ExecContext` 的**方法**，依赖执行器状态（`allow_input` 门禁、
+/// 回环防护、动作上下文）。这里只需要「按下修饰键 + 按下目标键 + 全部抬起」
+/// 这一个最小动作，用执行器会引入无关耦合。
+///
+/// # 为什么先松后按
+///
+/// 用户可能正按着别的修饰键（比如按住 Shift 时点浮层）。
+/// 不先松开的话 `Alt+D` 会变成 `Alt+Shift+D`，不是地址栏快捷键。
+fn send_keys(combo: &str) -> Result<(), ()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+        VIRTUAL_KEY,
+    };
+
+    let (mods, key) = parse_combo(combo).ok_or(())?;
+
+    // 先松开所有修饰键 —— 避免用户按着的修饰键污染组合。
+    release_modifiers();
+
+    let mut events: Vec<INPUT> = Vec::with_capacity(mods.len() * 2 + 2);
+    let mut push = |vk: u16, up: bool| {
+        events.push(INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    wScan: 0,
+                    dwFlags: if up {
+                        KEYEVENTF_KEYUP
+                    } else {
+                        KEYBD_EVENT_FLAGS(0)
+                    },
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        });
+    };
+
+    for m in &mods {
+        push(*m, false);
+    }
+    push(key, false);
+    push(key, true);
+    for m in mods.iter().rev() {
+        push(*m, true);
+    }
+
+    // SAFETY: events 是连续的内存块，长度如实传入。
+    let sent = unsafe { SendInput(&events, std::mem::size_of::<INPUT>() as i32) };
+    if sent as usize != events.len() {
+        return Err(());
+    }
+    Ok(())
+}
+
+/// 解析 `"{ALT}d"` / `"{CTRL}l"` / `"{ENTER}"` 形式的组合键。
+///
+/// 只支持本模块用到的三种，不写通用解析器 —— 通用解析器属于
+/// `sendkeys` 模块的职责，这里刻意保持最小。
+fn parse_combo(combo: &str) -> Option<(Vec<u16>, u16)> {
+    const VK_ALT: u16 = 0x12;
+    const VK_CTRL: u16 = 0x11;
+    match combo {
+        "{ALT}d" => Some((vec![VK_ALT], 0x44)),
+        "{CTRL}l" => Some((vec![VK_CTRL], 0x4C)),
+        "{ENTER}" => Some((vec![], 0x0D)),
+        _ => None,
+    }
+}
+
+/// 松开所有修饰键。
+fn release_modifiers() {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
+    };
+    const MODS: [u16; 4] = [0x11, 0x12, 0x10, 0x5B]; // Ctrl Alt Shift LWin
+    let events: Vec<INPUT> = MODS
+        .iter()
+        .map(|&vk| INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: 0,
+                },
+            },
+        })
+        .collect();
+    // SAFETY: events 连续，长度如实。
+    unsafe {
+        SendInput(&events, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// 注入文本。
+///
+/// # 为什么逐字符 `SendInput` 而不是剪贴板
+///
+/// 剪贴板方案会**覆盖用户剪贴板内容** —— 这是不可接受的副作用，
+/// 而且粘贴还需要恢复原内容，任何一步失败都会留下垃圾。
+///
+/// # 为什么不发 `WM_CHAR`
+///
+/// 原实现在阶段 0 实测过控件直写（`WM_SETTEXT` / `WM_CHAR`）**静默无效**：
+/// 地址栏的编辑框不响应，看起来成功但目录没变。必须真实注入。
+fn send_text(text: &str) -> Result<(), ()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
+        KEYEVENTF_UNICODE, VIRTUAL_KEY,
+    };
+
+    let mut events: Vec<INPUT> = Vec::with_capacity(text.len() * 2);
+    for unit in text.encode_utf16() {
+        for up in [false, true] {
+            events.push(INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wVk: VIRTUAL_KEY(0),
+                        wScan: unit,
+                        dwFlags: KEYEVENTF_UNICODE
+                            | if up {
+                                KEYEVENTF_KEYUP
+                            } else {
+                                KEYBD_EVENT_FLAGS(0)
+                            },
+                        time: 0,
+                        dwExtraInfo: 0,
+                    },
+                },
+            });
+        }
+    }
+
+    // SendInput 单次有上限，分块发送（与 winexec 的做法一致）。
+    for chunk in events.chunks(64) {
+        // SAFETY: chunk 连续，长度如实。
+        let sent = unsafe { SendInput(chunk, std::mem::size_of::<INPUT>() as i32) };
+        if sent as usize != chunk.len() {
+            return Err(());
+        }
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;
