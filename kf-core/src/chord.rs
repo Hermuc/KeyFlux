@@ -122,6 +122,23 @@ fn key_name_to_vk_inner(name: &str) -> Option<(u16, Device)> {
         "END" => (0x23, Device::Keyboard),
         "PAGEUP" => (0x21, Device::Keyboard),
         "PAGEDOWN" => (0x22, Device::Keyboard),
+        // 🔴 `appskey` 是 TypeID 7 的 valueID 17（textfeature.rs:32）。
+        //    缺它会让 `Send("{blind}{appskey}")` 静默变成空操作 —— 实测发现。
+        "APPSKEY" | "APPS" => (0x5D, Device::Keyboard),
+        "PRINTSCREEN" => (0x2C, Device::Keyboard),
+        "SCROLLLOCK" => (0x91, Device::Keyboard),
+        "NUMLOCK" => (0x90, Device::Keyboard),
+        "PAUSE" | "BREAK" => (0x13, Device::Keyboard),
+        "NUMPAD0" => (0x60, Device::Keyboard),
+        "NUMPAD1" => (0x61, Device::Keyboard),
+        "NUMPAD2" => (0x62, Device::Keyboard),
+        "NUMPAD3" => (0x63, Device::Keyboard),
+        "NUMPAD4" => (0x64, Device::Keyboard),
+        "NUMPAD5" => (0x65, Device::Keyboard),
+        "NUMPAD6" => (0x66, Device::Keyboard),
+        "NUMPAD7" => (0x67, Device::Keyboard),
+        "NUMPAD8" => (0x68, Device::Keyboard),
+        "NUMPAD9" => (0x69, Device::Keyboard),
         "UP" => (0x26, Device::Keyboard),
         "DOWN" => (0x28, Device::Keyboard),
         "LEFT" => (0x25, Device::Keyboard),
@@ -323,5 +340,37 @@ mod tests {
         let b = p.to_binding("act");
         assert!(b.wildcard);
         assert_eq!(b.action_id, "act");
+    }
+
+    #[test]
+    fn every_type7_remap_target_resolves_to_a_vk() {
+        // 反向校验：TypeID 7 的 remap 表（textfeature.rs:341-358）里每个名字
+        // 都必须能被 key_name_to_vk 解析，否则 `Send("{blind}{target}")`
+        // 会静默变成空操作。`appskey` 就是这样漏掉的（实测 valueID 17 无动作）。
+        for v in 1..=40 {
+            if let Some(target) = crate::textfeature::remap_value(v) {
+                assert!(
+                    key_name_to_vk(target).is_some(),
+                    "remap valueID {v} 的目标 `{target}` 无法解析成 VK"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn every_type7_send_string_parses() {
+        for v in 1..=40 {
+            if let Some(keys) = crate::textfeature::send_value(v) {
+                assert!(
+                    crate::sendseq::parse_keys_to_send(keys).is_ok(),
+                    "send valueID {v} 的按键串 `{keys}` 无法解析"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn appskey_resolves() {
+        assert_eq!(key_name_to_vk_pub("appskey"), Some(0x5D));
     }
 }

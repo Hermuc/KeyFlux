@@ -58,8 +58,16 @@ pub enum ActionPlan {
     RemapKey { target: String },
     /// TypeID 6：发送按键序列。
     SendKeys { keys: String },
-    /// TypeID 7：文本特性（选中文本处理等）。
-    TextFeature { value_id: i64 },
+    /// TypeID 7 的 `remap` 子类（45/85 处）：本质是按键重映射。
+    ///
+    /// 生成器 `actions.rs:312-316` 的做法是「改写 `remapToKey` 后转交
+    /// `remap_key5`」，所以这里直接落成 [`ActionPlan::RemapKey`]，不单列变体。
+    /// TypeID 7 的 `send` 子类（35/85 处）同理落成 [`ActionPlan::SendKeys`]。
+    /// 只有真正的函数（5/85 处）保留为下面的 `TextFeature`。
+    TextFeature {
+        /// 强类型函数
+        func: crate::textfeature::TextFeatureFunc,
+    },
     /// TypeID 8：内联 AHK 代码（已识别为强类型）。
     ///
     /// 实测配置只出现 3 种形态，见 [`crate::builtincode`]。识别不了的保留原文，
@@ -158,11 +166,25 @@ impl ActionPlan {
                 let keys = resolve_field(raw, host).map_err(PlanError::EvalFailed)?;
                 Ok(ActionPlan::SendKeys { keys })
             }
-            7 => Ok(ActionPlan::TextFeature {
-                value_id: action
+            7 => {
+                let vid = action
                     .action_value_id
-                    .ok_or(PlanError::MissingField("actionValueID"))?,
-            }),
+                    .ok_or(PlanError::MissingField("actionValueID"))?;
+                // 生成器优先级（actions.rs:312-322）：先 remap，再 send，最后 func
+                if let Some(target) = crate::textfeature::remap_value(vid) {
+                    return Ok(ActionPlan::RemapKey {
+                        target: target.to_string(),
+                    });
+                }
+                if let Some(keys) = crate::textfeature::send_value(vid) {
+                    return Ok(ActionPlan::SendKeys {
+                        keys: keys.to_string(),
+                    });
+                }
+                let func = crate::textfeature::TextFeatureFunc::from_value_id(vid)
+                    .ok_or_else(|| PlanError::InvalidValue(format!("textFeature valueID {vid}")))?;
+                Ok(ActionPlan::TextFeature { func })
+            }
             8 => {
                 let code = action
                     .ahk_code

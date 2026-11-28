@@ -467,6 +467,24 @@ impl Executor for WinExecutor {
         self.center_window(hwnd, width, height)
     }
 
+    fn hold_modifier(&mut self, vk: u16) -> Result<(), ExecError> {
+        if self.dry_run {
+            println!("    [dry-run] hold_modifier vk=0x{vk:02X}");
+            return Ok(());
+        }
+        if !self.allow_input {
+            return Err(ExecError::Platform(
+                "input injection disabled (set KF_ALLOW_INPUT=1 to enable)".into(),
+            ));
+        }
+
+        // AHK `HoldDownModifierKey`（type6_send_keys.ahk:6-11）：
+        //   send("{mod down}") → keywait(当前热键) → send("{mod up}")
+        // 这里只负责按下；抬起由调用方在热键释放后调用 release_modifier。
+        let ops = vec![InputOp::KeyDown(vk)];
+        self.inject(&ops)
+    }
+
     fn process_exists(&mut self, name: &str) -> bool {
         use windows::Win32::Foundation::CloseHandle;
         use windows::Win32::System::Diagnostics::ToolHelp::{

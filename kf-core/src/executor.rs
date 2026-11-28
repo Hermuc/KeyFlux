@@ -69,6 +69,9 @@ pub trait Executor {
     /// 系统动作（TypeID 2）。
     fn system_action(&mut self, value_id: i64) -> Result<(), ExecError>;
 
+    /// 按住修饰键直到当前热键释放（`HoldDownModifierKey`）。
+    fn hold_modifier(&mut self, vk: u16) -> Result<(), ExecError>;
+
     /// 进程是否在运行。
     fn process_exists(&mut self, name: &str) -> bool;
 
@@ -108,11 +111,22 @@ impl ActionPlan {
             ActionPlan::WindowAction { action } => ex.window_action(*action),
             ActionPlan::SystemAction { value_id } => ex.system_action(*value_id),
             ActionPlan::Keyflux { value_id } => ex.keyflux(*value_id),
-            ActionPlan::TextFeature { .. } => {
-                // TypeID 7 依赖「选中文本」上下文，等 SelectionContext 落地后再实现
-                Err(ExecError::NotImplemented(
-                    "TextFeature (needs SelectionContext)",
-                ))
+            ActionPlan::TextFeature { func } => {
+                use crate::textfeature::TextFeatureFunc;
+                match func {
+                    // 按住修饰键：不需要选中文本
+                    TextFeatureFunc::HoldShift
+                    | TextFeatureFunc::HoldCtrl
+                    | TextFeatureFunc::HoldAlt
+                    | TextFeatureFunc::HoldWin => ex.hold_modifier(
+                        func.modifier_vk()
+                            .ok_or(ExecError::NotImplemented("hold_modifier vk"))?,
+                    ),
+                    // 唯一真正需要选中文本的
+                    TextFeatureFunc::InsertSpaceZhEn => Err(ExecError::NotImplemented(
+                        "InsertSpaceBetweenZHAndEn (needs SelectionContext)",
+                    )),
+                }
             }
             ActionPlan::BuiltinCode { code } => match code {
                 // `CenterAndResizeWindow(w, h)` —— 复用窗口居中
@@ -162,6 +176,8 @@ pub mod mock {
         CenterResize(i32, i32),
         /// 查询进程是否存在
         ProcessExists(String),
+        /// 按住修饰键
+        HoldModifier(u16),
         /// 鼠标动作
         MouseAction(MouseAction),
         /// 系统动作
@@ -213,6 +229,10 @@ pub mod mock {
         fn process_exists(&mut self, name: &str) -> bool {
             self.calls.push(Call::ProcessExists(name.to_string()));
             self.process_alive
+        }
+        fn hold_modifier(&mut self, vk: u16) -> Result<(), ExecError> {
+            self.calls.push(Call::HoldModifier(vk));
+            Ok(())
         }
         fn mouse_action(&mut self, action: MouseAction) -> Result<(), ExecError> {
             self.calls.push(Call::MouseAction(action));
@@ -397,11 +417,49 @@ mod tests {
     }
 
     #[test]
+    fn hold_shift_dispatches_modifier_vk() {
+        let p = ActionPlan::TextFeature {
+            func: crate::textfeature::TextFeatureFunc::HoldShift,
+        };
+        let (calls, _) = run_plan(&p, false);
+        assert_eq!(calls, vec![Call::HoldModifier(0xA0)]);
+    }
+
+    #[test]
+    fn all_four_hold_variants_dispatch() {
+        use crate::textfeature::TextFeatureFunc as F;
+        for (f, vk) in [
+            (F::HoldShift, 0xA0u16),
+            (F::HoldCtrl, 0xA2),
+            (F::HoldAlt, 0xA4),
+            (F::HoldWin, 0x5B),
+        ] {
+            let (calls, r) = run_plan(&ActionPlan::TextFeature { func: f }, false);
+            assert!(r.is_ok(), "{f:?} 应成功");
+            assert_eq!(calls, vec![Call::HoldModifier(vk)], "{f:?}");
+        }
+    }
+
+    #[test]
+    fn insert_space_reports_not_implemented() {
+        let p = ActionPlan::TextFeature {
+            func: crate::textfeature::TextFeatureFunc::InsertSpaceZhEn,
+        };
+        let (_, r) = run_plan(&p, false);
+        assert!(matches!(r, Err(ExecError::NotImplemented(_))));
+    }
+
+    #[test]
     fn unimplemented_variants_report_explicitly() {
         // 宁可显式报错，也不要静默什么都不做。
         // 注意：BuiltinCode 现在**可执行**了，只有 Unrecognized 才报错，
         // 且报的是 Platform（带原文），不再是 NotImplemented。
-        let (_, r1) = run_plan(&ActionPlan::TextFeature { value_id: 1 }, false);
+        let (_, r1) = run_plan(
+            &ActionPlan::TextFeature {
+                func: crate::textfeature::TextFeatureFunc::InsertSpaceZhEn,
+            },
+            false,
+        );
         assert!(matches!(r1, Err(ExecError::NotImplemented(_))));
     }
 
@@ -422,7 +480,9 @@ mod tests {
             },
             ActionPlan::RemapKey { target: "a".into() },
             ActionPlan::SendKeys { keys: "a".into() },
-            ActionPlan::TextFeature { value_id: 1 },
+            ActionPlan::TextFeature {
+                func: crate::textfeature::TextFeatureFunc::HoldShift,
+            },
             ActionPlan::BuiltinCode {
                 code: crate::builtincode::BuiltinCode::Unrecognized("x".into()),
             },
