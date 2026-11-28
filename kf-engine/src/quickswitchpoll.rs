@@ -162,7 +162,9 @@ impl PollOutcome {
             PollAction::None => "无变化".to_string(),
             PollAction::HideOverlay => "对话框消失，隐藏浮层".to_string(),
             PollAction::NoteExplorer => "记录资源管理器目录".to_string(),
-            PollAction::ShowOverlay => "显示浮层".to_string(),
+            // 🔴 不写「显示浮层」—— 渲染层还没接，写了就是日志说谎。
+            //    等 G3 落地后再改措辞。
+            PollAction::ShowOverlay => "该显示浮层（渲染层未接）".to_string(),
             PollAction::Collect => {
                 let dir = self.dialog_dir.as_deref().unwrap_or("(读不到目录)");
                 format!("对话框出现，采集 {dir}，候选 {} 条", self.candidate_count)
