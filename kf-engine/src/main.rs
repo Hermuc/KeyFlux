@@ -2977,6 +2977,9 @@ fn esearch_begin() {
 /// 会话结束时调用。
 fn esearch_end() {
     ESEARCH_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+    // 一并清掉「待抢前台」—— 否则会话结束时它还是 true，
+    // 下次进搜索会白抢一次前台（抢到的是上一次的残留意图）。
+    ESEARCH_NEEDS_FOCUS.store(false, std::sync::atomic::Ordering::SeqCst);
     if let Ok(mut g) = ESEARCH_SESSION.lock() {
         if let Some(s) = g.as_mut() {
             s.end();
@@ -3065,6 +3068,25 @@ fn esearch_poll(box_hwnd: HWND) {
     esearch_spawn_query(box_hwnd, query);
 }
 
+/// `ESEARCH_BUSY` 的 RAII 守卫。
+///
+/// # 为什么必须用守卫而不是在闭包末尾手动 store(false)
+///
+/// `esearch_run_query` 里有跨进程 `SendMessageW`。若它 panic（或者将来有人加了
+/// `unwrap`/索引越界），线程展开时闭包末尾那行**不会执行** —— `ESEARCH_BUSY`
+/// 永远是 `true`，此后 `esearch_spawn_query` 每次都提前 return，
+/// **搜索永久失效且无任何报错**。
+///
+/// 这类「标志位没复位」的 bug 极难排查：日志干净、代码看着对、就是没结果。
+/// `Drop` 保证展开时也复位。
+struct BusyGuard;
+
+impl Drop for BusyGuard {
+    fn drop(&mut self) {
+        ESEARCH_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
 /// 后台查询一次，结果投回 `ESEARCH_RESULT_TX`。
 ///
 /// 同一时刻只允许一个在飞：用户快速打字时不该排一队 `es.exe`。
@@ -3081,12 +3103,13 @@ fn esearch_spawn_query(box_hwnd: HWND, query: String) {
     // 线程里再转回来。句柄本身跨线程使用是安全的（窗口句柄是进程级的）。
     let raw = box_hwnd.0 as isize;
     std::thread::spawn(move || {
+        // RAII：panic 时也复位 BUSY，否则搜索永久失效（见 BusyGuard 的注释）。
+        let _guard = BusyGuard;
         let box_hwnd = HWND(raw as *mut std::ffi::c_void);
         let hits = esearch_run_query(box_hwnd, &query);
         if let Some(tx) = tx {
             let _ = tx.send(hits);
         }
-        ESEARCH_BUSY.store(false, Ordering::SeqCst);
     });
 }
 
@@ -3095,10 +3118,23 @@ fn esearch_drain_results() {
     let Some(rx) = ESEARCH_RESULT_RX.get() else {
         return;
     };
-    let Ok(rx) = rx.lock() else {
-        return;
-    };
-    while let Ok(hits) = rx.try_recv() {
+    // 🔴 先把所有结果取出来，**释放通道锁**再处理。
+    //
+    //    `esearch_push_results` 内部要拿 SESSION + HITS 两把锁，还会做跨进程
+    //    `post_results`（WM_COPYDATA，同步阻塞到命令框返回）。
+    //    持着通道锁做这些事 = 三把锁嵌套 + 一段跨进程等待，
+    //    与其它路径的锁顺序稍有出入就是死锁。
+    let mut batches = Vec::new();
+    {
+        let Ok(rx) = rx.lock() else {
+            return;
+        };
+        while let Ok(hits) = rx.try_recv() {
+            batches.push(hits);
+        }
+    }
+
+    for hits in batches {
         let n = hits.len();
         if let Ok(mut h) = ESEARCH_HITS.lock() {
             *h = hits;

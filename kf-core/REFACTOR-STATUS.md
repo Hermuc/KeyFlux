@@ -205,6 +205,37 @@ pub fn activate_search() -> Result<(), String> {
 `SMTO_ABORTIFHUNG`。同步调用让命令框**在钩子回调内**完成抢前台，
 超时保护保证命令框卡住时不会拖死钩子线程。
 
+### 2.4.8 Round 96 修的三个状态管理 bug
+
+搜索路径有 4 个全局状态量（`SESSION` / `HITS` / `BUSY` / `NEEDS_FOCUS`），
+本轮逐个核对它们的复位路径，修了 3 处。
+
+**#12 `ESEARCH_BUSY` panic 后永久卡死**
+
+```rust
+std::thread::spawn(move || {
+    let hits = esearch_run_query(...);   // ← 里面有跨进程 SendMessageW
+    let _ = tx.send(hits);
+    ESEARCH_BUSY.store(false, ...);      // ← panic 时这行不执行
+});
+```
+
+`esearch_run_query` panic 后 `BUSY` 永远 `true`，此后 `esearch_spawn_query`
+每次都提前 return —— **搜索永久失效且无任何报错**。日志干净、代码看着对、就是没结果。
+改用 RAII 守卫（`BusyGuard`），`Drop` 保证展开时也复位。
+
+**#13 `drain_results` 三把锁嵌套 + 跨进程等待**
+
+原实现持着通道锁 `rx.lock()` 调用 `esearch_push_results()`，
+而后者要拿 `SESSION` + `HITS`，还会做跨进程 `post_results`（WM_COPYDATA 同步阻塞）。
+锁顺序变成 `RX → SESSION → HITS`，且中间夹一段跨进程等待。
+改为先把结果全部取出、释放锁，再逐个处理。
+
+**#14 `ESEARCH_NEEDS_FOCUS` 未在会话结束复位**
+
+只在钩子回调里 `swap(false)` 消费。用户进搜索后没打字就关命令框，
+标志残留 `true`，下次进搜索会白抢一次前台。`esearch_end()` 里补上清除。
+
 ### 2.5 自动拉起 Everything 未实现
 
 `ChannelInfo.everything_exe` 探到了但没用 —— `-startup` 静默拉起 + 轮询探活
