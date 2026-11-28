@@ -166,8 +166,32 @@ fn quick_switch_goto(hist: &std::path::Path) -> Result<(), String> {
         "    · 目标 [{}]（{}，访问 {} 次）",
         top.path, top.relative_time, top.count
     );
-    open_folder(&top.path)
+    let opened = open_folder(&top.path);
+
+    // 🔴 记录这次访问 —— 这是**唯一**写入历史的地方。
+    //
+    // 没有它 `history.tsv` 永远是空的，`goto` 永远报「还没有切换历史」：
+    // 读取端、排序端、写盘端都写了也测了，但没有任何调用方。
+    //
+    // 只在**打开成功**后记：失败还记会让「打开不了」的目录越排越前。
+    if opened.is_ok() {
+        let mut store2 = store;
+        history::record(&mut store2, &top.path, now);
+        // 落盘失败不影响跳转已经发生的事实，只留痕。
+        // AHK 也是这么处理的（`QuickSwitch.ahk:450-453`）。
+        if let Err(e) = history::save(hist, &store2, MAX_HISTORY) {
+            println!("    · 写入历史失败（跳转已发生）: {e}");
+        }
+    }
+    opened
 }
+
+/// 历史条数上限。
+///
+/// AHK 用 `QSCFG.maxHistory`（配置项）。这里先用固定值 ——
+/// 插件配置层（`pluginconfig`）尚未接进动作体，等接上再读配置。
+/// 200 是 AHK 默认值的量级，足够覆盖日常使用。
+const MAX_HISTORY: usize = 200;
 
 /// 当前本地 Unix 秒。
 fn now_unix() -> i64 {
