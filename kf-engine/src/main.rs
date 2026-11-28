@@ -42,6 +42,7 @@ mod pluginhost;
 mod regkey;
 mod runenv;
 mod tipwin;
+mod tray;
 mod winexec;
 
 use kf_core::actionplan::ActionPlan;
@@ -1183,6 +1184,20 @@ fn main() {
         println!("钩子已安装。按 Ctrl+C 退出。所有按键都会被记录但**不会**被拦截。");
     }
 
+    // ── 托盘图标
+    //
+    // 🔴 引擎在后台跑，用户没有别的方式确认它在、也没法退出（Round 89 用户反馈
+    //    「托盘里怎么没有软件的图标」）。AHK 版有 5 个菜单项，Rust 版一个都没有。
+    //
+    // 托盘窗口跑在独立线程上（`tray::spawn`），有自己的消息泵，
+    // 不干扰主循环的钩子消息泵。命令通过通道回到主循环执行 ——
+    // 这样「退出」「重载」这些动作和按键触发的走同一条路径。
+    let (tray_tx, tray_rx) = mpsc::channel::<tray::TrayCommand>();
+    match tray::spawn(tray_tx) {
+        Ok(()) => println!("  托盘图标已添加。"),
+        Err(e) => eprintln!("  ✗ 托盘图标创建失败: {e}（不影响热键）"),
+    }
+
     // 4. 日志文件（缓冲写：每秒 flush 一次，避免每键一次系统调用拖慢消费）
     //
     // 🔴 追加而不是覆盖：崩溃后重启时，上次的记录正是排查依据。
@@ -1524,6 +1539,62 @@ fn main() {
             println!("  -> 退出模式 (深度 {depth})");
         }
 
+        // ── 托盘菜单命令
+        //
+        // 托盘窗口在自己的线程上，菜单点击经通道回到这里执行 ——
+        // 和按键触发的动作走同一条路径，避免两套逻辑漂移。
+        while let Ok(cmd) = tray_rx.try_recv() {
+            match cmd {
+                tray::TrayCommand::TogglePause => {
+                    let now_paused = !tray::PAUSED.load(Ordering::Relaxed);
+                    tray::set_paused(now_paused);
+                    // 暂停 = 让钩子原样放行（不拦截），热键暂时失效但打字正常
+                    win_impl::INTERCEPT.store(!now_paused, Ordering::SeqCst);
+                    println!(
+                        "  -> {}",
+                        if now_paused { "已暂停（热键失效，打字正常）" } else { "已恢复" }
+                    );
+                }
+                tray::TrayCommand::Reload => {
+                    println!("  -> 托盘请求重新加载");
+                    RELOAD_REQUESTED.store(true, Ordering::SeqCst);
+                }
+                tray::TrayCommand::Settings => {
+                    println!("  -> 托盘请求打开设置");
+                    // 设置面板与配置同目录：`<config 目录>/../bin/settings.exe`
+                    let settings = std::path::Path::new(&config_path)
+                        .parent()
+                        .and_then(|p| p.parent())
+                        .map(|p| p.join("bin").join("settings.exe"));
+                    match settings {
+                        Some(p) if p.exists() => {
+                            if let Err(e) = winexec::shell_execute(&p.to_string_lossy(), None) {
+                                println!("  ✗ 打开设置失败: {e}");
+                            }
+                        }
+                        _ => println!(
+                            "  ✗ 找不到设置程序（期望 <配置目录>/../bin/settings.exe）"
+                        ),
+                    }
+                }
+                tray::TrayCommand::Exit => {
+                    println!("  -> 托盘请求退出");
+                    // 🔴 直接退出进程而不是 break 主循环：
+                    //    钩子 handle 与托盘窗口都靠进程结束时由系统回收，
+                    //    手动 unwind 容易漏掉某个 Drop（托盘图标会残留在托盘区
+                    //    直到用户把鼠标移过去）。
+                    //    日志的尾部 flush 在循环外，这里先手动刷一次。
+                    if let Some(f) = log_file.as_mut() {
+                        for l in pending.drain(..) {
+                            let _ = writeln!(f, "{l}");
+                        }
+                        let _ = f.flush();
+                    }
+                    std::process::exit(0);
+                }
+            }
+        }
+
         // ── 命令框输入会话
         //
         // 缩写输入是跨多次按键的过程，状态在 InputSession 里。
@@ -1699,6 +1770,25 @@ fn main() {
                 // 深度变化就是模式进出的信号。
                 // 深度轮询**只用于发事件**，不驱动任何状态。
                 // 退出由 `take_pending_exit` 在动作之后显式做（见下方）。
+                // 🔴 按键本身必须先记进日志（Round 89）。
+                //
+                // 这段 `continue` 跳过了下面所有的 `pending.push` 与 flush，
+                // 而**拦截模式是产品实际运行的唯一模式** ——
+                // 结果就是 `--log` 指定的文件里除了启动行永远为空，
+                // 用户报「按键没反应」时没有任何证据可查。
+                let line = format!(
+                    "[{:>8}ms] {} vk=0x{:02X} mods={}{}{}{}",
+                    at_ms,
+                    if raw.down { "DOWN" } else { "UP  " },
+                    raw.vk,
+                    if mods.ctrl { "C" } else { "-" },
+                    if mods.alt { "A" } else { "-" },
+                    if mods.shift { "S" } else { "-" },
+                    if mods.win { "W" } else { "-" },
+                );
+                println!("{line}");
+                pending.push(line);
+
                 let depth = win_impl::gate_depth();
                 if depth != last_depth {
                     let entering = depth > last_depth;
@@ -1710,11 +1800,13 @@ fn main() {
                             .unwrap_or_else(|| "?".to_string());
                     }
                     let name = last_mode_name.clone();
-                    println!(
+                    let msg = format!(
                         "  -> {}模式 {} (深度 {depth})",
                         if entering { "进入" } else { "退出" },
                         name
                     );
+                    println!("{msg}");
+                    pending.push(msg);
                     events.publish(
                         if entering {
                             EventType::ModeEnter
