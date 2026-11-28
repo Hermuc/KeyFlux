@@ -189,4 +189,21 @@ mod tests {
             "缩写候选必须是单行版式"
         );
     }
+
+    #[test]
+    fn row_style_round_trips() {
+        // as_u32 / from_u32 必须互为逆运算 —— 编码器写出的值，
+        // 任何按协议解析的一方都要能读回来。
+        for st in [RowStyle::Stacked, RowStyle::Inline] {
+            assert_eq!(RowStyle::from_u32(st.as_u32()), Some(st));
+        }
+    }
+
+    #[test]
+    fn unknown_row_style_is_rejected() {
+        // 协议只定义 0 和 1。其它值是对方版本更新或数据损坏，
+        // 返回 None 而不是猜一个默认值。
+        assert_eq!(RowStyle::from_u32(2), None);
+        assert_eq!(RowStyle::from_u32(u32::MAX), None);
+    }
 }

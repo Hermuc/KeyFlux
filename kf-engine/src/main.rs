@@ -550,6 +550,29 @@ fn run_brightness(spec: &str) -> i32 {
 ///
 /// 这些动作 `run_action_by_id` 已经全部能执行（前几轮实现），所以这里只需
 /// 记下「哪个模式里的哪个键」，执行时复用同一条路径，不必重新解释动作。
+/// 缩写命令的 scope。
+///
+/// # 为什么只有 capslock
+///
+/// AHK 生成器支持两个 scope（`template.rs:224-238`）：
+///
+/// | scope | 来源 | 生产配置状态 |
+/// |---|---|---|
+/// | `capslock` | `Command` 模式 | **启用**，43 条 |
+/// | `semicolon` | `Abbreviation` 模式 | **禁用**，0 条 |
+///
+/// 实测生成产物 `bin/KeyFlux.ahk` 里 `CommandResolver.Register` 全部是
+/// `capslock`，共 43 条，没有 `semicolon`。
+///
+/// 所以这里只建 capslock 一张表 —— 与生产配置的实际行为一致。
+/// 若将来用户启用分号缩写，需要：
+///   1. 加 `semicolon_abbr()` 到 `LegacyConfig`（对应 `Abbreviation` 模式）
+///   2. 这里按 scope 建两张表
+///   3. `InputSession` 的 scope 随之切换
+///
+/// 现在只写一个常量而不是散落字面量，是为了让上面这处扩展有唯一定位点。
+const ABBR_SCOPE: &str = "capslock";
+
 fn build_abbr_tables(
     cfg: &LegacyConfig,
 ) -> (
@@ -569,9 +592,9 @@ fn build_abbr_tables(
             win_title: String::new(),
             condition: ConditionType::None,
         };
-        if table.register("capslock", &cmd, vec![step]) {
+        if table.register(ABBR_SCOPE, &cmd, vec![step]) {
             reg.push(kf_core::abbrsuggest::RegisteredCommand {
-                scope: "capslock".into(),
+                scope: ABBR_SCOPE.into(),
                 command: cmd.clone(),
                 note: String::new(),
             });
@@ -915,7 +938,7 @@ fn main() {
     //
     // 🔴 会话**不在启动时打开**（Round 32 的实现错误）：那样引擎一启动就
     //    弹出命令框。正确行为是按下 CapsLock 时由 EnterCapslockAbbr 动作触发。
-    let mut abbr_session = kf_core::session::InputSession::new("capslock");
+    let mut abbr_session = kf_core::session::InputSession::new(ABBR_SCOPE);
     let (abbr_table, abbr_registry, abbr_actions) = build_abbr_tables(&cfg);
     println!("  缩写命令: {} 条", abbr_table.len());
     let mut pending_abbr: Option<(String, String, Instant)> = None;
