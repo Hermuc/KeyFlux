@@ -1215,6 +1215,42 @@ fn main() {
     // 用法：`kf-engine --menu-test`，2 秒后自动按 `2`（模拟用户选择），
     // 打印选中项后退出。加 `--menu-test-wait` 则等人按键。
 
+
+    // 2.57 --qs-test：QuickSwitch 对话框层自检。
+    //
+    // 用途：判别层与读目录层已完整移植并有 24 个单元测试，但**没有调用方** ——
+    // 单元测试用的是构造出来的 ChildStats，不是真实窗口。
+    // 这个入口让它在真机上跑一遍：列出当前所有 #32770 窗口，逐个判别并读目录。
+    //
+    // 用法：先打开一个文件对话框，再运行 `kf-engine --qs-test`。
+    if args.iter().any(|a| a == "--qs-test") {
+        println!("=== QuickSwitch 对话框层自检 ===");
+        let mut found = 0u32;
+        for hwnd in crate::dialoginspector::all_dialog_windows() {
+            found += 1;
+            let kind = crate::dialoginspector::classify_window(hwnd);
+            let title = crate::dialoginspector::window_title(hwnd);
+            println!("  hwnd={:?}", hwnd.0);
+            println!("    标题: {title}");
+            println!("    分类: {} (可处理={})", kind.name(), kind.is_file_dialog());
+            if kind.is_file_dialog() {
+                let d = crate::dialoginspector::read_dir(hwnd);
+                match &d.path {
+                    Some(p) => println!("    目录: {p}  (变体={:?})", d.variant),
+                    None => println!(
+                        "    目录: 读不到  (w_fail={}, a_fail={})",
+                        d.w_fail, d.a_fail
+                    ),
+                }
+            }
+        }
+        if found == 0 {
+            println!("  （没找到 #32770 窗口 —— 先打开一个文件对话框再试）");
+        } else {
+            println!("  共 {found} 个对话框窗口");
+        }
+        return;
+    }
     // 2.56 --box-test：命令框连通性自检。
     //
     // 用途：`find_command_box()` 走 `FindWindowW`，而探针用 `EnumWindows` 能看到

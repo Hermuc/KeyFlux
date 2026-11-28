@@ -748,6 +748,37 @@ fn send_text(text: &str) -> Result<(), ()> {
     }
     Ok(())
 }
+
+/// 枚举当前所有 `#32770` 对话框窗口。
+///
+/// 只按类名筛，**不按 PID** —— 对话框属于用户正在用的程序（资源管理器、
+/// 浏览器、编辑器），不是本进程。
+pub fn all_dialog_windows() -> Vec<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+
+    let mut out: Vec<HWND> = Vec::new();
+    let ptr = &mut out as *mut Vec<HWND>;
+    // SAFETY: ptr 指向本栈帧的 out，EnumWindows 同步执行。
+    unsafe {
+        let _ = EnumWindows(Some(enum_dialog_proc), LPARAM(ptr as isize));
+    }
+    out
+}
+
+/// `EnumWindows` 回调：收集 `#32770` 类窗口。
+unsafe extern "system" fn enum_dialog_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+    let out = &mut *(lparam.0 as *mut Vec<HWND>);
+    if read_class(hwnd) == "#32770" {
+        out.push(hwnd);
+    }
+    BOOL(1)
+}
+
+/// 读窗口标题（`WM_GETTEXT`）。
+pub fn window_title(hwnd: HWND) -> String {
+    read_window_text(hwnd, true)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

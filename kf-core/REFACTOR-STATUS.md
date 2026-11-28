@@ -305,6 +305,63 @@ wait_foreground(box_hwnd, 10, 20)                        // 再 200ms
 | 阻塞的**代价**是什么？ | 键盘停摆、主循环停转 |
 | **谁持有**前台锁 / 锁顺序如何？ | `SetForegroundWindow` 静默失败、死锁 |
 
+### 2.6 QuickSwitch 移植状态与验证边界（Round 101-105）
+
+## 已完成
+
+| 层 | AHK | Rust | 单元测试 | 真机验证 |
+|---|---|---|---|---|
+| 历史存储 | `HistoryStore.ahk` 201 行 | `kf-core/quickswitch/history.rs` 352 行 | 有 | 未做 |
+| 排序 | `FolderRanker.ahk` 142 行 | `kf-core/quickswitch/rank.rs` 269 行 | 有 | 未做 |
+| 对话框判别 | `DialogInspector.ahk:39-110` | `kf-engine/dialoginspector.rs` | 13 | **失败** |
+| 目录读取 | `DialogInspector.ahk:112-150` | 同上 | 6 | **失败** |
+| 目录跳转 | `DialogInspector.ahk:152-200` | 同上 | 0 | 未做 |
+| 浮层几何 | `QuickSwitchUI.ahk:84-153` | `kf-engine/quickswitchui.rs` | 11 | 未做 |
+| 浮层渲染 | `QuickSwitchUI.ahk:60-70` | **未写** | — | — |
+| 编排 | `QuickSwitch.ahk` 457 行 | 部分（`pluginhost`） | — | — |
+
+## 🔴 真机验证失败：环境无法创建 `#32770` 窗口
+
+`--qs-test` 入口已加（枚举所有 `#32770` 并判别），但**三个场景全部返回「没找到」**：
+
+```text
+场景 A：资源管理器窗口        → 没找到（正确，CabinetWClass 不是 #32770）
+场景 B：记事本 Ctrl+S 另存为   → 没找到
+场景 C：rundll32 控制面板属性页 → 没找到
+```
+
+### 排查结论：不是代码 bug，是环境限制
+
+独立探针（PowerShell + EnumWindows）**同样看不到任何 `#32770`**，所以不是
+`dialoginspector` 的枚举逻辑问题。
+
+进一步排查前台激活：
+
+```text
+SetForegroundWindow  → 调用后前台仍是 piliplus (PID 27200)
+WScript.Shell.AppActivate → 返回 True，但前台仍是 FLUTTER_RUNNER_WIN32_WINDOW
+```
+
+**探针无法让任何窗口获得前台**，因此 `Ctrl+S` 之类的按键全部落到别处，
+对话框根本没能被创建。
+
+### 因此：判别层与读目录层**只有单元测试覆盖，没有真机验证**
+
+单元测试用构造的 `ChildStats`（13 个）和构造的路径字符串（6 个），
+覆盖了判别顺序、签名匹配、边界情况，但**没有验证过真实的 Win32 枚举**。
+
+已知风险：`EnumChildWindows` 的可见性过滤是我加的（原 AHK 版没过滤），
+如果真实对话框的签名控件被标记为不可见，判别会失败。**这一点无法在当前环境验证。**
+
+## 自检入口（可复现）
+
+```text
+kf-engine --config <config.json> --qs-test
+```
+
+打开任意文件对话框后运行，会列出每个 `#32770` 的标题、分类、目录。
+在有真实桌面的环境下应该能看到 `file_open` / `file_save` 等分类。
+
 ### 2.5 自动拉起 Everything 未实现
 
 `ChannelInfo.everything_exe` 探到了但没用 —— `-startup` 静默拉起 + 轮询探活
