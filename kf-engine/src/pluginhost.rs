@@ -133,6 +133,17 @@ fn everything_search_main(api: &ApiView) -> Result<Vec<PendingAction>, String> {
 ///
 /// 与插件同目录：`<plugins>/quick_switch/history.tsv`。
 /// 放插件目录而不是全局数据目录，卸载插件时一并带走。
+/// 插件配置文件路径：`<config 目录>/plugin-settings.json`。
+///
+/// `history` 在 `<plugins>/quick_switch/history.tsv`，往上两级就是 config 目录。
+fn settings_path(hist: &std::path::Path) -> std::path::PathBuf {
+    hist.parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .map(|p| p.join(kf_core::pluginconfig::FILE_NAME))
+        .unwrap_or_else(|| std::path::PathBuf::from(kf_core::pluginconfig::FILE_NAME))
+}
+
 fn history_path(plugins_dir: &std::path::Path) -> std::path::PathBuf {
     plugins_dir.join("quick_switch").join("history.tsv")
 }
@@ -147,7 +158,7 @@ fn history_path(plugins_dir: &std::path::Path) -> std::path::PathBuf {
 /// 🔴 但「打开最常用的一条」是**真实可用**的行为，不是占位：
 ///    用户按一次就跳到最可能的目录。等 UI 层移植后，
 ///    这里改成「弹出列表」即可，排序逻辑不用动。
-fn quick_switch_goto(hist: &std::path::Path) -> Result<(), String> {
+fn quick_switch_goto(hist: &std::path::Path, settings: &std::path::Path) -> Result<(), String> {
     use kf_core::quickswitch::{history, rank};
 
     let (store, diag) = history::load(hist);
@@ -179,19 +190,49 @@ fn quick_switch_goto(hist: &std::path::Path) -> Result<(), String> {
         history::record(&mut store2, &top.path, now);
         // 落盘失败不影响跳转已经发生的事实，只留痕。
         // AHK 也是这么处理的（`QuickSwitch.ahk:450-453`）。
-        if let Err(e) = history::save(hist, &store2, MAX_HISTORY) {
+        let limit = max_history(settings, "quick_switch");
+        if let Err(e) = history::save(hist, &store2, limit) {
             println!("    · 写入历史失败（跳转已发生）: {e}");
         }
     }
     opened
 }
 
-/// 历史条数上限。
+/// 历史条数上限的默认值。
 ///
-/// AHK 用 `QSCFG.maxHistory`（配置项）。这里先用固定值 ——
-/// 插件配置层（`pluginconfig`）尚未接进动作体，等接上再读配置。
-/// 200 是 AHK 默认值的量级，足够覆盖日常使用。
-const MAX_HISTORY: usize = 200;
+/// 对应 AHK 的 `QSCFG.maxHistory` 默认值。真实值从
+/// `plugin-settings.json` 的 `quick_switch:maxHistory` 读（见 [`max_history`]）。
+const DEFAULT_MAX_HISTORY: usize = 200;
+
+/// 从插件配置读历史条数上限。
+///
+/// # 为什么读配置而不是写死
+///
+/// 上限决定 `history.tsv` 的大小。用户装了上千个目录时，
+/// 200 条会让他最常用的老目录被裁掉；而磁盘紧张的用户想要更小。
+///
+/// # 读不到就用默认值
+///
+/// 配置缺失、解析失败、值非法 —— 一律回落默认。
+/// 历史条数不该因为配置写错就变成 0（那会立刻清空用户的历史）。
+fn max_history(settings: &std::path::Path, scope_id: &str) -> usize {
+    use kf_core::pluginconfig::{FsStore, PluginConfig, PluginScope};
+
+    let Ok(scope) = PluginScope::new(scope_id) else {
+        return DEFAULT_MAX_HISTORY;
+    };
+    let cfg = PluginConfig::new(FsStore::new(settings));
+    match cfg.get(&scope, "maxHistory") {
+        Ok(Some(v)) => match v.trim().parse::<usize>() {
+            Ok(n) if n > 0 => n,
+            _ => {
+                println!("    · maxHistory=\"{v}\" 不是正整数，用默认 {DEFAULT_MAX_HISTORY}");
+                DEFAULT_MAX_HISTORY
+            }
+        },
+        _ => DEFAULT_MAX_HISTORY,
+    }
+}
 
 /// 当前本地 Unix 秒。
 fn now_unix() -> i64 {
@@ -251,7 +292,10 @@ fn quick_switch_main(
     Ok(vec![
         PendingAction {
             id: "goto".to_string(),
-            run: Box::new(move || quick_switch_goto(&for_goto)),
+            run: Box::new(move || {
+                let settings = settings_path(&for_goto);
+                quick_switch_goto(&for_goto, &settings)
+            }),
         },
         PendingAction {
             id: "clear_history".to_string(),
