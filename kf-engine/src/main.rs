@@ -41,6 +41,7 @@ mod dialoginspector;
 mod keychar;
 mod menusurface;
 mod pluginhost;
+mod quickswitchui;
 mod regkey;
 mod searchbridge;
 
