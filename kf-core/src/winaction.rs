@@ -119,6 +119,11 @@ impl WindowActionId {
                 | Self::MakeDraggable
                 | Self::LoopRelatedWindows
                 | Self::TaskSwitch
+                // BindWindow：短按绑定已实现（引擎侧 `bind_window`）。
+                //
+                // 🔴 长按「使用」路径仍未接：`Executor::window_action` 拿不到
+                //    「是哪个键触发的」，判定逻辑见 `kf_core::windowbind::decide`。
+                | Self::BindWindow
         )
     }
 
@@ -352,11 +357,15 @@ mod tests {
             MakeDraggable,
             LoopRelatedWindows,
             TaskSwitch,
+            // BindWindow：短按「绑定」已实现（引擎侧 `winec ec.rs` 的 BindWindow 分支）。
+            //
+            // 🔴 长按「使用」路径仍未接：`Executor::window_action` 拿不到
+            //    「是哪个键触发的」。判定逻辑见 `kf_core::windowbind::decide`，
+            //    已有 7 个测试。
+            BindWindow,
         ] {
             assert!(a.is_implemented(), "{a:?} 应已实现");
         }
-        // 只剩这一个：需要跨调用持久状态 + 按键时长判定
-        assert!(!BindWindow.is_implemented(), "BindWindow 未实现");
     }
 
     #[test]

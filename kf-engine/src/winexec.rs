@@ -628,6 +628,14 @@ fn process_exe_name(hwnd: windows::Win32::Foundation::HWND) -> String {
 
 // ───────────────────────── 执行器 ─────────────────────────
 
+/// `BindWindow` 的重复抑制窗口（毫秒）。
+///
+/// 对应 AHK `type3_window.ahk:151` 的 `KeyWait(waitkey, "T2")`：
+/// 「避免按住时每隔 0.6 秒重复执行这个动作」。
+///
+/// 没有它，长按会每 600ms 重绑一次 —— 用户按住不放，绑定被反复覆盖。
+const BIND_REPEAT_GUARD_MS: u64 = 2000;
+
 /// Windows 执行器。
 pub struct WinExecutor {
     /// 是否允许真实输入注入（默认 false）
@@ -642,6 +650,14 @@ pub struct WinExecutor {
     pub scroll_lines: i32,
     /// 长按移动参数（`options.mouse` 的 fast 档）
     pub repeat: kf_core::mouserepeat::RepeatSpec,
+    /// `BindWindow` 的绑定表（AHK 用闭包捕获，Rust 放显式表）。
+    ///
+    /// 键是「模式:键」的完整动作 ID —— 同一动作挂多个键时各绑各的。
+    ///
+    /// 🔴 每次动作新建执行器会让绑定**每次都丢**。
+    pub bind: kf_core::windowbind::BindTable,
+    /// 上次绑定时刻，抑制长按重复触发（AHK `KeyWait(waitkey, "T2")`）。
+    pub bind_guard_until: Option<std::time::Instant>,
 }
 
 /// 把 `selection_platform::get_selection` 的结果翻译成 `Executor` 的返回类型。
@@ -689,6 +705,8 @@ impl WinExecutor {
             dry_run: true,
             scroll_lines: 1,
             repeat: FAST_REPEAT,
+            bind: kf_core::windowbind::BindTable::new(),
+            bind_guard_until: None,
         }
     }
 
@@ -708,6 +726,8 @@ impl WinExecutor {
             dry_run: dry,
             scroll_lines: 1,
             repeat: FAST_REPEAT,
+            bind: kf_core::windowbind::BindTable::new(),
+            bind_guard_until: None,
         }
     }
 
@@ -1590,15 +1610,52 @@ impl Executor for WinExecutor {
             WindowActionId::CloseProcesses => self.close_window_processes(hwnd),
             WindowActionId::CloseSameClass => self.close_same_class(hwnd),
             WindowActionId::BindWindow => {
-                // BindWindow 需要按键时长（短按绑定 / 长按使用），
-                // 而 Executor 接口拿不到时长 —— 那是钩子层的信息。
+                // 🔴 我一开始判断错了：我说「需要从钩子把按键时长传过来」。
+                //    **AHK 不用外部时长** —— 它自己 `KeyWait(waitkey, "T0.6")`
+                //    同步等 0.6 秒（`type3_window.ahk:146`）。所以这里也不需要。
                 //
-                // 🔴 所以这里**显式报错**而不是猜一个时长：
-                //    猜错会让用户按一下就把窗口绑了，而他本意是用绑定。
-                //    接线需要 gate 记录每个键的按下时刻，是后续工作。
-                Err(ExecError::NotImplemented(
-                    "BindWindow (需要按键时长；判定逻辑见 kf_core::windowbind)",
-                ))
+                // 本轮只实现「短按 = 绑定」这半边。
+                // 「长按 = 使用」需要知道**是哪个键触发的**，而
+                // `Executor::window_action` 的签名只给 `WindowActionId`。
+                // 与其猜一个 vk 去查键状态（猜错会把长按当短按、反复重绑），
+                // 只做确定的半边；判定逻辑见 `kf_core::windowbind::decide`（有测试）。
+                use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+                // 抑制窗口：长按会持续产生动作，不挡住会每 600ms 重绑一次。
+                // 对应 AHK 的 `KeyWait(waitkey, "T2")`。
+                if let Some(until) = self.bind_guard_until {
+                    if std::time::Instant::now() < until {
+                        return Ok(());
+                    }
+                }
+
+                // SAFETY: GetForegroundWindow 无参数、无副作用。
+                let fg = unsafe { GetForegroundWindow() };
+                if fg.0.is_null() {
+                    return Err(ExecError::Platform("取不到前台窗口".into()));
+                }
+
+                if self.dry_run {
+                    println!("    [dry-run] bind_window hwnd={:?}", fg.0);
+                    return Ok(());
+                }
+
+                let mut buf = [0u16; 512];
+                // SAFETY: buf 足够大；返回值为写入的字符数（不含 NUL）。
+                let n = unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(fg, &mut buf)
+                };
+                let title = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+
+                // 键 ID 用占位 —— 「是哪个键触发的」由动作层传入，
+                // 本轮 Executor 接口拿不到（见上方说明）。
+                self.bind.bind("*", fg.0 as isize, &title);
+                self.bind_guard_until = Some(
+                    std::time::Instant::now()
+                        + std::time::Duration::from_millis(BIND_REPEAT_GUARD_MS),
+                );
+                println!("    · 已绑定窗口 [{title}]");
+                Ok(())
             }
             // 这五个在上面的 `sends_system_hotkey()` 分支已经 return 了，
             // 走不到这里。显式列出来而不是用 `_ =>`：
@@ -1980,6 +2037,8 @@ mod tests {
             dry_run: false,
             scroll_lines: 1,
             repeat: FAST_REPEAT,
+            bind: kf_core::windowbind::BindTable::new(),
+            bind_guard_until: None,
         };
         let r = e.mouse_action(MouseAction::MoveUp);
         assert!(
@@ -1996,6 +2055,8 @@ mod tests {
             dry_run: true,
             scroll_lines: 1,
             repeat: FAST_REPEAT,
+            bind: kf_core::windowbind::BindTable::new(),
+            bind_guard_until: None,
         };
         assert!(e.window_action(WindowActionId::Minimize).is_ok());
     }
@@ -2067,6 +2128,8 @@ mod tests {
             dry_run: false,
             scroll_lines: 3,
             repeat: FAST_REPEAT,
+            bind: kf_core::windowbind::BindTable::new(),
+            bind_guard_until: None,
         };
         let msg = format!("{:?}", e.get_selection().unwrap_err());
         assert!(
@@ -2130,6 +2193,8 @@ mod tests {
             dry_run: true,
             scroll_lines: 1,
             repeat: FAST_REPEAT,
+            bind: kf_core::windowbind::BindTable::new(),
+            bind_guard_until: None,
         };
         assert!(e.send_keys("{tab}").is_ok());
         assert!(!is_injecting(), "dry-run 不应置位注入标志");
