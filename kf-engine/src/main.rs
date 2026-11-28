@@ -256,6 +256,10 @@ mod win_impl {
                                 }
                             }
                             if d.blocks() {
+                                // 单击动作要在**动作之后**退出模式，先记标记。
+                                if d.exits_after_action() {
+                                    win_impl::mark_pending_exit();
+                                }
                                 if let Some(action) = d.action_id() {
                                     // 动作执行必须**离开**钩子回调：这里只排队
                                     if let Some(q) = ACTIONS.get() {
@@ -390,6 +394,42 @@ mod win_impl {
         unsafe {
             GATE = Some(gate);
         }
+    }
+
+    /// 单击动作执行后待退出模式的标志。
+    ///
+    /// # 为什么用标志而不是直接退出
+    ///
+    /// `Gate::decide` 在**钩子回调**里跑，那里不能执行动作
+    /// （`SendInput` 会阻塞，阻塞的低级钩子会被系统卸载）。
+    /// 所以 `decide` 只能把「要退出」记下来，由主循环在动作跑完之后退出。
+    ///
+    /// 顺序照抄 AHK `KeymapManager.ahk:87-95`：
+    /// 先 `Wait()`（内含 `SinglePressAction.Run()`），再 `Stack.Pop()`。
+    ///
+    /// 🔴 反过来的后果（Round 84 实测）：缩写会话刚 `begin()` 就被关掉，
+    ///    用户后续输入的字符 `is_active()` 为 false，全部丢失。
+    static PENDING_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    /// 标记「动作执行后要退出模式」。钩子侧调用。
+    pub fn mark_pending_exit() {
+        PENDING_EXIT.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// 取走并清空待退出标志。主循环在动作执行后调用。
+    pub fn take_pending_exit() -> bool {
+        PENDING_EXIT.swap(false, std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// 真正退出模式，返回退出后的深度。
+    pub fn gate_exit_mode() -> usize {
+        // SAFETY: 与 set_gate 的约定一致 —— 装钩子后 GATE 不再被写。
+        unsafe {
+            if let Some(gate) = (&raw mut GATE).as_mut().and_then(|g| g.as_mut()) {
+                return gate.exit_mode();
+            }
+        }
+        1
     }
 
     /// 当前模式栈深度。拦截模式下主循环用它判断「模式进出」。
@@ -1267,6 +1307,13 @@ fn main() {
             }
         }
 
+        // 🔴 单击动作执行**之后**才退出模式（AHK 顺序）。
+        //
+        //    放在动作队列**外面**：动作是异步排队的，`arx` 收不到时上面
+        //    那个 while 直接 break，标记会被跳过。每轮无条件检查一次。
+        //
+        //    为什么要等动作跑完：`EnterCapslockAbbr` 在动作里 `begin()` 会话，
+        //    提前退出模式会让会话刚开就失去上下文（Round 84 实测）。
         // ── 缩写会话的开启/关闭请求
         //
         // EnterCapslockAbbr / EnterSemicolonAbbr 动作只置标志，真正动命令框
@@ -1300,6 +1347,22 @@ fn main() {
             let _ = commandbox::hide();
             abbr_session.end();
             end_ime_session(&mut ime_host, &mut ime_guard);
+        }
+
+        // 🔴 待退出标记必须在 `ABBR_OPEN_REQUESTED` **之后**消费（Round 84）。
+        //
+        //    AHK 的 `Activate` 阻塞：`Wait()` 内跑 `SinglePressAction.Run()`，
+        //    而 `EnterCapslockAbbr` 会 `ih.Wait()` 等用户打字，整个会话期间
+        //    模式保持激活，会话结束才 `Stack.Pop()`（`KeymapManager.ahk:87-95`）。
+        //
+        //    Rust 的动作非阻塞（只置标志），若在会话开启前就消费标记，
+        //    模式会在 `begin()` 之前退掉 —— 实测表现：`会话开始` 紧接
+        //    `退出模式`，之后字符 `is_active()` 为 false 全部丢失。
+        //
+        //    放在这里：会话刚开时 `is_active()` 已为 true，标记被保留。
+        if !abbr_session.is_active() && win_impl::take_pending_exit() {
+            let depth = win_impl::gate_exit_mode();
+            println!("  -> 退出模式 (深度 {depth})");
         }
 
         // ── 命令框输入会话
@@ -1475,6 +1538,8 @@ fn main() {
             let Some((reg, lead)) = shadow.as_mut() else {
                 // 拦截模式：GATE 自己推进状态机，主循环只取「当前深度」判断进出。
                 // 深度变化就是模式进出的信号。
+                // 深度轮询**只用于发事件**，不驱动任何状态。
+                // 退出由 `take_pending_exit` 在动作之后显式做（见下方）。
                 let depth = win_impl::gate_depth();
                 if depth != last_depth {
                     let entering = depth > last_depth;

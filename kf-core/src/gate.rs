@@ -62,6 +62,22 @@ impl Decision {
         !matches!(self, Decision::Pass)
     }
 
+    /// 动作执行完之后，调用方是否还要退出当前模式。
+    ///
+    /// # 为什么退出要延后到动作之后
+    ///
+    /// AHK 的顺序是 `Wait()` 内跑 `SinglePressAction.Run()`，
+    /// `Wait()` 返回后 `Activate` 才 `Stack.Pop()`（`KeymapManager.ahk:87-95`）。
+    ///
+    /// 提前退出会让 `EnterCapslockAbbr` 刚 `begin()` 的会话立刻失去模式上下文：
+    /// 实测表现是「会话开始」紧接「退出模式」，之后 `is_active()` 为 false，
+    /// 用户输入的字符全部丢失。
+    ///
+    /// 只有 `SwallowExitAndRun` 为 true —— 它本来就该在动作之后出栈。
+    pub fn exits_after_action(&self) -> bool {
+        matches!(self, Decision::SwallowExitAndRun { .. })
+    }
+
     /// 要执行的动作 id。
     ///
     /// 空串视为「无动作」—— `SwallowExitAndRun` 在模式未配 `singlePress` 时
@@ -145,6 +161,16 @@ impl Gate {
         }
     }
 
+    /// 退出当前模式。
+    ///
+    /// 供**动作执行之后**调用 —— 单击动作先跑，再出栈（AHK 顺序）。
+    /// 返回退出后的深度。
+    pub fn exit_mode(&mut self) -> usize {
+        self.registry.exit();
+        self.in_mode = self.registry.depth() > 1;
+        self.registry.depth()
+    }
+
     /// 记录一次按键按下。
     ///
     /// 与 `decide` 分开而不是塞进去：`decide` 是纯判定，不该有副作用；
@@ -200,22 +226,31 @@ impl Gate {
                 return Decision::Swallow;
             }
             KeyOutcome::ExitMode { single_press, .. } => {
-                // 🔴 退出前先取模式名 —— exit() 之后 current 已弹回全局表，
+                // 🔴 先取模式名 —— exit() 之后 current 已弹回全局表，
                 //    那时再查 mode_names 只能拿到 "?"（Round 76 踩过）。
                 let mode_name = self.mode_names.get(&self.registry.current_index()).cloned();
-                self.registry.exit();
-                self.in_mode = self.registry.depth() > 1;
 
                 // 单击判定通过 → 执行该模式的 singlePress 动作。
                 //
-                // 🔴 非单击（长按 / 期间按了别的键）只退出，不执行。
-                //    这是 AHK `A_PriorKey = WaitKey && < 450ms` 的等价判定。
+                // 🔴 **不在这里 exit()**。AHK 的顺序是：
+                //      keymap.Wait(startTick)    ; 内部跑 SinglePressAction.Run()
+                //      this.Stack.Pop()          ; 之后才出栈
+                //    （`KeymapManager.ahk:87-95`）
+                //
+                // 提前 exit() 会让缩写会话刚开就被关掉：
+                // `EnterCapslockAbbr` 在动作里 begin() 会话，而 exit() 发生在
+                // 它之前 —— 实测表现是「会话开始」紧接「退出模式」，
+                // 后续按键的 is_active() 为 false，字符全丢。
+                //
+                // 出栈交给调用方在动作执行之后做（见 Decision 的文档）。
                 if *single_press {
                     let action_id = mode_name
                         .map(|n| format!("{n}:singlePress"))
                         .unwrap_or_default();
                     return Decision::SwallowExitAndRun { action_id };
                 }
+                self.registry.exit();
+                self.in_mode = self.registry.depth() > 1;
                 return Decision::Swallow;
             }
             KeyOutcome::Swallow => return Decision::Swallow,
@@ -383,8 +418,20 @@ mod tests {
             "必须是新变体"
         );
 
-        // 模式确实退出了
-        assert_eq!(g.registry.depth(), 1, "单击后应退出模式");
+        // 🔴 单击**不立即退出**模式（Round 84 修正）。
+        //
+        // AHK 的 `Activate` 阻塞：`Wait()` 内跑 `SinglePressAction.Run()`，
+        // 而 `EnterCapslockAbbr` 会 `ih.Wait()` 等用户打字，整个会话期间
+        // 模式保持激活，会话结束才 `Stack.Pop()`（`KeymapManager.ahk:87-95`）。
+        assert_eq!(
+            g.registry.depth(),
+            2,
+            "单击后模式必须仍激活，等会话结束再退"
+        );
+
+        // 调用方在动作执行完之后显式退出
+        g.exit_mode();
+        assert_eq!(g.registry.depth(), 1, "显式退出后深度归 1");
     }
 
     /// 长按（超过 450ms）不是单击 ⇒ 只退出，不执行动作。
@@ -514,12 +561,34 @@ mod tests {
     }
 
     #[test]
-    fn leader_release_exits_mode() {
+    fn leader_release_marks_exit_but_keeps_mode_alive() {
         let mut g = gate_with_mode();
         g.decide(down(VK_CAPS, 0), Mods::default());
         assert!(g.in_mode());
-        g.decide(up(VK_CAPS, 200), Mods::default());
-        assert!(!g.in_mode(), "释放引导键应退出模式");
+
+        // 🔴 单击判定通过时**不立即退出**（Round 84）。
+        //
+        // AHK 的 `Activate` 阻塞：`Wait()` 内跑 `SinglePressAction.Run()`，
+        // 而 `EnterCapslockAbbr` 会 `ih.Wait()` 等用户打字，整个会话期间
+        // 模式保持激活，会话结束才 `Stack.Pop()`（`KeymapManager.ahk:87-95`）。
+        //
+        // 提前退出会让会话刚 `begin()` 就失去上下文，字符全部丢失。
+        let d = g.decide(up(VK_CAPS, 200), Mods::default());
+        assert!(g.in_mode(), "单击后模式必须仍激活，等会话结束再退");
+        assert!(d.exits_after_action(), "必须告知调用方「动作后要退出」");
+
+        // 调用方在动作执行完之后显式退出
+        g.exit_mode();
+        assert!(!g.in_mode(), "显式退出后模式结束");
+    }
+
+    /// 长按（非单击）仍然**立即**退出 —— 没有会话要等。
+    #[test]
+    fn long_hold_exits_immediately() {
+        let mut g = gate_with_mode();
+        g.decide(down(VK_CAPS, 0), Mods::default());
+        g.decide(up(VK_CAPS, 600), Mods::default());
+        assert!(!g.in_mode(), "非单击没有会话，应立即退出");
     }
 
     #[test]
