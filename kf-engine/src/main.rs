@@ -339,7 +339,7 @@ mod win_impl {
                                 if ESEARCH_NEEDS_FOCUS
                                     .swap(false, std::sync::atomic::Ordering::SeqCst)
                                 {
-                                    let _ = crate::commandbox::activate_search();
+                                    let _ = crate::commandbox::activate_search_sync();
                                 }
                                 // 🔴 只放行**会产生字符**的键（字母/数字/符号/空格）。
                                 //

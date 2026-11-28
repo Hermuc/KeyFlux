@@ -255,7 +255,6 @@ pub fn ensure_running() -> Result<(), String> {
         .map_err(|e| format!("启动命令框失败: {e}"))
 }
 
-
 /// 读命令框当前文本（`WM_GETTEXT` 读回通道）。
 ///
 /// # 为什么这条消息能读到文本
@@ -298,6 +297,48 @@ pub fn read_box_text(box_hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..got])
 }
 
+/// 搜索模式激活（0x404）—— **同步版**，供钩子回调使用。
+///
+/// # 为什么必须是同步的
+///
+/// 0x404 在命令框侧要做 `SetForegroundWindow` + `SetFocus`
+/// （`command-input/src/wndproc.rs:385`）。而 `SetForegroundWindow` 有**前台锁**：
+/// 只有**当前前台进程**调用才生效。
+///
+/// `post()` 走 `PostMessageW` —— 投递完立即返回，命令框在稍后某个时刻才处理。
+/// 那一刻引擎的钩子回调早已结束，前台锁已经不在我们手上，
+/// `SetForegroundWindow` 静默失败，命令框拿不到焦点。
+///
+/// 实测证据（Round 92-93）：命令框 `IsWindowVisible=True` 但
+/// `GetForegroundWindow() != 命令框`，随后打的字符落到别的前台窗口。
+///
+/// # 为什么在钩子回调里同步调用是安全的
+///
+/// `SendMessageTimeoutW` 带 300ms 上限与 `SMTO_ABORTIFHUNG`：
+/// 命令框若卡住，系统会在超时后放弃，不会把钩子线程拖死。
+/// 0x404 的处理只有两次 API 调用，正常在微秒级。
+pub fn activate_search_sync() -> Result<(), String> {
+    use windows::Win32::UI::WindowsAndMessaging::SendMessageTimeoutW;
+    use windows::Win32::UI::WindowsAndMessaging::SMTO_ABORTIFHUNG;
+
+    let hwnd = find_command_box().ok_or_else(|| "命令框未运行".to_string())?;
+    let mut result: usize = 0;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            hwnd,
+            APP_SEARCH_ACTIVATE,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            300,
+            Some(&mut result),
+        )
+    };
+    if ok.0 == 0 {
+        return Err("0x404 同步发送失败或超时".to_string());
+    }
+    Ok(())
+}
 
 #[cfg(test)]
 mod tests {

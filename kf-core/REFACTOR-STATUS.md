@@ -185,6 +185,26 @@ if !is_nav { return CallNextHookEx(...); }
 所以「交给引擎」= Esc 变成死键。已改为 `Intent::Cancel`，搜索层自己收：
 结束会话 + `commandbox::cancel()`（带音效）+ 置 `ABBR_CLOSE_REQUESTED`。
 
+### 2.4.7 Round 95 修的第 11 个 bug：抢前台用的是异步消息
+
+`activate_search()` 走 `post()` = `PostMessageW` —— **异步**。
+
+```rust
+pub fn activate_search() -> Result<(), String> {
+    post(APP_SEARCH_ACTIVATE, 0, 0)   // PostMessageW：投完就返回
+}
+```
+
+0x404 在命令框侧要做 `SetForegroundWindow` + `SetFocus`（`wndproc.rs:385`）。
+而 `PostMessageW` 投递完立即返回，命令框在**稍后某个时刻**才处理 ——
+那时钩子回调早已结束，前台锁已不在引擎手上，`SetForegroundWindow` 静默失败。
+
+这解释了 Round 92-94 一直观察到的现象：命令框 `IsWindowVisible=True` 但没有焦点。
+
+新增 `activate_search_sync()`：`SendMessageTimeoutW` + 300ms 上限 +
+`SMTO_ABORTIFHUNG`。同步调用让命令框**在钩子回调内**完成抢前台，
+超时保护保证命令框卡住时不会拖死钩子线程。
+
 ### 2.5 自动拉起 Everything 未实现
 
 `ChannelInfo.everything_exe` 探到了但没用 —— `-startup` 静默拉起 + 轮询探活
