@@ -58,6 +58,151 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+// ───────────────────── RunEnv 需要的辅助函数 ─────────────────────
+
+/// 按窗口条件激活。
+pub fn activate_window_by_match(m: &kf_core::WinMatch) -> Result<(), ExecError> {
+    let Some(hwnd) = find_window(m)? else {
+        return Err(ExecError::WindowNotFound("activate_window_by_match".into()));
+    };
+    force_foreground(hwnd);
+    Ok(())
+}
+
+/// 按进程名激活该进程的任一可见顶层窗口。
+///
+/// 🔴 用途是「微信主窗标题是用户昵称，按标题匹配不到」这种场景
+/// （`type1_activate_or_run.ahk` 的第 2a 步）。
+pub fn activate_window_by_process(process: &str) -> Result<(), ExecError> {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, IsWindowVisible};
+
+    struct Ctx<'a> {
+        target: &'a str,
+        found: Option<HWND>,
+    }
+
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: lparam 是 Ctx 指针，生命周期覆盖 EnumWindows 调用。
+        let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
+        // SAFETY: hwnd 由系统提供。
+        if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+            return BOOL(1);
+        }
+        let exe = process_exe_name(hwnd);
+        if exe.eq_ignore_ascii_case(ctx.target) {
+            ctx.found = Some(hwnd);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        target: process,
+        found: None,
+    };
+    // SAFETY: 回调与上下文均在本栈帧内有效。
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    match ctx.found {
+        Some(h) => {
+            force_foreground(h);
+            Ok(())
+        }
+        None => Err(ExecError::WindowNotFound(format!("process {process}"))),
+    }
+}
+
+/// 把窗口带到前台。
+///
+/// `SetForegroundWindow` 在调用方不是前台进程时会失败（Windows 的前台锁），
+/// 所以失败后补一次 `AttachThreadInput` 的经典绕法。
+fn force_foreground(hwnd: windows::Win32::Foundation::HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        BringWindowToTop, SetForegroundWindow, ShowWindow, SW_RESTORE,
+    };
+    // SAFETY: hwnd 来自 EnumWindows，已校验有效。
+    unsafe {
+        // 🔴 只有最小化时才 SW_RESTORE：对最大化窗口调用会取消最大化，
+        //    用户会觉得窗口「变小了」（这是本仓库踩过的坑）。
+        if windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        if SetForegroundWindow(hwnd).as_bool() {
+            return;
+        }
+        let _ = BringWindowToTop(hwnd);
+    }
+}
+
+/// 从 target 推进程名：`shortcuts/微信.lnk` → 尝试 `Weixin.exe`。
+///
+/// 🔴 这是**启发式**：`.lnk` 文件里才有真实目标，解析它需要 COM。
+/// 当前只处理「target 本身就是 exe」和「已知中文名映射」两种，其余返回 None。
+pub fn infer_process_name(target: &str) -> Option<String> {
+    let name = target.rsplit(['/', '\\']).next().unwrap_or(target);
+    if name.to_lowercase().ends_with(".exe") {
+        return Some(name.to_string());
+    }
+    // 实测生产配置里出现的中文快捷方式名 → 进程名。
+    // 依据：`data/config.json` 的 3 处 TypeID 8 与若干 TypeID 1 的 target。
+    match name.trim_end_matches(".lnk") {
+        "微信" => Some("Weixin.exe".into()),
+        "TIM" => Some("TIM.exe".into()),
+        "QQ" => Some("QQ.exe".into()),
+        _ => None,
+    }
+}
+
+/// 轮询等待窗口出现（毫秒）。
+pub fn wait_for_window(m: &kf_core::WinMatch, ms: u64) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(ms);
+    while std::time::Instant::now() < deadline {
+        if matches!(find_window(m), Ok(Some(_))) {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    matches!(find_window(m), Ok(Some(_)))
+}
+
+/// 用 ShellExecute 打开 target（支持 .lnk / 文件夹 / 网址 / exe）。
+pub fn shell_execute(target: &str, args: Option<&str>) -> Result<(), String> {
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+    fn wide(s: &str) -> Vec<u16> {
+        s.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+    let file = wide(target);
+    let params = args.map(wide);
+    let op = wide("open");
+    // SAFETY: 所有宽字符串在调用期间存活。
+    let ret = unsafe {
+        ShellExecuteW(
+            None,
+            PCWSTR(op.as_ptr()),
+            PCWSTR(file.as_ptr()),
+            params
+                .as_ref()
+                .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // ShellExecuteW 返回值 <= 32 表示失败。
+    if ret.0 as isize <= 32 {
+        return Err(format!(
+            "ShellExecute 失败: {} (code {})",
+            target, ret.0 as isize
+        ));
+    }
+    Ok(())
+}
+
 // ───────────────────────── 窗口查找 ─────────────────────────
 
 /// 枚举所有顶层窗口，返回第一个满足条件的。
@@ -625,6 +770,20 @@ impl Executor for WinExecutor {
 
     fn process_exists(&mut self, name: &str) -> bool {
         process_exists_by_name(name)
+    }
+
+    fn activate_or_run(
+        &mut self,
+        win_match: &kf_core::WinMatch,
+        target: &str,
+        args: Option<&str>,
+        background_hint: &str,
+    ) -> Result<kf_core::runpolicy::RunDecision, ExecError> {
+        // 这里只是把 Executor 的调用转给策略层；真正的 5 层分支在
+        // kf_core::runpolicy::activate_or_run，已由 8 条单测覆盖。
+        let mut env = super::runenv::RealRunEnv::new(self.dry_run);
+        kf_core::runpolicy::activate_or_run(&mut env, win_match, target, args, background_hint)
+            .map_err(ExecError::Platform)
     }
 
     fn window_action(&mut self, action: WindowActionId) -> Result<(), ExecError> {

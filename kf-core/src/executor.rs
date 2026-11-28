@@ -57,6 +57,18 @@ pub trait Executor {
     /// 运行程序 / 打开路径 / URL。
     fn run(&mut self, target: &str, args: Option<&str>) -> Result<(), ExecError>;
 
+    /// 执行完整的 `ActivateOrRun` 决策（5 层分支，见 [`crate::runpolicy`]）。
+    ///
+    /// 🔴 不能用「激活失败就 Run」的简化版：微信/QQ 关主窗后驻留托盘，
+    /// 简化版会拉起第二个实例。
+    fn activate_or_run(
+        &mut self,
+        win_match: &crate::WinMatch,
+        target: &str,
+        args: Option<&str>,
+        background_hint: &str,
+    ) -> Result<crate::runpolicy::RunDecision, ExecError>;
+
     /// 居中并调整窗口大小（`CenterAndResizeWindow`）。
     fn center_resize(&mut self, width: i32, height: i32) -> Result<(), ExecError>;
 
@@ -98,12 +110,15 @@ impl ActionPlan {
                 args,
                 win_match,
             } => {
-                // AHK `activateOrRun1`：给了窗口条件就先尝试激活，
-                // 激活成功就不再 Run（避免重复拉起）。
-                if !win_match.is_empty() && ex.activate_window(win_match)? {
-                    return Ok(());
-                }
-                ex.run(target, args.as_deref())
+                // 走完整的 5 层决策（runpolicy），而不是「激活失败就 Run」。
+                // 后者会把驻留托盘的微信/QQ 再启动一次。
+                ex.activate_or_run(
+                    win_match,
+                    target,
+                    args.as_deref(),
+                    "程序在后台运行，请从托盘打开",
+                )
+                .map(|_| ())
             }
             ActionPlan::SendKeys { keys } => ex.send_keys(keys),
             ActionPlan::RemapKey { target } => ex.send_keys(&format!("{{blind}}{{{target}}}")),
@@ -218,6 +233,24 @@ pub mod mock {
                 .push(Call::Run(target.to_string(), args.map(|s| s.to_string())));
             Ok(())
         }
+        fn activate_or_run(
+            &mut self,
+            win_match: &WinMatch,
+            target: &str,
+            args: Option<&str>,
+            _background_hint: &str,
+        ) -> Result<crate::runpolicy::RunDecision, ExecError> {
+            // 简化 mock：只记录「有窗口条件且窗口找到 → 激活」，
+            // 完整 5 层分支由 runpolicy 自己的单测覆盖（8 条）。
+            if !win_match.is_empty() && self.window_found {
+                self.calls.push(Call::ActivateWindow(win_match.clone()));
+                return Ok(crate::runpolicy::RunDecision::ActivatedByTitle);
+            }
+            self.calls
+                .push(Call::Run(target.to_string(), args.map(|s| s.to_string())));
+            Ok(crate::runpolicy::RunDecision::Ran)
+        }
+
         fn window_action(&mut self, action: WindowActionId) -> Result<(), ExecError> {
             self.calls.push(Call::WindowAction(action));
             Ok(())
@@ -280,6 +313,9 @@ mod tests {
 
     #[test]
     fn activate_or_run_without_window_runs_target() {
+        // 🔴 行为已改：走 runpolicy 的完整 5 层决策后，**激活失败不产生调用记录**
+        //    （旧实现是先记一次 ActivateWindow 再 Run，那是简化版的痕迹）。
+        //    这里只断言「没有激活成功、最终执行了 Run」。
         let p = ActionPlan::ActivateOrRun {
             target: "notepad.exe".into(),
             args: Some("-n".into()),
@@ -287,9 +323,8 @@ mod tests {
         };
         let (calls, r) = run_plan(&p, false);
         assert!(r.is_ok());
-        assert_eq!(calls.len(), 2);
-        assert!(matches!(calls[0], Call::ActivateWindow(_)));
-        assert_eq!(calls[1], Call::Run("notepad.exe".into(), Some("-n".into())));
+        assert_eq!(calls.len(), 1, "激活失败不应留下记录: {calls:?}");
+        assert_eq!(calls[0], Call::Run("notepad.exe".into(), Some("-n".into())));
     }
 
     #[test]
