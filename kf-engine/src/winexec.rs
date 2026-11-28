@@ -1267,9 +1267,33 @@ impl Executor for WinExecutor {
         if !action.is_implemented() {
             return Err(ExecError::NotImplemented("keyflux (needs engine state)"));
         }
+        use kf_core::enginehost::EngineHost;
+        use kf_core::sysaction::KeyfluxAction as K;
+        // 需要引擎状态的动作走 EngineHost；纯 Win32 的留在这里。
+        let mut host = super::RealEngineHost;
         match action {
-            // ToggleCapslock 是唯一不依赖引擎状态的：直接切 CapsLock 键
-            kf_core::sysaction::KeyfluxAction::ToggleCapslock => {
+            K::ToggleSuspend => {
+                host.toggle_suspend();
+                Ok(())
+            }
+            K::Reload => {
+                host.reload();
+                Ok(())
+            }
+            K::Exit => {
+                host.exit();
+                // 🔴 不在这里 std::process::exit：动作在独立线程里跑，
+                //    直接退出会跳过队列里剩下的动作。让主循环看到标志后正常收尾。
+                super::REQUEST_EXIT.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            K::OpenSettings => host.open_settings().map_err(ExecError::Platform),
+            K::ToggleLock => {
+                host.toggle_lock();
+                Ok(())
+            }
+            // ToggleCapslock 不依赖引擎状态：直接切 CapsLock 键
+            K::ToggleCapslock => {
                 use windows::Win32::UI::Input::KeyboardAndMouse::{
                     GetKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
                     KEYEVENTF_KEYUP, VIRTUAL_KEY,

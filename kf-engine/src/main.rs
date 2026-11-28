@@ -186,6 +186,15 @@ mod win_impl {
                                 kf_core::hotkey::KeyEvent::Up { vk, at_ms: at }
                             };
                             let d = gate.decide(ev, current_mods());
+                            // 🔴 挂起时只放行免疫动作（actions.rs:438 给 valueID 1/2 补 S）。
+                            //    否则用户按下挂起键后就再也按不到它，无法恢复。
+                            if is_suspended() {
+                                // 免疫集合在启动时算好（钩子回调里不能碰配置）
+                                let immune = d.action_id().map(is_suspend_immune).unwrap_or(false);
+                                if !immune {
+                                    return CallNextHookEx(None, ncode, wparam, lparam);
+                                }
+                            }
                             if d.blocks() {
                                 if let Some(action) = d.action_id() {
                                     // 动作执行必须**离开**钩子回调：这里只排队
@@ -397,6 +406,7 @@ fn main() {
     );
 
     // 2. 建热键表（走 BindingPlan：会检查 enable、区分伪热键/鼠标键、注册子热键）
+    register_suspend_immune(&cfg);
     let plan = BindingPlan::from_config(&cfg);
     let mut registry = ModeRegistry::new();
     let mut leader = LeaderMachine::new();
@@ -812,6 +822,125 @@ fn local_time() -> (u16, u16, u16, u16, u16) {
 }
 
 /// 执行单个动作（受控验证）。
+/// 免疫挂起的动作 id 集合（启动时算好）。
+///
+/// 🔴 必须在启动时预计算：钩子回调里不能遍历配置（那会拖慢回调，
+///    Windows 会因超时卸载钩子）。
+static SUSPEND_IMMUNE: std::sync::OnceLock<std::collections::HashSet<String>> =
+    std::sync::OnceLock::new();
+
+/// 计算并登记免疫挂起的动作 id。
+fn register_suspend_immune(cfg: &LegacyConfig) {
+    let host = RealHost::new();
+    let mut set = std::collections::HashSet::new();
+    for (km, key, act) in cfg.all_actions() {
+        if let Ok(ActionPlan::Keyflux { action }) = ActionPlan::from_legacy(act, &host) {
+            if action.immune_to_suspend() {
+                set.insert(format!("{}:{}", km.name, key));
+            }
+        }
+    }
+    if !set.is_empty() {
+        println!("  挂起免疫动作: {}", set.len());
+    }
+    let _ = SUSPEND_IMMUNE.set(set);
+}
+
+/// 该动作 id 是否免疫挂起。
+fn is_suspend_immune(action_id: &str) -> bool {
+    SUSPEND_IMMUNE
+        .get()
+        .map(|s| s.contains(action_id))
+        .unwrap_or(false)
+}
+
+// ───────────────────── 引擎状态（EngineHost）─────────────────────
+
+/// 全局挂起标志。
+///
+/// 🔴 挂起时钩子必须**只放行免疫动作**，否则用户按什么都没反应、也没法解除挂起。
+static SUSPENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 锁定模式标志：模式表不再响应子热键。
+static LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 请求重载配置（主循环看到就重建模式表）。
+static RELOAD_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 请求退出（动作线程设置，主循环收尾）。
+pub static REQUEST_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 真实引擎状态。
+pub struct RealEngineHost;
+
+impl kf_core::enginehost::EngineHost for RealEngineHost {
+    fn toggle_suspend(&mut self) -> bool {
+        use std::sync::atomic::Ordering;
+        let now = !SUSPENDED.load(Ordering::SeqCst);
+        SUSPENDED.store(now, Ordering::SeqCst);
+        println!(
+            "  {} KeyFlux",
+            if now {
+                "⏸ 已挂起"
+            } else {
+                "▶ 已恢复"
+            }
+        );
+        now
+    }
+
+    fn is_suspended(&self) -> bool {
+        SUSPENDED.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    fn reload(&mut self) -> kf_core::enginehost::EngineOutcome {
+        RELOAD_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+        println!("  ↻ 请求重载配置");
+        kf_core::enginehost::EngineOutcome::ShouldReload
+    }
+
+    fn exit(&mut self) -> kf_core::enginehost::EngineOutcome {
+        println!("  ⏻ 请求退出");
+        kf_core::enginehost::EngineOutcome::ShouldExit
+    }
+
+    fn open_settings(&mut self) -> Result<(), String> {
+        // AHK 的 KeyFluxOpenSettings 是 Run(bin\ui\KeyFlux.Settings.exe)。
+        // 路径相对引擎工作目录，与 AHK 一致。
+        crate::winexec::shell_execute("bin\\ui\\KeyFlux.Settings.exe", None)
+    }
+
+    fn toggle_lock(&mut self) -> bool {
+        use std::sync::atomic::Ordering;
+        let now = !LOCKED.load(Ordering::SeqCst);
+        LOCKED.store(now, Ordering::SeqCst);
+        println!(
+            "  {} 模式锁定",
+            if now {
+                "🔒 已锁定"
+            } else {
+                "🔓 已解锁"
+            }
+        );
+        now
+    }
+}
+
+/// 当前是否挂起（供钩子判定使用）。
+pub fn is_suspended() -> bool {
+    SUSPENDED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// 当前是否锁定模式表。
+pub fn is_locked() -> bool {
+    LOCKED.load(std::sync::atomic::Ordering::SeqCst)
+}
+
+/// 是否有人请求重载。
+pub fn take_reload_request() -> bool {
+    RELOAD_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
 /// 把一个 `MoveStep` 落到实际注入。移动和滚动共用这条出口。
 fn apply_step(exec: &mut winexec::WinExecutor, step: kf_core::mouserepeat::MoveStep) {
     match step {

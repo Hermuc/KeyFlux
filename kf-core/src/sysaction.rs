@@ -144,8 +144,39 @@ impl KeyfluxAction {
     }
 
     /// Rust 侧是否已实现。
+    ///
+    /// # 8 个动作的实际归属
+    ///
+    /// | valueID | AHK 实现 | Rust 需要什么 |
+    /// |---|---|---|
+    /// | 1 暂停 | `Suspend(!A_IsSuspended)` | 引擎的挂起标志 |
+    /// | 2 重载 | `Reload` | 重新读配置（见 [`crate::enginehost`]） |
+    /// | 3 退出 | `ExitApp` | 停止消息泵 |
+    /// | 4 设置 | `Run(settings.exe)` | 只启动外部程序 |
+    /// | 5 分号缩写 | `EnterSemicolonAbbr` | 命令框子系统 |
+    /// | 6 大写缩写 | `EnterCapslockAbbr` | 命令框子系统 |
+    /// | 7 切 CapsLock | `ToggleCapslock` | 纯 Win32 ✅ |
+    /// | 8 锁定模式 | `km.ToggleLock` | 模式表的锁定标志 |
+    ///
+    /// 🔴 5/6 依赖**命令框子系统**（`lib/commands/` 整个目录，
+    /// 含 `AbbrSuggest` / `CommandResolver` / `CommandDisplay`），
+    /// 那是独立进程 + 一整套缩写匹配引擎，不在本轮范围。
+    /// 它们保持 `NotImplemented` 显式报错，绝不静默。
     pub fn is_implemented(&self) -> bool {
-        matches!(self, Self::ToggleCapslock)
+        matches!(
+            self,
+            Self::ToggleCapslock
+                | Self::ToggleSuspend
+                | Self::Reload
+                | Self::Exit
+                | Self::OpenSettings
+                | Self::ToggleLock
+        )
+    }
+
+    /// 该动作是否依赖命令框子系统（缩写候选）。
+    pub fn needs_command_box(&self) -> bool {
+        matches!(self, Self::EnterSemicolonAbbr | Self::EnterCapslockAbbr)
     }
 }
 
@@ -204,13 +235,6 @@ mod tests {
     }
 
     #[test]
-    fn keyflux_implemented_set_is_explicit() {
-        // TypeID 2 的已实现集合在 `implemented_set_is_exact` 里逐个断言；
-        // 这里只管 TypeID 9。
-        assert!(KeyfluxAction::ToggleCapslock.is_implemented());
-        assert!(!KeyfluxAction::Exit.is_implemented(), "退出需要引擎状态");
-    }
-    #[test]
     fn implemented_set_is_exact() {
         // 逐个断言，不用 is_implemented() 的返回值反推 —— 那样改动一处永远测不出。
         use SystemAction::*;
@@ -265,6 +289,40 @@ mod tests {
             MuteActiveApp,
         ] {
             assert!(!a.needs_ahk_script(), "{a:?} 不依赖 ahk 脚本");
+        }
+    }
+    #[test]
+    fn keyflux_implemented_set_is_exact() {
+        use KeyfluxAction::*;
+        for a in [
+            ToggleSuspend,
+            Reload,
+            Exit,
+            OpenSettings,
+            ToggleCapslock,
+            ToggleLock,
+        ] {
+            assert!(a.is_implemented(), "{a:?} 应已实现");
+        }
+        for a in [EnterSemicolonAbbr, EnterCapslockAbbr] {
+            assert!(!a.is_implemented(), "{a:?} 依赖命令框子系统");
+        }
+    }
+
+    #[test]
+    fn only_the_two_abbr_actions_need_the_command_box() {
+        use KeyfluxAction::*;
+        assert!(EnterSemicolonAbbr.needs_command_box());
+        assert!(EnterCapslockAbbr.needs_command_box());
+        for a in [
+            ToggleSuspend,
+            Reload,
+            Exit,
+            OpenSettings,
+            ToggleCapslock,
+            ToggleLock,
+        ] {
+            assert!(!a.needs_command_box(), "{a:?} 不需要命令框");
         }
     }
 }

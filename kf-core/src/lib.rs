@@ -34,6 +34,7 @@ pub mod binding;
 pub mod builtincode;
 pub mod chord;
 pub mod config;
+pub mod enginehost;
 pub mod executor;
 pub mod expr;
 pub mod gate;
