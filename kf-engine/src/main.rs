@@ -45,6 +45,7 @@ mod winexec;
 use kf_core::actionplan::ActionPlan;
 use kf_core::binding::BindingPlan;
 use kf_core::config::legacy::LegacyConfig;
+use kf_core::eventbus::{EventBus, EventData, EventType};
 use kf_core::expr::{EvalError, Host, Value};
 use kf_core::gate::Gate;
 use kf_core::hotkey::{KeyEvent, LeaderMachine, ModeRegistry, Mods, StackChange};
@@ -386,6 +387,34 @@ mod win_impl {
     pub fn set_gate(gate: Gate) {
         unsafe {
             GATE = Some(gate);
+        }
+    }
+
+    /// 当前模式栈深度。拦截模式下主循环用它判断「模式进出」。
+    ///
+    /// # 🔴 返回 0 表示 GATE 还没装（非拦截模式）
+    ///
+    /// 调用方必须能区分「深度 0」与「GATE 不存在」—— 两者对事件发布的含义
+    /// 完全不同。这里统一返回 0，因为非拦截模式下主循环走 shadow 分支，
+    /// 根本不会调用本函数。
+    pub fn gate_depth() -> usize {
+        // SAFETY: 与 set_gate 的约定一致 —— 装钩子后 GATE 不再被写，
+        //         这里只读。裸指针绕开 `static mut` 的引用规则。
+        unsafe {
+            let p = &raw const GATE;
+            match *p {
+                Some(ref g) => g.registry.depth(),
+                None => 0,
+            }
+        }
+    }
+
+    /// 当前模式表的下标（供日志显示）。GATE 不存在时返回 `None`。
+    pub fn gate_current_mode_index() -> Option<usize> {
+        // SAFETY: 同上。
+        unsafe {
+            let p = &raw const GATE;
+            (*p).as_ref().map(|g| g.registry.current_index())
         }
     }
 
@@ -805,7 +834,18 @@ fn main() {
     });
     let log_path = arg_value(&args, "--log");
 
-    println!("kf-engine (shadow recorder) —— 只记录，不拦截");
+    // 🔴 横幅不能写死「只记录不拦截」（Round 75 修）：
+    //    加 `--intercept` 时它仍打印这句，与实际状态相反。
+    //    实测踩过：以为 intercept 没生效，其实是 KeyFlux 在跑被拒绝了。
+    let intercept_requested = args.iter().any(|a| a == "--intercept");
+    println!(
+        "kf-engine —— {}",
+        if intercept_requested {
+            "接管模式（--intercept）"
+        } else {
+            "影子记录器（只记录，不拦截）"
+        }
+    );
     println!("config: {config_path}");
 
     // 🔴 亮度调节必须放在**加载配置之前**：它不需要 config.json。
@@ -1070,6 +1110,34 @@ fn main() {
     let mut ime_guard = kf_core::imeguard::CommandImeGuard::new();
     // 会话期间的字符回显策略。会话外无意义，故初值与 Deliver 无关。
     let mut echo_mode = kf_core::echo::EchoMode::Deliver;
+    // 进程内事件总线。
+    //
+    // 🔴 只在**慢事件点**发布（`KeymapManager.ahk:13`）：模式进出、选中动作、
+    //    插件加载。绝不从钩子回调发布 —— 那是快路径，红线禁止引入间接层。
+    //
+    // 目前**零订阅者**：AHK 侧也只有薄观察层。留着是为了让插件系统接上时
+    // 有现成的发布点，而不是回头再插一遍。
+    let mut events = EventBus::new();
+    // 拦截模式下 GATE 自己推进状态机，主循环看不到 `StackChange`。
+    // 这里记住上一次的深度，靠深度变化推断「模式进出」。
+    let mut last_depth = 0usize;
+    // 一个最小订阅者：把事件打到 stdout。
+    //
+    // 🔴 存在的意义是**证明总线真的被调用**，而不是让代码看起来完整。
+    //    没有订阅者时 `publish` 是空遍历 —— 事件发了也看不见，
+    //    接线检查（清单第 6 项）就答不上「谁接收它」。
+    //    插件系统接上后，这里会换成真正的分发。
+    for et in EventType::ALL {
+        events.subscribe(et, move |d| {
+            let mut parts = Vec::new();
+            for key in ["name", "behavior", "pluginId"] {
+                if let Some(v) = d.get(key) {
+                    parts.push(format!("{key}={v}"));
+                }
+            }
+            println!("  · 事件 {} {}", et.as_str(), parts.join(" "));
+        });
+    }
     // 跟随鼠标的提示小窗（多候选提示 / 选中动作菜单复用）。
     // 惰性建窗：构造时不创建任何窗口，首次 show 才建。
     let mut tip = kf_core::inputtip::TipState::new();
@@ -1103,7 +1171,13 @@ fn main() {
             while n < MAX_ACTIONS {
                 let Ok(action_id) = arx.try_recv() else { break };
                 n += 1;
-                match run_action_by_id(&action_id, &cfg) {
+                // 选中动作要往总线发事件，走带总线的版本；其余走原路径。
+                let outcome = if action_id == SELECTED_ACTION_ID {
+                    run_selected_action_with(&cfg, &mut events)
+                } else {
+                    run_action_by_id(&action_id, &cfg)
+                };
+                match outcome {
                     Ok(()) => println!("  ▶ 执行 [{action_id}] 完成"),
                     Err(e) => println!("  ✗ 执行 [{action_id}] 失败: {e}"),
                 }
@@ -1291,8 +1365,36 @@ fn main() {
             } else {
                 KeyEvent::Up { vk: raw.vk, at_ms }
             };
-            // 拦截模式下 registry/leader 归 GATE 所有，主循环只记原始事件
+            // 拦截模式下 registry/leader 归 GATE 所有，主循环只记原始事件。
+            //
+            // 🔴 但事件发布**不能因此跳过**（Round 75 修）：
+            //    `continue` 会让「模式进出」事件在拦截模式下永远发不出去 ——
+            //    而那正是产品实际运行的唯一模式。
+            //    这里改成：shadow 有就走原路径，没有就从 GATE 读快照。
             let Some((reg, lead)) = shadow.as_mut() else {
+                // 拦截模式：GATE 自己推进状态机，主循环只取「当前深度」判断进出。
+                // 深度变化就是模式进出的信号。
+                let depth = win_impl::gate_depth();
+                if depth != last_depth {
+                    let entering = depth > last_depth;
+                    last_depth = depth;
+                    let name = win_impl::gate_current_mode_index()
+                        .and_then(|i| mode_names.get(&i).cloned())
+                        .unwrap_or_else(|| "?".to_string());
+                    println!(
+                        "  -> {}模式 {} (深度 {depth})",
+                        if entering { "进入" } else { "退出" },
+                        name
+                    );
+                    events.publish(
+                        if entering {
+                            EventType::ModeEnter
+                        } else {
+                            EventType::ModeExit
+                        },
+                        &EventData::new().with("name", name),
+                    );
+                }
                 continue;
             };
             let outcome = lead.on_event(ev);
@@ -1330,27 +1432,32 @@ fn main() {
             } else {
                 match change {
                     StackChange::Entered(m) => {
-                        let msg = format!(
-                            "  -> 进入模式 {} (深度 {})",
-                            mode_names.get(&m).map(|s| s.as_str()).unwrap_or("?"),
-                            reg.depth()
-                        );
+                        let name = mode_names.get(&m).cloned().unwrap_or_else(|| "?".into());
+                        let msg = format!("  -> 进入模式 {} (深度 {})", name, reg.depth());
                         println!("{msg}");
                         pending.push(msg);
+                        // 🔴 慢事件点发布（KeymapManager.ahk:13）：这里在主循环，
+                        //    不在钩子回调里，符合「EventBus 不进快路径」的红线。
+                        events.publish(EventType::ModeEnter, &EventData::new().with("name", name));
                     }
                     StackChange::Exited {
                         expected,
                         single_press,
                         ..
                     } => {
+                        let name = mode_names
+                            .get(&expected)
+                            .cloned()
+                            .unwrap_or_else(|| "?".into());
                         let msg = format!(
                             "  -> 退出模式 {} (single_press={}) 深度 {}",
-                            mode_names.get(&expected).map(|s| s.as_str()).unwrap_or("?"),
+                            name,
                             single_press,
                             reg.depth()
                         );
                         println!("{msg}");
                         pending.push(msg);
+                        events.publish(EventType::ModeExit, &EventData::new().with("name", name));
                     }
                     StackChange::None => {}
                 }
@@ -1743,6 +1850,17 @@ const SELECTED_ACTION_ID: &str = kf_core::hotkey::SELECTED_ACTION_ACTION_ID;
 /// AHK 的 `SelectionContext.Get()` 失败时也是直接返回，不弹提示 ——
 /// 用户在空选区上按热键不该看到报错。
 fn run_selected_action(cfg: &LegacyConfig) -> Result<(), String> {
+    run_selected_action_with(cfg, &mut EventBus::new())
+}
+
+/// 带事件总线的版本 —— 供主循环传入手上的那一个。
+///
+/// # 为什么拆成两个
+///
+/// `run_action_by_id` 被 `--exec-test` 等无总线路径复用，不能强制它建总线。
+/// 拆开后：无总线路径用临时总线（发布即丢弃，等价于零订阅者），
+/// 主循环路径用真实总线。
+fn run_selected_action_with(cfg: &LegacyConfig, events: &mut EventBus) -> Result<(), String> {
     let mappings = kf_core::selectedaction::parse_mappings(&cfg.selected_action);
     let rules = kf_core::selectedaction::expand_rules(&mappings);
     if rules.is_empty() {
@@ -1770,6 +1888,14 @@ fn run_selected_action(cfg: &LegacyConfig) -> Result<(), String> {
             match kf_core::selectedaction::execute(&rule, &selection.content, &mut host) {
                 kf_core::selectedaction::Executed::Done => {
                     println!("  ▶ 选中动作 [{}] 完成", rule.action);
+                    // 慢事件点（Execute.ahk:16 的 selection_action）
+                    events.publish(
+                        EventType::SelectionAction,
+                        &EventData::new()
+                            .with("behavior", rule.action.clone())
+                            .with("name", rule.name.clone())
+                            .with("selected", selection.content.clone()),
+                    );
                     Ok(())
                 }
                 kf_core::selectedaction::Executed::UnknownAction(a) => {

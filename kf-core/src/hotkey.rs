@@ -303,6 +303,19 @@ impl ModeRegistry {
         self.tables.len()
     }
 
+    /// 当前生效的表下标（0 = 全局表）。
+    ///
+    /// # 与 [`Self::depth`] 的区别
+    ///
+    /// `depth` 是**栈深度**，本函数是**当前表在 `tables` 里的下标**。
+    /// 两者不相等：先 enter(2) 再 exit()，depth 回到 1，current 也回到 0；
+    /// 但如果 enter(2) 后 enter(3)，depth 是 3，current 是 3 —— 纯属巧合。
+    ///
+    /// 日志显示模式名要用**下标**（`mode_names` 按下标索引）。
+    pub fn current_index(&self) -> usize {
+        self.current
+    }
+
     /// 把状态机输出应用到模式栈。
     ///
     /// 返回值描述**实际发生了什么**，调用方可据此记日志或断言。
