@@ -139,6 +139,46 @@ pub fn is_ime_composing() -> Result<bool, String> {
     Ok(r.0 == 1)
 }
 
+/// 投递结果列表载荷（0x406 = WM_COPYDATA）。
+///
+/// 载荷格式见 `kf_core::resultpayload`（KFR3）。命令框对任何结构问题
+/// 返回 None 并静默忽略，所以这里只需保证字节正确。
+pub fn post_results(payload: &[u8]) -> Result<(), String> {
+    use windows::Win32::System::DataExchange::COPYDATASTRUCT;
+    use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_COPYDATA};
+
+    let hwnd = find_command_box().ok_or_else(|| "命令框未运行".to_string())?;
+    let cds = COPYDATASTRUCT {
+        dwData: kf_core::resultpayload::PAYLOAD_MAGIC as usize,
+        cbData: payload.len() as u32,
+        lpData: payload.as_ptr() as *mut _,
+    };
+    // SAFETY: hwnd 有效；cds 与 payload 在本调用期间存活。
+    //    用 SendMessage 而非 Post：WM_COPYDATA 必须同步投递，
+    //    系统会在接收方返回前保持 lpData 有效。
+    let _ = unsafe {
+        SendMessageW(
+            hwnd,
+            WM_COPYDATA,
+            Some(WPARAM(0)),
+            Some(LPARAM(&cds as *const _ as isize)),
+        )
+    };
+    Ok(())
+}
+
+/// 当前前台窗口句柄（会话开始时记下，供「切回后台窗口」用）。
+pub fn foreground_hwnd() -> Option<isize> {
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    // SAFETY: 无入参。
+    let h = unsafe { GetForegroundWindow() };
+    if h.0.is_null() {
+        None
+    } else {
+        Some(h.0 as isize)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

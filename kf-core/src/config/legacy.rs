@@ -282,6 +282,32 @@ pub struct FileGroup {
 }
 
 impl LegacyConfig {
+    /// 取出「缩写命令」表：`Command` 模式的 hotkeys。
+    ///
+    /// # 为什么按模式名而不是 id
+    ///
+    /// 实测生产配置里 `Command` 的 id 是 13，但 id 是配置里的可变字段
+    /// （用户可以在设置面板里删改模式）。模式名是生成器写进
+    /// `CommandResolver.Register` 的语义标识，更稳定。
+    ///
+    /// 若存在多个同名模式，取第一个启用的 —— 与 `KeymapManager` 的
+    /// 单实例语义一致。
+    ///
+    /// # 与 `Abbreviation` 模式的区分
+    ///
+    /// 🔴 `Abbreviation` 模式**不是**命令框缩写：它是普通热键表
+    /// （`dk`→插入 `{}`、`i love nia`→文本替换），走的是热键路径而非
+    /// 命令框路径。混淆这两个会让命令框误拦截普通打字。
+    pub fn command_mode_hotkeys(&self) -> Vec<(String, Vec<LegacyAction>)> {
+        self.keymaps
+            .iter()
+            .find(|k| k.enable && k.name == "Command")
+            .map(|k| k.hotkeys.iter().map(|(a, b)| (a.clone(), b.clone())).collect())
+            .unwrap_or_default()
+    }
+}
+
+impl LegacyConfig {
     /// 从 JSON 字符串解析。**永不 panic**：解析失败返回 `Err`，字段缺失取默认值。
     pub fn from_json(s: &str) -> Result<Self, serde_json::Error> {
         let raw: serde_json::Value = serde_json::from_str(s)?;

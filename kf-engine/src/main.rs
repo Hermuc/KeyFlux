@@ -48,6 +48,12 @@ use kf_core::hotkey::{KeyEvent, LeaderMachine, ModeRegistry, Mods, StackChange};
 use kf_core::platform::{FolderResolver, KnownFolder};
 
 #[cfg(windows)]
+/// 命令框输入会话的字符事件通道。
+///
+/// 钩子回调只推 `char`（零阻塞），判定与执行在主循环里做 ——
+/// 与 `ACTIONS` 同款理由：回调阻塞会被系统卸载钩子。
+static SESSION_CHAR: OnceLock<Sender<char>> = OnceLock::new();
+
 mod win_impl {
     use super::*;
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
@@ -480,6 +486,56 @@ fn run_brightness(spec: &str) -> i32 {
     }
 }
 
+/// 缩写命令表。
+///
+/// # 为什么值存「动作 ID」而不是「要发的键」
+///
+/// 实测生产配置的 43 条 Command 命令，TypeID 分布是：
+///
+/// ```text
+/// TypeID 1（打开程序/路径）  32 条
+/// TypeID 2（系统动作）        4 条
+/// TypeID 3（窗口动作）        2 条
+/// TypeID 6（发键）            3 条
+/// TypeID 9（KeyFlux 动作）    2 条
+/// ```
+///
+/// **只有 7% 是发键**。第一版只认 `keysToSend`，40 条被跳过 —— 覆盖率 7%，
+/// 等于没做。这个错误是靠实际运行二进制、看它打印「3 条可执行」才发现的。
+///
+/// 这些动作 `run_action_by_id` 已经全部能执行（前几轮实现），所以这里只需
+/// 记下「哪个模式里的哪个键」，执行时复用同一条路径，不必重新解释动作。
+fn build_abbr_tables(
+    cfg: &LegacyConfig,
+) -> (
+    kf_core::commandresolver::CommandTable,
+    Vec<kf_core::abbrsuggest::RegisteredCommand>,
+    Vec<(String, String)>,
+) {
+    use kf_core::commandresolver::{CommandStep, ConditionType, StepAction};
+    let mut table = kf_core::commandresolver::CommandTable::new();
+    let mut reg = Vec::new();
+    // (缩写命令, 动作 ID) —— 动作 ID 形如 "Command:cw"，供 run_action_by_id 查表
+    let mut action_ids: Vec<(String, String)> = Vec::new();
+
+    for (cmd, _actions) in cfg.command_mode_hotkeys() {
+        let step = CommandStep {
+            action: StepAction::Custom(cmd.clone()),
+            win_title: String::new(),
+            condition: ConditionType::None,
+        };
+        if table.register("capslock", &cmd, vec![step]) {
+            reg.push(kf_core::abbrsuggest::RegisteredCommand {
+                scope: "capslock".into(),
+                command: cmd.clone(),
+                note: String::new(),
+            });
+            action_ids.push((cmd.clone(), format!("Command:{cmd}")));
+        }
+    }
+    (table, reg, action_ids)
+}
+
 /// `--commandbox` 子命令。返回进程退出码。
 fn run_commandbox(cmd: &str) -> i32 {
     use commandbox as cb;
@@ -731,7 +787,9 @@ fn main() {
     // 钩子回调只往这里塞「要执行的动作 id」，执行在下面的循环里做
     let (atx, arx) = mpsc::channel::<String>();
     // 鼠标按下/抬起（vk）—— 供长按跟踪
-    let (mtx, mrx) = mpsc::channel::<(u16, Option<String>)>();
+    let (mtx, mrx) = mpsc::channel::<(u16, Option<String>)>(); // 命令框输入会话的字符通道
+    let (stx, srx) = mpsc::channel::<char>();
+    let _ = SESSION_CHAR.set(stx);
     // 钩子 handle 必须存活到进程退出；进程结束时系统自动卸载，无需显式 Unhook
     let hook = match win_impl::install(tx, atx, mtx) {
         Ok(h) => h,
@@ -807,6 +865,21 @@ fn main() {
     let mut exec = winexec::WinExecutor::from_env();
     exec.scroll_lines = cfg.options.scroll.once_line_count_value();
 
+    // 缩写输入会话。表与注册表从配置构建一次，循环内只读。
+    let mut abbr_session = kf_core::session::InputSession::new("capslock");
+    let (abbr_table, abbr_registry, abbr_actions) = build_abbr_tables(&cfg);
+    println!("  缩写命令: {} 条", abbr_table.len());
+    let mut pending_abbr: Option<(String, String, Instant)> = None;
+    // 会话开始：显示命令框并记下前台窗口
+    match commandbox::foreground_hwnd() {
+        Some(h) => {
+            abbr_session.begin(h);
+            if let Err(e) = commandbox::show() {
+                println!("  ✗ 打开命令框失败: {e}");
+            }
+        }
+        None => println!("  ! 取不到前台窗口，缩写会话未开始"),
+    }
     while win_impl::running() {
         // 先泵消息 —— 钩子必须靠消息泵才能持续收到回调
         win_impl::pump_once();
@@ -824,6 +897,71 @@ fn main() {
                 match run_action_by_id(&action_id, &cfg) {
                     Ok(()) => println!("  ▶ 执行 [{action_id}] 完成"),
                     Err(e) => println!("  ✗ 执行 [{action_id}] 失败: {e}"),
+                }
+            }
+        }
+
+        // ── 命令框输入会话
+        //
+        // 缩写输入是跨多次按键的过程，状态在 InputSession 里。
+        // 字符从钩子回调经 SESSION_CHAR 通道过来（回调只推，不判定）。
+        //
+        // 🔴 命中后**不立即执行**：终止字符要经 EchoTerminalChar 补投，
+        //    需要 1~2 个绘制周期才上屏（用户实测「最后一个字母不显示」）。
+        //    故记下待执行时间，到点再跑 —— 主循环每轮都在跑，天然是定时器。
+        {
+            const MAX_CHARS: usize = 32;
+            let mut cn = 0;
+            while cn < MAX_CHARS {
+                let Ok(ch) = srx.try_recv() else { break };
+                cn += 1;
+                if !abbr_session.is_active() {
+                    continue;
+                }
+                match abbr_session.push_char(ch, &abbr_table, &abbr_registry) {
+                    kf_core::session::CharEffect::ShowCandidates(cands) => {
+                        let payload = kf_core::resultpayload::candidates_to_payload(&cands, -1);
+                        if let Err(e) = commandbox::post_results(&payload) {
+                            println!("  ✗ 显示候选失败: {e}");
+                        }
+                    }
+                    kf_core::session::CharEffect::Pending { scope, command } => {
+                        pending_abbr = Some((
+                            scope,
+                            command,
+                            Instant::now()
+                                + std::time::Duration::from_millis(
+                                    kf_core::session::FINISH_DELAY_MS,
+                                ),
+                        ));
+                    }
+                    kf_core::session::CharEffect::Continue => {}
+                }
+            }
+            // 到点则执行待收尾命令
+            let due_now = match &pending_abbr {
+                Some((_, _, due)) => Instant::now() >= *due,
+                None => false,
+            };
+            if due_now {
+                if let Some((_scope, cmd, _)) = pending_abbr.take() {
+                    println!("  ▶ 执行缩写 [{cmd}]");
+                    // 复用 run_action_by_id —— 它已支持全部 TypeID，
+                    // 不必在这里重新解释动作（那会变成第二套实现，必然漂移）。
+                    let action_id = abbr_actions
+                        .iter()
+                        .find(|(c, _)| *c == cmd)
+                        .map(|(_, id)| id.clone());
+                    match action_id {
+                        Some(id) => {
+                            if let Err(e) = run_action_by_id(&id, &cfg) {
+                                println!("  ✗ 缩写执行失败: {e}");
+                            }
+                        }
+                        None => println!("  ✗ 找不到缩写动作: {cmd}"),
+                    }
+                    let _ = commandbox::hide();
+                    abbr_session.end();
                 }
             }
         }
