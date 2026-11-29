@@ -508,14 +508,24 @@ impl LeaderMachine {
                 //
                 //    AHK 取消进模式后只等物理松开，重复事件不再触发任何逻辑。
                 //    没有这段，每次重复都会重新挂起，造成模式快速进出 + 重复注入。
+                // 🔴 若这个键刚被取消（长按期间），直接放行，**不再重新挂起**。
+                //
+                //    AHK 的 `KeyWait` 在整个按住期间只等物理松开，重复事件不再触发任何逻辑。
+                //    所以标记必须持续到**物理松开**，而不是 200ms。
+                //
+                //    此前用 200ms 窗口：窗口一过标记清除，后续重复又挂起，tick 到期进模式 ——
+                //    用户实测「依旧可以长按 F」。
+                // 🔴 若这个键刚被取消，直接放行（AHK 的 KeyWait 行为）。
+                //
+                //    AHK 取消后只等物理松开，重复事件不再触发任何逻辑。
+                //    标记持续到「超时」而非「Up」，因为取消后的 Up 也会清除标记，
+                //    导致无法区分「取消后的重复」与「新的按下」。
+                //    窗口取 500ms：覆盖正常人按住一个键的时长（重复周期 33ms × 15）。
                 if let Some((cancelled_vk, cancelled_at)) = self.cancelled_leader {
-                    // 🔴 短时间内同一键的再次按下 = 取消后的重复，直接放行。
-                    //    窗口取 200ms：覆盖一次按键重复周期（~33ms）的数倍。
-                    if cancelled_vk == vk && at_ms.saturating_sub(cancelled_at) < 200 {
+                    if cancelled_vk == vk && at_ms.saturating_sub(cancelled_at) < 500 {
                         return KeyOutcome::PassThrough;
                     }
-                    // 超时则清除标记，不影响后续正常按下
-                    if at_ms.saturating_sub(cancelled_at) >= 200 {
+                    if at_ms.saturating_sub(cancelled_at) >= 500 {
                         self.cancelled_leader = None;
                     }
                 }
