@@ -44,6 +44,21 @@ impl WinmmSound {
     }
 }
 
+/// 该音效是否要独占总通道（正在播时不打断）。
+///
+/// # 为什么只有窗口动作独占
+///
+/// `PlaySoundW` 在一个进程里只有一条通道。`SND_NOSTOP` 能防止快速连按时
+/// 把开框音效反复掐断，但用在打字音效上会出反效果：`spaceKey.wav` 长达
+/// 0.55 秒，独占会让其后半秒内的所有 `keydown.wav` 静默 ——
+/// 用户实测「音效和 AHK 版不一样」。
+///
+/// 所以只有 Show/Cancel 这类「一次操作用户只听一声」的音效独占，
+/// 打字音效保持原样（允许互相打断，与旧 exe / AHK 版一致）。
+fn takes_exclusive_channel(key: SoundKey) -> bool {
+    matches!(key, SoundKey::Show | SoundKey::Cancel)
+}
+
 impl SoundBackend for WinmmSound {
     fn play(&mut self, key: SoundKey) {
         let idx = match key {
@@ -53,6 +68,27 @@ impl SoundBackend for WinmmSound {
             SoundKey::KeyDown => 3,
         };
         let path = &self.files[idx];
+
+        // 🔴 独占通道只给**窗口动作音效**（Show / Cancel），打字音效不必独占。
+        //
+        // # 为什么必须区分（2026-11-29 用户实测「音效和 AHK 版不一样」）
+        //
+        // `PlaySoundW` 在同一进程里**只有一条通道**：新的调用会停掉正在播的那个。
+        //
+        // - `SND_NOSTOP`（正在播就不播新的）能救**开/关框**：这两个是用户主动的
+        //   一次操作，快速连按时不加它会被反复掐断、听上去「没有音效」。
+        // - 但**绝不能**用在打字音效上：`spaceKey.wav` 有 **0.55 秒**，
+        //   加了 `SND_NOSTOP` 之后按一次空格会让后面 0.55 秒内的所有
+        //   `keydown.wav` 全部静默 —— 听感就是「打字没声音了」，
+        //   与 AHK 版（旧 exe 没有这个标志）不一致。
+        //
+        // 所以：Show/Cancel 独占，KeyDown/SpaceKey 维持原样（允许互相打断，
+        // 这正是 AHK 版的听感）。
+        let mut flags = SND_FILENAME | SND_ASYNC | SND_NODEFAULT;
+        if takes_exclusive_channel(key) {
+            flags |= SND_NOSTOP;
+        }
+
         // 返回值不检查: PlaySound 失败本就静默 (SND_NODEFAULT), R24
         // SAFETY: PlaySoundW 只读一个 NUL 结尾宽字符串（不保留指针）；`path` 在构造期
         // 已保证末尾为 0（wide_path 链上 `once(0)`），且借用覆盖整个调用期间。
@@ -60,20 +96,7 @@ impl SoundBackend for WinmmSound {
             PlaySoundW(
                 windows::core::PCWSTR::from_raw(path.as_ptr()),
                 None,
-                // 🔴 `SND_NOSTOP`：当前音效还在播时不打断它。
-                //
-                //    不要删。`PlaySoundW` 在**同一进程里只有一条通道** —— 新的调用
-                //    会立刻停掉正在播的那一个。
-                //
-                //    实测（2026-11-29）：`show.wav` 只有 68ms、`cancel.wav` 22ms。
-                //    用户快速连按 CapsLock 时，每次开框都发 0x401 ⇒ 每次 PlaySound
-                //    ⇒ 前一个刚播 30ms 就被掐掉重来，反复停在音效前段，
-                //    听感就是「大概率没有音效」。
-                //
-                //    AHK 侧没有这个问题：它的 `EnterCapslockAbbr` 是**阻塞**的
-                //    （`ih.Wait()` 等用户输入），两次开框之间天然隔着用户输入时长，
-                //    不会有两次 PlaySound 挤在一起。
-                SND_FILENAME | SND_ASYNC | SND_NODEFAULT | SND_NOSTOP,
+                flags,
             )
         };
         // 🔴 诊断开关（Round 89g）：`KF_DEBUG_SOUND=1` 时把结果写日志。
@@ -97,5 +120,28 @@ impl SoundBackend for WinmmSound {
                 let _ = f.write_all(line.as_bytes());
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 🔴 只有窗口动作音效独占通道。
+    ///
+    /// 回归 2026-11-29：给所有音效都加 `SND_NOSTOP` 会让 `spaceKey.wav`
+    /// （0.55 秒）之后的打字音效全部静默，听感与 AHK 版不一致。
+    #[test]
+    fn only_window_actions_take_the_exclusive_channel() {
+        assert!(takes_exclusive_channel(SoundKey::Show), "开框音效要独占");
+        assert!(takes_exclusive_channel(SoundKey::Cancel), "关框音效要独占");
+        assert!(
+            !takes_exclusive_channel(SoundKey::KeyDown),
+            "打字音效不能独占：spaceKey 之后的 keydown 会被静默"
+        );
+        assert!(
+            !takes_exclusive_channel(SoundKey::SpaceKey),
+            "空格音效不能独占：它长达 0.55 秒"
+        );
     }
 }
