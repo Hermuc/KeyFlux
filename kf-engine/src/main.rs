@@ -2309,7 +2309,8 @@ fn main() {
                 // 透传形态下物理键已原生显示，投递会造成双显 —— 由 echo 判定。
                 if let Some(e) = kf_core::echo::echo_char(echo_mode, ch) {
                     if let Err(err) = commandbox::echo(e) {
-                        println!("  ✗ 字符回显失败: {err}");
+                        // 🔴 投递失败必须留痕：GUI 子系统下 println! 不落文件。
+                        crate::hooklog::push(format!("  ✗ 字符回显失败 '{ch}': {err}"));
                     }
                 }
                 match abbr_session.push_char(ch, &abbr_table, &abbr_registry) {

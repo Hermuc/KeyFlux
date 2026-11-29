@@ -47,7 +47,9 @@ pub struct WinmmSound {
 
 impl WinmmSound {
     pub fn new(exe_dir: &Path) -> Self {
-        let load = |name: &str| -> Option<Vec<u8>> { std::fs::read(resources::sound_file(exe_dir, name)).ok() };
+        let load = |name: &str| -> Option<Vec<u8>> {
+            std::fs::read(resources::sound_file(exe_dir, name)).ok()
+        };
         Self {
             clips: [
                 load("show.wav"),
@@ -76,7 +78,7 @@ impl SoundBackend for WinmmSound {
         //    每条线程一条 HWAVEOUT，这就是「连续单击每次都能响」的实现方式。
         std::thread::spawn(move || {
             if let Err(e) = play_wav_blocking(&bytes) {
-                // 🔴 临时诊断：音效失败必须留痕，否则「没声音」无从判断。
+                // 播放失败留痕：这是唯一无法从外部观察到的失败。
                 if let Ok(mut f) = std::fs::OpenOptions::new()
                     .create(true)
                     .append(true)
@@ -119,9 +121,6 @@ fn find_chunk<'a>(data: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
 ///
 /// 复用同一个 `HWAVEOUT` 会让同种音效互相打断（又回到 `PlaySound` 的老问题）。
 /// 每次独立打开，多个音效就能同时发声。
-// 🔴 `while hdr.dwFlags` 会被 clippy 判为「条件不变」—— 那是静态分析盲区：
-//    `dwFlags` 由 waveOut 驱动在别的线程写，Rust 侧看不到赋值。
-#[allow(clippy::while_immutable_condition)]
 fn play_wav_blocking(bytes: &[u8]) -> Result<(), String> {
     let Some(fmt) = find_chunk(bytes, b"fmt ") else {
         return Err("no fmt chunk".into());
@@ -175,19 +174,35 @@ fn play_wav_blocking(bytes: &[u8]) -> Result<(), String> {
         return Err(format!("waveOutWrite rc={write_rc}"));
     }
 
-    // 等播完。`dwFlags` 是位标志，`WHDR_DONE` 置位即完成。
+    // 等播完。`WHDR_DONE` 置位即完成。
     //
-    // 🔴 clippy 会报「条件里的变量在循环体里没被修改」—— 那是静态分析的盲区：
-    //    `hdr.dwFlags` 是 **waveOut 驱动在另一个线程写的**，Rust 侧看不到赋值。
-    //    这正是 `waveOutWrite` 的契约（`WAVEHDR` 必须存活到 `WHDR_DONE`）。
-    //    改成 `read_volatile` 也能过，但会让 `hdr` 同时被可变借用（后面还要
-    //    `waveOutUnprepareHeader`），反而要绕；这里直接放行并说明。
+    // 🔴 **必须用 `read_volatile` 读 `dwFlags`**（2026-11-29 实测缺陷）
+    //
+    //    `dwFlags` 由 waveOut 驱动**通过指针异步写入**，Rust 侧没有任何赋值。
+    //    编译器看不出它会被外部修改，于是把值缓存在寄存器里 —— 普通
+    //    `while hdr.dwFlags & WHDR_DONE == 0` 会立刻判定为「已完成」（或永远
+    //    不变），循环**不等**就往下走，紧接着 `waveOutClose` 把还在播的设备关掉。
+    //
+    //    实测：14 次播放全部返回 Ok，但相邻时间戳只差 **2ms**，而 keydown.wav
+    //    有 22ms —— 声音在刚起头时就被掐断，听感就是「长按没声」。
+    //
+    //    `read_volatile` 强制每次都从内存读，才能真的等到 WHDR_DONE。
+    //    （clippy 的 while_immutable_condition 也是这个盲区；改成 volatile 后不再报。）
     let deadline = std::time::Instant::now() + std::time::Duration::from_millis(PLAY_TIMEOUT_MS);
-    while hdr.dwFlags & WHDR_DONE == 0 {
+    loop {
+        // SAFETY: hdr 在本次调用期间存活，驱动写入 dwFlags 是 waveOut 的契约。
+        let flags = unsafe {
+            // WAVEHDR 是 packed 结构，`&hdr.dwFlags` 会产生未对齐引用（E0793）。
+            // `addr_of!` 只算地址、不建引用，再 read_volatile 读一次内存。
+            std::ptr::read_volatile(std::ptr::addr_of!(hdr.dwFlags))
+        };
+        if flags & WHDR_DONE != 0 {
+            break;
+        }
         if std::time::Instant::now() >= deadline {
             break;
         }
-        std::thread::sleep(std::time::Duration::from_millis(2));
+        std::thread::sleep(std::time::Duration::from_millis(1));
     }
 
     let _ = unsafe { waveOutUnprepareHeader(hwo, &mut hdr, hdr_size) };
