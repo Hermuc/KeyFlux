@@ -118,6 +118,27 @@ impl MouseSpeed {
         delay1_s: 0.13,
         delay2_s: 0.01,
     };
+
+    /// 转成长按会话参数（`mouserepeat::RepeatSpec`）。
+    ///
+    /// # 为什么需要这个转换（HK-03）
+    ///
+    /// AHK 的 `MouseKeymap._moveMouse` 用**实例自己的** `this.single`/`this.repeat`
+    /// 做首次与重复移动（`KeymapManager.ahk:501-514`）。`fast` 与 `slow` 是两个
+    /// 独立实例，所以档位切换对「首次」和「长按重复」同时生效。
+    ///
+    /// Rust 侧原先两处各写各的：`mouse_action` 硬编码 `FAST.single_px`，
+    /// `mouse_move_hold` 用固定的 `FAST_REPEAT` —— 即使改了档位，长按仍是快速档。
+    /// 这个转换把两者收口到同一来源，避免再漂移。
+    pub fn to_repeat_spec(self) -> crate::mouserepeat::RepeatSpec {
+        crate::mouserepeat::RepeatSpec {
+            first_px: self.single_px,
+            repeat_px: self.repeat_px,
+            // 秒 → 毫秒。`delay1_s`/`delay2_s` 是配置里的字符串转来的小数。
+            delay1_ms: (self.delay1_s * 1000.0).round() as u64,
+            delay2_ms: (self.delay2_s * 1000.0).round() as u64,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -152,6 +173,72 @@ mod tests {
         assert_eq!(MouseAction::from_value_id(99), None);
     }
 
+    /// 🔴 HK-03：两档数值必须与生产配置一致，且相差一个数量级。
+    ///
+    /// 生产配置 `options.mouse` 实测：fast=110/70、slow=10/13。
+    /// 旧实现把 `FAST` 硬编码在 `mouse_action` 里，`SLOW` 全仓零生产调用 ——
+    /// 用户按 CapsLock+i 每次跳 110px，无法微调。
+    ///
+    /// 这条测试把两组数字钉死：改配置值时必须同步这里，
+    /// 否则「慢速档」会悄悄变成别的数值而没人发现。
+    #[test]
+    fn fast_and_slow_match_production_config() {
+        assert_eq!(MouseSpeed::FAST.single_px, 110, "fastSingle");
+        assert_eq!(MouseSpeed::FAST.repeat_px, 70, "fastRepeat");
+        assert_eq!(MouseSpeed::SLOW.single_px, 10, "slowSingle");
+        assert_eq!(MouseSpeed::SLOW.repeat_px, 13, "slowRepeat");
+    }
+
+    /// 慢速档必须**明显**慢于快速档，否则「精细移动」没有意义。
+    ///
+    /// # 为什么绕一圈用 `to_repeat_spec`
+    ///
+    /// 直接比较两个 `const` 的字段会被 clippy 判为「assertion has a constant value」
+    /// （`-D warnings` 下直接编译失败）—— 而且它说得对：常量比较在编译期就有答案，
+    /// 作为运行时断言没有意义。
+    ///
+    /// 这里比较**转换后的产物**，既能守住「两档差距」这条语义，
+    /// 又顺带验证了 `to_repeat_spec` 的搬运是正确的。
+    #[test]
+    fn slow_is_an_order_of_magnitude_slower_than_fast() {
+        let fast = MouseSpeed::FAST.to_repeat_spec();
+        let slow = MouseSpeed::SLOW.to_repeat_spec();
+        assert!(
+            slow.first_px * 5 <= fast.first_px,
+            "slow 首步应至少比 fast 小 5 倍（实测差 11 倍）"
+        );
+        assert!(
+            slow.repeat_px < fast.repeat_px,
+            "slow 重复步长必须小于 fast"
+        );
+    }
+
+    /// `to_repeat_spec` 必须把四个字段逐一搬过去，不能漏。
+    ///
+    /// 漏 `repeat_px` 的后果很隐蔽：单击是精细档（10px），
+    /// 一按住就变成快速档（70px）—— 用户会觉得「按久了突然飞出去」。
+    #[test]
+    fn to_repeat_spec_carries_every_field() {
+        let spec = MouseSpeed::SLOW.to_repeat_spec();
+        assert_eq!(spec.first_px, 10, "first_px 应来自 single_px");
+        assert_eq!(spec.repeat_px, 13, "repeat_px 应来自 repeat_px");
+        // 0.13s → 130ms，0.01s → 10ms
+        assert_eq!(spec.delay1_ms, 130);
+        assert_eq!(spec.delay2_ms, 10);
+    }
+
+    /// 快速档转出来的 spec 与旧常量 `FAST_REPEAT` 等价。
+    ///
+    /// `winexec.rs` 里有个 `FAST_REPEAT` 常量（110/70/130/10）。
+    /// 两者必须一致，否则「默认档」在两条路径上行为不同。
+    #[test]
+    fn fast_spec_matches_the_legacy_constant() {
+        let spec = MouseSpeed::FAST.to_repeat_spec();
+        assert_eq!(spec.first_px, 110);
+        assert_eq!(spec.repeat_px, 70);
+        assert_eq!(spec.delay1_ms, 130);
+        assert_eq!(spec.delay2_ms, 10);
+    }
     #[test]
     fn move_actions_use_dual_speed() {
         for v in 1..=4 {

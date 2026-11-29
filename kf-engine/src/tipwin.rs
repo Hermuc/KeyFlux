@@ -47,6 +47,21 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// 窗口类名。**必须唯一** —— 与其他窗口类撞名会让 `RegisterClassW` 失败。
 const CLASS_NAME: &str = "KeyFluxTipWindow";
 
+/// 提示窗背景色（COLORREF，0x00BBGGRR）。
+///
+/// # 🔴 为什么要有这个常量（HK-16，2026-11-29 审计）
+///
+/// 本文件曾把 `0x00FF_FFE0` 直接写在两处 `CreateSolidBrush` 里，注释写「浅黄」。
+/// 但 COLORREF 是 **0x00BBGGRR**，`0x00FF_FFE0` 解出 B=FF / G=FF / R=E0 = **浅青**，
+/// 用户看到的就是那个「天蓝色列表」。
+///
+/// 真源在 `kf_core::inputtip::BACK_COLOR`（`0x00E0_FFFF` ⇒ R=FF/G=FF/B=E0 = #FFFFE0），
+/// 与 AHK `InputTipWindow.ahk:12` 的 `ffffe0` 一致。硬编码绕过了那个常量，
+/// 所以 `inputtip.rs` 里 `back_color_is_pale_yellow_not_cyan` 那条单测**测不出来**。
+///
+/// 现在两处绘制都走这里，值取自 kf-core 的单一真源 —— 不再有第二份字节序解释。
+const TIP_BACK_COLOR: u32 = kf_core::inputtip::BACK_COLOR;
+
 /// 待绘制的文本。
 ///
 /// # 为什么用全局而不是 `GWLP_USERDATA`
@@ -131,9 +146,14 @@ impl WinTipRenderer {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        // 背景色 0x00FF_FFE0（浅黄），与 AHK 的 "ffffe0" 一致。
-        // COLORREF 是 0x00BBGGRR：B=0xE0, G=0xFF, R=0xFF。
-        let brush = unsafe { CreateSolidBrush(COLORREF(0x00FF_FFE0)) };
+        // 🔴 HK-16（2026-11-29 审计）：这里曾硬编码 `0x00FF_FFE0`，注释写「浅黄」
+        //    但 COLORREF 是 0x00BBGGRR —— 该值解出 B=FF, G=FF, R=E0 = **浅青**。
+        //    用户看到的就是那个「天蓝色列表」。
+        //
+        //    真源是 `kf_core::inputtip::BACK_COLOR = 0x00E0_FFFF`（解出 R=FF,G=FF,B=E0
+        //    = #FFFFE0 浅黄，与 AHK `InputTipWindow.ahk:12` 的 `ffffe0` 一致）。
+        //    硬编码绕过了常量，所以 `inputtip.rs:921` 那条单测测不出这个错。
+        let brush = unsafe { CreateSolidBrush(COLORREF(TIP_BACK_COLOR)) };
 
         // 🔴 WS_EX_NOACTIVATE：点击不抢焦点。缺了它用户的下一个按键会打到提示窗。
         //    WS_EX_TOOLWINDOW：不出现在 Alt+Tab 与任务栏。
@@ -301,9 +321,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             if !hdc.is_invalid() {
-                // 浅黄背景。窗口类没设 hbrBackground，所以这里必须自己填，
-                // 否则更新区是随机的（未定义内容）。
-                let brush = CreateSolidBrush(COLORREF(0x00FF_FFE0));
+                // 浅黄背景（见 TIP_BACK_COLOR 的说明）。窗口类没设 hbrBackground，
+                // 所以这里必须自己填，否则更新区是随机的（未定义内容）。
+                let brush = CreateSolidBrush(COLORREF(TIP_BACK_COLOR));
                 let old_brush = SelectObject(hdc, brush.into());
                 let _ = windows::Win32::Graphics::Gdi::FillRect(hdc, &ps.rcPaint, brush);
                 SelectObject(hdc, old_brush);

@@ -282,11 +282,7 @@ pub fn esearch_channel() -> Option<&'static ChannelInfo> {
 /// 让调用方自己决定默认值 —— 默认值属于调用方语义，不该在这里写死。
 ///
 /// 读盘/解析失败也返回 `None`：插件设置损坏不该让引擎报错退出。
-pub fn read_bool_setting(
-    settings: &std::path::Path,
-    scope_id: &str,
-    key: &str,
-) -> Option<bool> {
+pub fn read_bool_setting(settings: &std::path::Path, scope_id: &str, key: &str) -> Option<bool> {
     use kf_core::pluginconfig::{FsStore, PluginConfig, PluginScope};
 
     let scope = PluginScope::new(scope_id).ok()?;
@@ -377,9 +373,8 @@ fn quick_switch_goto(hist: &std::path::Path, settings: &std::path::Path) -> Resu
     //
     // 必须**同时**满足「类是 #32770」与「签名判别是文件对话框」，
     // 否则 `Alt+D` 会落到用户正在用的别的程序上（见 [`current_file_dialog`]）。
-    let hwnd = current_file_dialog().ok_or_else(|| {
-        "当前前台不是文件对话框：QuickSwitch 只在这个对话框里跳转".to_string()
-    })?;
+    let hwnd = current_file_dialog()
+        .ok_or_else(|| "当前前台不是文件对话框：QuickSwitch 只在这个对话框里跳转".to_string())?;
 
     let now = now_unix();
     let ranked = rank::rank_recent(&store, None, now, &rank::ZhText, month_day);
@@ -533,12 +528,8 @@ pub fn jump_in_dialog(hwnd: windows::Win32::Foundation::HWND, path: &str) -> Res
         Ok(()) => Ok(()),
         Err(e) => {
             let why = match e {
-                crate::dialoginspector::JumpError::DirMissing => {
-                    "目录已不存在（建议从历史里去掉）"
-                }
-                crate::dialoginspector::JumpError::WindowInactive => {
-                    "对话框已不在前台（重按一次）"
-                }
+                crate::dialoginspector::JumpError::DirMissing => "目录已不存在（建议从历史里去掉）",
+                crate::dialoginspector::JumpError::WindowInactive => "对话框已不在前台（重按一次）",
                 crate::dialoginspector::JumpError::FocusFail => "地址栏没抢到焦点",
                 crate::dialoginspector::JumpError::SendError => "注入按键失败",
                 crate::dialoginspector::JumpError::Empty => "目标路径为空",
@@ -853,11 +844,17 @@ mod tests {
 
         // 4. true。
         std::fs::write(&p, r#"{"quick_switch:autoShow":"true"}"#).unwrap();
-        assert_eq!(read_bool_setting(&p, "quick_switch", "autoShow"), Some(true));
+        assert_eq!(
+            read_bool_setting(&p, "quick_switch", "autoShow"),
+            Some(true)
+        );
 
         // 5. 乱写的值 —— 按 false（与 AHK 的 `v = "true"` 判定一致）。
         std::fs::write(&p, r#"{"quick_switch:autoShow":"yes"}"#).unwrap();
-        assert_eq!(read_bool_setting(&p, "quick_switch", "autoShow"), Some(false));
+        assert_eq!(
+            read_bool_setting(&p, "quick_switch", "autoShow"),
+            Some(false)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -894,7 +891,10 @@ mod tests {
         let plugins_dir = std::path::Path::new("D:\\KeyFlux\\data\\plugins");
         let got = history_path(plugins_dir);
         let want = std::path::Path::new("D:\\KeyFlux\\data\\quickswitch\\history.tsv");
-        assert_eq!(got, want, "必须与 AHK 的 data\\quickswitch\\history.tsv 同源");
+        assert_eq!(
+            got, want,
+            "必须与 AHK 的 data\\quickswitch\\history.tsv 同源"
+        );
     }
 
     /// 设置文件必须落在 config 目录下，且**不受**历史路径层级变化影响。

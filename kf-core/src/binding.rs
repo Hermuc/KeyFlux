@@ -21,7 +21,7 @@
 //! | `singlePress` | 字面量 | 不是按键，是「单击动作」语义 |
 
 use crate::chord::{is_pseudo_hotkey, parse_ahk_hotkey, Device, ParsedHotkey, GLOBAL_HOTKEY_MODE};
-use crate::config::legacy::LegacyConfig;
+use crate::config::legacy::{LegacyConfig, LegacyKeymap};
 use crate::hotkey::ModeRegistry;
 
 /// 构造热键动作标识：`<模式名>:<键名>`。
@@ -49,6 +49,15 @@ pub struct LoadedBinding {
     pub parsed: ParsedHotkey,
     /// 动作标识（`<模式名>:<键名>`），便于在日志里定位
     pub action_id: String,
+    /// 窗口守卫（HK-07）。来自该键**第一个**动作的 `conditionType`+`winTitle`。
+    ///
+    /// # 为什么取第一个动作
+    ///
+    /// AHK 的 `ActionList` 允许同一键挂多个动作、各带自己的条件，
+    /// 运行时取「第一个条件命中的」。Rust 侧 `ModeTable` 也支持同 vk 多绑定
+    /// （`insert` 追加到列表），但一个 `LegacyAction` 对应一条 `LoadedBinding` ——
+    /// 所以这里只取第一个动作的条件，与「按注册顺序取第一个命中」语义一致。
+    pub guard: crate::hotkeyguard::HotkeyGuard,
 }
 
 /// 一个要创建的模式。
@@ -109,6 +118,27 @@ pub struct BindingPlan {
     pub skipped: Vec<Skipped>,
 }
 
+/// 取某个键的窗口守卫（HK-07）。
+///
+/// 从该键**第一个**动作的 `conditionType` + `winTitle` 构造。
+/// 键没有动作（理论上不该发生）时返回无守卫。
+///
+/// # 为什么不是「合并所有动作的条件」
+///
+/// AHK 的 `ActionList.Run()` 是「按顺序找第一个条件命中的」，
+/// 不是「所有条件都满足」。Rust 侧一条 `LoadedBinding` 对应一个动作，
+/// 多动作由 `ModeTable` 的同 vk 多绑定承载 —— 所以这里只取第一个，
+/// 与 AHK 的遍历顺序一致。
+fn guard_of(km: &LegacyKeymap, key: &str) -> crate::hotkeyguard::HotkeyGuard {
+    km.hotkeys
+        .get(key)
+        .and_then(|acts| acts.first())
+        .map(|a| {
+            crate::hotkeyguard::HotkeyGuard::from_config(a.condition_type, a.win_title.as_deref())
+        })
+        .unwrap_or_default()
+}
+
 impl BindingPlan {
     /// 从配置构建计划。
     pub fn from_config(cfg: &LegacyConfig) -> Self {
@@ -145,6 +175,7 @@ impl BindingPlan {
                         Ok(p) => bindings.push(LoadedBinding {
                             key: key.clone(),
                             parsed: p,
+                            guard: guard_of(km, key),
                             action_id: make_action_id(&km.name, key),
                         }),
                         Err(e) => plan.skipped.push(Skipped {
@@ -201,6 +232,7 @@ impl BindingPlan {
                     Ok(p) => bindings.push(LoadedBinding {
                         key: key.clone(),
                         parsed: p,
+                        guard: guard_of(km, key),
                         action_id: make_action_id(&km.name, key),
                     }),
                     Err(e) => plan.skipped.push(Skipped {
@@ -217,7 +249,7 @@ impl BindingPlan {
                 bindings,
                 // 配置 `delay` 是 Option<i64>；缺失/负数按 0。
                 delay_ms: km.delay.unwrap_or(0).max(0) as u64,
-            leader_wildcard: km.hotkey.starts_with('*'),
+                leader_wildcard: km.hotkey.starts_with('*'),
             });
         }
 
@@ -464,5 +496,4 @@ mod tests {
     fn action_id_does_not_escape_colons_in_the_key() {
         assert_eq!(make_action_id("M", "a:b"), "M:a:b");
     }
-
 }

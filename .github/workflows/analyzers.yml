@@ -58,7 +58,9 @@ jobs:
             config-ui-reactor/target
             command-input/target
             devtools/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('config-ui-reactor/Cargo.lock', 'command-input/Cargo.lock', 'devtools/Cargo.lock') }}
+            kf-core/target
+            kf-engine/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('config-ui-reactor/Cargo.lock', 'command-input/Cargo.lock', 'devtools/Cargo.lock', 'kf-core/Cargo.lock', 'kf-engine/Cargo.lock') }}
 
       - name: 'Cargo gates (fmt + clippy + test) -- config-ui-reactor (single source: tools/cargo-gates.ps1)'
         shell: pwsh
@@ -75,6 +77,17 @@ jobs:
       - name: 'Cargo gates (fmt + clippy + test) -- devtools (same single source)'
         shell: pwsh
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project devtools
+
+      # 2026-11-29 审计 BD-02: kf-core + kf-engine 装着全部钩子/执行/插件代码，
+      # 却**从不**跑 fmt/clippy/test —— make check 全绿不代表引擎能编译。
+      # 同一脚本、同一序列，仅换 -Project（与 command-input 补齐时同款理由）。
+      - name: 'Cargo gates (fmt + clippy + test) -- kf-core (same single source)'
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project kf-core
+
+      - name: 'Cargo gates (fmt + clippy + test) -- kf-engine (same single source)'
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project kf-engine
 
   # 标识符冲突静态闸门 = `make lint`。
   #   AHK 大小写不敏感, 「局部变量遮蔽同名函数」是纯运行时崩溃, /Validate 查不出;

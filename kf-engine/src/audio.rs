@@ -84,7 +84,18 @@ pub fn enumerate_sessions() -> Result<Vec<SessionInfo>, String> {
                 }
                 _ => String::new(),
             };
-            out.push(SessionInfo { pid, id, muted });
+            // 音量：`ISimpleAudioVolume::GetMasterVolume` 返回 0.0..=1.0。
+            // 读不到时填 1.0 —— 用 0.0 会让面板显示成静音，那是误导。
+            let volume = ctrl2
+                .cast::<ISimpleAudioVolume>()
+                .and_then(|v| v.GetMasterVolume())
+                .unwrap_or(1.0);
+            out.push(SessionInfo {
+                pid,
+                id,
+                muted,
+                volume,
+            });
         }
     }
 
@@ -141,6 +152,155 @@ pub fn toggle_mute_for_pid(pid: u32) -> Result<bool, String> {
     }
 
     Ok(target)
+}
+
+/// 设置指定会话索引的音量（0.0..=1.0）。
+///
+/// # 为什么按**索引**而不是按 pid
+///
+/// 面板持有的是 `enumerate_sessions()` 的快照索引。用索引可以直接复用
+/// 调用方已经枚举好的顺序，不必二次 `find_session` —— 那会在会话数变化时
+/// 定位到别的会话。
+///
+/// 代价是：索引必须来自**同一次**枚举。面板每次重绘都重枚举，
+/// 所以索引始终是新鲜的。
+///
+/// # 索引越界
+///
+/// 返回 `Err` 而不是静默忽略：那说明面板状态与系统状态脱节，
+/// 静默会让用户拖了滑块却没反应。
+pub fn set_session_volume(index: usize, volume: f32) -> Result<(), String> {
+    use windows::core::Interface as _;
+    use windows::Win32::Media::Audio::{
+        eMultimedia, eRender, IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume,
+        MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+
+    let v = volume.clamp(0.0, 1.0);
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+
+    // SAFETY: COM 对象由 windows crate 的智能指针管理。
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .map_err(|e| format!("CoCreateInstance: {e}"))?;
+        let device = enumerator
+            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .map_err(|e| format!("GetDefaultAudioEndpoint: {e}"))?;
+        let manager: IAudioSessionManager2 = device
+            .Activate(CLSCTX_ALL, None)
+            .map_err(|e| format!("Activate: {e}"))?;
+        let sessions = manager
+            .GetSessionEnumerator()
+            .map_err(|e| format!("GetSessionEnumerator: {e}"))?;
+        let count = sessions.GetCount().map_err(|e| format!("GetCount: {e}"))?;
+        if (index as i32) >= count {
+            return Err(format!("会话索引 {index} 越界（当前 {count} 个）"));
+        }
+        let ctrl = sessions
+            .GetSession(index as i32)
+            .map_err(|e| format!("GetSession({index}): {e}"))?;
+        let vol: ISimpleAudioVolume = ctrl
+            .cast()
+            .map_err(|e| format!("cast(ISimpleAudioVolume): {e}"))?;
+        vol.SetMasterVolume(v, std::ptr::null())
+            .map_err(|e| format!("SetMasterVolume: {e}"))?;
+    }
+    Ok(())
+}
+
+/// 设置指定会话索引的静音状态。
+///
+/// 与 [`toggle_mute_for_pid`] 的区别：这个按**索引**定位，供面板用；
+/// 那个按 pid 定位，供「静音当前应用」热键用。
+pub fn set_session_mute(index: usize, muted: bool) -> Result<(), String> {
+    use windows::core::Interface as _;
+    use windows::Win32::Media::Audio::{
+        eMultimedia, eRender, IAudioSessionManager2, IMMDeviceEnumerator, ISimpleAudioVolume,
+        MMDeviceEnumerator,
+    };
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
+    };
+
+    unsafe {
+        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    }
+
+    // SAFETY: 同上。
+    unsafe {
+        let enumerator: IMMDeviceEnumerator =
+            CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
+                .map_err(|e| format!("CoCreateInstance: {e}"))?;
+        let device = enumerator
+            .GetDefaultAudioEndpoint(eRender, eMultimedia)
+            .map_err(|e| format!("GetDefaultAudioEndpoint: {e}"))?;
+        let manager: IAudioSessionManager2 = device
+            .Activate(CLSCTX_ALL, None)
+            .map_err(|e| format!("Activate: {e}"))?;
+        let sessions = manager
+            .GetSessionEnumerator()
+            .map_err(|e| format!("GetSessionEnumerator: {e}"))?;
+        let count = sessions.GetCount().map_err(|e| format!("GetCount: {e}"))?;
+        if (index as i32) >= count {
+            return Err(format!("会话索引 {index} 越界（当前 {count} 个）"));
+        }
+        let ctrl = sessions
+            .GetSession(index as i32)
+            .map_err(|e| format!("GetSession({index}): {e}"))?;
+        let vol: ISimpleAudioVolume = ctrl
+            .cast()
+            .map_err(|e| format!("cast(ISimpleAudioVolume): {e}"))?;
+        vol.SetMute(muted, std::ptr::null())
+            .map_err(|e| format!("SetMute: {e}"))?;
+    }
+    Ok(())
+}
+
+/// 进程可执行文件名（小写，带 `.exe`）。读不到时返回空串。
+///
+/// 面板要在每行显示「哪个应用」，而 `SessionInfo` 只有 pid。
+/// 这里按需查一次 —— 面板每 500ms 重绘，会重复查同一批 pid，
+/// 但 `OpenProcess` + `QueryFullProcessImageNameW` 的开销远小于
+/// 用户能感知的阈值，加缓存的复杂度不值。
+pub fn process_name_of(pid: u32) -> String {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::Threading::{
+        OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+        PROCESS_QUERY_LIMITED_INFORMATION,
+    };
+
+    if pid == 0 {
+        return String::new();
+    }
+    // SAFETY: 句柄在下面显式关闭；查询失败时提前返回前也会关。
+    unsafe {
+        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return String::new();
+        };
+        let mut buf = [0u16; 512];
+        let mut len = buf.len() as u32;
+        let ok = QueryFullProcessImageNameW(
+            handle,
+            PROCESS_NAME_FORMAT(0),
+            windows::core::PWSTR(buf.as_mut_ptr()),
+            &mut len,
+        )
+        .is_ok();
+        let _ = CloseHandle(handle);
+        if !ok {
+            return String::new();
+        }
+        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        // 只取文件名部分：`D:\Apps\chrome.exe` → `chrome.exe`
+        full.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase()
+    }
 }
 
 /// 当前前台窗口所属进程的 PID。

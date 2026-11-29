@@ -220,7 +220,15 @@ fn paint(hwnd: HWND) {
             return;
         }
 
-        let brush: HBRUSH = CreateSolidBrush(COLORREF(0x00FF_FFE0));
+        // 🔴 HK-16（2026-11-29 审计）：这里曾硬编码 `0x00FF_FFE0`。
+        //
+        // AHK 的选中动作菜单**复用** `InputTipWindow`（`Menu.ahk:52` 的
+        // `win := InputTipWindow(RTrim(menuText, "`n"), 12, 6, 4, 12, 8)`），
+        // 而它的底色是 `InputTipWindow.ahk:12` 的 `BackColor := "ffffe0"` = 浅黄。
+        //
+        // COLORREF 是 0x00BBGGRR，`0x00FF_FFE0` 解出 B=FF/G=FF/R=E0 = **浅青** ——
+        // 正是用户抱怨的「天蓝色列表」。改用 kf-core 的单一真源。
+        let brush: HBRUSH = CreateSolidBrush(COLORREF(kf_core::inputtip::BACK_COLOR));
         let mut rect = windows::Win32::Foundation::RECT::default();
         let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rect);
         windows::Win32::Graphics::Gdi::FillRect(hdc, &rect, brush);

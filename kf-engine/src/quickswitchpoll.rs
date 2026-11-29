@@ -291,7 +291,10 @@ mod tests {
         let mut s = PollScheduler::new(800);
         let t0 = Instant::now();
         assert!(!s.should_poll(t0), "刚开始不该跑");
-        assert!(!s.should_poll(t0 + Duration::from_millis(799)), "差 1ms 也不跑");
+        assert!(
+            !s.should_poll(t0 + Duration::from_millis(799)),
+            "差 1ms 也不跑"
+        );
     }
 
     /// 到点就跑。
@@ -385,7 +388,8 @@ mod tests {
         let c = build_candidates(&p);
         assert_eq!(c.len(), 3, "三条历史都应成为候选");
         assert_eq!(
-            c[0].path, r"D:\recent",
+            c[0].path,
+            r"D:\recent",
             "刚访问过的应排第一（recency 权重最高），实际 {:?}",
             c.iter().map(|x| &x.path).collect::<Vec<_>>()
         );

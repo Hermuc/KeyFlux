@@ -69,12 +69,17 @@ pub trait Executor {
     /// 把鼠标移到文本插入点（`MouseAction::MoveToCaret`）。
     fn move_to_caret(&mut self) -> Result<(), ExecError>;
 
+    /// 激活或运行程序（参数见 [`crate::runpolicy::ActivateOrRunArgs`]）。
+    ///
+    /// # 为什么是一个结构体而不是 8 个位置参数
+    ///
+    /// 8 个参数里有两个 `bool`（`run_in_background` / `run_as_admin`）
+    /// 和两个可空的字符串，位置写反编译器不会报错 ——
+    /// 「提权」被当成「后台运行」这类错误会静默生效。
+    /// 结构体让调用点写字段名。
     fn activate_or_run(
         &mut self,
-        win_match: &crate::WinMatch,
-        target: &str,
-        args: Option<&str>,
-        background_hint: &str,
+        a: crate::runpolicy::ActivateOrRunArgs<'_>,
     ) -> Result<crate::runpolicy::RunDecision, ExecError>;
 
     /// 居中并调整窗口大小（`CenterAndResizeWindow`）。
@@ -91,6 +96,20 @@ pub trait Executor {
 
     /// 按住修饰键直到当前热键释放（`HoldDownModifierKey`）。
     fn hold_modifier(&mut self, vk: u16) -> Result<(), ExecError>;
+
+    /// 抬起 `hold_modifier` 按下的修饰键。
+    ///
+    /// 与 `hold_modifier` 成对：AHK 在**同一个** `HoldDownModifierKey` 里
+    /// `send("{mod down}") -> keywait(热键) -> send("{mod up}")`；Rust 侧按下发生在
+    /// 动作执行、抬起发生在钩子收到该热键 WM_KEYUP 时，所以拆成两个方法。
+    ///
+    /// 🔴 2026-11-29 审计 T6-01：没有这个方法时修饰键**永久按下**。
+    ///
+    /// 默认实现是空操作 —— 测试替身与 `--exec-test` 这类不注入输入的路径不必实现它；
+    /// 真正注入的平台层（`WinExecutor`）必须覆盖，否则就是本条审计指出的缺陷。
+    fn release_modifier(&mut self, _vk: u16) -> Result<(), ExecError> {
+        Ok(())
+    }
 
     /// 进程是否在运行。
     fn process_exists(&mut self, name: &str) -> bool;
@@ -127,6 +146,26 @@ pub trait Executor {
     fn keyflux(&mut self, action: crate::sysaction::KeyfluxAction) -> Result<(), ExecError>;
 }
 
+/// `remapToKey` 是否是**修饰键**（决定 remap 走「按住」还是「发送」）。
+///
+/// # 逐字对应 AHK
+///
+/// `KeymapManager.ahk:429` 的正则 `b ~= "i)control|ctrl|shift|alt|win"` ——
+/// 注意它是**子串匹配**且大小写不敏感，所以 `LControl`、`RCtrl`、`LShift`、
+/// `RAlt`、`LWin` 都命中；而 `F10`、`Volume_Up`、`Media_Play_Pause` 都不命中。
+///
+/// # 为什么不用 `key_name_to_vk_pub` 的结果判定
+///
+/// 那个函数对 `F10` 也返回 `Some(0x79)`。若只看「能解析出 VK」就按住，
+/// `remap=F10` 会变成「按住 F10 不放」—— 与 AHK 的 `Send("{blind}{F10}")` 不符。
+/// 所以必须按**名字**判定，与 AHK 的正则同口径。
+fn is_modifier_key_name(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    ["control", "ctrl", "shift", "alt", "win"]
+        .iter()
+        .any(|m| lower.contains(m))
+}
+
 impl ActionPlan {
     /// 按计划执行。
     ///
@@ -145,23 +184,65 @@ impl ActionPlan {
                 target,
                 args,
                 win_match,
+                // HK-15：后台运行时不让出焦点（AHK `Programs.ahk:146-148`）。
+                run_in_background,
+                // HK-17：找不到窗口时是否再找隐藏窗口。
+                detect_hidden_window,
+                // T1-01：工作目录与提权。
+                working_dir,
+                run_as_admin,
             } => {
                 // 走完整的 5 层决策（runpolicy），而不是「激活失败就 Run」。
                 // 后者会把驻留托盘的微信/QQ 再启动一次。
-                ex.activate_or_run(
+                ex.activate_or_run(crate::runpolicy::ActivateOrRunArgs {
                     win_match,
                     target,
-                    args.as_deref(),
-                    "程序在后台运行，请从托盘打开",
-                )
+                    args: args.as_deref(),
+                    background_hint: "程序在后台运行，请从托盘打开",
+                    run_in_background: *run_in_background,
+                    detect_hidden_window: *detect_hidden_window,
+                    working_dir: working_dir.as_deref(),
+                    run_as_admin: *run_as_admin,
+                })
                 .map(|_| ())
             }
             ActionPlan::SendKeys { keys } => ex.send_keys(keys),
-            ActionPlan::RemapKey { target } => ex.send_keys(&format!("{{blind}}{{{target}}}")),
+            // 🔴 T5-01（2026-11-29 审计）：remap 到**修饰键**必须走「按住」，不是「点一下」。
+            //
+            // AHK `KeymapManager.ahk:428-435`：
+            //   if b ~= "i)control|ctrl|shift|alt|win" { downHandler -> HoldDownModifierKey(b) }
+            // 用户按住 `RAlt` 当 Ctrl 用（Ctrl+C 等组合键）时，AHK 会**持续按住** Ctrl，
+            // 直到热键松开；先前这里一律 `send_keys("{blind}{LControl}")` —— 那只是
+            // **点一下** Ctrl，组合键完全失效。
+            //
+            // 抬起由钩子的 WM_KEYUP 调 `release_modifier` 完成（T6-01 已接通）。
+            // 这也解释了为什么这条必须**在 T6-01 之后**修：抬起通道没接好时改这里，
+            // 会让 Ctrl 永久卡住，比原来的「点一下」更糟。
+            ActionPlan::RemapKey { target } => {
+                match crate::chord::key_name_to_vk_pub(target) {
+                    // 只有**纯修饰键**才走按住分支。`key_name_to_vk_pub` 对 `F10`、
+                    // `Volume_Up` 这类也返回 Some，所以还要按名字判定一次 ——
+                    // 否则 `remap=F10` 会变成「按住 F10 不放」。
+                    Some(vk) if is_modifier_key_name(target) => ex.hold_modifier(vk),
+                    _ => ex.send_keys(&format!("{{blind}}{{{target}}}")),
+                }
+            }
             ActionPlan::MouseAction { action } => ex.mouse_action(*action),
             ActionPlan::WindowAction { action } => ex.window_action(*action),
             ActionPlan::SystemAction { action } => ex.system_action(*action),
             ActionPlan::Keyflux { action } => ex.keyflux(*action),
+            // 插件动作（T9-01）：执行体在 `kf-engine` 的插件宿主里，`Executor` 拿不到。
+            //
+            // 这里**必须报错而不是静默 Ok**：静默会让「插件没装」看起来像「按键生效了
+            // 但什么也没发生」，用户无法判断是配置问题还是插件问题。
+            // 生产路径不经这里 —— `kf-engine/src/main.rs` 的 `run_action_by_id` 在
+            // 构造 plan 之前就先按 `plugin:` 前缀分流到插件宿主。
+            ActionPlan::PluginAction {
+                plugin_id,
+                action_id,
+            } => Err(ExecError::Platform(format!(
+                "插件动作需由插件宿主执行，Executor 无法直接运行: {plugin_id}.{action_id}"
+            ))),
             ActionPlan::TextFeature { func } => {
                 use crate::textfeature::TextFeatureFunc;
                 match func {
@@ -229,10 +310,12 @@ pub mod mock {
         CenterResize(i32, i32),
         /// 查询进程是否存在
         ProcessExists(String),
-    AlignComment,
-    CollectText,
+        AlignComment,
+        CollectText,
         /// 按住修饰键
         HoldModifier(u16),
+        /// 抬起修饰键（T6-01：与 `HoldModifier` 成对，缺它就是「永久卡住」）
+        ReleaseModifier(u16),
         /// 鼠标动作
         MouseAction(MouseAction),
         /// 系统动作
@@ -286,19 +369,19 @@ pub mod mock {
 
         fn activate_or_run(
             &mut self,
-            win_match: &WinMatch,
-            target: &str,
-            args: Option<&str>,
-            _background_hint: &str,
+            a: crate::runpolicy::ActivateOrRunArgs<'_>,
         ) -> Result<crate::runpolicy::RunDecision, ExecError> {
+            let win_match = a.win_match;
             // 简化 mock：只记录「有窗口条件且窗口找到 → 激活」，
-            // 完整 5 层分支由 runpolicy 自己的单测覆盖（8 条）。
+            // 完整 5 层分支由 runpolicy 自己的单测覆盖（16 条）。
             if !win_match.is_empty() && self.window_found {
                 self.calls.push(Call::ActivateWindow(win_match.clone()));
                 return Ok(crate::runpolicy::RunDecision::ActivatedByTitle);
             }
-            self.calls
-                .push(Call::Run(target.to_string(), args.map(|s| s.to_string())));
+            self.calls.push(Call::Run(
+                a.target.to_string(),
+                a.args.map(|s| s.to_string()),
+            ));
             Ok(crate::runpolicy::RunDecision::Ran)
         }
 
@@ -324,6 +407,10 @@ pub mod mock {
         }
         fn hold_modifier(&mut self, vk: u16) -> Result<(), ExecError> {
             self.calls.push(Call::HoldModifier(vk));
+            Ok(())
+        }
+        fn release_modifier(&mut self, vk: u16) -> Result<(), ExecError> {
+            self.calls.push(Call::ReleaseModifier(vk));
             Ok(())
         }
         fn mouse_action(&mut self, action: MouseAction) -> Result<(), ExecError> {
@@ -363,6 +450,10 @@ mod tests {
             target: "notepad.exe".into(),
             args: None,
             win_match: WinMatch::parse("ahk_exe notepad.exe"),
+            run_in_background: false,
+            detect_hidden_window: false,
+            working_dir: None,
+            run_as_admin: false,
         };
         let (calls, r) = run_plan(&p, true);
         assert!(r.is_ok());
@@ -379,6 +470,10 @@ mod tests {
             target: "notepad.exe".into(),
             args: Some("-n".into()),
             win_match: WinMatch::parse("ahk_exe notepad.exe"),
+            run_in_background: false,
+            detect_hidden_window: false,
+            working_dir: None,
+            run_as_admin: false,
         };
         let (calls, r) = run_plan(&p, false);
         assert!(r.is_ok());
@@ -392,6 +487,10 @@ mod tests {
             target: "calc.exe".into(),
             args: None,
             win_match: WinMatch::default(),
+            run_in_background: false,
+            detect_hidden_window: false,
+            working_dir: None,
+            run_as_admin: false,
         };
         let (calls, r) = run_plan(&p, true);
         assert!(r.is_ok());
@@ -548,6 +647,112 @@ mod tests {
         }
     }
 
+    /// 🔴 T6-01（2026-11-29 审计）：`hold_modifier` 与 `release_modifier` 必须成对存在。
+    ///
+    /// 这条测试锁的是**接口契约**：trait 上必须有 `release_modifier`，且能独立于
+    /// `hold_modifier` 被调用。历史缺陷是只有按下没有抬起 —— 生产配置的 4 条按住类
+    /// 动作执行后修饰键永久按下，用户之后所有按键都带 Shift/Ctrl/Alt。
+    ///
+    /// 为什么不能用「跑一遍 ActionPlan」来测：动作只负责按下，抬起发生在钩子的
+    /// WM_KEYUP（`kf-engine/src/main.rs` 的拦截分支），kf-core 侧拿不到那个时刻。
+    /// 所以这里测的是「抬起这个能力存在且被正确转发」。
+    /// 🔴 T5-01（2026-11-29 审计）：remap 到修饰键必须走**按住**，不是「点一下」。
+    ///
+    /// AHK `KeymapManager.ahk:428-435`：目标匹配 `control|ctrl|shift|alt|win` 时走
+    /// `HoldDownModifierKey`（持续按住到热键松开）；其余走 `Send("{blind}{target}")`。
+    ///
+    /// 生产后果（仓库 `data/config.json` 的 `Custom Hotkeys/RAlt` → `LControl`）：
+    /// 用户按住 RAlt 想当 Ctrl 用，AHK 会持续按住 Ctrl（Ctrl+C 可用），
+    /// 而先前 Rust 只「点一下」Ctrl —— 组合键完全失效。
+    #[test]
+    fn remap_to_modifier_holds_instead_of_tapping() {
+        for (target, vk) in [
+            ("LControl", 0xA2u16),
+            ("LCtrl", 0xA2),
+            ("RControl", 0xA3),
+            ("LShift", 0xA0),
+            ("RAlt", 0xA5),
+            ("LWin", 0x5B),
+        ] {
+            let mut ex = MockExecutor::default();
+            ActionPlan::RemapKey {
+                target: target.into(),
+            }
+            .execute(&mut ex)
+            .unwrap();
+            assert_eq!(
+                ex.calls,
+                vec![Call::HoldModifier(vk)],
+                "remap={target} 应走按住（HoldModifier），不是发送按键"
+            );
+        }
+    }
+
+    /// 对照：非修饰键的 remap **仍走发送**，不能被按住分支劫持。
+    ///
+    /// 生产配置里有 24 个 typeID=5 的 remap，目标全是 `F1`-`F12` / `Volume_*` /
+    /// `Media_*`。若把它们也判成修饰键，会变成「按住 F10 不放」。
+    #[test]
+    fn remap_to_plain_key_still_sends() {
+        for target in ["F10", "Volume_Up", "Media_Play_Pause", "a", "1"] {
+            let mut ex = MockExecutor::default();
+            ActionPlan::RemapKey {
+                target: target.into(),
+            }
+            .execute(&mut ex)
+            .unwrap();
+            assert_eq!(
+                ex.calls,
+                vec![Call::SendKeys(format!("{{blind}}{{{target}}}"))],
+                "remap={target} 不是修饰键，应走 Send"
+            );
+        }
+    }
+
+    /// 逐字对齐 AHK 正则 `i)control|ctrl|shift|alt|win` 的**子串**语义。
+    ///
+    /// 这条锁的是判定方式本身：不是「精确等于某个键名」，而是「包含这几个词之一」。
+    /// AHK 用 `~=` 而不是 `=`，所以 `LControl` / `RControl` / `Ctrl` 都命中。
+    #[test]
+    fn modifier_detection_matches_ahk_regex_semantics() {
+        for s in [
+            "control", "Control", "LControl", "ctrl", "LCtrl", "shift", "LShift", "alt", "RAlt",
+            "win", "LWin",
+        ] {
+            assert!(is_modifier_key_name(s), "{s} 应判定为修饰键");
+        }
+        for s in ["F10", "Volume_Up", "Media_Play_Pause", "a", "1", "Space"] {
+            assert!(!is_modifier_key_name(s), "{s} 不应判定为修饰键");
+        }
+    }
+    #[test]
+    fn release_modifier_is_available_and_forwards_the_vk() {
+        let mut ex = MockExecutor::default();
+        ex.hold_modifier(0xA0).unwrap();
+        ex.release_modifier(0xA0).unwrap();
+        assert_eq!(
+            ex.calls,
+            vec![Call::HoldModifier(0xA0), Call::ReleaseModifier(0xA0)],
+            "按下与抬起必须都到达执行器，缺抬起就是修饰键永久卡住"
+        );
+    }
+
+    /// `release_modifier` 对**从未按下过**的 vk 必须是幂等无害的。
+    ///
+    /// 为什么重要：抬起点挂在钩子的 WM_KEYUP 上，而那个回调对**每一个**按键抬起都会跑。
+    /// 若实现对任意 vk 都发 KeyUp，用户手按着 Shift 的同时某条动作收尾，就会把用户
+    /// 正在按的 Shift 意外释放。真实实现（`WinExecutor`）用 `held_modifiers` 记账来挡，
+    /// 这里锁的是 trait 层面「多调几次不会出错」。
+    #[test]
+    fn release_modifier_is_idempotent_on_the_trait() {
+        let mut ex = MockExecutor::default();
+        // 从未按下就抬起：不得 panic
+        assert!(ex.release_modifier(0xA0).is_ok());
+        // 连抬两次也不得出错
+        ex.hold_modifier(0xA0).unwrap();
+        assert!(ex.release_modifier(0xA0).is_ok());
+        assert!(ex.release_modifier(0xA0).is_ok());
+    }
     #[test]
     fn insert_space_dispatches_to_executor() {
         // 行为已改：InsertSpaceZhEn 现在走 Executor::insert_space_zh_en，
@@ -581,6 +786,10 @@ mod tests {
                 target: "x".into(),
                 args: None,
                 win_match: WinMatch::default(),
+                run_in_background: false,
+                detect_hidden_window: false,
+                working_dir: None,
+                run_as_admin: false,
             },
             ActionPlan::SystemAction {
                 action: crate::sysaction::SystemAction::LockScreen,

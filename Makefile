@@ -301,7 +301,7 @@ check-fuzzy:
 #         /Validate 校验这一份; 再复制一份回仓库 bin/ 供 oracle.ps1 用 (它硬编码读 $repo\bin\KeyFlux.ahk)。
 #   注: 生成幂等 (同一 config ⇒ 同一字节, 已用 SHA256 验证), 不改变运行时行为;
 #       唯一新增约束是校验期间实例不应正持锁写入同一文件 (deploy 流程本就要求先关窗)。
-check: sync-templates check-freshness lint lint-ahk-style check-texttypes check-hooks check-fuzzy check-plugins-mirror check-vendor check-command-input sync-plugins | check-deploy-tree $(OUT_DIR)
+check: sync-templates check-freshness lint lint-ahk-style check-texttypes check-hooks check-fuzzy check-plugins-mirror check-vendor check-command-input check-engine sync-plugins | check-deploy-tree $(OUT_DIR)
 	@mkdir -p "$(DEPLOY_DIR)/bin"
 	MSYS_NO_PATHCONV=1 bin/settings.exe GenerateAHK "$(CHECK_CONFIG)" ./templates/keyflux.tmpl "$(DEPLOY_DIR)/bin/KeyFlux.ahk"
 	cp "$(DEPLOY_DIR)/bin/KeyFlux.ahk" ./bin/KeyFlux.ahk
@@ -427,6 +427,33 @@ command-input: check-command-input
 	cp command-input/target/release/keyflux-command-input.exe bin/KeyFlux-CommandInput.exe
 	@pwsh -NoProfile -Command 'Write-Host ("[ok] command-input -> bin/KeyFlux-CommandInput.exe  md5=" + (Get-FileHash bin/KeyFlux-CommandInput.exe -Algorithm MD5).Hash)'
 
+# kf-engine: 构建 Rust 引擎并**收编到仓库 bin/** (仓库随包携带)。
+# 🔴 由来 (2026-11-29 审计 BD-01): 计划任务实际跑的是 bin/kf-engine.exe (实测
+#    Action.Execute = D:/PortableApps/KeyFlux-compiled/bin/kf-engine.exe), 但本文件
+#    **没有任何目标生产它** —— 引擎此前靠手工 cargo build 落地, 任何一次 make deploy
+#    都不会更新它。实测证据: 仓库 bin/ 下根本没有 kf-engine.exe, 部署树那份 16:27
+#    而命令框 16:33, 两者不同批。
+# 与 command-input 同款形态 (构建 + 收编 + 打印 md5):
+#   * 仓库 bin/kf-engine.exe 是 release.yml `cp -r bin` 的打包源 ⇒ 必须是当前源码构建;
+#   * 部署树那一边由 sync-out 的 '*.exe' 白名单推送 (本目标**不**直接写部署树)。
+# 前置: check-engine 跑 fmt/clippy -D warnings/test —— 与 reactor/command-input 同一把闸门
+#   (tools/cargo-gates.ps1, 单一真源), 不在此另抄一份序列。
+kf-engine: check-engine
+	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (Test-Path ./config-ui-reactor/env.ps1) { . ./config-ui-reactor/env.ps1 }; cargo build --release --manifest-path kf-engine/Cargo.toml'
+	cp kf-engine/target/release/kf-engine.exe bin/kf-engine.exe
+	@test -f bin/kf-engine.exe || (echo "[FAIL] missing bin/kf-engine.exe"; exit 1)
+	@pwsh -NoProfile -Command 'Write-Host ("[ok] kf-engine -> bin/kf-engine.exe  md5=" + (Get-FileHash bin/kf-engine.exe -Algorithm MD5).Hash)'
+
+# check-engine: kf-core + kf-engine 的 fmt/clippy/test 闸门。
+# 🔴 由来 (2026-11-29 审计 BD-02): 装着全部钩子/执行/插件代码的两个 crate **从不**跑
+#    fmt/clippy/test —— .github/workflows/analyzers.yml 只覆盖 reactor + command-input,
+#    Makefile 的 analyzers 目标同样只有三工程。结果: make check 全绿不代表引擎能编译。
+# 注: 首次接入大概率立刻红 (历史代码未必过 clippy -D warnings); 若如此, 应先修而不是
+#     放宽闸门 —— 与 reactor/command-input 同一把尺子。
+check-engine:
+	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project kf-core -EnvScript config-ui-reactor/env.ps1
+	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project kf-engine -EnvScript config-ui-reactor/env.ps1
+
 # out: 只编译并把产物落到 OUT_DIR (不跑回归、不重启实例, 便于验证输出目录配置)
 # ⚠️ 配方里的 echo 串必须带引号: 裸写的 `-> $(OUT_DIR)` 会被 sh 解析成**重定向**
 #    (`-` 后跟 `>`), 报 "D:/...: Is a directory" 并让 make 以 Error 1 收尾 —— 依赖链已全部执行完,
@@ -447,7 +474,7 @@ out: sync-templates buildClientReactor sync-out
 #   (实测 make Error 1; 此时前置步骤其实已全部成功, 只是实例没被重启)。
 #   改为**单引号**包裹载荷 (与 buildClientAvalonia 的 i18n 校验行同款): 单引号阻断 sh 展开,
 #   make 的 $$ 折半后原样送进 pwsh; 载荷内只用双引号与 ASCII。
-deploy: buildClientReactor check sync-out
+deploy: buildClientReactor kf-engine check sync-out
 	@pwsh -NoProfile -Command '$$d=(Resolve-Path "$(OUT_DIR)").Path; Stop-Process -Name KeyFlux,KeyFlux-CommandInput -Force -ErrorAction SilentlyContinue; Start-Sleep 1; Start-Process (Join-Path $$d "KeyFlux.exe") -WorkingDirectory $$d'
 
 # verify-deploy: 部署「双腿」一致性机械校验 (多维度优化报告 #6)。
@@ -461,4 +488,4 @@ deploy: buildClientReactor check sync-out
 verify-deploy:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- verify-deploy'
 
-.PHONY: ahk lint-ahk-style sync-templates buildClientReactor copyFiles upload build check check-texttypes check-hooks check-ime check-fuzzy check-plugins-mirror check-vendor check-command-input sync-plugin-mirror analyzers lint sync-out sync-plugins patch-commandinput check-commandinput-patch command-input out deploy verify-deploy check-freshness check-upstream check-deps parity api-parity check-deploy-tree
+.PHONY: ahk lint-ahk-style sync-templates buildClientReactor copyFiles upload build check check-texttypes check-hooks check-ime check-fuzzy check-plugins-mirror check-vendor check-command-input check-engine sync-plugin-mirror analyzers lint sync-out sync-plugins patch-commandinput check-commandinput-patch command-input kf-engine out deploy verify-deploy check-freshness check-upstream check-deps parity api-parity check-deploy-tree

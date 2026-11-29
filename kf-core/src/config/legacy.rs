@@ -92,6 +92,41 @@ pub struct LegacyAction {
     /// TypeID 8：内联 AHK 代码
     #[serde(default, rename = "ahkCode")]
     pub ahk_code: Option<String>,
+    /// TypeID 9：插件动作 ID，格式 `<pluginId>.<actionId>`（P7b 双字段过渡）。
+    ///
+    /// # 🔴 这个字段曾经缺失（2026-11-29 审计 T9-01）
+    ///
+    /// 生成端 `model.rs:90-91` 与 `actions.rs:407-417` 明确以它为**首选**判据：
+    /// 非空时渲染成 `PluginAction("<pluginId>", "<actionId>")`，`valueID` 只是
+    /// 「这是插件动作」的旧式标记。
+    ///
+    /// 缺字段的后果是 **serde 静默丢弃** ⇒ `actionplan` 只看 `valueID` ⇒ 落到
+    /// `KeyfluxAction::from_value_id(9)` ⇒ 返回 `None` ⇒ `PlanError::InvalidValue`
+    /// ⇒ 用户配的插件动作热键**完全没反应**，且日志只写「invalid valueID 9」，
+    /// 看不出真因。
+    ///
+    /// 空串不出场（生成端 `skip_serializing_if`），所以 `#[serde(default)]` 足够。
+    #[serde(default, rename = "actionId")]
+    pub action_id: String,
+    /// TypeID 1：工作目录。
+    ///
+    /// # 对应 AHK `type1_activate_or_run.ahk:73-74`
+    /// ```ahk
+    /// workingDir := workingDir ? workingDir : A_WorkingDir
+    /// RunPrograms(target, args, workingDir, admin, runInBackground)
+    /// ```
+    ///
+    /// 空串时回退到 `A_WorkingDir`（引擎自己的工作目录）——
+    /// 这个回退在 `actionplan` 里做，不在这里：本结构只忠实记录配置值，
+    /// 让「配置里没写」与「配置里写了空串」保持可区分。
+    #[serde(default, rename = "workingDir")]
+    pub working_dir: Option<String>,
+    /// TypeID 1：是否以管理员身份启动。
+    ///
+    /// 对应 AHK `Programs.ahk:163-164` 的 `if (admin) runAsAdmin(...)`，
+    /// 底层是 `Run("*RunAs " target)` ⇒ `ShellExecuteW` 的 verb 传 `runas`。
+    #[serde(default, rename = "runAsAdmin")]
+    pub run_as_admin: bool,
     /// TypeID 1：是否检测隐藏窗口
     #[serde(default, rename = "detectHiddenWindow")]
     pub detect_hidden_window: bool,
@@ -162,6 +197,24 @@ pub struct MouseOptions {
     /// 执行后是否保持鼠标模式（bool）
     #[serde(default, rename = "keepMouseMode")]
     pub keep_mouse_mode: bool,
+    /// 是否在鼠标模式里显示跟随提示窗（`showTip`）。
+    ///
+    /// # 对应 AHK `templates/keyflux.tmpl:66`
+    /// ```ahk
+    /// mouseTip := {{ if .Options.Mouse.ShowTip }}InputTipWindow("..."){{ else }}false{{ end }}
+    /// ```
+    ///
+    /// 🔴 **生产配置实测为 `false`** —— 用户从未开启这个提示。
+    /// 实现它是为了覆盖配置能力，不是因为有用户在用。
+    #[serde(default, rename = "showTip")]
+    pub show_tip: bool,
+    /// 提示窗里显示的符号（`tipSymbol`，生产配置是 `🐶`）。
+    ///
+    /// 注意：AHK 的 `mouseTip.Show()` **不带参数**（`KeymapManager.ahk:504,511`），
+    /// 所以提示窗始终显示这个符号，**不显示当前档位**。
+    /// 审计说的「显示当前档位」是误读。
+    #[serde(default = "d_tip_symbol", rename = "tipSymbol")]
+    pub tip_symbol: String,
     /// 快速档单次移动像素（**字符串**）
     #[serde(default = "d_fast_single", rename = "fastSingle")]
     pub fast_single: String,
@@ -186,6 +239,8 @@ impl Default for MouseOptions {
     fn default() -> Self {
         Self {
             keep_mouse_mode: false,
+            show_tip: false,
+            tip_symbol: d_tip_symbol(),
             fast_single: d_fast_single(),
             fast_repeat: d_fast_repeat(),
             slow_single: d_slow_single(),
@@ -213,6 +268,13 @@ impl MouseOptions {
     }
 }
 
+/// `tipSymbol` 的默认值。
+///
+/// 用 `🐶` 而不是空串：生产配置就是它（`options.mouse.tipSymbol`）。
+/// 空串会让提示窗显示成一个空白小方块，看起来像窗口没画好。
+fn d_tip_symbol() -> String {
+    "🐶".into()
+}
 fn d_fast_single() -> String {
     "110".into()
 }
@@ -330,13 +392,15 @@ impl LegacyConfig {
     /// 只读 `Command` 会让分号缩写全部丢失 —— 生产配置里那是 18 条。
     /// 作用域名与 `CommandResolver.ahk:24` 的 `scope` 取值一致。
     pub fn abbr_mode_hotkeys(&self) -> Vec<(&'static str, String, Vec<LegacyAction>)> {
-        const ABBR_MODES: &[(&str, &str)] = &[
-            ("Command", "capslock"),
-            ("Abbreviation", "semicolon"),
-        ];
+        const ABBR_MODES: &[(&str, &str)] =
+            &[("Command", "capslock"), ("Abbreviation", "semicolon")];
         let mut out = Vec::new();
         for (mode_name, scope) in ABBR_MODES {
-            if let Some(k) = self.keymaps.iter().find(|k| k.enable && k.name == *mode_name) {
+            if let Some(k) = self
+                .keymaps
+                .iter()
+                .find(|k| k.enable && k.name == *mode_name)
+            {
                 for (cmd, acts) in &k.hotkeys {
                     out.push((*scope, cmd.clone(), acts.clone()));
                 }
@@ -518,5 +582,4 @@ mod tests {
             "enable=false 的模式不应产出任何命令"
         );
     }
-
 }

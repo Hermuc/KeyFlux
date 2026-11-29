@@ -41,15 +41,16 @@ use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
     InvalidateRect, SelectObject, SetBkMode, SetTextColor, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DRAW_TEXT_FORMAT, FF_DONTCARE, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    PROOF_QUALITY, TRANSPARENT,
+    DEFAULT_PITCH, DRAW_TEXT_FORMAT, FF_DONTCARE, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PROOF_QUALITY,
+    TRANSPARENT,
 };
-use windows::Win32::System::DataExchange::{AddClipboardFormatListener, RemoveClipboardFormatListener};
+use windows::Win32::System::DataExchange::{
+    AddClipboardFormatListener, RemoveClipboardFormatListener,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-    RegisterClassW, SetWindowTextW, ShowWindow, TranslateMessage,
-    CS_HREDRAW, CS_VREDRAW, MSG, SW_SHOW, WM_CLIPBOARDUPDATE, WM_KEYDOWN,
-    WNDCLASSW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, RegisterClassW,
+    SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, MSG, SW_SHOW,
+    WM_CLIPBOARDUPDATE, WM_KEYDOWN, WNDCLASSW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 const CLASS_NAME: &str = "KeyFlux_CollectText";
@@ -66,9 +67,9 @@ const ROW_H: i32 = 26;
 const HEADER_H: i32 = 40;
 
 // ── 配色（COLORREF = 0x00BBGGRR）─────────────────────────
-const BG: u32 = 0x00FA_F7F0;       // R=F0 G=F7 B=FA 米白
-const TEXT: u32 = 0x0020_2020;     // 近黑
-const HINT: u32 = 0x0060_6060;     // 灰
+const BG: u32 = 0x00FA_F7F0; // R=F0 G=F7 B=FA 米白
+const TEXT: u32 = 0x0020_2020; // 近黑
+const HINT: u32 = 0x0060_6060; // 灰
 
 static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
 
@@ -183,11 +184,9 @@ fn on_key_down(hwnd: HWND, vk: u32) {
                 }
             }
         }
-        VK_ESCAPE => {
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
-        }
+        VK_ESCAPE => unsafe {
+            let _ = DestroyWindow(hwnd);
+        },
         _ => {}
     }
 }
@@ -233,8 +232,19 @@ unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, ps: &PAINTSTRUCT) {
         .chain(std::iter::once(0))
         .collect();
     let font = CreateFontW(
-        -16, 0, 0, 0, 400, 0, 0, 0, DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
-        PROOF_QUALITY, u32::from(DEFAULT_PITCH.0) | u32::from(FF_DONTCARE.0),
+        -16,
+        0,
+        0,
+        0,
+        400,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        PROOF_QUALITY,
+        u32::from(DEFAULT_PITCH.0) | u32::from(FF_DONTCARE.0),
         PCWSTR(face.as_ptr()),
     );
     let old_font = SelectObject(hdc, font.into());
@@ -245,7 +255,12 @@ unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, ps: &PAINTSTRUCT) {
     let mut hint: Vec<u16> = "连续复制后，在本窗口按空格键复制下面的文本"
         .encode_utf16()
         .collect();
-    let mut rc = RECT { left: 12, top: 8, right: WIN_W - 12, bottom: HEADER_H };
+    let mut rc = RECT {
+        left: 12,
+        top: 8,
+        right: WIN_W - 12,
+        bottom: HEADER_H,
+    };
     DrawTextW(hdc, &mut hint, &mut rc, DRAW_TEXT_FORMAT(0x0010));
 
     // 内容行。
@@ -256,8 +271,18 @@ unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, ps: &PAINTSTRUCT) {
             break;
         }
         let mut w: Vec<u16> = line.encode_utf16().collect();
-        let mut r = RECT { left: 12, top: y, right: WIN_W - 12, bottom: y + ROW_H };
-        DrawTextW(hdc, &mut w, &mut r, DRAW_TEXT_FORMAT(0x0020 | 0x0004 | 0x8000));
+        let mut r = RECT {
+            left: 12,
+            top: y,
+            right: WIN_W - 12,
+            bottom: y + ROW_H,
+        };
+        DrawTextW(
+            hdc,
+            &mut w,
+            &mut r,
+            DRAW_TEXT_FORMAT(0x0020 | 0x0004 | 0x8000),
+        );
     }
 
     SelectObject(hdc, old_font);
@@ -269,7 +294,10 @@ unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, ps: &PAINTSTRUCT) {
 /// 返回值：`Ok(())` 正常退出。
 pub fn run() -> Result<(), String> {
     CLASS_REGISTERED.get_or_init(|| {
-        let name: Vec<u16> = CLASS_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+        let name: Vec<u16> = CLASS_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         let wc = WNDCLASSW {
             style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wndproc),
@@ -279,8 +307,14 @@ pub fn run() -> Result<(), String> {
         unsafe { RegisterClassW(&wc) };
     });
 
-    let name: Vec<u16> = CLASS_NAME.encode_utf16().chain(std::iter::once(0)).collect();
-    let title: Vec<u16> = WINDOW_TITLE.encode_utf16().chain(std::iter::once(0)).collect();
+    let name: Vec<u16> = CLASS_NAME
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let title: Vec<u16> = WINDOW_TITLE
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
 
     let hwnd = unsafe {
         CreateWindowExW(

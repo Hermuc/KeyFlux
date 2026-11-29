@@ -140,6 +140,40 @@ pub fn query_es(es: &Path, query: &str, max: u32) -> Result<Vec<(String, String,
     Ok(hits)
 }
 
+/// 从选中内容里提取搜索种子（ESE-02）。
+///
+/// # 对应 AHK
+///
+/// `EverythingSession.ahk:286`：
+/// ```ahk
+/// seed := (sel.type = "file") ? this._FirstBaseName(sel.content) : sel.content
+/// ```
+/// 然后 `:292` 做 `Trim(seed, " `t`r`n")`。
+///
+/// # 语义
+///
+/// - **文件选中**（资源管理器里选了一个文件）：取**首个** basename。
+///   用户在 Everything 里想找的是文件名，不是整条路径。
+/// - **文本选中**：原样使用（用户选了什么就搜什么）。
+/// - 两者都做首尾空白裁剪（含 `\r\n`）。
+///
+/// 多选文件时只取第一个：AHK 的 `_FirstBaseName` 也是只取首行，
+/// 因为检索框里塞多个文件名只会搜不到任何东西。
+pub fn seed_from_selection(kind: crate::selection::SelectionKind, content: &str) -> String {
+    use crate::selection::SelectionKind;
+    let raw = match kind {
+        SelectionKind::File => {
+            // 多选时 content 是换行分隔的路径列表，取首行。
+            let first = content.lines().next().unwrap_or("");
+            first.rsplit(['\\', '/']).next().unwrap_or(first)
+        }
+        SelectionKind::Text => content,
+    };
+    // 与 AHK `Trim(seed, " `t`r`n")` 同口径：只裁首尾的这几种字符。
+    raw.trim_matches(|c| c == ' ' || c == '\t' || c == '\r' || c == '\n')
+        .to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,6 +195,64 @@ mod tests {
         assert!(got.is_none() || got.as_deref() != Some(Path::new("Z:\\nope\\es.exe")));
     }
 
+    /// ESE-02：文件选中取**首个 basename**（不是整条路径）。
+    ///
+    /// AHK `EverythingSession.ahk:286`：`(sel.type = "file") ? this._FirstBaseName(...)`。
+    /// 用户选中 `C:\Users\a\report.docx` 后按空格，检索词应是 `report.docx`。
+    #[test]
+    fn seed_from_file_selection_takes_first_basename() {
+        use crate::selection::SelectionKind;
+        assert_eq!(
+            seed_from_selection(SelectionKind::File, r"C:\Users\a\report.docx"),
+            "report.docx"
+        );
+        // 正斜杠也要认（用户配置/不同来源可能混用）。
+        assert_eq!(
+            seed_from_selection(SelectionKind::File, "C:/a/b.txt"),
+            "b.txt"
+        );
+        // 裸文件名（没有分隔符）原样返回。
+        assert_eq!(
+            seed_from_selection(SelectionKind::File, "plain.txt"),
+            "plain.txt"
+        );
+    }
+
+    /// 多选文件只取第一个 —— 检索框里塞多个文件名搜不到任何东西。
+    #[test]
+    fn seed_from_multi_file_selection_takes_only_the_first() {
+        use crate::selection::SelectionKind;
+        let content = "C:\\a\\one.txt\nC:\\b\\two.txt\nC:\\c\\three.txt";
+        assert_eq!(seed_from_selection(SelectionKind::File, content), "one.txt");
+    }
+
+    /// 文本选中原样使用，只裁首尾空白（含 `\r\n`，AHK 的 Trim 口径）。
+    #[test]
+    fn seed_from_text_selection_is_trimmed_but_not_split() {
+        use crate::selection::SelectionKind;
+        assert_eq!(
+            seed_from_selection(SelectionKind::Text, "  hello world  "),
+            "hello world",
+            "中间的空格必须保留"
+        );
+        assert_eq!(
+            seed_from_selection(SelectionKind::Text, "\r\n  foo\t\r\n"),
+            "foo"
+        );
+        // 多行文本**不**截断（文本选中与文件选中的语义不同）。
+        assert_eq!(
+            seed_from_selection(SelectionKind::Text, "line1\nline2"),
+            "line1\nline2"
+        );
+    }
+
+    /// 空选中得到空种子 —— 调用方据此「什么都不做」。
+    #[test]
+    fn seed_from_empty_selection_is_empty() {
+        use crate::selection::SelectionKind;
+        assert_eq!(seed_from_selection(SelectionKind::File, ""), "");
+        assert_eq!(seed_from_selection(SelectionKind::Text, "   "), "");
+    }
     #[test]
     fn name_is_extracted_from_both_separators() {
         // es.exe 输出用反斜杠，但用户配置里可能混正斜杠。

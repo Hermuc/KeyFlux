@@ -33,7 +33,53 @@ pub(crate) static ESEARCH_SESSION: std::sync::Mutex<Option<kf_core::esession::Se
 /// 🔴 钩子回调不能加锁（`WH_KEYBOARD_LL` 回调里拿锁会阻塞键盘，见 GATE 的约束）。
 ///    所以会话状态变了之后必须把 `is_active()` 同步到这个原子量。
 ///    漏同步的后果：搜索模式不放行物理键 → 命令框收不到字符 → 检索词永远为空。
-pub(crate) static ESEARCH_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// 「待解锁 IME」标志：`EnterSearch` 置位，主循环消费后调 `ime_guard.unlock_for_search`。
+///
+/// 🔴 HK-11（2026-11-29 审计）：没有这条时，命令框永远不能输入中文 ——
+///    搜索模式虽然放行了物理键（`ESEARCH_ACTIVE`），但引擎侧仍认为自己在
+///    「锁英文」形态（`echo_mode = Deliver`），于是 IME 组合上屏的字符会与
+///    引擎投递的字符重复，或干脆被守卫状态挡住。
+///
+/// 为什么用标志而不是直接调：`EnterSearch` 在字符路径上（钩子/主循环的
+/// `handle_esearch_char`），拿不到 `&mut ime_guard`；而 `ime_guard` 由主循环
+/// 独占持有。与 `abbrbox::ABBR.take_open()` 同款做法。
+pub(crate) static ESEARCH_NEEDS_IME_UNLOCK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 「待采集搜索种子」标志（ESE-02，2026-11-29 审计）。
+///
+/// # 为什么需要
+///
+/// AHK `EverythingSession.ahk:275-309` 的 `_SeedFromSelectionAsync`：
+/// 进入搜索模式后取**当前选中内容**当初始检索词 —— 用户选中一个文件名按空格，
+/// 立刻用那个文件名搜索。这是 Everything 插件的主打交互
+/// （`main.ahk:5` 明写「取当前选中文字作为检索词」）。
+///
+/// 审计前 Rust 侧完全没有这条路径（`grep seed` 零命中）⇒ 用户选中文件按空格，
+/// 检索词是空的，什么都不出。
+///
+/// # 为什么用标志 + 主循环起线程
+///
+/// 🔴 **必须异步**。AHK 的注释记录了实测教训（`:193-195`）：
+/// 「SeedFromSelection 是同步的「切前台 → 清剪贴板 → ^C → ClipWait(0.4, 无选中时吃满)
+///   → 恢复剪贴板 → 切回前台」链, 串行占住钩子线程 0.4~0.6s, 首次 es 查询被整体推迟。」
+///
+/// 本函数在字符路径上，起线程后会立刻返回；采集与注入都在后台做。
+pub(crate) static ESEARCH_NEEDS_SEED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// 取走「待采集种子」请求（主循环调用）。
+pub(crate) fn take_seed_request() -> bool {
+    ESEARCH_NEEDS_SEED.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// 取走「待解锁 IME」请求（主循环调用）。`swap(false)` 保证只消费一次。
+pub(crate) fn take_ime_unlock() -> bool {
+    ESEARCH_NEEDS_IME_UNLOCK.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+pub(crate) static ESEARCH_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// 「下一次按键时要抢前台」—— 给钩子回调用的**一次性**标志。
 ///
@@ -44,7 +90,8 @@ pub(crate) static ESEARCH_NEEDS_FOCUS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// 当前搜索结果（供 ↑↓ 导航与回车打开）。
-pub(crate) static ESEARCH_HITS: std::sync::Mutex<Vec<crate::searchbridge::Hit>> = std::sync::Mutex::new(Vec::new());
+pub(crate) static ESEARCH_HITS: std::sync::Mutex<Vec<crate::searchbridge::Hit>> =
+    std::sync::Mutex::new(Vec::new());
 
 /// 会话开始时调用：建/复位会话。
 pub(crate) fn esearch_begin() {
@@ -61,6 +108,9 @@ pub(crate) fn esearch_begin() {
 /// 会话结束时调用。
 pub(crate) fn esearch_end() {
     ESEARCH_ACTIVE.store(false, std::sync::atomic::Ordering::SeqCst);
+    // 一并清掉「待解锁 IME」—— 否则下次会话一开始就白解一次锁（此刻已不在会话内，
+    // `unlock_for_search` 会返回 NotInSession，但标志留着会误导日志）。
+    ESEARCH_NEEDS_IME_UNLOCK.store(false, std::sync::atomic::Ordering::SeqCst);
     // 一并清掉「待抢前台」—— 否则会话结束时它还是 true，
     // 下次进搜索会白抢一次前台（抢到的是上一次的残留意图）。
     ESEARCH_NEEDS_FOCUS.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -94,6 +144,28 @@ pub(crate) fn handle_esearch_char(ch: char) -> Option<()> {
             ESEARCH_NEEDS_FOCUS.store(true, std::sync::atomic::Ordering::SeqCst);
             // 同步给钩子：从这一刻起放行物理键，让命令框自己收字符。
             ESEARCH_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
+            // 🔴 HK-11（2026-11-29 审计）：进入搜索模式要**放开中文输入**。
+            //
+            // AHK 的链路是 `EverythingSession` → `CommandImeGuard.UnlockForSearch(ih)`
+            // （`CommandImeGuard.ahk:85-98`）：把文本键 KeyOpt 置 `V`（物理键透传）
+            // 并把 `CommandDisplay.SuppressKeycap := true`（停投递，防二次显示）。
+            //
+            // Rust 侧没有 InputHook 对象（用低级钩子），「物理键透传」由
+            // `ESEARCH_ACTIVE` 在钩子里 `return CallNextHookEx` 已完成；
+            // 剩下的是**引擎侧状态**：让 `ime_guard.search_mode` 置位、
+            // 并把 `echo_mode` 切成 PassThrough（停投递）。
+            //
+            // 这里拿不到 `&mut ime_guard`（本函数在钩子/主循环的字符路径上），
+            // 所以只置标志，由主循环统一消费 —— 与 `ABBR.take_open()` 同款做法。
+            ESEARCH_NEEDS_IME_UNLOCK.store(true, std::sync::atomic::Ordering::SeqCst);
+            // 🔴 ESE-02：请求采集搜索种子（选中内容 → 初始检索词）。
+            //
+            // AHK 在同一位置 `SetTimer(_SeedFromSelectionAsync, -1)`（`:201`）——
+            // 「延后一拍」而不是同步做，因为采集要发 Ctrl+C、等剪贴板，
+            // 同步会占住钩子线程 0.4~0.6s。
+            //
+            // 这里只置标志，主循环起线程 —— 理由同上，且主循环也不该被阻塞。
+            ESEARCH_NEEDS_SEED.store(true, std::sync::atomic::Ordering::SeqCst);
             println!("  · Everything 搜索模式");
             Some(())
         }
@@ -240,7 +312,8 @@ pub(crate) fn esearch_run_query(box_hwnd: HWND, query: &str) -> Vec<crate::searc
     }
 
     // 通道 1：0x40C 桥（~12ms，命令框内嵌 Everything 客户端）
-    let payload = crate::searchbridge::encode_query(query, kf_core::esession::MAX_RESULTS, 0, false);
+    let payload =
+        crate::searchbridge::encode_query(query, kf_core::esession::MAX_RESULTS, 0, false);
     // 🔴 桥失败要**记下原因**再回落 —— 它是首选通道，静默吞掉会让
     //    「搜索没结果」完全无从排查（SND_NODEFAULT 那类静默失败我们已经踩过）。
     let bridge_err = match crate::searchbridge::query(box_hwnd, 0, &payload) {
@@ -304,6 +377,94 @@ pub(crate) fn esearch_push_results() {
     }
 }
 
+/// 采集搜索种子并注入命令框（ESE-02）。**在后台线程调用**。
+///
+/// 对应 AHK `EverythingSession.ahk:275-309` 的 `_SeedFromSelectionAsync`。
+///
+/// # 步骤（与 AHK 逐条对齐）
+///
+/// | AHK | 这里 |
+/// |---|---|
+/// | `if BoxGetText() != "" return`（`:279`） | 框内已有文本就放弃 —— 抢前台按 ^C 会打断输入 |
+/// | `this.capturing := true`（`:281`） | `set_capturing(true)`，采集期吞键 |
+/// | `GetSelection(true)`（`:285`） | `selection_platform::get_selection()` |
+/// | `_FirstBaseName` / 原样（`:286`） | `esearch::seed_from_selection` |
+/// | `this.capturing := false`（`:291`） | 采集一结束就放行 |
+/// | `BoxSendText(seed)`（`:297`） | `commandbox::box_send_text` |
+/// | `BoxActivateForSearch()`（`:308`） | 焦点还给命令框 |
+///
+/// # 🔴 捕获锁为什么必须有（ESE-03）
+///
+/// 取选中要发 Ctrl+C。那一击的 `c` 若被当成普通字符，会同时：
+/// ① 进入检索词（污染）② 触发缩写逻辑。AHK 为此专门加了 `capturing` 锁
+/// （`:144` 定义，`:167-168`/`:218-219` 吞键）。
+///
+/// Rust 侧 `esession::set_capturing` 早就实现（`esession.rs:175`），
+/// 但 `grep set_capturing` 在 `kf-engine/src` 零命中 —— 死代码。这里接上。
+pub(crate) fn seed_from_selection() {
+    // ① 框内已有文本 ⇒ 放弃（AHK `:279`）。
+    //
+    // 判据用命令框的真实文本而不是本地状态：用户可能在采集开始前就打了字。
+    let Some(box_hwnd) = crate::commandbox::find_command_box() else {
+        return;
+    };
+    if !crate::commandbox::read_box_text(box_hwnd).is_empty() {
+        crate::hooklog::push("  · ESE-02: 框内已有文本，跳过种子采集".to_string());
+        return;
+    }
+
+    // ② 加捕获锁：采集期间的按键全部吞掉（含 Ctrl+C 那一击的 c）。
+    set_capturing(true);
+
+    // ③ 取选中内容。
+    let seed = match kf_core::selection_platform::get_selection() {
+        Ok(outcome) => kf_core::esearch::seed_from_selection(
+            outcome.selection.kind,
+            &outcome.selection.content,
+        ),
+        Err(e) => {
+            crate::hooklog::push(format!("  · ESE-02: 取选中失败 {e:?}"));
+            String::new()
+        }
+    };
+
+    // ④ 采集结束立刻放行 —— 用户此刻若已打字，首查要能跑（AHK `:291`）。
+    set_capturing(false);
+
+    if seed.is_empty() {
+        return;
+    }
+
+    // ⑤ 注入。再确认一次框内为空（采集期间用户可能打了字）。
+    let Some(box_hwnd) = crate::commandbox::find_command_box() else {
+        return;
+    };
+    if !crate::commandbox::read_box_text(box_hwnd).is_empty() {
+        crate::hooklog::push("  · ESE-02: 采集期间用户已输入，放弃注入".to_string());
+        return;
+    }
+
+    crate::hooklog::push(format!("  · ESE-02: 注入种子 [{seed}]"));
+    if let Err(e) = crate::commandbox::box_send_text(&seed) {
+        crate::hooklog::push(format!("  ✗ ESE-02: 注入失败 {e}"));
+        return;
+    }
+
+    // ⑥ 焦点还给命令框（AHK `:308`）—— 不还的话后续字符全漏进原窗口。
+    let _ = crate::commandbox::activate_search_sync();
+}
+
+/// 设置捕获锁（吞键）。
+///
+/// 单独抽出来是为了让调用点读起来是「语义」而不是「操作 Mutex」。
+fn set_capturing(on: bool) {
+    if let Ok(mut g) = ESEARCH_SESSION.lock() {
+        if let Some(s) = g.as_mut() {
+            s.set_capturing(on);
+        }
+    }
+}
+
 /// 处理搜索模式下的按键（↑↓ / 回车）。返回 `true` 表示消费。
 pub(crate) fn handle_esearch_key(vk: u16) -> bool {
     let intent = {
@@ -337,8 +498,27 @@ pub(crate) fn handle_esearch_key(vk: u16) -> bool {
             true
         }
         kf_core::esession::Intent::OpenSelected => {
-            esearch_open_selected();
-            true
+            // 🔴 ESE-14（2026-11-29 审计）：IME 组合中时回车是「上屏」，不是「打开」。
+            //
+            // 用户在中文输入法里打拼音，此时按回车是把拼音上屏成汉字。
+            // 如果引擎把这一击当成「打开选中项」，用户每次上屏都会误开一个文件。
+            //
+            // 命令框侧为此专门提供了 0x405 查询（`is_ime_composing`），
+            // 这也是 `CONTRACTS.md` 里 0x405 存在的**唯一理由**。
+            //
+            // 查询失败（命令框没响应等）按「未组合」处理 —— 宁可让回车去打开，
+            // 也不能因为一次查询失败就让回车彻底失效。
+            match crate::commandbox::is_ime_composing() {
+                Ok(true) => {
+                    crate::hooklog::push("  · ESE-14: IME 组合中，回车交给输入法上屏".to_string());
+                    // 吞掉：不打开、也不结束会话 —— 用户还在打字。
+                    true
+                }
+                _ => {
+                    esearch_open_selected();
+                    true
+                }
+            }
         }
         kf_core::esession::Intent::Cancel => {
             // Esc：结束搜索会话 + 关命令框（带 cancel 音效）。
@@ -359,16 +539,19 @@ pub(crate) fn handle_esearch_key(vk: u16) -> bool {
 
 /// 打开当前高亮项。
 pub(crate) fn esearch_open_selected() {
-    let path = {
+    // 取当前高亮项的 (路径, 是否文件夹)。
+    let picked = {
         let sel = ESEARCH_SESSION
             .lock()
             .ok()
             .and_then(|g| g.as_ref().map(|s| s.selected()))
             .unwrap_or(0);
         let h = ESEARCH_HITS.lock().ok();
-        h.as_ref().and_then(|h| h.get(sel)).map(|x| x.path.clone())
+        h.as_ref()
+            .and_then(|h| h.get(sel))
+            .map(|x| (x.path.clone(), x.is_folder))
     };
-    let Some(path) = path else {
+    let Some((path, is_folder)) = picked else {
         return;
     };
 
@@ -386,9 +569,50 @@ pub(crate) fn esearch_open_selected() {
         return;
     }
 
-    println!("  · 打开 {path}");
-    if let Err(e) = crate::winexec::shell_execute_in(&path, None, "") {
+    // 🔴 ESE-10 第四道闸：路径校验（AHK `EverythingSession.ahk:401-404`）。
+    //
+    // ```ahk
+    // if (path = "" || (!FileExist(path) && !DirExist(path))) {
+    //   EverythingResults.ShowHint(EverythingMessages.T("err_item_missing"))
+    //   return false
+    // }
+    // ```
+    //
+    // 这是四道闸里最要紧的一道：**空路径绝不能传给 explorer**。
+    // `explorer.exe ""` 会打开默认「文档」目录 —— 那正是「成批弹出同标题窗口」
+    // 的直接来源（每次连击都开一个）。
+    //
+    // 失败时**不结束会话**：让用户看到提示后还能改检索词或选别的项。
+    let p = std::path::Path::new(&path);
+    if path.trim().is_empty() || !p.exists() {
+        crate::hooklog::push(format!("  ! 打开被拒：路径不存在 [{path}]"));
+        return;
+    }
+
+    // 🔴 ESE-11：文件夹与文件的打开方式不同（AHK `:406-409`）。
+    //
+    // ```ahk
+    // if (it.isFolder)
+    //   cmd := 'explorer.exe "' path '"'
+    // else
+    //   cmd := 'explorer.exe /select,"' path '"'
+    // ```
+    //
+    // 文件夹 ⇒ 直接打开它（进入该目录）。
+    // 文件   ⇒ `/select,` 让资源管理器打开**父目录并选中该文件**。
+    //
+    // 🔴 `/select,` 与路径必须在**同一个参数**里（逗号后无空格）：
+    //    这是 explorer 的解析规则，拆成两个参数会把路径当成要打开的目录。
+    println!("  · 打开 {path}（文件夹={is_folder}）");
+    let r = if is_folder {
+        crate::winexec::shell_execute_in(&path, None, "")
+    } else {
+        crate::winexec::shell_execute_in("explorer.exe", Some(&format!("/select,{path}")), "")
+    };
+    if let Err(e) = r {
         println!("  ✗ 打开失败: {e}");
+        crate::hooklog::push(format!("  ✗ 打开失败 [{path}]: {e}"));
+        return;
     }
     esearch_end();
     let _ = crate::commandbox::cancel();
@@ -403,8 +627,9 @@ pub(crate) fn esearch_is_active() -> bool {
 }
 
 /// 后台查询的结果通道。
-pub(crate) static ESEARCH_RESULT_TX: std::sync::OnceLock<std::sync::mpsc::Sender<Vec<crate::searchbridge::Hit>>> =
-    std::sync::OnceLock::new();
+pub(crate) static ESEARCH_RESULT_TX: std::sync::OnceLock<
+    std::sync::mpsc::Sender<Vec<crate::searchbridge::Hit>>,
+> = std::sync::OnceLock::new();
 /// `Receiver` 不是 `Sync`，不能直接放 static —— 包一层 `Mutex`。
 ///
 /// 主循环是唯一消费者，锁竞争为零。
@@ -413,7 +638,8 @@ pub(crate) static ESEARCH_RESULT_RX: std::sync::OnceLock<
 > = std::sync::OnceLock::new();
 
 /// 是否有查询在飞。防止快速打字时排一队 `es.exe` 子进程。
-pub(crate) static ESEARCH_BUSY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static ESEARCH_BUSY: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
 
 /// 初始化结果通道（进程启动一次）。
 pub(crate) fn esearch_init_channel() {

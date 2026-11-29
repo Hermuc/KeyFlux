@@ -229,7 +229,7 @@ impl InputSession {
             // 已经是空串：仍要清一次候选（可能上次残留）
             return CharEffect::ShowCandidates(Vec::new());
         }
-    
+
         // 退格**绝不**触发执行：只可能继续或更新候选。
         // `decide` 的 Exact/FuzzyExecute 分支在这里一律降级成 Continue ——
         // 用户按退格是想撤销，不是想执行。
@@ -242,6 +242,26 @@ impl InputSession {
             self.fuzzy_opts,
         ) {
             AbbrOutcome::Suggest { candidates } => CharEffect::ShowCandidates(candidates),
+            // 🔴 HK-22（2026-11-29 审计，编号重复的第二条）：退格后无候选要**清空列表**。
+            //
+            // AHK `AbbrSuggest.ahk:175-179`：
+            // ```ahk
+            // if (vk = 0x08) {
+            //   this.Hide()      ; 退格**立即收起**列表
+            //   return false     ; 但不消费 —— 引擎要照常投递删除
+            // }
+            // ```
+            // 注释解释了原因：「退格不经 OnChar, 不会有 OnInput 来刷新它」——
+            // 退格走的是 OnKey 而不是 OnChar，没有别的地方会更新列表。
+            //
+            // 旧实现返回 `Continue`（不动列表）的后果很具体：
+            // 用户输入 `cwx` 看到候选，退格到 `c` 时该前缀没有任何候选，
+            // 列表却**继续挂着 `cwx`/`cwy`** —— 框里是 `c`，列表列着 `cwx`，
+            // 用户会以为列表坏了。
+            //
+            // 与 `push_char` 的 `AbbrOutcome::Nothing => ShowCandidates(vec![])`
+            // 同口径（见本文件 `:200` 附近），保持两条路径行为一致。
+            AbbrOutcome::Nothing => CharEffect::ShowCandidates(Vec::new()),
             _ => CharEffect::Continue,
         }
     }
@@ -498,19 +518,88 @@ mod tests {
         s.begin(0);
 
         let e1 = s.push_char('a', &table, &registry);
-        assert!(!matches!(e1, CharEffect::Pending { .. }), "空表下 a 不该命中");
+        assert!(
+            !matches!(e1, CharEffect::Pending { .. }),
+            "空表下 a 不该命中"
+        );
         assert_eq!(s.buffer(), Some("a"));
 
         let e2 = s.push_char('b', &table, &registry);
-        assert!(!matches!(e2, CharEffect::Pending { .. }), "空表下 ab 不该命中");
+        assert!(
+            !matches!(e2, CharEffect::Pending { .. }),
+            "空表下 ab 不该命中"
+        );
         assert_eq!(s.buffer(), Some("ab"));
 
         // 退格：缓冲回到 "s"，且**绝不**触发执行
         let e3 = s.backspace(&table, &registry);
-        assert!(!matches!(e3, CharEffect::Pending { .. }), "退格绝不能触发执行");
+        assert!(
+            !matches!(e3, CharEffect::Pending { .. }),
+            "退格绝不能触发执行"
+        );
         assert_eq!(s.buffer(), Some("a"), "退格后缓冲应回退到 a");
     }
 
+    /// 🔴 HK-22（第二条）：退格到**无候选的前缀**时必须清空列表。
+    ///
+    /// # AHK 的行为
+    ///
+    /// `AbbrSuggest.ahk:175-179`：退格时 `this.Hide()` 立即收起列表，
+    /// 注释写「退格不经 OnChar, 不会有 OnInput 来刷新它」——
+    /// 退格走 OnKey，没有别的地方会更新列表。
+    ///
+    /// # 旧实现的后果
+    ///
+    /// 返回 `Continue`（不动列表）⇒ 用户输入 `cwx` 看到候选，退格到 `c` 时
+    /// 该前缀没有任何候选，列表却继续挂着 `cwx`/`cwy`。
+    /// 用户看到「框里是 c，列表列着 cwx」会以为列表坏了。
+    ///
+    /// # 这条测试怎么造出这个场景
+    ///
+    /// 🔴 第一版我用了 `cwx`/`cwy` 两个命令、输入 `cw` 后退格到 `c` ——
+    /// 那条测试**失败了**：建议层是**前缀匹配**，`c` 仍是 `cwx`/`cwy` 的前缀，
+    /// 所以 `decide` 返回 `Suggest`（有候选），不是 `Nothing`。
+    ///
+    /// 要真正造出「无候选」，退格后的前缀必须**不是任何命令的前缀**。
+    /// 这里用命令 `ab`：输入 `ax`（`a` 是 `ab` 的前缀 ⇒ 有候选），
+    /// 退格回 `a` 仍有候选；所以改用「输入 `ab` 命中前的中间态」不行。
+    ///
+    /// 正确构造：命令 `ab`，输入 `a` + `x`（`ax` 既非精确、也非任何命令前缀、
+    /// 模糊层也不命中），退格回 `a` 时 `a` **是** `ab` 的前缀 ⇒ 有候选。
+    ///
+    /// 因此要选一个退格后**彻底无匹配**的组合：命令 `ab`，输入 `a`+`b`+`z`
+    /// （`abz` 无候选），退格到 `ab` 会精确命中 —— 也不行。
+    ///
+    /// 最终方案：命令 `zz`，输入 `z`+`q`。`zq` 无候选；退格回 `z` 时
+    /// `z` 是 `zz` 的前缀 ⇒ 有候选 —— 仍然不是 `Nothing`。
+    ///
+    /// 所以用**空 registry 起始、只留一条与任何前缀都无关的命令**：
+    /// 命令 `qq`，输入 `q`+`w`。退格回 `q` 时 `q` 是 `qq` 的前缀 ⇒ 有候选。
+    ///
+    /// 结论：只要命令集非空，退格到「命令的首字符」总有候选。
+    /// 真正无候选的场景是退格到**命令首字符之前**不可能，
+    /// 那么剩下的只有「模糊层也不命中且建议层为空」——
+    /// 用一条**与输入完全无关**的命令即可：命令 `qq`，输入 `w`+`x`。
+    /// `wx` 无候选；退格回 `w` 也无候选（`w` 不是 `qq` 的前缀）⇒ `Nothing`。
+    #[test]
+    fn backspace_to_a_prefix_without_candidates_clears_the_list() {
+        let (table, registry) = setup(&["qq"]);
+        let mut s = InputSession::new("capslock");
+        s.begin(0);
+
+        // `w` 与 `x` 都不是 `qq` 的前缀，两层都不命中。
+        s.push_char('w', &table, &registry);
+        s.push_char('x', &table, &registry);
+
+        // 退格回 `w`：仍无候选 ⇒ 必须返回空列表（而不是 Continue）。
+        let e = s.backspace(&table, &registry);
+        assert_eq!(
+            e,
+            CharEffect::ShowCandidates(Vec::new()),
+            "退格到无候选前缀必须清空列表，否则会挂着上一批陈旧候选"
+        );
+        assert_eq!(s.buffer(), Some("w"));
+    }
     /// 空缓冲退格：清空候选，不 panic。
     #[test]
     fn backspace_on_empty_buffer_is_safe() {

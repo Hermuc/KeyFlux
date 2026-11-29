@@ -81,18 +81,52 @@ pub fn expand_plan(plan: &ActionPlan, ctx: &ExecContext) -> Result<ActionPlan, E
             target,
             args,
             win_match,
+            run_in_background,
+            detect_hidden_window,
+            working_dir,
+            run_as_admin,
         } => {
+            // 🔴 HK-08：先按 AHK `Functions.ahk:214-224` 的两级语义决定要不要 URL 编码。
+            //
+            // ① 短路：模板以 `https://` 开头**且**选中的内容本身就是 http 链接
+            //    ⇒ 直接把链接当 target/args，**不编码**（跳转到该链接）。
+            // ② 否则：模板含 `://` ⇒ 对选中内容做 URL 编码。
+            //
+            // 🔴 顺序不可调换。先编码的话，选中的链接会变成
+            //    `https%3A%2F%2F...`，跳转必然失败。
+            let selected = match ctx.get("selected") {
+                Some(crate::execctx::Value::Text(t)) => t.as_str(),
+                _ => "",
+            };
+            let args_str = args.as_deref().unwrap_or("");
+            let encode = crate::uriencode::template_wants_url_encoding(target, args_str);
+            let jump = crate::uriencode::should_jump_to_selected_url(target, args_str, selected);
+
+            // 展开时按需编码。`jump` 优先于 `encode`（短路分支不编码）。
+            let expand_one = |tpl: &str| -> Result<String, ExpandPlanError> {
+                if encode && !jump {
+                    ctx.expand_for_url(tpl).map_err(Expand)
+                } else {
+                    ctx.expand(tpl).map_err(Expand)
+                }
+            };
+
             // 🔴 target 展开后加引号：`code.exe {selected}` 选中带空格路径时，
             //    不加引号会被拆成两个参数（`Handlers.ahk:92-98` 的 QuoteIfSpace）。
-            let t = crate::execctx::quote_if_space(&ctx.expand(target).map_err(Expand)?);
+            let t = crate::execctx::quote_if_space(&expand_one(target)?);
             let a = match args {
-                Some(s) => Some(ctx.expand(s).map_err(Expand)?),
+                Some(s) => Some(expand_one(s)?),
                 None => None,
             };
             Ok(ActionPlan::ActivateOrRun {
                 target: t,
                 args: drop_if_empty_arg(a),
                 win_match: win_match.clone(),
+                // 展开不改变这些标志，原样透传。
+                run_in_background: *run_in_background,
+                detect_hidden_window: *detect_hidden_window,
+                working_dir: working_dir.clone(),
+                run_as_admin: *run_as_admin,
             })
         }
         ActionPlan::SendKeys { keys } => {
@@ -216,6 +250,59 @@ mod tests {
             target: target.to_string(),
             args: args.map(|s| s.to_string()),
             win_match: WinMatch::default(),
+            run_in_background: false,
+            detect_hidden_window: false,
+            working_dir: None,
+            run_as_admin: false,
+        }
+    }
+
+    /// 🔴 HK-08 ①：搜索模板要对选中内容做 URL 编码。
+    #[test]
+    fn url_template_encodes_selected() {
+        let p = activate("https://bing.com/search?q={selected}", None);
+        let out = expand_plan(&p, &ctx()).unwrap();
+        match out {
+            ActionPlan::ActivateOrRun { target, .. } => {
+                // `hello world` → `hello%20world`（空格编码后不再含空格，不加引号）
+                assert_eq!(target, "https://bing.com/search?q=hello%20world");
+            }
+            _ => panic!("变体变了"),
+        }
+    }
+
+    /// 🔴 HK-08 ②：`https://` 短路 —— 选中的就是链接时**不编码**。
+    ///
+    /// 如果这里编码，链接会变成 `https%3A%2F%2F...`，跳转必然失败。
+    #[test]
+    fn selected_url_is_not_encoded_when_template_starts_with_https() {
+        let mut c = ExecContext::new();
+        c.set_text("selected", "https://example.com/a b");
+        let p = activate("https://{selected}", None);
+        let out = expand_plan(&p, &c).unwrap();
+        match out {
+            ActionPlan::ActivateOrRun { target, .. } => {
+                // 不编码：冒号与斜杠原样保留
+                assert!(
+                    target.contains("https://example.com"),
+                    "选中的链接不该被编码，实际: {target}"
+                );
+                assert!(!target.contains("%3A"), "不该出现 %3A");
+            }
+            _ => panic!("变体变了"),
+        }
+    }
+
+    /// 普通动作（无 `://`）**绝不编码** —— 否则路径里的空格变成 `%20`。
+    #[test]
+    fn plain_action_does_not_encode() {
+        let p = activate("code.exe", Some("{selected}"));
+        let out = expand_plan(&p, &ctx()).unwrap();
+        match out {
+            ActionPlan::ActivateOrRun { args, .. } => {
+                assert_eq!(args.as_deref(), Some("hello world"), "普通参数不该编码");
+            }
+            _ => panic!("变体变了"),
         }
     }
 

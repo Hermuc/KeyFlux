@@ -167,7 +167,8 @@ pub(crate) fn run_qs_overlay_test() {
                 let click_y = s.chrome_h + s.row_h + 5; // 第 1 行
                 let lp = ((click_y as isize) << 16) | 10isize;
                 if let Some(h) = ow.raw_hwnd() {
-                    let posted = unsafe { PostMessageW(Some(h), WM_LBUTTONUP, WPARAM(0), LPARAM(lp)) };
+                    let posted =
+                        unsafe { PostMessageW(Some(h), WM_LBUTTONUP, WPARAM(0), LPARAM(lp)) };
                     println!("  投递 WM_LBUTTONUP(第1行) -> {posted:?}");
                     pump_messages_for(20);
                     match ow.take_click() {
@@ -185,7 +186,10 @@ pub(crate) fn run_qs_overlay_test() {
             // 🔴 写标记文件供外部抓屏同步：
             //    单纯 sleep 无法与外部脚本对齐（谁先谁后不确定），
             //    标记文件出现 = 浮层已经在屏幕上。
-            let _ = std::fs::write("D:\\PortableApps\\_Temp\\qs_overlay_ready.flag", format!("{} {} {} {}", p.x, p.y, p.w, p.h));
+            let _ = std::fs::write(
+                "D:\\PortableApps\\_Temp\\qs_overlay_ready.flag",
+                format!("{} {} {} {}", p.x, p.y, p.w, p.h),
+            );
             println!("  浮层保持显示 6 秒供截图...");
             std::thread::sleep(std::time::Duration::from_millis(6000));
             let _ = std::fs::remove_file("D:\\PortableApps\\_Temp\\qs_overlay_ready.flag");

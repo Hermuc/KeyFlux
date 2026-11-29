@@ -65,9 +65,15 @@ pub fn hold_kind_for(action: crate::mouse::MouseAction, scroll_amount: i32) -> O
     use crate::mouse::MouseAction;
     Some(match action {
         MouseAction::MoveUp => HoldKind::Move { dir: Direction::UP },
-        MouseAction::MoveDown => HoldKind::Move { dir: Direction::DOWN },
-        MouseAction::MoveLeft => HoldKind::Move { dir: Direction::LEFT },
-        MouseAction::MoveRight => HoldKind::Move { dir: Direction::RIGHT },
+        MouseAction::MoveDown => HoldKind::Move {
+            dir: Direction::DOWN,
+        },
+        MouseAction::MoveLeft => HoldKind::Move {
+            dir: Direction::LEFT,
+        },
+        MouseAction::MoveRight => HoldKind::Move {
+            dir: Direction::RIGHT,
+        },
         MouseAction::ScrollUp => HoldKind::Scroll {
             dir: ScrollDir::Up,
             amount: scroll_amount,
@@ -580,5 +586,4 @@ mod tests {
             assert_eq!(hold_kind_for(action, 3), None, "{action:?} 不支持长按");
         }
     }
-
 }

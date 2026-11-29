@@ -49,26 +49,30 @@ use std::time::{Duration, Instant};
 mod actionhost;
 mod audio;
 mod brightness;
+mod brightnesspanel;
 mod collecttext;
 mod commandbox;
 mod dialoginspector;
+mod esearchcmd;
+mod hooklog;
+mod hosts;
 mod keychar;
 mod menusurface;
+mod mousetip;
+mod paniclog;
 mod pluginhost;
 mod quickswitchoverlay;
 mod quickswitchpoll;
 mod quickswitchui;
 mod regkey;
-mod esearchcmd;
-mod hooklog;
-mod hosts;
-mod selftest;
 mod searchbridge;
+mod selftest;
 
-mod runenv;
 pub mod abbrbox;
+mod runenv;
 mod tipwin;
 mod tray;
+mod volumepanel;
 mod winexec;
 
 use kf_core::actionplan::ActionPlan;
@@ -77,6 +81,11 @@ use kf_core::config::legacy::LegacyConfig;
 use kf_core::eventbus::{EventBus, EventData, EventType};
 use kf_core::gate::Gate;
 use kf_core::hotkey::{KeyEvent, LeaderMachine, ModeRegistry, Mods, StackChange};
+// 🔴 T6-01（2026-11-29 审计）：`release_modifier` 定义在 `Executor` trait 上。
+// 这里直接用 `WinExecutor` 的固有调用形式，所以 trait 必须在作用域内，
+// 否则报「method not found for this struct」（items from traits can only be used
+// if the trait is in scope）—— 编译期可查，不会静默失效。
+use kf_core::executor::Executor as _;
 
 #[cfg(windows)]
 /// 命令框输入会话的字符事件通道。
@@ -203,23 +212,23 @@ mod win_impl {
     /// 而低级钩子回调阻塞会被系统直接卸载钩子（LowLevelHooksTimeout）。
     static ACTIONS: OnceLock<Sender<String>> = OnceLock::new();
 
-/// 🔴 引导键补发队列：**钩子回调只投递，绝不自己注入**。
-///
-/// # 为什么不能在钩子里 `tap_vk`
-///
-/// `SendInput` 会等输入队列处理完，而输入队列的处理又要**钩子回调先返回**
-/// —— 在回调里调它 = 互等。实测：打一个 `f`，钩子线程被卡住数百毫秒，
-/// 期间所有按键（含鼠标）都排队，用户看到的就是「打 f 有特别长的延时」。
-///
-/// # AHK 为什么没这个问题
-///
-/// AHK 的 `Send` **从不在 LL hook 回调里跑** —— 它在热键 handler（AHK 的
-/// 伪线程）里执行；而且 `SendMode "Event"` 走的是 `keybd_event`，
-/// 异步入队、不等待队列排空（`KeyFlux.ahk:39` 的注释写明了这个选择）。
-///
-/// 这里两件事都对齐：钩子只 `send`（无锁 channel，微秒级），
-/// 真正的注入跑在**独立线程**里。
-pub(crate) static REPLAY: OnceLock<Sender<u16>> = OnceLock::new();
+    /// 🔴 引导键补发队列：**钩子回调只投递，绝不自己注入**。
+    ///
+    /// # 为什么不能在钩子里 `tap_vk`
+    ///
+    /// `SendInput` 会等输入队列处理完，而输入队列的处理又要**钩子回调先返回**
+    /// —— 在回调里调它 = 互等。实测：打一个 `f`，钩子线程被卡住数百毫秒，
+    /// 期间所有按键（含鼠标）都排队，用户看到的就是「打 f 有特别长的延时」。
+    ///
+    /// # AHK 为什么没这个问题
+    ///
+    /// AHK 的 `Send` **从不在 LL hook 回调里跑** —— 它在热键 handler（AHK 的
+    /// 伪线程）里执行；而且 `SendMode "Event"` 走的是 `keybd_event`，
+    /// 异步入队、不等待队列排空（`KeyFlux.ahk:39` 的注释写明了这个选择）。
+    ///
+    /// 这里两件事都对齐：钩子只 `send`（无锁 channel，微秒级），
+    /// 真正的注入跑在**独立线程**里。
+    pub(crate) static REPLAY: OnceLock<Sender<u16>> = OnceLock::new();
 
     /// 鼠标按下/抬起事件（vk + 是否按下），供长按跟踪用。
     static MOUSE_DOWN: OnceLock<Sender<(u16, Option<String>)>> = OnceLock::new();
@@ -390,30 +399,34 @@ pub(crate) static REPLAY: OnceLock<Sender<u16>> = OnceLock::new();
                             //
                             //    另外主循环里每次重试要阻塞最多 180ms，40 次就是 7 秒 ——
                             //    会把整个主循环拖死，所以那版也撑不住。
-                            if abbrbox::ABBR.needs_focus()
-                                && abbrbox::ABBR.is_visible()
-                            {
+                            if abbrbox::ABBR.needs_focus() && abbrbox::ABBR.is_visible() {
                                 const MAX_FOCUS_TRIES: u32 = 6;
                                 let n = abbrbox::ABBR.next_focus_try();
                                 match commandbox::find_command_box() {
                                     Some(hwnd) => {
                                         if commandbox::bring_to_foreground(hwnd) {
                                             abbrbox::ABBR.clear_focus();
-                                            crate::hooklog::push(format!("    [focus] 钩子内第 {n} 次成功"));
+                                            crate::hooklog::push(format!(
+                                                "    [focus] 钩子内第 {n} 次成功"
+                                            ));
                                         } else if n >= MAX_FOCUS_TRIES {
                                             abbrbox::ABBR.clear_focus();
-                                            crate::hooklog::push(format!("    [focus] 钩子内第 {n} 次失败，放弃"));
+                                            crate::hooklog::push(format!(
+                                                "    [focus] 钩子内第 {n} 次失败，放弃"
+                                            ));
                                         }
                                     }
                                     None => {
                                         if n >= MAX_FOCUS_TRIES {
                                             abbrbox::ABBR.clear_focus();
-                                            crate::hooklog::push(format!("    [focus] 钩子内 {n} 次找不到窗口"));
+                                            crate::hooklog::push(format!(
+                                                "    [focus] 钩子内 {n} 次找不到窗口"
+                                            ));
                                         }
                                     }
                                 }
                             }
-                            
+
                             if esearchcmd::ESEARCH_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
                                 || abbr_box
                             {
@@ -444,22 +457,30 @@ pub(crate) static REPLAY: OnceLock<Sender<u16>> = OnceLock::new();
                                     //    顺序：先让命令框进搜索模式（摘 NOACTIVATE），
                                     //    再由引擎抢前台 + 回读确认。
                                     let r1 = crate::commandbox::activate_search_sync();
-                                    crate::hooklog::push(format!("    [focus] 0x404 同步 -> {r1:?}"));
+                                    crate::hooklog::push(format!(
+                                        "    [focus] 0x404 同步 -> {r1:?}"
+                                    ));
                                     match crate::commandbox::find_command_box() {
                                         Some(box_hwnd) => {
                                             let ok =
                                                 crate::commandbox::bring_to_foreground(box_hwnd);
-                                            crate::hooklog::push(format!("    [focus] bring_to_foreground -> {ok}"));
+                                            crate::hooklog::push(format!(
+                                                "    [focus] bring_to_foreground -> {ok}"
+                                            ));
                                             if !ok {
                                                 // 诊断：谁还在前台 —— 据此判断是前台锁、窗口站隔离，还是别的。
                                                 if let Some(fg) =
                                                     crate::commandbox::foreground_hwnd()
                                                 {
-                                                    crate::hooklog::push(format!("    [focus] 前台仍是 hwnd={fg:#x}"));
+                                                    crate::hooklog::push(format!(
+                                                        "    [focus] 前台仍是 hwnd={fg:#x}"
+                                                    ));
                                                 }
                                             }
                                         }
-                                        None => crate::hooklog::push("    [focus] find_command_box -> None".to_string()),
+                                        None => crate::hooklog::push(
+                                            "    [focus] find_command_box -> None".to_string(),
+                                        ),
                                     }
                                 }
                                 // 🔴 只放行**会产生字符**的键（字母/数字/符号/空格）。
@@ -480,7 +501,8 @@ pub(crate) static REPLAY: OnceLock<Sender<u16>> = OnceLock::new();
                                 //
                                 //    ⚠️ 这个 `return` 必须在 `if abbr_box` 分支**外面**且**限定搜索模式** ——
                                 //    写成无条件放行就会让上面的吞键逻辑永远执行不到。
-                                if esearchcmd::ESEARCH_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+                                if esearchcmd::ESEARCH_ACTIVE
+                                    .load(std::sync::atomic::Ordering::SeqCst)
                                     && keychar::vk_to_char(vk).is_some()
                                 {
                                     return CallNextHookEx(None, ncode, wparam, lparam);
@@ -520,7 +542,7 @@ pub(crate) static REPLAY: OnceLock<Sender<u16>> = OnceLock::new();
                                     {
                                         return LRESULT(1);
                                     }
-                                
+
                                     // 🔴 CapsLock 再按 = 关闭命令框（AHK 的 `{CapsLock}` EndKey 语义）。
                                     //
                                     //    ⚠️ 必须放在下面的「全放行」**之前**：放行是把键还给前台，
@@ -534,19 +556,28 @@ pub(crate) static REPLAY: OnceLock<Sender<u16>> = OnceLock::new();
                                         abbrbox::ABBR.request_cancel();
                                         return LRESULT(1);
                                     }
-                                
+
                                     return CallNextHookEx(None, ncode, wparam, lparam);
                                 }
                             }
 
                             // 🔴 推进 delay 窗口：引导键配了 `delay` 时按下那一刻不进模式，
                             //    要靠超时补。每来一个按键事件就顺带检查一次。
-                            
+
                             // 🔴 推进 delay 窗口：引导键配了 `delay` 时按下那一刻不进模式，
                             //    要靠超时补。每来一个按键事件就顺带检查一次。
                             let _ = gate.on_tick(win_impl::now_ms());
-                            
-                            let d = gate.decide(ev, current_mods());
+
+                            // 🔴 HK-07：带窗口守卫判定。
+                            //
+                            // 窗口信息由主循环每 250ms 采集一次写进 `hosts::CURRENT_WINDOW`，
+                            // 这里只做一次 RwLock 读 —— 钩子回调里不能现采集（4 次系统调用
+                            // 会逼近 LowLevelHooksTimeout，超时后系统卸载钩子）。
+                            //
+                            // 生产配置 248 条绑定里带守卫的是 0 条，所以这条读路径
+                            // 当前**根本不会执行**（`HotkeyGuard::allows` 在无守卫时直接返回）。
+                            let win = hosts::current_window();
+                            let d = gate.decide_with_window(ev, current_mods(), win.as_ref());
                             // 诊断开关：`KF_DEBUG_DECIDE=1` 时打印每次判定的结果。
                             //
                             // 留着不是偷懒 —— 钩子路径的问题（模式不退出、动作不触发）
@@ -567,28 +598,61 @@ pub(crate) static REPLAY: OnceLock<Sender<u16>> = OnceLock::new();
                                     LAST_HOLD_MS.store(hold, Ordering::SeqCst);
                                 }
                             }
+                            // ── HK-06：排除组里的窗口不响应任何热键
+                            //
+                            // 对应 AHK `KeymapManager.GlobalKeymap.DisabledAt`
+                            // （`KeyFlux.ahk:145` → `KeymapManager.ahk:27-32` →
+                            //  `conditionType 3` = `!WinActive(winTitle)`）。
+                            //
+                            // 生产配置的排除组是 `id == -1`（🚫 Exclude），内容是
+                            // 星露谷与符文工房两个游戏 —— 游戏里全局热键会干扰操作。
+                            //
+                            // 🔴 这里**没有免疫集合**，与挂起不同：挂起是用户主动按的、
+                            //    必须留一个键能恢复；排除是被动的窗口匹配，用户切走窗口
+                            //    就自动恢复，不需要逃生键。
+                            //
+                            // 🔴 必须在 `gate.decide` **之前**判定：`decide` 会推进
+                            //    leader 状态机与 delay 窗口，被排除时不该推进任何状态
+                            //    （否则用户从游戏切回来时模式栈已经乱了）。
+                            if hosts::is_excluded() {
+                                return CallNextHookEx(None, ncode, wparam, lparam);
+                            }
+
                             // 🔴 挂起时只放行免疫动作（actions.rs:438 给 valueID 1/2 补 S）。
                             //    否则用户按下挂起键后就再也按不到它，无法恢复。
                             if hosts::is_suspended() {
                                 // 免疫集合在启动时算好（钩子回调里不能碰配置）
-                                let immune = d.action_id().map(hosts::is_suspend_immune).unwrap_or(false);
+                                let immune =
+                                    d.action_id().map(hosts::is_suspend_immune).unwrap_or(false);
                                 if !immune {
                                     return CallNextHookEx(None, ncode, wparam, lparam);
                                 }
                             }
                             // ── 模式锁定
                             //
-                            // 锁定后模式表不再响应子热键（KeymapManager.ahk:105），
-                            // 但**锁定键自身必须仍可响应**，否则用户解不开锁。
+                            // 🔴 HK-01（2026-11-29 审计）：锁定**不影响子热键**，原先的
+                            //    整段拦截是误读 AHK 语义，已删除。
                             //
-                            // 与挂起同款问题：判定必须在这里做，而「哪些键免疫」
-                            // 只能在启动时算好（钩子回调不能碰配置）。
-                            if hosts::is_locked() {
-                                let immune = d.action_id().map(hosts::is_lock_immune).unwrap_or(false);
-                                if !immune {
-                                    return CallNextHookEx(None, ncode, wparam, lparam);
-                                }
-                            }
+                            // 旧注释写「锁定后模式表不再响应子热键（KeymapManager.ahk:105）」，
+                            // 但 :105 讲的是 `_postHandler` 里「未锁定 → 锁定」的状态转移，
+                            // 与「锁定后是否禁用子热键」无关。
+                            //
+                            // AHK 的实际语义（`KeymapManager.ahk:72-96` 的 `Activate`）：
+                            //   · `locked := this.Stack[1]` —— 锁定后 `Stack` 长度仍是 1
+                            //   · `if keymap != locked { Push/Enable }` —— 按**锁定自己**时不入栈
+                            //   · 但 `keymap.Wait(startTick)` **在 if 之外**，无论是否入栈都执行
+                            //   ⇒ 锁定后按同一个模式的子键，热键照常生效。
+                            //
+                            // 最直接的证据是 `_lockOrUnlock` 的注释（`KeymapManager.ahk:329`）：
+                            //   「这种情况是, 锁住后直接执行热键, 没有按下任何引导键
+                            //     ( 比如先锁住 Caps 然后直接按 E )」
+                            // —— 先锁 Caps 再直接按 E，AHK 确实会执行。
+                            //
+                            // 旧实现的后果：用户锁住 CapsLock 模式后，所有子热键全部失效，
+                            // 只剩锁定键自己还能按。这不是 AHK 的行为，用户会以为引擎坏了。
+                            //
+                            // 注意：`hosts::LOCKED` 仍有用 —— `KeyfluxAction::is_suspend_immune`
+                            // 那类「锁定态下才放行」的判断（见 `sysaction.rs:163-166`）继续依赖它。
                             // 🔴 delay 窗口取消进模式时，之前被吞掉的引导键必须补发。
                             //
                             //    对应 AHK `_handleDelay` 的 `Send("{blind}{" WaitKey "}")`。
@@ -603,7 +667,7 @@ pub(crate) static REPLAY: OnceLock<Sender<u16>> = OnceLock::new();
                                     let _ = q.send(replay);
                                 }
                             }
-                            
+
                             if d.blocks() {
                                 // 单击动作要在**动作之后**退出模式，先记标记。
                                 if d.exits_after_action() {
@@ -1038,6 +1102,7 @@ fn hide_tip(state: &mut kf_core::inputtip::TipState, renderer: &mut tipwin::WinT
 fn end_ime_session(
     host: &mut kf_core::imehost::ImeInputHost,
     guard: &mut kf_core::imeguard::CommandImeGuard,
+    echo_mode: &mut kf_core::echo::EchoMode,
 ) {
     // CommandImeGuard 的 on_session_end 只清标志，不返回 SessionEffect：
     // SuppressKeycap 的复位由 ImeInputHost 负责（CommandImeGuard.ahk:24-26）。
@@ -1048,6 +1113,19 @@ fn end_ime_session(
         Some(e) => println!("  · IME: 会话结束，SuppressKeycap={}", e.suppress_keycap),
         None => println!("  · IME: 会话结束（未启用，无效应）"),
     }
+    // 🔴 HK-11：搜索模式把 `echo_mode` 切成了 PassThrough（停投递）。
+    //    会话结束时必须切回 Deliver —— 否则下一次普通缩写会话不会投递字符，
+    //    命令框里打了字却什么都不显示。
+    //
+    //    AHK 对应 `CommandImeGuard.OnSessionEnd`（`CommandImeGuard.ahk:62-65`）
+    //    复位 `SearchMode := false`，而 `SuppressKeycap` 由
+    //    `ImeInputHost.OnSessionEnd` 复位成「历史形态」。两者共同保证下次会话
+    //    从干净状态开始。
+    *echo_mode = kf_core::echo::EchoMode::Deliver;
+    abbrbox::ABBR.set_echo_deliver(true);
+    // 🔴 HK-03：候选随会话同生共死。不清的话下次会话一开始就带着上次的候选，
+    //    ↑↓ 会「导航」到已经不该存在的项上（甚至执行上一条命令）。
+    abbrbox::ABBR.clear_candidates();
 }
 
 /// 从配置构建模式表、引导键机与模式名表。
@@ -1272,7 +1350,6 @@ fn acquire_single_instance() -> SingleInstance {
     }
 }
 
-
 /// 日志缓冲：攒够一秒再落盘。
 ///
 /// # 为什么需要它
@@ -1306,7 +1383,11 @@ impl LogSink {
                 }
             }
             use std::io::Write;
-            match std::fs::OpenOptions::new().create(true).append(true).open(p) {
+            match std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(p)
+            {
                 Ok(mut f) => {
                     let _ = writeln!(f, "\n=== kf-engine 启动 {} ===", now_stamp());
                     Some(f)
@@ -1353,7 +1434,6 @@ impl LogSink {
         self.last_flush = std::time::Instant::now();
     }
 }
-
 
 /// 读并解析配置；任一失败直接退出进程。
 ///
@@ -1410,8 +1490,12 @@ fn load_config_or_exit(config_path: &str) -> LegacyConfig {
 /// - DPI 感知必须在任何窗口创建之前设置，否则窗口按错误的缩放创建。
 /// - 优先级要在主循环开始前设置，避免启动阶段被降级调度。
 fn apply_global_settings() {
-    use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, HIGH_PRIORITY_CLASS};
-    use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+    use windows::Win32::System::Threading::{
+        GetCurrentProcess, SetPriorityClass, HIGH_PRIORITY_CLASS,
+    };
+    use windows::Win32::UI::HiDpi::{
+        SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+    };
 
     // AHK: `try DllCall("SetThreadDpiAwarenessContext", "ptr", -3, "ptr")`
     // -3 = DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
@@ -1435,6 +1519,29 @@ fn main() {
     //    2. 进程优先级 High：AHK 用 `ProcessSetPriority "High"`。
     //       输入处理对延迟敏感，低优先级会被后台任务挤压。
     apply_global_settings();
+
+    // panic 兜底自检（独立子命令：不需要配置、不需要钩子、不需要独占实例）。
+    //
+    // 🔴 HK-26 的验收入口。为什么必须有：panic hook 只在**真崩溃**时才触发，
+    //    崩溃路径无法靠单元测试覆盖（会污染进程），所以「日志到底有没有写进去」
+    //    没有这个入口就只能等下次真实事故才知道 —— 那正是 HK-26 指出的处境。
+    //
+    // 🔴 位置必须在**单实例保护之前**。两次实测教训：
+    //    1. 第一版放在 `load_config_or_exit` 之后 ⇒ 源码树没有 `data/config.json`，
+    //       程序在加载配置时就退出了，panic 分支根本没执行到。
+    //    2. 第二版移到配置加载之前、但仍在单实例检查之后 ⇒ 部署树里的 kf-engine
+    //       正在跑，`acquire_single_instance` 直接 `exit(4)`，同样执行不到。
+    //    这个入口不装钩子、不碰配置、不读写共享状态，没有任何理由受单实例限制。
+    //
+    // 用法：`kf-engine --panic-test --log <path>`，期望退出码 101 且日志多一行 `[panic]`。
+    {
+        let early_args: Vec<String> = std::env::args().collect();
+        if early_args.iter().any(|a| a == "--panic-test") {
+            let early_log = arg_value(&early_args, "--log");
+            paniclog::install(early_log.map(std::path::PathBuf::from));
+            panic!("--panic-test：这是一次故意的 panic，用于验证兜底日志");
+        }
+    }
 
     // 🔴 必须在做任何事之前：两个实例会互相踩踏钩子链（见 kf-core/HOOK-CHAIN.md）。
     //    句柄绑定到 `_instance_guard` 的生命周期，进程结束才释放。
@@ -1526,13 +1633,33 @@ fn main() {
         std::process::exit(run_tip_test(hold));
     }
 
+    // 2.3 `--volume-panel-test <ms>`：建音量面板并停留，验证窗口能出现。
+    //
+    // 与 `--tip-test` 同理：热键注入在本机不可用（`keybd_event` 无效），
+    // 没有这个入口就无法证明面板真的能建窗。
+    if let Some(ms) = arg_value(&args, "--volume-panel-test") {
+        let hold: u64 = ms.parse().unwrap_or(3000);
+        volumepanel::open();
+        std::thread::sleep(std::time::Duration::from_millis(hold));
+        volumepanel::close();
+        std::process::exit(0);
+    }
+
+    // 2.4 `--brightness-panel-test <ms>`：建亮度面板并停留，验证窗口能出现。
+    if let Some(ms) = arg_value(&args, "--brightness-panel-test") {
+        let hold: u64 = ms.parse().unwrap_or(3000);
+        brightnesspanel::open();
+        std::thread::sleep(std::time::Duration::from_millis(hold));
+        brightnesspanel::close();
+        std::process::exit(0);
+    }
 
     // 1. 加载配置（读盘与解析的错误分开报，否则用户分不清是路径错还是语法错）
     let cfg = load_config_or_exit(&config_path);
 
     // 2. 建热键表（走 BindingPlan：会检查 enable、区分伪热键/鼠标键、注册子热键）
     hosts::register_suspend_immune(&cfg);
-    hosts::register_lock_immune(&cfg);
+    // 🔴 HK-01：`register_lock_immune` 已删除 —— 锁定不再拦截任何热键（见钩子里的说明），
     let plan = BindingPlan::from_config(&cfg);
     let (registry, leader, mode_names) = build_mode_tables(&cfg);
 
@@ -1755,6 +1882,16 @@ fn main() {
     //    父目录不存在时先建，否则 `--log logs\x.log` 会静默失败。
     let mut log = LogSink::open(log_path.as_deref());
 
+    // 4b. 未捕获 panic 的终极兜底（HK-26，2026-11-29 审计）。
+    //
+    // 对应 AHK `OnError(EngineOnError)`（`Functions.ahk:59-69`）。
+    // 没有它时，任一动作线程 panic 后**静默死掉** —— 用户看到「某热键突然永久失效」，
+    // 而日志零线索。写进同一个 `--log` 文件，排查时能一起看。
+    //
+    // 为什么放在 LogSink 之后：路径已经解析好（含父目录创建逻辑的一致性），
+    // 这里只是复用同一个 `log_path`。
+    paniclog::install(log_path.clone().map(std::path::PathBuf::from));
+
     let started = Instant::now();
 
     // 5. 事件循环（Ctrl+C 退出）
@@ -1769,12 +1906,43 @@ fn main() {
     let mut exec = winexec::WinExecutor::from_env();
     exec.scroll_lines = cfg.options.scroll.once_line_count_value();
 
+    // 🔴 T4-07：鼠标模式提示窗的配置。
+    //
+    // 生产配置 `showTip: false` ⇒ 这里只是把开关置为关，`show()` 会立即返回。
+    // 用户开启后才有视觉反馈 —— 与 AHK `templates/keyflux.tmpl:66` 的条件一致。
+    mousetip::configure(cfg.options.mouse.show_tip, &cfg.options.mouse.tip_symbol);
 
     // 缩写输入会话。表与注册表从配置构建一次，循环内只读。
     //
     // 🔴 会话**不在启动时打开**（Round 32 的实现错误）：那样引擎一启动就
     //    弹出命令框。正确行为是按下 CapsLock 时由 EnterCapslockAbbr 动作触发。
     let mut abbr_session = kf_core::session::InputSession::new(abbrbox::SCOPE_CAPSLOCK);
+    // 🔴 HK-03：当前缩写会话的作用域。`InputSession` 内部存了它但没暴露 getter，
+    //    而「回车提交候选」要在执行时拿到同一个 scope（否则查错表）。
+    //    与其给 core 加个只为这一处服务的 getter，不如在主循环里跟着记一份 ——
+    //    两处赋值的距离只有几行，漂移风险可控。
+    let mut abbr_scope: &'static str = abbrbox::SCOPE_CAPSLOCK;
+    // 🔴 HK-02：TaskSwitch 的任务视图跟踪器。`Some` = 正在跟踪。
+    //
+    // 对应 AHK `TaskSwitchKeymap.DeactivateTaskSwitch`（`KeymapManager.ahk:639-649`）：
+    // 等视图出现 → 等它消失 → 解锁。时序在 `kf_core::taskswitch`（有单测）。
+    let mut taskswitch_tracker: Option<kf_core::taskswitch::TaskSwitchTracker> = None;
+    // 上一拍的时间，用于按 `poll_interval_ms` 推进而不是每轮循环都查。
+    let mut taskswitch_last_poll = Instant::now();
+    // 🔴 HK-06：排除组的采集节流。
+    //
+    // 250ms 是权衡：太频繁会把 4 次系统调用塞满主循环（每轮循环才 5ms），
+    // 太稀疏会让用户切到游戏后仍能按出热键。250ms 内用户已经切完窗口、
+    // 而且下一次按键前必然经过了至少一次采集。
+    let mut exclude_last_poll = Instant::now();
+    // 🔴 HK-07：窗口信息走 `hosts::CURRENT_WINDOW` 静态量，不用局部变量 ——
+    //    判定发生在**钩子回调**（另一个线程），局部变量它拿不到。
+    let exclude_group =
+        kf_core::excludegroup::ExcludeGroup::from_window_groups(&cfg.options.window_groups);
+    println!(
+        "  排除组: {} 条规则（焦点在其中时热键全部失效）",
+        exclude_group.len()
+    );
     // IME 守卫链：ImeInputHost 恒透传，CommandImeGuard 在非搜索会话覆盖为锁英文。
     //
     // 🔴 两者都只在主循环里被调用，绝不在钩子回调里：它们要写显示层标志，
@@ -1832,6 +2000,13 @@ fn main() {
     // 惰性建窗：构造时不创建任何窗口，首次 show 才建。
     let mut tip = kf_core::inputtip::TipState::new();
     let mut tip_renderer = tipwin::WinTipRenderer::with_defaults();
+    // 🔴 T4-07：鼠标模式的跟随提示窗。
+    //
+    // 与上面那个**是两套独立实例**：命令框那个显示用户键入的内容，
+    // 鼠标模式这个只显示配置里的符号（`tipSymbol`）。共用会让
+    // 退出鼠标模式时把命令框正在显示的输入一起隐藏掉。
+    let mut mouse_tip = mousetip::MouseTip::new();
+    let mut mouse_tip_renderer = tipwin::WinTipRenderer::with_defaults();
     let (abbr_table, abbr_registry, abbr_actions) = build_abbr_tables(&cfg);
     println!("  缩写命令: {} 条", abbr_table.len());
 
@@ -1866,9 +2041,8 @@ fn main() {
     //
     // 🔴 采集只在句柄跳变时发生（`PollState::tick` 的状态机保证），
     //    因为采集含磁盘 IO —— 原实现的硬约束（`QuickSwitch.ahk:173`）。
-    let mut qs_poll = quickswitchpoll::PollScheduler::new(
-        quickswitchpoll::DEFAULT_POLL_INTERVAL_MS,
-    );
+    let mut qs_poll =
+        quickswitchpoll::PollScheduler::new(quickswitchpoll::DEFAULT_POLL_INTERVAL_MS);
     let mut qs_state = quickswitchui::PollState::new();
     // 浮层窗口：懒创建（首次 ShowOverlay 才建窗），复用同一个 HWND。
     let mut qs_overlay = quickswitchoverlay::OverlayWindow::new();
@@ -1877,8 +2051,8 @@ fn main() {
     // `autoShow`：默认 true（`QuickSwitch.ahk:49`）。
     // 🔴 读不到就按默认 —— 浮层不显示是用户能立刻察觉的退化，
     //    而配置缺失/写错是偶发的；不该因此让整个功能静默关闭。
-    let qs_auto_show = pluginhost::read_bool_setting(&settings_path, "quick_switch", "autoShow")
-        .unwrap_or(true);
+    let qs_auto_show =
+        pluginhost::read_bool_setting(&settings_path, "quick_switch", "autoShow").unwrap_or(true);
 
     // 🔴 目录要交给宿主：插件动作要读写自己的数据文件（如 history.tsv），
     //    而 `run_entry` 只有 `ApiView`（权限信息），拿不到路径。
@@ -1949,6 +2123,32 @@ fn main() {
         // 不能在动作线程里直接 exit：那会跳过钩子卸载与日志刷新。
         if hosts::REQUEST_EXIT.load(std::sync::atomic::Ordering::SeqCst) {
             println!("  收到退出请求，正在收尾");
+            // 🔴 HK-21（2026-11-29 审计）：退出要收尾两件事，不能只置标志。
+            //
+            // AHK `KeyFluxExit` 是 `ExitApp()` —— AHK 进程退出时其子进程/全局
+            // 状态由 AHK 运行时负责回收。Rust 没有那个运行时，必须自己做：
+            //
+            // ① **杀掉命令框进程**。它是独立 exe，引擎退出后它会变成孤儿窗口
+            //    挂在屏幕上，用户点关闭也没用（没有宿主了）。
+            //    下一轮引擎启动时 `ensure_running` 会再拉一个新的，
+            //    于是屏幕上叠两个框。
+            //
+            // ② **复位 IME 会话**。搜索/缩写会话进行中退出时，
+            //    `ime_guard` 的 `search_mode`、`echo_mode` 仍是会话态。
+            //    进程退出后这些内存态本来会消失 —— 但 `end_ime_session`
+            //    还会调 `host.on_session_end()`，那里负责把命令框的
+            //    `SuppressKeycap` 复位。命令框若被 ① 杀掉则无所谓，
+            //    顺序上先复位再杀更稳妥（万一将来命令框改成常驻）。
+            end_ime_session(&mut ime_host, &mut ime_guard, &mut echo_mode);
+            // ② 关命令框。带超时等待，避免它卡住时引擎退不掉。
+            //
+            // 返回 `bool`（true = 已关闭或本来就不在）。false 说明超时仍活着，
+            // 这时记一条日志 —— 进程会变成孤儿窗口，是用户能看见的现象。
+            if !winexec::close_process_and_wait("KeyFlux-CommandInput.exe", 2000) {
+                crate::hooklog::push(
+                    "  ! 退出时命令框未能在 2s 内关闭（可能残留孤儿窗口）".to_string(),
+                );
+            }
             win_impl::RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
         }
         // ── 配置热重载
@@ -1993,12 +2193,36 @@ fn main() {
                 // 选中动作要往总线发事件，走带总线的版本；其余走原路径。
                 let outcome = if action_id == SELECTED_ACTION_ID {
                     run_selected_action_with(&cfg, &mut events)
+                } else if hold_kind_of(&action_id, &cfg).is_some() {
+                    // 🔴 T4-02（2026-11-29 审计）：移动/滚轮类动作**不在这里执行**。
+                    //
+                    // 同一次鼠标按下，钩子回调会往两条通道各发一次：
+                    //   * `ACTIONS`（就是本通道）→ `run_action_by_id` → `mouse_action`
+                    //   * `MOUSE_DOWN` → 主循环 `holds.press(...)`，而 `press` 内部
+                    //     立即 `sess.tick(now)` 返回**第一次移动**并注入
+                    // 两条都发 ⇒ 按一次移动 220px 而非 110px（AHK 只有 `_moveMouse`
+                    // 一条实现，见 `KeymapManager.ahk:501-514`）。
+                    //
+                    // 移动/滚轮的长按与首步全部由 `HoldTracker` 负责（它还管加速与
+                    // 停止），所以这里**明确跳过**，不重复注入。
+                    //
+                    // 点击类（valueID 9-13）`hold_kind_of` 返回 None，仍走下面的正常
+                    // 执行路径 —— 它们没有长按语义，不受影响。
+                    Ok(())
                 } else {
                     run_action_by_id(&action_id, &cfg)
                 };
                 match outcome {
                     Ok(()) => println!("  ▶ 执行 [{action_id}] 完成"),
                     Err(e) => println!("  ✗ 执行 [{action_id}] 失败: {e}"),
+                }
+                // 🔴 T4-07：执行器在鼠标移动后置了「要显示提示窗」的标志，
+                // 在这里真正显示 —— 渲染器只有主循环持有。
+                //
+                // 位置在动作**之后**：AHK 是 `MouseMove` 之后紧跟 `Show()`，
+                // 提示窗要反映移动后的光标位置，先显示会定位到旧坐标。
+                if mousetip::take_show_request() {
+                    mouse_tip.show(&mut mouse_tip_renderer);
                 }
             }
         }
@@ -2040,7 +2264,23 @@ fn main() {
         if let Some(scope) = abbrbox::ABBR.take_open() {
             match commandbox::foreground_hwnd() {
                 Some(h) => {
+                    // 🔴 HK-07（2026-11-29 审计，编号重复的第二条）：
+                    //    会话开启前补一次 LCtrl 抬起。
+                    //
+                    // 生产配置有 `Custom Hotkeys:RAlt → remapToKey: "LControl"`。
+                    // 用户按住 RAlt 时系统层面 Ctrl 是按下态；会话期间热键挂起，
+                    // 抬起 RAlt 的 up 事件不会被转成 Ctrl up ⇒ Ctrl 卡住，
+                    // 之后单击变多选、拖拽变复制。
+                    //
+                    // 对应 AHK `AbbrInput.ahk:34-37` 的 `if GetKeyState("LCtrl") Send("{LCtrl Up}")`，
+                    // 位置也在 `ih.Start()` **之前** —— 必须在开始接收输入前复位。
+                    if winexec::release_lctrl_if_down() {
+                        crate::hooklog::push(
+                            "  · 会话开始前补发 LCtrl 抬起（RAlt→LCtrl 映射的兜底）".to_string(),
+                        );
+                    }
                     abbr_session = kf_core::session::InputSession::new(scope);
+                    abbr_scope = scope;
                     abbr_session.begin(h);
                     // Everything 搜索会话与缩写会话同生命周期（AHK 的
                     // `CommandInputHooks.BeginSession` 会通知所有 provider）。
@@ -2071,19 +2311,147 @@ fn main() {
                 None => println!("  ! 取不到前台窗口，缩写会话未开始"),
             }
         }
-        
+
+        // ── HK-06：定时刷新「当前窗口是否在排除组里」
+        //
+        // 判定必须在钩子回调里做（每次按键），但采集不能在那儿做
+        // （4 次系统调用，逼近 LowLevelHooksTimeout 会被卸载钩子）。
+        // 所以这里定时采集、写原子量，钩子只做一次原子读。
+        if !exclude_group.is_empty() && exclude_last_poll.elapsed().as_millis() >= 250 {
+            exclude_last_poll = Instant::now();
+            let info = winexec::foreground_window_info();
+            // 🔴 HK-07：无论有没有排除组，都要更新缓存 —— 窗口守卫需要它。
+            hosts::set_current_window(info.clone());
+            if let Some(info) = info {
+                let excluded = exclude_group.is_excluded(&info);
+                // 只在状态翻转时记日志：250ms 一次全量打印会淹没日志。
+                let was = hosts::is_excluded();
+                if excluded != was {
+                    crate::hooklog::push(if excluded {
+                        format!("  · 进入排除组窗口 [{}{}]", info.exe, info.title)
+                    } else {
+                        "  · 离开排除组窗口".to_string()
+                    });
+                }
+                hosts::EXCLUDED.store(excluded, Ordering::SeqCst);
+            } else {
+                // 没有前台窗口（例如桌面切换瞬间）⇒ 不排除。
+                hosts::EXCLUDED.store(false, Ordering::SeqCst);
+            }
+        }
+
+        // ── ESE-02：采集搜索种子（选中内容 → 初始检索词）
+        //
+        // 🔴 **必须起线程**。采集链是「切前台 → ^C → 等剪贴板 → 还原 → 切回」，
+        //    实测占 0.4~0.6s（AHK `EverythingSession.ahk:193-195` 的教训）。
+        //    在主循环里同步做会让整个引擎卡住半秒 —— 按键全部积压。
+        if esearchcmd::take_seed_request() {
+            std::thread::spawn(|| {
+                esearchcmd::seed_from_selection();
+            });
+        }
+
+        // ── HK-02：TaskSwitch 的任务视图跟随
+        //
+        // 两件事：① 动作线程刚发过 `^!{tab}` ⇒ 起跟踪；② 跟踪中 ⇒ 按节奏推进。
+        //
+        // 🔴 解锁动作必须是**主循环**做：`reg` 由主循环独占，
+        //    在动作线程里碰它是数据竞争。
+        if winexec::TASKSWITCH_PENDING.swap(false, Ordering::SeqCst) {
+            taskswitch_tracker = Some(kf_core::taskswitch::TaskSwitchTracker::new(
+                kf_core::taskswitch::TaskSwitchTiming::default(),
+            ));
+            taskswitch_last_poll = Instant::now();
+            crate::hooklog::push("  · TaskSwitch: 开始跟踪任务视图".to_string());
+        }
+        if let Some(tracker) = taskswitch_tracker.as_mut() {
+            let interval = std::time::Duration::from_millis(
+                kf_core::taskswitch::TaskSwitchTiming::default().poll_interval_ms,
+            );
+            if taskswitch_last_poll.elapsed() >= interval {
+                taskswitch_last_poll = Instant::now();
+                if let Some(outcome) = tracker.step(&winexec::TaskViewWindowProbe) {
+                    crate::hooklog::push(format!("  · TaskSwitch: 跟踪结束 {outcome:?}"));
+                    if outcome.should_unlock() {
+                        // 解锁：把模式栈退到只剩全局表（深度 1）。
+                        //
+                        // AHK 是 `KeymapManager.Unlock()`（`KeymapManager.ahk:162-171`）：
+                        // 禁用锁定模式 + 发布 `mode_exit`。
+                        //
+                        // 🔴 必须走 `gate_exit_mode()` 而不是直接碰 `registry`：
+                        //    拦截模式下 `registry` 的所有权已经移交给 `GATE`
+                        //    （`main.rs:1718`），主循环手里只有 `shadow`（此模式下为 None）。
+                        //    `gate_exit_mode` 是既有的安全封装（裸指针绕开 static mut 引用规则）。
+                        //
+                        //    退到深度 1 而不是 0：index 0 是**全局表**，永远在栈底。
+                        //    `ModeRegistry::new()` 的 stack 初始就是 `[0]`。
+                        while win_impl::gate_depth() > 1 {
+                            let d = win_impl::gate_exit_mode();
+                            crate::hooklog::push(format!(
+                                "  -> TaskSwitch 解锁，退出模式 (深度 {d})"
+                            ));
+                        }
+                        hosts::LOCKED.store(false, Ordering::SeqCst);
+                    }
+                    taskswitch_tracker = None;
+                }
+            }
+        }
+
+        // ── HK-11：进入搜索模式时放开中文输入
+        //
+        // 对应 AHK `CommandImeGuard.UnlockForSearch(ih)`（`CommandImeGuard.ahk:85-98`），
+        // 由 `EverythingSession` 在进搜索时调用。
+        //
+        // 两件事：
+        //   ① `ime_guard.unlock_for_search` 置 `search_mode`（逻辑事实）；
+        //   ② 按返回值决定是否停投递 —— 由 `should_suppress_keycap()` 强制，
+        //      **只有 Unlocked 才停**。这条硬约束见 `SearchUnlock` 的文档：
+        //      钩子没设成 V 就停投递 ⇒ 物理键与投递两个通道都断 ⇒ 用户打的字一个都不出现。
+        //
+        // Rust 侧没有 InputHook 对象（低级钩子直接放行），所以传 `None` ⇒ `NoHook`：
+        // `search_mode` 会置位，但**不改** `echo_mode`。这是正确的 —— 放行由
+        // `ESEARCH_ACTIVE` 在钩子里完成，投递是否停要看实际有没有第二条通道。
+        if esearchcmd::take_ime_unlock() {
+            // ① 逻辑状态：置 `search_mode`（`CommandImeGuard.ahk:88`）。
+            //    传 `None` ⇒ `NoHook`，因为 Rust 侧**没有 InputHook 对象**
+            //    （AHK 用 `ih.KeyOpt(TEXT_KEYS, "V")` 改运行时键形态；
+            //    Rust 用低级钩子，放行由 `ESEARCH_ACTIVE` 在钩子里
+            //    `return CallNextHookEx` 完成，见 main.rs:501-506）。
+            let unlock = ime_guard.unlock_for_search(None);
+            crate::hooklog::push(format!("  · IME 搜索解锁: {unlock:?}"));
+
+            // ② 物理事实：必须切到 `PassThrough`，否则**字符双显**。
+            //
+            //    🔴 这里不能照抄 AHK 的 `if (KeyOpt 成功) 才停投递` ——
+            //    那个条件是为了防「钩子没设成 V + 投递又关了 ⇒ 两条通道都断」。
+            //    Rust 侧的「通道 ①」不是 `KeyOpt`，而是 `ESEARCH_ACTIVE` 让钩子
+            //    放行物理键（main.rs:501-506 已经无条件生效）。通道 ① 必然通畅，
+            //    所以这里**必须**关掉通道 ②，否则两个通道同时工作 ⇒ 每个字符显示两次。
+            //
+            //    不切的实际后果（中文输入法下最明显）：IME 组合上屏的字符
+            //    直接进命令框，引擎又投递一份 ⇒ 用户看到「中中」「文文」。
+            //
+            //    这也解释了审计为什么把 HK-11 归为「命令框永远不能输入中文」：
+            //    `echo_mode` 恒 `Deliver` ⇒ `ABBR.echo_deliver()` 恒 true ⇒
+            //    钩子走「吞键 + 投递」分支，而搜索模式要求的是「放行 + 不投递」。
+            echo_mode = kf_core::echo::EchoMode::PassThrough;
+            abbrbox::ABBR.set_echo_deliver(false);
+            crate::hooklog::push("  · IME 已切 PassThrough（停投递，物理键透传）".to_string());
+        }
+
         // 🔴 用户主动取消：走 `cancel()`（0x403）—— 有 cancel 音效。
         if abbrbox::ABBR.take_cancel() {
             let _ = commandbox::cancel();
             abbr_session.end();
             esearchcmd::esearch_end();
-            end_ime_session(&mut ime_host, &mut ime_guard);
+            end_ime_session(&mut ime_host, &mut ime_guard, &mut echo_mode);
         }
         if abbrbox::ABBR.take_close() {
             let _ = commandbox::hide();
             abbr_session.end();
             esearchcmd::esearch_end();
-            end_ime_session(&mut ime_host, &mut ime_guard);
+            end_ime_session(&mut ime_host, &mut ime_guard, &mut echo_mode);
         }
 
         // 🔴 待退出标记必须在 `ABBR_OPEN_REQUESTED` **之后**消费（Round 84）。
@@ -2127,6 +2495,15 @@ fn main() {
         if !abbr_session.is_active() && win_impl::take_pending_exit() {
             let depth = win_impl::gate_exit_mode();
             println!("  -> 退出模式 (深度 {depth})");
+            // 🔴 T4-07：退出模式时收起鼠标提示窗。
+            //
+            // 对应 AHK `clearOrUnlock` 里的三处 `this.mouseTip.Hide()`
+            // （`KeymapManager.ahk:557,566,570`）—— 那是**退出鼠标模式**的收尾。
+            //
+            // Rust 侧没有独立的「鼠标模式」，鼠标键与普通键共用同一个
+            // 模式栈，所以这里挂在「退出任意模式」上：
+            // 提示窗只在鼠标移动后出现，退出模式时它已经没有意义。
+            mouse_tip.hide(&mut mouse_tip_renderer);
         }
 
         // 🔴 用户再次按同一个引导键 → 关闭命令框（Round 89e）。
@@ -2138,8 +2515,7 @@ fn main() {
         // 判据用 `ABBR_BOX_VISIBLE` 而不是 `is_active()`：
         //   `singlePress` 在抬起时执行，那一刻会话刚 `begin()` 还没结束，
         //   `is_active()` 为 true，用它会把刚弹出的框立刻关掉（实测句柄恒 0）。
-        if abbrbox::ABBR.is_visible() && win_impl::gate_depth() <= 1
-        {
+        if abbrbox::ABBR.is_visible() && win_impl::gate_depth() <= 1 {
             // 🔴 用 `cancel()`（0x403）而不是 `hide()`（0x402）。
             //
             //    用户反馈「关闭时没有音效，应该和弹出时的不同」。协议里这两条
@@ -2226,6 +2602,18 @@ fn main() {
                         None => println!("  ✗ 无法从配置路径推出 bin 目录"),
                     }
                 }
+                tray::TrayCommand::WindowSpy => {
+                    // 🔴 HK-18：窗口探测器。
+                    //
+                    // 旧实现是 `run("KeyFlux.exe /script bin\WindowSpy.ahk")`
+                    // （`Functions.ahk:27-28`），但那个 .ahk 已在提交 `336ab79`
+                    // 被删除 —— 仓库与部署树都没有这个文件。
+                    // 也就是说 AHK 版点这一项**必然失败**。
+                    //
+                    // 这里改成 Rust 原生实现，不依赖任何外部脚本。
+                    println!("  -> 托盘请求查看窗口标识符");
+                    winexec::show_window_spy();
+                }
                 tray::TrayCommand::Exit => {
                     println!("  -> 托盘请求退出");
                     // 🔴 直接退出进程而不是 break 主循环：
@@ -2272,9 +2660,7 @@ fn main() {
             //      2. `abbr_session.backspace()` —— 引擎缓冲回退并重新匹配候选。
             //
             //    只做 1 = 显示删了但候选还是旧的；只做 2 = 候选更新了但框里文字没删。
-            if abbrbox::ABBR.take_backspace()
-                && abbr_session.is_active()
-            {
+            if abbrbox::ABBR.take_backspace() && abbr_session.is_active() {
                 if let Err(e) = commandbox::echo(kf_core::echo::echo_backspace()) {
                     println!("  ✗ 退格投递失败: {e}");
                 }
@@ -2287,7 +2673,7 @@ fn main() {
                     }
                 }
             }
-            
+
             const MAX_CHARS: usize = 32;
             let mut cn = 0;
             while cn < MAX_CHARS {
@@ -2315,6 +2701,13 @@ fn main() {
                 }
                 match abbr_session.push_char(ch, &abbr_table, &abbr_registry) {
                     kf_core::session::CharEffect::ShowCandidates(cands) => {
+                        // 🔴 HK-03：存下来供 ↑↓/回车导航。
+                        //
+                        // 必须在 `cands` 被 `candidates_to_payload` 借用之前克隆 ——
+                        // 那个函数收的是 `&[Candidate]`，存不下所有权。
+                        // 条数很少（上限 6，见 `SuggestOptions::max_items`），
+                        // 每次按键克隆一次的开销可忽略。
+                        abbrbox::ABBR.set_candidates(cands.clone());
                         let payload = kf_core::resultpayload::candidates_to_payload(&cands, -1);
                         if let Err(e) = commandbox::post_results(&payload) {
                             println!("  ✗ 显示候选失败: {e}");
@@ -2348,6 +2741,18 @@ fn main() {
                     kf_core::session::CharEffect::Continue => {}
                 }
             }
+            // 🔴 HK-03：回车选中的候选 —— 走与「打完整缩写」**完全相同**的执行链。
+            //
+            // 为什么复用 `pending_abbr` 而不是另写一份执行逻辑：
+            // 两套逻辑必然漂移（AHK 的 `FinishCapslockAbbr` 只有一条）。
+            // 这里把到期时间设为「现在」，下一行的 `due_now` 立即为真。
+            //
+            // scope 取当前会话的：候选本来就是在这个作用域里查出来的。
+            if let Some(cmd) = abbrbox::ABBR.take_submit() {
+                crate::hooklog::push(format!("  ▶ 回车提交候选 [{abbr_scope}:{cmd}]"));
+                pending_abbr = Some((abbr_scope.to_string(), cmd, Instant::now()));
+            }
+
             // 到点则执行待收尾命令
             let due_now = match &pending_abbr {
                 Some((_, _, due)) => Instant::now() >= *due,
@@ -2364,7 +2769,10 @@ fn main() {
                     //    另外 AHK 的 `CommandResolver.Register` 收的是**动作数组**，
                     //    `Resolve` 按序跑完全部 step —— 所以这里也要按 idx 顺序全跑。
                     let ids = kf_core::commandresolver::action_ids_for(&abbr_actions, &scope, &cmd);
-                    crate::hooklog::push(format!("  ▶ 执行缩写 [{scope}:{cmd}]（{} 个动作）", ids.len()));
+                    crate::hooklog::push(format!(
+                        "  ▶ 执行缩写 [{scope}:{cmd}]（{} 个动作）",
+                        ids.len()
+                    ));
                     if ids.is_empty() {
                         crate::hooklog::push(format!("  ✗ 找不到缩写动作: {scope}:{cmd}"));
                     } else {
@@ -2376,7 +2784,7 @@ fn main() {
                     }
                     let _ = commandbox::hide();
                     abbr_session.end();
-                    end_ime_session(&mut ime_host, &mut ime_guard);
+                    end_ime_session(&mut ime_host, &mut ime_guard, &mut echo_mode);
                     // 提示窗与会话同生共死：留着会在下次会话里显示过期候选。
                     hide_tip(&mut tip, &mut tip_renderer);
                 }
@@ -2456,6 +2864,47 @@ fn main() {
                 if esearchcmd::handle_esearch_key(raw.vk) {
                     // 搜索层消费了，跳过缩写与热键处理。
                 } else if !esearchcmd::esearch_is_active() {
+                    // 🔴 HK-03（2026-11-29 审计）：缩写候选列表的 ↑↓/回车导航。
+                    //
+                    // AHK 侧 `MakeCapsHook` 给这三个键设了 `KeyOpt(..., "N")`
+                    // （`KeyFlux.ahk:263-265`），注释原文：
+                    //   「Up/Down/Enter/Backspace 在 V 模式下必须保持透传（只有 N 无 S）……
+                    //     N 仅保留 OnKeyDown 通知 (供插件下拉列表导航, 由 CommandInputHooks 分发)」
+                    // 分发入口是 `CommandInputHooks.DispatchKey`（`CommandInputHooks.ahk:253`）。
+                    //
+                    // Rust 侧先前没有这条路径：三个键落到 `vk_to_char` 返回 None、
+                    // 也没有导航分支 ⇒ 被静默丢弃。用户看到候选列表却只能用鼠标点。
+                    //
+                    // 顺序必须在字符转换**之前**：这些键不产生字符，先处理完就 return。
+                    if abbrbox::ABBR.is_visible() && abbrbox::ABBR.candidate_count() > 0 {
+                        match raw.vk {
+                            // ↑ / ↓：移动高亮，同步给命令框（0x407）
+                            0x26 | 0x28 => {
+                                let delta: i32 = if raw.vk == 0x26 { -1 } else { 1 };
+                                let sel = abbrbox::ABBR.move_selection(delta);
+                                let _ = commandbox::post(commandbox::APP_RESULTS_SELECT, sel, 0);
+                                crate::hooklog::push(format!(
+                                    "    [abbr] 候选高亮 -> {sel}/{}",
+                                    abbrbox::ABBR.candidate_count()
+                                ));
+                                continue;
+                            }
+                            // 回车：执行当前高亮的候选
+                            0x0D => {
+                                if let Some(cand) = abbrbox::ABBR.selected_candidate() {
+                                    crate::hooklog::push(format!(
+                                        "    [abbr] 回车选中 {}",
+                                        cand.command
+                                    ));
+                                    // 交给既有的缩写执行路径：与「打完整缩写」同一条链路，
+                                    // 避免两套执行逻辑漂移。
+                                    abbrbox::ABBR.request_submit(cand.command.clone());
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
                     // 🔴 搜索模式活跃时**不再转发字符**。
                     //
                     //    钩子在搜索模式下放行物理键（见 `kb_proc` 里的
@@ -2538,6 +2987,27 @@ fn main() {
                         &EventData::new().with("name", name),
                     );
                 }
+
+                // 🔴 T6-01（2026-11-29 审计）：修饰键抬起必须在这里做。
+                //
+                // `hold_modifier` 只发 KeyDown，AHK 靠同一个函数里的
+                // `keywait(热键) -> send("{mod up}")` 收尾；Rust 拆成两个时刻后，
+                // 抬起点就是**这个热键的 WM_KEYUP**。
+                //
+                // 为什么放在 `continue` 之前：拦截模式（产品实际运行的唯一模式）
+                // 在这里就跳过了后续所有处理 —— 放后面等于永不执行，
+                // 修饰键会永久卡住（正是本条的缺陷现象）。
+                //
+                // 为什么不在钩子回调里做：钩子回调不能注入（`SendInput` 与钩子互等，
+                // 实测卡 844ms，见 kb_proc 上方注释）。主循环注入是既有约定。
+                if !raw.down {
+                    if let Err(e) = exec.release_modifier(raw.vk) {
+                        crate::hooklog::push(format!(
+                            "[mod] 释放修饰键失败 vk=0x{:02X}: {e}",
+                            raw.vk
+                        ));
+                    }
+                }
                 continue;
             };
             let outcome = lead.on_event(ev);
@@ -2607,14 +3077,14 @@ fn main() {
             }
         }
 
-    pump_quickswitch(
-        &mut qs_overlay,
-        &mut qs_poll,
-        &mut qs_state,
-        &qs_history,
-        qs_auto_show,
-        &mut log,
-    );
+        pump_quickswitch(
+            &mut qs_overlay,
+            &mut qs_poll,
+            &mut qs_state,
+            &qs_history,
+            qs_auto_show,
+            &mut log,
+        );
 
         // 每秒最多 flush 一次，避免每键一次 write+flush 系统调用
         log.flush_if_due();
@@ -2629,7 +3099,6 @@ fn main() {
     //    进程退出时系统自动卸载钩子，无需显式 Unhook —— 与原先的注释一致。
     println!("钩子已卸载，退出。");
 }
-
 
 /// 把一个 `MoveStep` 落到实际注入。移动和滚动共用这条出口。
 fn apply_step(exec: &mut winexec::WinExecutor, step: kf_core::mouserepeat::MoveStep) {
@@ -2795,12 +3264,37 @@ fn run_selected_action_with(cfg: &LegacyConfig, events: &mut EventBus) -> Result
             }
         }
         kf_core::selectedaction::Decision::Menu(group) => {
-            run_selected_action_menu(&group, &mut host)
+            // 🔴 SA-03（2026-11-29 审计）：必须把选中内容传下去。
+            // 先前这里只传 group，函数内部用空串执行 ⇒ 所有含 `%selected%` 的
+            // 菜单项都打开空内容（AHK `Menu.ahk:19` 的 `_RunMenu(hotkeyName, entries, selected)`
+            // 是带 selected 的，`:93` 原样传给 `_Execute`）。
+            run_selected_action_menu(&group, &selection.content, &mut host)
         }
     }
 }
 
 fn run_action_by_id(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
+    // ── HK-03：鼠标档位后缀
+    //
+    // AHK 的鼠标模式有 `fast` 与 `slow` **两个独立 Keymap 实例**，同一键各绑一次
+    // （`KeyFlux.ahk:170-173`）：
+    // ```ahk
+    // km.Map("*i", fast.MoveMouseUp, slow), slow.Map("*i", slow.MoveMouseUp)
+    // ```
+    // 第三个参数让「按完之后把模式锁到 slow」⇒ 第一次快速（110px），
+    // 之后每次精细（10px）。
+    //
+    // Rust 的 `Binding` 没有「执行后锁定某模式」字段，所以在动作 id 上加 `#slow`
+    // 后缀表达同一意图。后缀是**内部约定**，只在执行前剥离 ——
+    // 配置里的 `Binding.action_id` 仍是 `<模式>:<键>`，`--exec-test` 参数不受影响。
+    //
+    // 🔴 为什么不用「全局档位状态」：档位是**按键级**的（只有移动键有双档），
+    //    做成全局会让一次 slow 移动污染后续所有鼠标动作。
+    let (action_id, mouse_speed) = match action_id.strip_suffix("#slow") {
+        Some(base) => (base, kf_core::mouse::MouseSpeed::SLOW),
+        None => (action_id, kf_core::mouse::MouseSpeed::FAST),
+    };
+
     // 选中动作走独立路径：它不看 action_id 对应的配置条目，而是查 selectedAction。
     if action_id == SELECTED_ACTION_ID {
         return run_selected_action(cfg);
@@ -2834,9 +3328,9 @@ fn run_action_by_id(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
             let idx: usize = idx_str
                 .parse()
                 .map_err(|_| format!("缩写动作序号非法: {action_id}"))?;
-            let (scope, cmd) = head
-                .split_once(':')
-                .ok_or_else(|| format!("缩写动作 id 格式错: {action_id}（应为 Command:<scope>:<缩写>:<序号>）"))?;
+            let (scope, cmd) = head.split_once(':').ok_or_else(|| {
+                format!("缩写动作 id 格式错: {action_id}（应为 Command:<scope>:<缩写>:<序号>）")
+            })?;
             let actions = cfg
                 .abbr_mode_hotkeys()
                 .into_iter()
@@ -2848,6 +3342,8 @@ fn run_action_by_id(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
                 .ok_or_else(|| format!("缩写 {cmd} 没有第 {idx} 个动作"))?;
             let mut ex = winexec::WinExecutor::from_env();
             ex.scroll_lines = cfg.options.scroll.once_line_count_value();
+            // HK-03：应用动作 id 的档位后缀（#slow ⇒ 精细移动）。
+            ex.mouse_speed = mouse_speed;
             let host = hosts::RealHost::new();
             let plan = ActionPlan::from_legacy(act, &host).map_err(|e| e.to_string())?;
             let plan = expand_if_needed(plan)?;
@@ -2858,6 +3354,8 @@ fn run_action_by_id(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
     }
     let mut ex = winexec::WinExecutor::from_env();
     ex.scroll_lines = cfg.options.scroll.once_line_count_value();
+    // HK-03：应用动作 id 的档位后缀（#slow ⇒ 精细移动）。
+    ex.mouse_speed = mouse_speed;
     let host = hosts::RealHost::new();
     for (km, key, act) in cfg.all_actions() {
         if kf_core::binding::make_action_id(&km.name, key) == action_id {
@@ -2995,8 +3493,6 @@ fn expand_if_needed(plan: ActionPlan) -> Result<ActionPlan, String> {
     kf_core::planexpand::expand_plan(&plan, &ctx).map_err(|e| format!("展开模板失败: {e}"))
 }
 
-
-
 /// 每轮处理 QuickSwitch 的点击与轮询，并把副作用落到浮层上。
 ///
 /// 从 `main()` 的事件循环里抽出：这段有 6 个协作对象（浮层、调度器、状态机、
@@ -3039,11 +3535,7 @@ fn pump_quickswitch(
         // `autoShow` 在启动时读一次（见上方 `qs_auto_show`）。
         // 🔴 不在这里每 800ms 读配置文件：那是周期性磁盘 IO，
         //    而设置改动本来就要重载引擎才生效（与其他设置一致）。
-        let outcome = quickswitchpoll::poll_once(
-            qs_state,
-            qs_auto_show,
-            Some(qs_history),
-        );
+        let outcome = quickswitchpoll::poll_once(qs_state, qs_auto_show, Some(qs_history));
         // ── 落副作用：显示/隐藏浮层
         //
         // 🔴 这里才真正建窗。`poll_once` 只判断「该做什么」，
@@ -3069,6 +3561,12 @@ fn pump_quickswitch(
 fn run_exec_test(action_id: &str, cfg: &LegacyConfig, config_path: &str) -> Result<(), String> {
     let mut ex = winexec::WinExecutor::from_env();
     ex.scroll_lines = cfg.options.scroll.once_line_count_value();
+    // HK-03：`--exec-test` 也要认档位后缀，否则手工验证慢速档时会发现「没变化」。
+    ex.mouse_speed = if action_id.ends_with("#slow") {
+        kf_core::mouse::MouseSpeed::SLOW
+    } else {
+        kf_core::mouse::MouseSpeed::FAST
+    };
     println!(
         "  exec-test {action_id}  (allow_input={} dry_run={})",
         ex.allow_input, ex.dry_run
@@ -3143,9 +3641,9 @@ fn run_exec_test(action_id: &str, cfg: &LegacyConfig, config_path: &str) -> Resu
             let idx: usize = idx_str
                 .parse()
                 .map_err(|_| format!("缩写动作序号非法: {action_id}"))?;
-            let (scope, cmd) = head
-                .split_once(':')
-                .ok_or_else(|| format!("缩写动作 id 格式错: {action_id}（应为 Command:<scope>:<缩写>:<序号>）"))?;
+            let (scope, cmd) = head.split_once(':').ok_or_else(|| {
+                format!("缩写动作 id 格式错: {action_id}（应为 Command:<scope>:<缩写>:<序号>）")
+            })?;
             let actions = cfg
                 .abbr_mode_hotkeys()
                 .into_iter()
@@ -3274,6 +3772,9 @@ pub struct MenuKey {
 /// 不要弹错误提示。
 fn run_selected_action_menu(
     group: &[kf_core::selectedaction::Rule],
+    // 🔴 SA-03：菜单项里可能有 `%selected%` 占位符，执行时要展开成真实选中内容。
+    // 先前这个参数不存在，函数内用 `""` 硬编码 —— 所有含占位符的菜单项都打开空内容。
+    selected: &str,
     host: &mut actionhost::WinActionHost,
 ) -> Result<(), String> {
     use kf_core::samenu::{build_menu, MenuEntryRef};
@@ -3300,7 +3801,7 @@ fn run_selected_action_menu(
         Some(idx) => {
             let rule = &group[idx];
             println!("  · 菜单选中 [{}] {}", rule.entry.key, rule.name);
-            match kf_core::selectedaction::execute(rule, "", host) {
+            match kf_core::selectedaction::execute(rule, selected, host) {
                 kf_core::selectedaction::Executed::Done => Ok(()),
                 kf_core::selectedaction::Executed::UnknownAction(a) => {
                     Err(format!("未知动作: {a}"))
@@ -3337,7 +3838,10 @@ mod tests {
     /// flag 不在命令行里。
     #[test]
     fn arg_value_returns_none_when_flag_absent() {
-        assert_eq!(arg_value(&argv(&["exe", "--log", "a.log"]), "--config"), None);
+        assert_eq!(
+            arg_value(&argv(&["exe", "--log", "a.log"]), "--config"),
+            None
+        );
     }
 
     /// flag 是最后一个参数（用户忘了给值）。
@@ -3445,7 +3949,6 @@ mod tests {
         let _ = ids; // 当前实现的 id 表只存 1 条，见断言
     }
 
-
     /// 🔴 回归：`Command:<缩写>:<序号>` 必须能被 `run_action_by_id` 解析。
     ///
     /// # 缺陷（2026-11-29）
@@ -3496,7 +3999,6 @@ mod tests {
         assert!(actions.get(2).is_none(), "第 2 个动作不存在，应返回 None");
     }
 
-
     /// 🔴 回归：分号缩写（`semicolonAbbr` 模式）必须被注册到 `semicolon` 作用域。
     ///
     /// # 缺陷（2026-11-29 发现）
@@ -3537,7 +4039,6 @@ mod tests {
         );
     }
 
-
     /// 🔴 约束：钩子回调里不得出现任何 IO 或环境查询。
     ///
     /// # 为什么这是一条硬约束
@@ -3562,9 +4063,7 @@ mod tests {
         let src = include_str!("main.rs");
 
         // 定位 kb_proc 函数体：按大括号配对，不靠行号（行号会漂）
-        let start = src
-            .find("fn kb_proc")
-            .expect("必须能找到 kb_proc 定义");
+        let start = src.find("fn kb_proc").expect("必须能找到 kb_proc 定义");
         let mut depth = 0i32;
         let mut body_start = None;
         let mut body_end = None;
@@ -3586,8 +4085,7 @@ mod tests {
                 _ => {}
             }
         }
-        let body =
-            &src[body_start.expect("应找到函数体起始")..body_end.expect("应找到函数体结束")];
+        let body = &src[body_start.expect("应找到函数体起始")..body_end.expect("应找到函数体结束")];
 
         // 只检查**代码行**，跳过注释 —— 注释里提到这些名字是合法的
         // （本文件的注释正是在解释为什么不能用它们）。
@@ -3610,7 +4108,83 @@ mod tests {
         );
     }
 
+    /// 🔴 HK-01（2026-11-29 审计）：锁定**不得**拦截子热键。
+    ///
+    /// # AHK 的实际语义
+    ///
+    /// `KeymapManager.Activate`（`:72-96`）：
+    /// ```text
+    /// locked := this.Stack[1]
+    /// if keymap != locked { Push(keymap); keymap.Enable(parent) }
+    /// keymap.Wait(startTick)      ; ← 在 if 之外，无论是否入栈都执行
+    /// ```
+    /// 锁定后 `Stack` 长度仍是 1，按同一模式的子键时不入栈，但 `Wait()` 照跑。
+    ///
+    /// 最直接的证据是 `_lockOrUnlock` 的注释（`:329`）：
+    /// 「这种情况是, 锁住后直接执行热键, 没有按下任何引导键
+    ///   ( 比如先锁住 Caps 然后直接按 E )」—— 先锁 Caps 再按 E，AHK 确实执行。
+    ///
+    /// # 曾经的错误实现
+    ///
+    /// `kb_proc` 里有 `if hosts::is_locked() { ... CallNextHookEx }`，
+    /// 把所有非免疫键放行 ⇒ 锁住 CapsLock 后子热键全失效，只剩锁定键能按。
+    /// 用户会以为引擎坏了。
+    ///
+    /// # 这条测试守什么
+    ///
+    /// 源码层面禁止钩子回调里出现 `is_locked` / `LOCKED` 的**读取**。
+    /// 行为问题（锁定后按键有无反应）需要真实键盘与真实模式栈，
+    /// 单元测试复现不了，所以用结构约束代替 —— 与
+    /// `keyboard_hook_callback_does_no_io_or_env_lookup` 同款思路。
+    #[test]
+    fn lock_state_does_not_gate_hotkeys_in_the_hook() {
+        let src = include_str!("main.rs");
 
+        let hook_fn = concat!("fn kb", "_proc");
+
+        fn body_of<'a>(src: &'a str, needle: &str) -> &'a str {
+            let start = src
+                .find(needle)
+                .unwrap_or_else(|| panic!("找不到 {needle}"));
+            let mut depth = 0i32;
+            let mut body_start = None;
+            let mut body_end = None;
+            for (i, b) in src.bytes().enumerate().skip(start) {
+                match b {
+                    b'{' => {
+                        depth += 1;
+                        if depth == 1 && body_start.is_none() {
+                            body_start = Some(i);
+                        }
+                    }
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            body_end = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            &src[body_start.expect("函数体起始")..body_end.expect("函数体结束")]
+        }
+
+        let hook: String = body_of(src, hook_fn)
+            .lines()
+            .filter(|l| !l.trim_start().starts_with("//"))
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        for banned in ["is_locked", "LOCKED"] {
+            assert!(
+                !hook.contains(banned),
+                "钩子回调里出现 `{banned}`：锁定会拦掉所有子热键，\
+                 而 AHK 锁定后 `keymap.Wait()` 照跑（KeymapManager.ahk:88），\
+                 子热键必须仍然生效。"
+            );
+        }
+    }
     /// 🔴 架构约束：钩子线程必须与主循环线程分离。
     ///
     /// # 这是 AHK 与 Rust 版的根本差异
@@ -3640,7 +4214,11 @@ mod tests {
         // 找 `let hook = ... win_impl::install(` 这一行。
         let install_at = lines
             .iter()
-            .position(|l| l.contains("win_impl::install(") && !l.trim_start().starts_with("//") && !l.contains("pub fn"))
+            .position(|l| {
+                l.contains("win_impl::install(")
+                    && !l.trim_start().starts_with("//")
+                    && !l.contains("pub fn")
+            })
             .expect("必须能找到 install 的调用点");
 
         // 往上找最近的一次 thread::spawn —— 钩子安装必须发生在新线程里。
@@ -3664,7 +4242,6 @@ mod tests {
             "钩子的 spawn 必须在主循环之前：否则主循环跑在钩子线程上，仍然同线程。"
         );
     }
-
 
     /// 🔴 钩子回调里绝不能直接注入输入。
     ///
@@ -3696,7 +4273,9 @@ mod tests {
 
         /// 按大括号配对取出一个函数的函数体。
         fn body_of<'a>(src: &'a str, needle: &str) -> &'a str {
-            let start = src.find(needle).unwrap_or_else(|| panic!("找不到 {needle}"));
+            let start = src
+                .find(needle)
+                .unwrap_or_else(|| panic!("找不到 {needle}"));
             let mut depth = 0i32;
             let mut body_start = None;
             let mut body_end = None;
@@ -3730,7 +4309,11 @@ mod tests {
         }
 
         let hook = code_only(body_of(src, hook_fn));
-        for (name, needle) in [("tap_vk", tap), ("SendInput", send_input), ("keybd_event", kbd_event)] {
+        for (name, needle) in [
+            ("tap_vk", tap),
+            ("SendInput", send_input),
+            ("keybd_event", kbd_event),
+        ] {
             assert!(
                 !hook.contains(needle),
                 "钩子回调里出现了 {name}：它会与输入队列互等，整个输入链卡住。",
@@ -3739,12 +4322,15 @@ mod tests {
 
         // 主循环同样不行：主循环与钩子**同线程**，一样会互等。
         let main_loop = code_only(body_of(src, "while win_impl::running()"));
-        for (name, needle) in [("tap_vk", tap), ("SendInput", send_input), ("keybd_event", kbd_event)] {
+        for (name, needle) in [
+            ("tap_vk", tap),
+            ("SendInput", send_input),
+            ("keybd_event", kbd_event),
+        ] {
             assert!(
                 !main_loop.contains(needle),
                 "主循环里出现了 {name}：主循环与钩子同线程，同样会互等。",
             );
         }
     }
-
 }

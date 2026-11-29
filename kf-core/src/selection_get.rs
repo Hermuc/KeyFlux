@@ -231,7 +231,9 @@ pub(crate) fn extract(snapshot: &ClipboardSnapshot) -> Result<Selection, Selecti
 /// 把 `CF_UNICODETEXT` 的字节按 UTF-16LE 解码到第一个 NUL。
 fn utf16_to_string(data: &[u8]) -> String {
     let units: Vec<u16> = data
-        .as_chunks::<2>().0.iter()
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes(*c))
         .take_while(|&u| u != 0)
         .collect();
@@ -273,7 +275,9 @@ pub(crate) fn parse_hdrop(data: &[u8]) -> Vec<String> {
     if wide {
         // UTF-16LE，双 NUL（4 字节）结尾
         let units: Vec<u16> = tail
-            .as_chunks::<2>().0.iter()
+            .as_chunks::<2>()
+            .0
+            .iter()
             .map(|c| u16::from_le_bytes(*c))
             .collect();
         let mut start = 0;

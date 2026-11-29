@@ -95,7 +95,6 @@ pub const NOTICE_MAGNET_NO_HANDLER: &str = "magnet_no_handler";
 /// 文案键：注册表路径无法定位（`Handlers.ahk:59`）。
 pub const NOTICE_REGISTRY_OPEN_FAILED: &str = "registry_open_failed";
 
-
 /// 外部副作用的注入点。
 ///
 /// # 为什么这些方法长这样

@@ -473,9 +473,18 @@ pub fn execute<H: ActionHost>(rule: &Rule, content: &str, host: &mut H) -> Execu
                 }
             } else {
                 // 多文件用换行分隔（SelectedAction.ahk:55），逐个打开。
+                //
+                // 🔴 SA-02（2026-11-29 审计）：路径必须先过 `quote_if_space`。
+                // AHK `Selection.ahk:27` 是 `Run(QuoteIfSpace(line))` —— 含空格的路径
+                // （`C:\Program Files\...`）不加引号会被 ShellExecute 按空格截断，
+                // 表现为「双击没反应」或打开了错误的东西。
+                //
+                // `execctx::quote_if_space` 早已存在且逐字节等价（`sahandlers.rs:429`
+                // 的 run 分支就在用），只是 open_path 这一支漏了接线。
                 let mut last_err = None;
                 for line in crate::sahandlers::split_selection_lines(content) {
-                    if let Err(e) = host.run(line, None) {
+                    let quoted = crate::execctx::quote_if_space(line);
+                    if let Err(e) = host.run(&quoted, None) {
                         last_err = Some(e);
                     }
                 }
@@ -602,6 +611,41 @@ mod tests {
         let r = execute(&rule("open_path", ""), "D:\\a.txt\nD:\\b.txt", &mut h);
         assert_eq!(r, Executed::Done);
         assert_eq!(h.runs.len(), 2, "两个文件都要打开");
+    }
+
+    /// 🔴 SA-02（2026-11-29 审计）：含空格的路径必须加引号。
+    ///
+    /// AHK `Selection.ahk:27` 是 `Run(QuoteIfSpace(line))`。不加引号时
+    /// ShellExecute 会按空格截断 —— `C:\Program Files\App\a.exe` 变成打开
+    /// `C:\Program`，用户看到的是「双击没反应」。
+    ///
+    /// 这条测试断言的是**传给 host 的实际字符串**，不是「调用了几次」——
+    /// 原测试只数次数，所以漏掉了引号问题。
+    #[test]
+    fn open_path_quotes_paths_containing_spaces() {
+        let mut h = FakeHost::default();
+        let r = execute(
+            &rule("open_path", ""),
+            r"C:\Program Files\App\a.exe",
+            &mut h,
+        );
+        assert_eq!(r, Executed::Done);
+        assert_eq!(h.runs.len(), 1);
+        assert_eq!(
+            h.runs[0].0, r#""C:\Program Files\App\a.exe""#,
+            "含空格的路径必须被双引号包住，否则 ShellExecute 按空格截断"
+        );
+    }
+
+    /// 对照：不含空格的路径**不加**引号（`quote_if_space` 的语义是「按需」）。
+    ///
+    /// 恒加引号会让某些程序把引号当路径的一部分，所以两个方向都要锁。
+    #[test]
+    fn open_path_leaves_paths_without_spaces_bare() {
+        let mut h = FakeHost::default();
+        let r = execute(&rule("open_path", ""), r"D:\a.txt", &mut h);
+        assert_eq!(r, Executed::Done);
+        assert_eq!(h.runs[0].0, r"D:\a.txt", "无空格时不加引号");
     }
 
     /// 🔴 注册表路径必须转给 open_registry_key，不能当文件打开。

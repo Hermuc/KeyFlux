@@ -41,6 +41,74 @@ pub enum ActionPlan {
         args: Option<String>,
         /// 窗口匹配条件（为空表示无条件）
         win_match: WinMatch,
+        /// 工作目录（配置字段 `workingDir`）。
+        ///
+        /// `None` 表示配置里没写 ⇒ 回退到引擎自己的工作目录
+        /// （AHK `A_WorkingDir`，见 `type1_activate_or_run.ahk:73`）。
+        ///
+        /// # 为什么是 `Option` 而不是空串
+        ///
+        /// 「没写」与「写了空串」在 AHK 里都回退到 `A_WorkingDir`，
+        /// 但保留 `Option` 让这一层不做决定 —— 回退发生在执行层
+        /// （`winexec`），那里才知道真实的 cwd 是什么。
+        working_dir: Option<String>,
+
+        /// 是否以管理员身份启动（配置字段 `runAsAdmin`）。
+        ///
+        /// 对应 AHK `Programs.ahk:163-164`：`if (admin) runAsAdmin(...)`，
+        /// 底层 `Run("*RunAs " target)` ⇒ `ShellExecuteW` verb = `runas`。
+        ///
+        /// 🔴 会触发 UAC。引擎本身由计划任务以最高权限启动，
+        /// 再对目标 exe 发 `runas` 不会复用当前进程，而是新起一个高权限实例 ——
+        /// 与 AHK 行为一致。
+        run_as_admin: bool,
+
+        /// 是否在找不到窗口时**再找一次隐藏窗口**（配置字段 `detectHiddenWindow`）。
+        ///
+        /// # 对应 AHK `WindowUtils.ahk:52-66`
+        ///
+        /// ```ahk
+        /// hwnds := FindWindows(winTitle, ...)
+        /// if ((!hwnds.Length) && isHide) {
+        ///   hwnds := FindHiddenWindows(winTitle)
+        ///   if hwnds.Length {
+        ///     WinShow(hwnds.Get(1))
+        ///     WinActivate(hwnds.Get(1))
+        ///     return true
+        ///   }
+        /// }
+        /// ```
+        ///
+        /// # 用户可见后果
+        ///
+        /// 动作指向「已隐藏 / 最小化到托盘的窗口」时：
+        /// - AHK：能找到并 `WinShow` 出来
+        /// - 修复前的 Rust：只看可见窗口 ⇒ 永远找不到 ⇒ 走「进程在但唤不出」
+        ///   分支 ⇒ 提示「程序在后台运行」
+        ///
+        /// 用户体感是「有些程序按热键唤不出来」。
+        detect_hidden_window: bool,
+
+        /// 是否后台运行（配置字段 `runInBackground`）。
+        ///
+        /// # 对应 AHK `Programs.ahk:146-148`
+        ///
+        /// ```ahk
+        /// if !runInBackground {
+        ///   ActivateDesktop()
+        /// }
+        /// ```
+        ///
+        /// 后台运行时**不**让出焦点 —— 用户要的就是「在后台悄悄起来」，
+        /// 让焦点反而会把他正在用的窗口切走。
+        ///
+        /// # 为什么先只加这一个字段（T1-01 的一部分）
+        ///
+        /// 审计的 T1-01 列了 4 个被丢弃的参数（workingDir / runAsAdmin /
+        /// detectHiddenWindow / runInBackground）。HK-15 只需要这一个，
+        /// 其余三个各自有独立的落地条件（尤其 `runAsAdmin` 涉及提权），
+        /// 一次全加会让本轮的验证面失控。
+        run_in_background: bool,
     },
     /// TypeID 2：系统动作。
     SystemAction {
@@ -80,6 +148,19 @@ pub enum ActionPlan {
     Keyflux {
         /// 强类型动作（见 [`crate::sysaction::KeyfluxAction`]）
         action: crate::sysaction::KeyfluxAction,
+    },
+    /// TypeID 9 的插件动作分支（`actionId` 非空）。
+    ///
+    /// 生成端 `actions.rs:411` 渲染 `PluginAction("<pluginId>", "<actionId>")`；
+    /// 运行时由 `kf-engine` 的动作注册表寻址。
+    ///
+    /// 🔴 T9-01（2026-11-29 审计）：此前没有这个变体，`actionId` 字段也不存在 ⇒
+    /// 插件动作在解析期就被判成 `invalid valueID 9`，用户按键毫无反应。
+    PluginAction {
+        /// 插件 id（`plugin.json` 的 `id`）
+        plugin_id: String,
+        /// 插件内动作 id（`provides.actions[].id`）
+        action_id: String,
     },
 }
 
@@ -182,6 +263,13 @@ impl ActionPlan {
                     target,
                     args: action.args.clone(),
                     win_match,
+                    // HK-15：配置的 `runInBackground` 决定要不要先让出焦点。
+                    run_in_background: action.run_in_background,
+                    // HK-17：配置的 `detectHiddenWindow` 决定要不要再找隐藏窗口。
+                    detect_hidden_window: action.detect_hidden_window,
+                    // T1-01：工作目录与提权。
+                    working_dir: action.working_dir.clone(),
+                    run_as_admin: action.run_as_admin,
                 })
             }
             2 => {
@@ -251,6 +339,31 @@ impl ActionPlan {
                 })
             }
             9 => {
+                // 🔴 T9-01（2026-11-29 审计）：`actionId` 是 type9 的**首选**判据。
+                //
+                // 生成端 `actions.rs:407-417` 的逻辑是：`actionId` 非空 ⇒ 渲染
+                // `PluginAction("<pluginId>", "<actionId>")`；只有它为空时才回落到
+                // `valueID` 查 `KeyFluxToggleSuspend()` 这类内置动作。
+                //
+                // 这里必须同序：先前缺字段 ⇒ 只能看 valueID ⇒ 插件动作的 valueID 是 9
+                // ⇒ `from_value_id(9)` 返回 None ⇒ 报「invalid valueID 9」⇒ 热键没反应。
+                if !action.action_id.is_empty() {
+                    // 生成端格式是 `<pluginId>.<actionId>`，而 `pluginaction` 用冒号分段
+                    // （`plugin:<plugin_id>:<action_id>`）。这里做一次转换再复用同一个解析器，
+                    // 不另写一份拆分逻辑 —— 两份拆分必然漂移。
+                    let normalized = format!(
+                        "{}{}",
+                        crate::pluginaction::PREFIX,
+                        action.action_id.replace('.', ":")
+                    );
+                    let parsed = crate::pluginaction::parse(&normalized).ok_or_else(|| {
+                        PlanError::InvalidValue(format!("plugin actionId {}", action.action_id))
+                    })?;
+                    return Ok(ActionPlan::PluginAction {
+                        plugin_id: parsed.plugin_id.to_string(),
+                        action_id: parsed.action_id.to_string(),
+                    });
+                }
                 let vid = action
                     .action_value_id
                     .ok_or(PlanError::MissingField("actionValueID"))?;
@@ -389,6 +502,62 @@ mod tests {
             action_value_id: value_id,
             ..Default::default()
         }
+    }
+
+    /// 🔴 T9-01（2026-11-29 审计）：`actionId` 是 type9 的**首选**判据。
+    ///
+    /// 生成端 `actions.rs:407-417` 的逻辑：`actionId` 非空 ⇒ 渲染
+    /// `PluginAction("<pluginId>", "<actionId>")`，`valueID` 只是旧式标记。
+    ///
+    /// 历史缺陷：`LegacyAction` 没有 `actionId` 字段 ⇒ serde 静默丢弃 ⇒ 只剩 valueID 9
+    /// ⇒ `from_value_id(9)` 返回 None ⇒ 报「invalid valueID 9」⇒ 用户配的插件动作
+    /// 热键**完全没反应**，而日志看不出真因。
+    #[test]
+    fn type9_action_id_takes_priority_over_value_id() {
+        let h = TestHost::new();
+        let mut a = act(9, Some(9)); // 旧式标记 valueID=9 也在场
+        a.action_id = "quick_switch.goto".into();
+        let p = ActionPlan::from_legacy(&a, &h).expect("插件动作应能解析");
+        match p {
+            ActionPlan::PluginAction {
+                plugin_id,
+                action_id,
+            } => {
+                assert_eq!(plugin_id, "quick_switch");
+                assert_eq!(action_id, "goto");
+            }
+            other => panic!("期望 PluginAction，得到 {other:?}"),
+        }
+    }
+
+    /// 回归护栏：`actionId` 为空时**仍走内置动作**，不能被插件分支劫持。
+    ///
+    /// 出厂配置里 type9 的 8 个内置动作（暂停/重载/退出/设置/进缩写/大写锁定/锁定）
+    /// 都没有 `actionId`，一旦这里误判成插件动作，全部内置 KeyFlux 动作会失效。
+    #[test]
+    fn type9_without_action_id_still_maps_to_builtin() {
+        let h = TestHost::new();
+        let a = act(9, Some(2)); // valueID 2 = Reload
+        let p = ActionPlan::from_legacy(&a, &h).expect("内置动作应能解析");
+        assert_eq!(
+            p,
+            ActionPlan::Keyflux {
+                action: crate::sysaction::KeyfluxAction::Reload
+            }
+        );
+    }
+
+    /// 格式非法的 `actionId` 必须**显式报错**，不能静默当成内置动作。
+    ///
+    /// 没有 `.` 分隔符就无法定位插件动作；静默回落会让「配置写错」表现为
+    /// 「按了没反应」—— 正是 T9-01 那类最难查的症状。
+    #[test]
+    fn type9_malformed_action_id_is_an_error() {
+        let h = TestHost::new();
+        let mut a = act(9, Some(9));
+        a.action_id = "no_dot_here".into();
+        let r = ActionPlan::from_legacy(&a, &h);
+        assert!(r.is_err(), "无分隔符的 actionId 应报错，实际: {r:?}");
     }
 
     #[test]
@@ -548,7 +717,11 @@ mod tests {
         assert!(!ActionPlan::ActivateOrRun {
             target: "x".into(),
             args: None,
-            win_match: WinMatch::default()
+            win_match: WinMatch::default(),
+            run_in_background: false,
+            detect_hidden_window: false,
+            working_dir: None,
+            run_as_admin: false,
         }
         .injects_input());
     }

@@ -110,6 +110,37 @@ pub fn echo(e: kf_core::echo::Echo) -> Result<(), String> {
     post(e.message(), e.wparam() as usize, 0)
 }
 
+/// 把一段文本逐码元注入命令框（等价 AHK `EverythingHost.BoxSendText`）。
+///
+/// # 为什么逐码元 + 间隔
+///
+/// 命令框对 `WM_CHAR` 的处理是「每收到一个码元就更新一次检索词并刷新」，
+/// 一次性塞整串会让它在中途状态上触发多次查询。AHK 实测后定的是
+/// **每个码元间隔 10ms**（`EverythingSession.ahk:297` 的 `BoxSendText`），
+/// 这里保持同一节奏。
+///
+/// # 🔴 调用方必须在后台线程跑
+///
+/// 一个 30 字符的文件名 = 300ms 的 sleep。如果在钩子回调或主循环里同步跑，
+/// 前者会被系统判超时卸载钩子，后者会让整个引擎卡住。
+/// AHK 为此专门改成 `SetTimer(..., -1)` 异步（`EverythingSession.ahk:193-201`：
+/// 「同步占住钩子线程 0.4~0.6s，首次 es 查询被整体推迟」）。
+pub fn box_send_text(text: &str) -> Result<(), String> {
+    // 逐**码元**（u16）而不是逐字符：与 `WM_CHAR` 的载荷粒度一致，
+    // 也避免把非 BMP 字符的代理对拆错。
+    let mut units: Vec<u16> = Vec::new();
+    for ch in text.chars() {
+        let mut buf = [0u16; 2];
+        units.extend_from_slice(ch.encode_utf16(&mut buf));
+    }
+    for u in units {
+        // `WM_CHAR` = 0x0102，与 `echo()` 走同一条通道（命令框只认这一种投递）。
+        post(0x0102, u as usize, 0)?;
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    Ok(())
+}
+
 /// 显示命令框（0x401）。
 pub fn show() -> Result<(), String> {
     post(APP_SHOW, 0, 0)

@@ -29,20 +29,17 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-    SelectObject, SetBkMode, SetTextColor, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DRAW_TEXT_FORMAT, FF_DONTCARE, OUT_DEFAULT_PRECIS, PAINTSTRUCT,
-    PROOF_QUALITY, TRANSPARENT,
+    SelectObject, SetBkMode, SetTextColor, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DRAW_TEXT_FORMAT, FF_DONTCARE, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PROOF_QUALITY, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, RegisterClassW,
-    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW,
-    HWND_TOPMOST, LWA_ALPHA, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
-    WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
+    LWA_ALPHA, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
-use crate::quickswitchui::{
-    anchor_rect, hit_test, HitResult, LayoutSpec, PanelRect, Rect,
-};
+use crate::quickswitchui::{anchor_rect, hit_test, HitResult, LayoutSpec, PanelRect, Rect};
 
 const CLASS_NAME: &str = "KeyFlux_QuickSwitchOverlay";
 
@@ -59,10 +56,10 @@ static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
 //    去比 BGR 像素，永远「背景色未命中」—— 实际绘制一直是对的。
 //
 //    读回验证：`BG = 0x00F5F5E8` 解出 R=E8 G=F5 B=F5，即浅米黄。
-const BG: u32 = 0x00F5_F5E8;         // R=E8 G=F5 B=F5 浅米黄底
+const BG: u32 = 0x00F5_F5E8; // R=E8 G=F5 B=F5 浅米黄底
 const ROW_HOVER: u32 = 0x00DC_EFF5; // R=F5 G=EF B=DC 悬停行（浅蓝）
-const TEXT: u32 = 0x0020_2020;       // R=20 G=20 B=20 近黑文字
-const TEXT_DIM: u32 = 0x0080_8080;   // 灰色（当前未用，留作次要信息）
+const TEXT: u32 = 0x0020_2020; // R=20 G=20 B=20 近黑文字
+const TEXT_DIM: u32 = 0x0080_8080; // 灰色（当前未用，留作次要信息）
 
 /// 当前要绘制的候选（行文本）。
 ///
@@ -156,7 +153,10 @@ impl OverlayWindow {
 
     fn ensure_class() {
         CLASS_REGISTERED.get_or_init(|| {
-            let name: Vec<u16> = CLASS_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+            let name: Vec<u16> = CLASS_NAME
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
             let wc = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(wndproc),
@@ -195,7 +195,10 @@ impl OverlayWindow {
             *c = None;
         }
 
-        let name: Vec<u16> = CLASS_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+        let name: Vec<u16> = CLASS_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
 
         // 🔴 WS_EX_LAYERED 是 SetLayeredWindowAttributes 的前提。
         //    没有它，SetLayeredWindowAttributes 返回 ERROR_INVALID_PARAMETER，
@@ -256,7 +259,6 @@ impl OverlayWindow {
             *h = None;
         }
     }
-
 
     /// 原始窗口句柄（自检用：需要向它投递消息）。
     pub fn raw_hwnd(&self) -> Option<HWND> {
@@ -411,7 +413,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             if !hdc.is_invalid() {
-                let w = PANEL.lock().ok().and_then(|p| *p).map(|p| p.w).unwrap_or(400);
+                let w = PANEL
+                    .lock()
+                    .ok()
+                    .and_then(|p| *p)
+                    .map(|p| p.w)
+                    .unwrap_or(400);
                 paint(hdc, &ps, w);
                 let _ = EndPaint(hwnd, &ps);
             }
@@ -467,7 +474,6 @@ fn hit_row(px: i32, py: i32) -> Option<usize> {
 
 /// 实际绘制：底色 + 每行文本。
 unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, ps: &PAINTSTRUCT, panel_w: i32) {
-
     let spec = SPEC.lock().ok().and_then(|s| *s).unwrap_or_default();
     let rows = ROWS.lock().map(|r| r.clone()).unwrap_or_default();
     let hover = HOVER.lock().ok().and_then(|h| *h);
@@ -544,7 +550,12 @@ unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, ps: &PAINTSTRUCT, panel
             bottom: y + spec.row_h,
         };
         // DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS
-        DrawTextW(hdc, &mut wide, &mut rc, DRAW_TEXT_FORMAT(0x0020 | 0x0004 | 0x8000));
+        DrawTextW(
+            hdc,
+            &mut wide,
+            &mut rc,
+            DRAW_TEXT_FORMAT(0x0020 | 0x0004 | 0x8000),
+        );
 
         // 右侧：附加信息，灰字，右对齐。
         if !extra.is_empty() {
@@ -557,7 +568,12 @@ unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, ps: &PAINTSTRUCT, panel
                 bottom: y + spec.row_h,
             };
             // DT_SINGLELINE | DT_VCENTER | DT_RIGHT
-            DrawTextW(hdc, &mut w2, &mut rc2, DRAW_TEXT_FORMAT(0x0020 | 0x0004 | 0x0002));
+            DrawTextW(
+                hdc,
+                &mut w2,
+                &mut rc2,
+                DRAW_TEXT_FORMAT(0x0020 | 0x0004 | 0x0002),
+            );
         }
     }
 

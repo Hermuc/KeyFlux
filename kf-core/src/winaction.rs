@@ -154,12 +154,23 @@ impl WindowActionId {
     }
 
     /// 该动作需要的按键序列（`sends_system_hotkey` 为真时才有）。
+    ///
+    /// 🔴 T3-01（2026-11-29 审计）：`TaskSwitch` 此前在 `sends_system_hotkey` 里返回
+    /// true，但这里没有对应分支 ⇒ `None` ⇒ 执行期报 NotImplemented。
+    /// 生产配置 `data/config.json` 的 CapsLock `*e` 就是 type3/valueID 4 = TaskSwitch，
+    /// 用户按 `CapsLock+e` 什么都不会发生。
+    ///
+    /// 序列取 AHK `type3_window.ahk:212` 的 `Send("^!{tab}")`（Ctrl+Alt+Tab 的
+    /// 任务视图），与 `KeyFlux.ahk:155` 的 `km.Map("*e", _ => Send("^!{tab}"), taskSwitch)`
+    /// 一致 —— 注意 AHK 给这个键额外挂了 `taskSwitch` 上下文（模式跟随任务视图），
+    /// 那部分在 Rust 侧尚未接线，见审计 HK-02。
     pub fn hotkey_sequence(&self) -> Option<&'static str> {
         match self {
             Self::GoToLastWindow => Some("!{tab}"),
             Self::PrevDesktop => Some("^#{left}"),
             Self::NextDesktop => Some("^#{right}"),
             Self::MoveToNextMonitor => Some("#+{right}"),
+            Self::TaskSwitch => Some("^!{tab}"),
             _ => None,
         }
     }
@@ -398,7 +409,48 @@ mod tests {
         assert_eq!(PrevDesktop.hotkey_sequence(), Some("^#{left}"));
         assert_eq!(NextDesktop.hotkey_sequence(), Some("^#{right}"));
         assert_eq!(MoveToNextMonitor.hotkey_sequence(), Some("#+{right}"));
+        // 🔴 T3-01（2026-11-29 审计）：此前这里**漏了** TaskSwitch，于是它返回 None
+        // 也没人发现 —— 而 `sends_system_hotkey` 却断言它为 true，两个测试各自绿。
+        // 生产后果：按 CapsLock+e 报 NotImplemented，什么都不发生。
+        assert_eq!(TaskSwitch.hotkey_sequence(), Some("^!{tab}"));
         assert_eq!(Minimize.hotkey_sequence(), None);
+    }
+
+    /// 🔴 不变量：凡是 `sends_system_hotkey()` 为真的动作，`hotkey_sequence()`
+    /// **必须**给出序列。
+    ///
+    /// T3-01 正是这两者脱节造成的：一个方法说「我发系统热键」，另一个方法给不出
+    /// 序列，执行期就报 NotImplemented。这条测试把它们绑死，避免再次各说各话。
+    #[test]
+    fn every_system_hotkey_action_has_a_sequence() {
+        use WindowActionId::*;
+        // 全部 16 个变体（与 `all_16_value_ids_map_to_the_right_variant` 同集合）
+        let all = [
+            SmartClose,
+            GoToLastWindow,
+            LoopRelatedWindows,
+            TaskSwitch,
+            PrevDesktop,
+            NextDesktop,
+            MoveToNextMonitor,
+            Minimize,
+            Maximize,
+            Center1200x800,
+            Center1370x930,
+            ToggleTopMost,
+            MakeDraggable,
+            BindWindow,
+            CloseProcesses,
+            CloseSameClass,
+        ];
+        for a in all {
+            if a.sends_system_hotkey() {
+                assert!(
+                    a.hotkey_sequence().is_some(),
+                    "{a:?} 声明发送系统热键，却没有按键序列 —— 执行期会报 NotImplemented"
+                );
+            }
+        }
     }
 
     #[test]

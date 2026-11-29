@@ -252,6 +252,32 @@ impl ExecContext {
     ///
     /// `{{` → 字面量 `{`。注意这与「变量名以 `{` 开头」不同：
     /// `{{name}}` 展开为 `{name}`，不查表。
+    /// 展开模板，但把 `selected` 做 URL 编码（HK-08）。
+    ///
+    /// # 对应 AHK `Functions.ahk:222-224`
+    ///
+    /// ```ahk
+    /// if InStr(args, "://") || InStr(target, "://") {
+    ///   text := URIEncode(text)
+    /// }
+    /// ```
+    ///
+    /// 只在模板含 `://` 时编码 —— 普通动作（`code.exe {selected}`）
+    /// 绝不能编码，否则路径里的空格会变成 `%20`，程序打不开文件。
+    ///
+    /// # 与 [`expand`](Self::expand) 的关系
+    ///
+    /// 编码的是**变量值**，不是展开后的整串 —— 所以不能用
+    /// `expand` 之后再整体编码（那样 `https://` 前缀也会被编码）。
+    /// 这里复制一份上下文、替换 `selected` 的值、再走正常展开。
+    pub fn expand_for_url(&self, template: &str) -> Result<String, ExpandError> {
+        let mut c = self.clone();
+        if let Some(Value::Text(t)) = self.get("selected") {
+            c.set_text("selected", crate::uriencode::uri_encode(t));
+        }
+        c.expand(template)
+    }
+
     pub fn expand(&self, template: &str) -> Result<String, ExpandError> {
         let mut out = String::with_capacity(template.len());
         let chars: Vec<char> = template.chars().collect();
@@ -605,14 +631,45 @@ mod tests {
         assert_eq!(quote_if_space("\"a b\""), "\"a b\"");
     }
 
+    /// 🔴 HK-08：搜索模板必须对选中内容做 URL 编码。
+    ///
+    /// # 这条测试曾经断言「不编码」
+    ///
+    /// 修复前它写的是：
+    /// ```text
+    /// expand("https://bing.com/search?q=%selected%")
+    ///   == "https://bing.com/search?q=中文 关键词"
+    /// ```
+    /// 空格与中文原样进 URL。空格会截断 URL，`&`/`#`/`%` 会破坏查询参数 ——
+    /// 只是浏览器容错让「看起来能用」。
+    ///
+    /// 现在 `expand` 本身仍不编码（它是通用展开器，不知道语义），
+    /// 编码由 `expand_for_url` 负责，调用点在 `planexpand`。
+    /// 所以这里测的是 `expand_for_url`。
     #[test]
-    fn real_world_search_url() {
+    fn real_world_search_url_is_encoded() {
         // bin/behaviors/search/behavior.json:19 的实际模板
         let mut c = ExecContext::new();
         c.set_text("selected", "中文 关键词");
         assert_eq!(
-            c.expand("https://bing.com/search?q=%selected%").unwrap(),
-            "https://bing.com/search?q=中文 关键词"
+            c.expand_for_url("https://bing.com/search?q=%selected%")
+                .unwrap(),
+            "https://bing.com/search?q=%E4%B8%AD%E6%96%87%20%E5%85%B3%E9%94%AE%E8%AF%8D"
+        );
+    }
+
+    /// 通用展开器 `expand` 保持原样 —— 它不知道语义，不该擅自编码。
+    ///
+    /// 这条守住「编码只发生在 URL 上下文」：如果 `expand` 也编码，
+    /// `code.exe {selected}` 的路径空格会变成 `%20`，程序打不开文件。
+    #[test]
+    fn plain_expand_does_not_encode() {
+        let mut c = ExecContext::new();
+        c.set_text("selected", "中文 关键词");
+        assert_eq!(
+            c.expand("{selected}").unwrap(),
+            "中文 关键词",
+            "通用展开不该编码"
         );
     }
 }

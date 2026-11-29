@@ -38,8 +38,20 @@ pub struct ParsedHotkey {
 }
 
 impl ParsedHotkey {
-    /// 转成热键表里的 [`Binding`]。
+    /// 转成热键表里的 [`Binding`]（无窗口守卫）。
     pub fn to_binding(&self, action_id: impl Into<String>) -> Binding {
+        self.to_binding_with_guard(action_id, crate::hotkeyguard::HotkeyGuard::none())
+    }
+
+    /// 转成带窗口守卫的 [`Binding`]（HK-07）。
+    ///
+    /// 守卫来自配置的 `conditionType` + `winTitle`；无守卫时调用
+    /// [`to_binding`](Self::to_binding) 即可。
+    pub fn to_binding_with_guard(
+        &self,
+        action_id: impl Into<String>,
+        guard: crate::hotkeyguard::HotkeyGuard,
+    ) -> Binding {
         Binding {
             action_id: action_id.into(),
             wildcard: self.wildcard,
@@ -47,6 +59,7 @@ impl ParsedHotkey {
             require_ctrl: self.mods.ctrl,
             require_alt: self.mods.alt,
             require_win: self.mods.win,
+            guard,
         }
     }
 }

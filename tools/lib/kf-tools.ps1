@@ -181,9 +181,17 @@ function Invoke-KfReactorStaging {
 # of an error. Fail fast with a message that names the offending processes.
 # The settings panel (KeyFlux.Settings.exe) is not listed: it lives in bin/ui, which the
 # /MIR step re-copies, and it is launched/closed by the engine rather than held open.
+#
+# 🔴 2026-11-29 补 'kf-engine'（审计 T21/BD-01）：计划任务实际跑的是 bin\kf-engine.exe
+#    （实测 Action.Execute = D:\PortableApps\KeyFlux-compiled\bin\kf-engine.exe），
+#    **不是** KeyFlux.exe —— 而本名单此前只有 KeyFlux / KeyFlux-CommandInput。
+#    后果：引擎运行时 make sync-out 会 robocopy 无限重试 bin\kf-engine.exe（自锁），
+#    表现为 make 挂死而非失败，正是本函数要防的那种「静默卡死」。
+#    KeyFlux 保留：'误报病毒时执行这个.bat' 会把 AutoHotkey64.exe 复制成 KeyFlux.exe，
+#    那条自救路径下进程名就是 KeyFlux。
 function Assert-KfEngineStopped {
   [CmdletBinding()]
-  param([string[]]$Name = @('KeyFlux', 'KeyFlux-CommandInput'))
+  param([string[]]$Name = @('KeyFlux', 'kf-engine', 'KeyFlux-CommandInput'))
   $running = @(Get-Process -Name $Name -ErrorAction SilentlyContinue)
   if ($running.Count -eq 0) { return }
   $list = ($running | ForEach-Object { $_.ProcessName + '(' + $_.Id + ')' }) -join ', '

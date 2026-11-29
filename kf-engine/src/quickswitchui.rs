@@ -215,7 +215,13 @@ pub enum HitResult {
 /// `candidate_count` 是实际候选数：行高固定，但最后几行可能没有内容。
 /// 点在空白行上要算 [`HitResult::Inside`]，不能算命中 ——
 /// 否则用户点空白处会跳到某个不相干的目录。
-pub fn hit_test(panel: PanelRect, spec: LayoutSpec, px: i32, py: i32, candidate_count: usize) -> HitResult {
+pub fn hit_test(
+    panel: PanelRect,
+    spec: LayoutSpec,
+    px: i32,
+    py: i32,
+    candidate_count: usize,
+) -> HitResult {
     if px < 0 || py < 0 || px >= panel.w || py >= panel.h {
         return HitResult::Outside;
     }
@@ -726,7 +732,10 @@ mod tests {
         let y = s.chrome_h + 5 * s.row_h;
         assert_eq!(hit_test(p, s, 10, y, 2), HitResult::Inside);
         // 第 1 行仍在范围内。
-        assert_eq!(hit_test(p, s, 10, s.chrome_h + s.row_h, 2), HitResult::Row(1));
+        assert_eq!(
+            hit_test(p, s, 10, s.chrome_h + s.row_h, 2),
+            HitResult::Row(1)
+        );
     }
 
     /// 零候选时任何点击都不命中。

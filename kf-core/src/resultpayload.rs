@@ -103,6 +103,26 @@ pub fn encode_payload(items: &[Item], selected: i32, style: RowStyle) -> Vec<u8>
 ///
 /// 这是 `abbrchain` 与命令框之间的接缝：候选命令名作 title，备注作 subtitle，
 /// 版式固定单行。
+/// 只对 ASCII 字母转大写，其余字符原样保留。
+///
+/// # 为什么不用 `str::to_uppercase`
+///
+/// 它对部分字符会**改变长度**（`ß` → `SS`、`ﬁ` → `FI`）。候选名要用于
+/// 显示副本，长度一变就与真实命令对不上（用户看到的和实际执行的不是一个东西）。
+///
+/// AHK 的 `StrUpper` 对 ASCII 是逐字符映射，不改变长度；这里保持同一语义。
+fn uppercase_ascii_only(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_ascii() {
+                c.to_ascii_uppercase()
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+
 pub fn candidates_to_payload(
     candidates: &[crate::abbrsuggest::Candidate],
     selected: i32,
@@ -110,7 +130,23 @@ pub fn candidates_to_payload(
     let items: Vec<Item> = candidates
         .iter()
         .map(|c| Item {
-            title: c.command.clone(),
+            // 🔴 HK-02（2026-11-29 审计，编号重复的第二条）：候选名要**大写显示**。
+            //
+            // AHK `AbbrSuggest.ahk:150-155` 的 `_ViewOf`：
+            // ```ahk
+            // view.Push([StrUpper(it[1]), it[2]])   ; 显示副本转大写
+            // ```
+            // 注释说明了为什么只做副本而不改数据：
+            //   「命令框的既有惯例就是大写（查询区那行由 `CharUpperW` 渲染，
+            //     见 backend_gdi 的 query 文本绘制），列表跟着它才对得上；
+            //     但执行必须拿**原始小写命令**去查 `CommandResolver.Table`（表键是小写）」
+            //
+            // 所以这里**只转 title**，`c.command` 本身不动 —— 执行路径仍用小写查表。
+            //
+            // 🔴 只对 ASCII 转大写：`str::to_uppercase` 对 `ß` 会变成 `SS`（长度变化），
+            //    将来若允许非 ASCII 缩写，显示副本会与真实命令错位。
+            //    这条与审计建议一致，也与 AHK `StrUpper` 对 ASCII 的行为等价。
+            title: uppercase_ascii_only(&c.command),
             subtitle: c.note.clone(),
         })
         .collect();
@@ -128,6 +164,47 @@ mod tests {
         assert_eq!(&PAYLOAD_MAGIC_V2.to_le_bytes(), b"KFR2");
     }
 
+    /// 🔴 HK-02（第二条）：候选名以**大写**显示，但原命令保持小写。
+    ///
+    /// AHK `AbbrSuggest.ahk:150-155` 的 `_ViewOf` 只转显示副本；
+    /// `this.Items` 保持原样供执行查表（表键是小写）。
+    /// 如果哪天有人「顺手」把 `Candidate.command` 也改成大写，
+    /// 执行时查不到表 ⇒ 用户按回车什么都不发生。
+    #[test]
+    fn candidate_titles_are_uppercased_but_commands_stay_lowercase() {
+        let cands = vec![
+            crate::abbrsuggest::Candidate {
+                command: "cw".into(),
+                note: "copy word".into(),
+            },
+            crate::abbrsuggest::Candidate {
+                command: "se".into(),
+                note: String::new(),
+            },
+        ];
+        let p = candidates_to_payload(&cands, 0);
+        let text = String::from_utf8_lossy(&p);
+        assert!(text.contains("CW"), "标题应为大写 CW");
+        assert!(text.contains("SE"), "标题应为大写 SE");
+        // 原命令未被修改 —— 这是执行路径的前提。
+        assert_eq!(cands[0].command, "cw", "Candidate.command 必须保持小写");
+    }
+
+    /// `uppercase_ascii_only` 不改变长度（`ß` 不能被扩成 `SS`）。
+    ///
+    /// 这条守的是审计里点名的风险：非 ASCII 缩写若将来被允许，
+    /// 显示副本与真实命令必须仍是「同一个东西的大小写变体」，不能变长。
+    #[test]
+    fn uppercase_ascii_only_preserves_non_ascii_length() {
+        assert_eq!(uppercase_ascii_only("cw"), "CW");
+        assert_eq!(uppercase_ascii_only("a1b2"), "A1B2");
+        // 非 ASCII 原样保留，长度不变。
+        let s = "ß";
+        assert_eq!(uppercase_ascii_only(s), "ß", "ß 不能变成 SS");
+        assert_eq!(uppercase_ascii_only("ß").chars().count(), 1);
+        // 混合：ASCII 转，非 ASCII 留。
+        assert_eq!(uppercase_ascii_only("aßb"), "AßB");
+    }
     #[test]
     fn empty_payload_is_exactly_header() {
         let p = encode_payload(&[], -1, RowStyle::Stacked);

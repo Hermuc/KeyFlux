@@ -31,6 +31,8 @@ pub enum TrayCommand {
     Reload,
     /// 打开设置面板
     Settings,
+    /// 窗口探测器：显示鼠标下窗口的类名/标题/进程名（HK-18）。
+    WindowSpy,
     /// 退出引擎
     Exit,
 }
@@ -69,9 +71,46 @@ mod imp {
 
     /// 菜单项 id。
     const ID_PAUSE: usize = 1001;
+
+    /// 托盘左键单击执行的菜单项 id（对应 AHK `A_TrayMenu.Default`）。
+    ///
+    /// # 对应 AHK（HK-19，2026-11-29 审计）
+    ///
+    /// `KeyFlux.ahk:281-282`：
+    /// ```ahk
+    /// A_TrayMenu.Default := Translation().menu_pause   ; 左键单击 = 暂停
+    /// A_TrayMenu.ClickCount := 1                        ; 单击即触发，不弹菜单
+    /// ```
+    ///
+    /// AHK 的 `Default` 是**可改的**（右键菜单里点某一项会把它设为默认）。
+    /// Rust 侧先前把 `WM_LBUTTONUP` 硬编码成 `TogglePause` —— 当前行为恰好与
+    /// AHK 默认值一致，但**没有可配置性**，将来加「设为默认项」就是死路。
+    ///
+    /// 用 `AtomicUsize` 而不是 `static mut`：托盘 wndproc 在 UI 线程，
+    /// 而设置默认项可能来自主循环 —— 跨线程读必须原子。
+    static DEFAULT_ITEM: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(ID_PAUSE);
+
+    /// 当前默认项 id。
+    pub(super) fn default_item() -> usize {
+        DEFAULT_ITEM.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    // 审计只要求「加 `DEFAULT_ITEM` 并让左键读它分发」，这里不提供 `set_default_item`：
+    // AHK 的「设为默认项」交互（右键菜单点某项）Rust 侧还没做，
+    // 提前加一个没人调的 setter 只会变成死代码（clippy `-D warnings` 会拦）。
+    // 真要做「设为默认项」时再加，那时它会有真实调用点。
+
     const ID_RELOAD: usize = 1002;
     const ID_SETTINGS: usize = 1003;
     const ID_EXIT: usize = 1004;
+    /// 窗口探测器（HK-18）。
+    ///
+    /// 编号 1005 与 AHK 的菜单顺序无关 —— `WM_COMMAND` 只按 ID 派发。
+    /// AHK 侧 `menu_window_spy` 是第 5 项（暂停/退出/重载/设置/WindowSpy），
+    /// 但 Rust 的菜单顺序本来就不一样（暂停/重载/设置/分隔/退出），
+    /// 这里不为对齐顺序而重排 —— 用户按文字点，不按位置。
+    const ID_WINDOWSPY: usize = 1005;
 
     /// 托盘图标 id。
     const ICON_ID: u32 = 1;
@@ -162,12 +201,24 @@ mod imp {
     unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             WM_TRAYICON => {
-                // 只处理右键抬起；左键单击 AHK 版是「暂停」，这里保持一致
                 let ev = lp.0 as u32;
                 if ev == WM_RBUTTONUP {
                     unsafe { show_menu(hwnd) };
                 } else if ev == windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP {
-                    unsafe { send(TrayCommand::TogglePause) };
+                    // 🔴 HK-19：左键执行**默认项**，不是硬编码暂停。
+                    //
+                    // AHK `KeyFlux.ahk:281-282` 用 `A_TrayMenu.Default` +
+                    // `ClickCount := 1`：单击直接触发默认项，不弹菜单。
+                    // 默认值当前就是「暂停」，与旧行为等价，但这里走同一张表 ——
+                    // 将来加「设为默认项」不用再改这里。
+                    match imp::default_item() {
+                        ID_RELOAD => unsafe { send(TrayCommand::Reload) },
+                        ID_SETTINGS => unsafe { send(TrayCommand::Settings) },
+                        ID_WINDOWSPY => unsafe { send(TrayCommand::WindowSpy) },
+                        ID_EXIT => unsafe { send(TrayCommand::Exit) },
+                        // 含 ID_PAUSE 与任何异常值：暂停是安全的兜底。
+                        _ => unsafe { send(TrayCommand::TogglePause) },
+                    }
                 }
                 LRESULT(0)
             }
@@ -176,6 +227,7 @@ mod imp {
                     ID_PAUSE => unsafe { send(TrayCommand::TogglePause) },
                     ID_RELOAD => unsafe { send(TrayCommand::Reload) },
                     ID_SETTINGS => unsafe { send(TrayCommand::Settings) },
+                    ID_WINDOWSPY => unsafe { send(TrayCommand::WindowSpy) },
                     ID_EXIT => unsafe { send(TrayCommand::Exit) },
                     _ => {}
                 }
@@ -213,6 +265,10 @@ mod imp {
         let _ = unsafe { AppendMenuW(menu, pause_flags, ID_PAUSE, w!("暂停 / 恢复")) };
         let _ = unsafe { AppendMenuW(menu, MF_STRING, ID_RELOAD, w!("重新加载配置")) };
         let _ = unsafe { AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("设置")) };
+        // 🔴 HK-18：窗口探测器放在「设置」之后、分隔线之前。
+        //
+        // 它和「设置」同属工具类，与下面「退出」这种终止操作分开。
+        let _ = unsafe { AppendMenuW(menu, MF_STRING, ID_WINDOWSPY, w!("查看窗口标识符")) };
         let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
         let _ = unsafe { AppendMenuW(menu, MF_STRING, ID_EXIT, w!("退出")) };
 
@@ -358,3 +414,38 @@ pub fn spawn(_tx: std::sync::mpsc::Sender<TrayCommand>) -> std::io::Result<()> {
 
 #[cfg(not(windows))]
 pub fn set_paused(_paused: bool) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 🔴 HK-19：托盘左键默认项必须是「暂停」（AHK `KeyFlux.ahk:281`）。
+    ///
+    /// AHK 写的是 `A_TrayMenu.Default := Translation().menu_pause`。
+    /// 改这个默认值会改变用户单击托盘图标的**主要**行为 ——
+    /// 用户习惯了「单击=暂停」，改成别的会以为程序坏了。
+    ///
+    /// 这条测试把默认值钉住：将来若有人加「设为默认项」功能，
+    /// 至少要显式意识到默认值变了。
+    #[test]
+    fn default_tray_item_is_pause() {
+        assert_eq!(
+            imp::default_item(),
+            1001,
+            "默认项应为 ID_PAUSE（AHK menu_pause）"
+        );
+    }
+
+    /// 默认项必须是菜单里真实存在的 id。
+    ///
+    /// 指向不存在的 id 会让左键变成死键（点了没反应），
+    /// 那比「还是暂停」糟得多 —— 用户会以为托盘坏了。
+    #[test]
+    fn default_tray_item_matches_a_real_menu_id() {
+        let id = imp::default_item();
+        assert!(
+            id == 1001 || id == 1002 || id == 1003 || id == 1004,
+            "默认项 {id} 不在菜单 id 集合里"
+        );
+    }
+}

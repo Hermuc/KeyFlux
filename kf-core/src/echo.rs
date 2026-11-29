@@ -296,5 +296,4 @@ mod tests {
         assert_eq!(echo_terminal_char('😀'), Some(Echo::Char(0xDE00)));
         assert_eq!(echo_terminal_char('g'), Some(Echo::Char(0x67)));
     }
-
 }

@@ -49,6 +49,25 @@ pub const QUERY_SYNC_MS: u64 = 40;
 /// 逐行 FileExist 拖死引擎线程，且 0x406 载荷超 4 MiB 被静默拒绝（不出列表）。
 pub const MAX_RESULTS: u32 = 1000;
 
+/// 「打开选中项」的去抖窗口（毫秒）。
+///
+/// 对应 AHK `EverythingSession.DEBOUNCE_MS`（`EverythingSession.ahk:393` 引用）。
+///
+/// # 为什么需要
+///
+/// `{Enter}` 在引擎模板里是 `KeyOpt("{Enter}", "N")` —— 只保留 OnKeyDown 通知、
+/// **不吞键**（`templates/keyflux.tmpl:134`）。于是长按/连击会产生多次通知。
+/// 旧实现没有守卫，每次都 `explorer.exe ...`；而高亮项路径为空或已失效时
+/// `explorer.exe ""` 会打开资源管理器的默认「文档」目录 ⇒
+/// 用户看到**成批同标题窗口**弹出来（2026-09-30 真实故障）。
+///
+/// # 为什么 400 而不是更短
+///
+/// 按键自动重复的首次延迟通常 250~500ms（系统设置默认 500ms）。
+/// 400ms 能挡住绝大多数连击，又不至于让用户正常按两次回车时
+/// 第二次被误吞（那会显得「回车偶尔没反应」）。
+pub const DEBOUNCE_MS: u64 = 400;
+
 /// 会话状态。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum State {
@@ -296,9 +315,23 @@ impl Session {
         if path.trim().is_empty() {
             return None;
         }
-        // 连击去抖：同一路径 300ms 内只开一次。
-        if let Some((t, p)) = &self.last_open {
-            if p == path && now.duration_since(*t) < Duration::from_millis(300) {
+        // 🔴 ESE-10（2026-11-29 审计）：去抖**不看路径**，只看时间。
+        //
+        // AHK `EverythingSession.ahk:393`：
+        // ```ahk
+        // if (A_TickCount - this.lastOpenTick < EverythingSession.DEBOUNCE_MS)
+        //   return false
+        // ```
+        // `DEBOUNCE_MS` = 400。注意它只比时间戳，**不比较路径** ——
+        // 因为真实故障是「按住回车」产生的一串通知，那些通知的路径可能
+        // 因为高亮被同步移动而不同，按路径比较就漏掉了。
+        //
+        // 旧实现是「同一路径 300ms」，两个参数都不对：
+        //   · 300 vs 400 —— 阈值偏小，连击仍能漏过去
+        //   · 按路径比较 —— 高亮在连击间隙变化时去抖完全失效
+        // 后果就是 AHK 注释里记录的真实故障：「成批弹出资源管理器窗口」。
+        if let Some((t, _)) = &self.last_open {
+            if now.duration_since(*t) < Duration::from_millis(DEBOUNCE_MS) {
                 return None;
             }
         }
@@ -333,6 +366,64 @@ mod tests {
         assert_eq!(s.state(), State::Active);
     }
 
+    /// 🔴 ESE-10：去抖**不看路径**，只看时间（AHK `:393`）。
+    ///
+    /// # 为什么这条测试重要
+    ///
+    /// 旧实现是「同一路径 300ms 内只开一次」。真实故障是「按住回车」，
+    /// 那串通知的路径**可能因为高亮被同步移动而不同** —— 按路径比较时
+    /// 去抖完全失效，每次都 `explorer.exe ...`，用户看到成批窗口弹出来。
+    ///
+    /// 所以这里刻意用**不同路径**验证：第二次也必须被挡。
+    #[test]
+    fn open_debounce_ignores_path_and_only_checks_time() {
+        let mut s = armed();
+        s.on_char(' '); // 进搜索
+        let t0 = Instant::now();
+        assert!(s.try_open("C:\\a\\one.txt", t0).is_some(), "首次应放行");
+        // 不同路径，但距上次只有 100ms —— 仍要拒绝。
+        let t1 = t0 + Duration::from_millis(100);
+        assert!(
+            s.try_open("C:\\a\\two.txt", t1).is_none(),
+            "去抖必须不看路径：连击时高亮可能已变化"
+        );
+        // 同一路径也一样拒绝。
+        assert!(s.try_open("C:\\a\\one.txt", t1).is_none());
+    }
+
+    /// 去抖窗口是 400ms（AHK `DEBOUNCE_MS`），不是 300。
+    #[test]
+    fn open_debounce_window_is_400ms() {
+        assert_eq!(
+            DEBOUNCE_MS, 400,
+            "与 AHK EverythingSession.DEBOUNCE_MS 一致"
+        );
+
+        let mut s = armed();
+        s.on_char(' ');
+        let t0 = Instant::now();
+        assert!(s.try_open("p", t0).is_some());
+        // 399ms：仍拒绝
+        assert!(s.try_open("p", t0 + Duration::from_millis(399)).is_none());
+        // 400ms：放行（边界是 >=，不是 >）
+        assert!(
+            s.try_open("p", t0 + Duration::from_millis(400)).is_some(),
+            "到点应放行，否则用户会觉得回车偶尔没反应"
+        );
+    }
+
+    /// 空路径永远拒绝 —— 这是「成批文档窗口」的直接来源。
+    ///
+    /// `explorer.exe ""` 会打开默认「文档」目录，所以空路径必须在
+    /// 到达 explorer 之前就被挡下（AHK `:401`）。
+    #[test]
+    fn open_rejects_empty_path() {
+        let mut s = armed();
+        s.on_char(' ');
+        let t0 = Instant::now();
+        assert!(s.try_open("", t0).is_none());
+        assert!(s.try_open("   ", t0).is_none(), "纯空白同样拒绝");
+    }
     #[test]
     fn trigger_key_after_other_char_does_not_enter_search() {
         // 用户先打了字母再按空格：不该进搜索模式。

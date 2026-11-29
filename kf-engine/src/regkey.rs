@@ -137,7 +137,9 @@ pub fn read_string(key_path: &str, value_name: Option<&str>) -> Result<Option<St
     }
     // REG_SZ 是 UTF-16LE，末尾带 NUL。按 u16 解读再转 String。
     let units: Vec<u16> = buf
-        .as_chunks::<2>().0.iter()
+        .as_chunks::<2>()
+        .0
+        .iter()
         .map(|c| u16::from_le_bytes(*c))
         .take_while(|&u| u != 0)
         .collect();

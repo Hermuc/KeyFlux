@@ -15,11 +15,15 @@ fn main() {
     let only_engine = r.only_in_engine();
     if !only_declared.is_empty() {
         println!("✗ 声明了但引擎没注册（用户按键会没反应）:");
-        for c in &only_declared { println!("    {c}"); }
+        for c in &only_declared {
+            println!("    {c}");
+        }
     }
     if !only_engine.is_empty() {
         println!("✗ 引擎注册了但没声明（幽灵条目）:");
-        for c in &only_engine { println!("    {c}"); }
+        for c in &only_engine {
+            println!("    {c}");
+        }
     }
     if r.is_consistent() {
         println!("✓ ABBR RECONCILE: PASS");

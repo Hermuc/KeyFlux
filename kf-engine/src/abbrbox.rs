@@ -34,7 +34,7 @@
 //!
 //! 全是原子操作，钩子回调里不会加锁（`LowLevelHooksTimeout` 的硬约束）。
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 /// 默认作用域：CapsLock 命令框。
@@ -59,6 +59,28 @@ pub struct AbbrBox {
 
     /// 下一次 `request_open` 用的作用域。读后复位为 [`SCOPE_CAPSLOCK`]。
     scope: Mutex<&'static str>,
+
+    /// 当前候选列表（缩写建议层的最新一批）。
+    ///
+    /// # 🔴 为什么要存（HK-03，2026-11-29 审计）
+    ///
+    /// AHK 的候选列表可以 ↑↓ 导航、回车选中（`MakeCapsHook` 给 Up/Down/Enter
+    /// 都设了 `KeyOpt(..., "N")`，注释写明「供插件下拉列表导航」）。
+    /// Rust 侧先前**不保存候选**，那三个键在非搜索会话里被直接丢弃 ——
+    /// 用户看到候选列表却无法选择，只能用鼠标点。
+    ///
+    /// 存的是 `Candidate` 而非仅名字：选中后要执行的是候选对应的动作，
+    /// 名字不足以定位（同名候选可能属于不同作用域）。
+    candidates: Mutex<Vec<kf_core::abbrsuggest::Candidate>>,
+
+    /// 当前高亮序号（`candidates` 的下标）。空列表时无意义。
+    selected: AtomicUsize,
+
+    /// 待提交的候选名（回车选中）。主循环取走后复用「打完整缩写」的执行链。
+    ///
+    /// 用 `Mutex<Option<String>>` 而非标志 + 另存名字：两者要一起原子地取，
+    /// 分开放会出现「标志被取走、名字还没读到」的窗口。
+    submit: Mutex<Option<String>>,
 }
 
 impl AbbrBox {
@@ -75,6 +97,9 @@ impl AbbrBox {
             needs_focus: AtomicBool::new(false),
             focus_tries: AtomicU32::new(0),
             scope: Mutex::new(SCOPE_CAPSLOCK),
+            candidates: Mutex::new(Vec::new()),
+            selected: AtomicUsize::new(0),
+            submit: Mutex::new(None),
         }
     }
 
@@ -220,12 +245,184 @@ impl Default for AbbrBox {
 }
 
 /// 进程内唯一的命令框状态。
+impl AbbrBox {
+    // ───────────────────────── 候选导航（HK-03）─────────────────────────
+
+    /// 记录最新一批候选，并把高亮复位到第 0 项。
+    ///
+    /// 每次候选列表变化（用户继续打字）都要调 —— 高亮不复位的话，
+    /// 用户打了 3 个字、高亮停在第 5 项，新列表可能只有 2 项，越界。
+    pub fn set_candidates(&self, list: Vec<kf_core::abbrsuggest::Candidate>) {
+        if let Ok(mut g) = self.candidates.lock() {
+            *g = list;
+        }
+        self.selected.store(0, Ordering::SeqCst);
+    }
+
+    /// 当前候选列表的条数。
+    pub fn candidate_count(&self) -> usize {
+        self.candidates.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    /// 当前高亮序号。
+    pub fn selected_index(&self) -> usize {
+        self.selected.load(Ordering::SeqCst)
+    }
+
+    /// 移动高亮并返回新序号。空列表返回 0。
+    ///
+    /// # 为什么循环滚动
+    ///
+    /// 与 `esession::move_selection` 同款语义（AHK 的 `Move` 也是循环的）：
+    /// 在第一项按 ↑ 跳到末项，比「停住不动」更符合下拉列表的直觉。
+    pub fn move_selection(&self, delta: i32) -> usize {
+        let n = self.candidate_count();
+        if n == 0 {
+            self.selected.store(0, Ordering::SeqCst);
+            return 0;
+        }
+        let cur = self.selected.load(Ordering::SeqCst) as i64;
+        let mut s = cur + delta as i64;
+        if s < 0 {
+            s = n as i64 - 1;
+        } else if s >= n as i64 {
+            s = 0;
+        }
+        let s = s as usize;
+        self.selected.store(s, Ordering::SeqCst);
+        s
+    }
+
+    /// 取当前高亮的候选（克隆一份）。空列表或越界返回 `None`。
+    pub fn selected_candidate(&self) -> Option<kf_core::abbrsuggest::Candidate> {
+        let idx = self.selected.load(Ordering::SeqCst);
+        let g = self.candidates.lock().ok()?;
+        g.get(idx).cloned()
+    }
+
+    /// 请求提交某个候选（回车选中）。
+    pub fn request_submit(&self, command: String) {
+        if let Ok(mut g) = self.submit.lock() {
+            *g = Some(command);
+        }
+    }
+
+    /// 取走待提交的候选名。
+    pub fn take_submit(&self) -> Option<String> {
+        self.submit.lock().ok().and_then(|mut g| g.take())
+    }
+
+    /// 清空候选、高亮与待提交请求（会话结束时调）。
+    ///
+    /// 🔴 三者必须一起清。只清候选不清 `submit` 的后果：会话结束时刚好有一次
+    /// 回车请求没被消费，下次会话一开主循环就把它执行了 —— 用户没按任何键，
+    /// 却跑了一条命令。`clear_candidates_resets_everything` 这条测试抓到了
+    /// 第一版实现的这个漏洞。
+    pub fn clear_candidates(&self) {
+        if let Ok(mut g) = self.candidates.lock() {
+            g.clear();
+        }
+        self.selected.store(0, Ordering::SeqCst);
+        if let Ok(mut g) = self.submit.lock() {
+            *g = None;
+        }
+    }
+}
+
 pub static ABBR: AbbrBox = AbbrBox::new();
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    // ───────────────────── 候选导航（HK-03）─────────────────────
+
+    fn cand(name: &str) -> kf_core::abbrsuggest::Candidate {
+        kf_core::abbrsuggest::Candidate {
+            command: name.to_string(),
+            note: String::new(),
+        }
+    }
+
+    /// 设置候选后高亮复位到 0。
+    ///
+    /// 🔴 这条守的是「用户继续打字」的场景：上一批有 6 项、高亮停在 5，
+    /// 新一批只有 2 项 —— 不复位就会越界，回车拿到 None 或错误的项。
+    #[test]
+    fn set_candidates_resets_selection_to_zero() {
+        let b = AbbrBox::new();
+        b.set_candidates(vec![cand("a"), cand("b"), cand("c")]);
+        b.move_selection(1);
+        b.move_selection(1);
+        assert_eq!(b.selected_index(), 2);
+
+        // 新一批更短 —— 高亮必须回到 0，否则 2 越界。
+        b.set_candidates(vec![cand("x"), cand("y")]);
+        assert_eq!(b.selected_index(), 0, "新候选必须复位高亮");
+        assert_eq!(b.candidate_count(), 2);
+    }
+
+    /// ↑↓ 循环滚动，与 `esession::move_selection` 同语义（AHK `Move` 也循环）。
+    #[test]
+    fn move_selection_wraps_around_both_ends() {
+        let b = AbbrBox::new();
+        b.set_candidates(vec![cand("a"), cand("b"), cand("c")]);
+
+        assert_eq!(b.move_selection(1), 1);
+        assert_eq!(b.move_selection(1), 2);
+        assert_eq!(b.move_selection(1), 0, "末项再 ↓ 回到首项");
+        assert_eq!(b.move_selection(-1), 2, "首项再 ↑ 跳到末项");
+    }
+
+    /// 空列表时移动无副作用，返回 0。
+    #[test]
+    fn move_selection_on_empty_list_is_safe() {
+        let b = AbbrBox::new();
+        assert_eq!(b.candidate_count(), 0);
+        assert_eq!(b.move_selection(1), 0);
+        assert_eq!(b.move_selection(-1), 0);
+        assert!(b.selected_candidate().is_none());
+    }
+
+    /// 取当前高亮的候选；越界返回 None。
+    #[test]
+    fn selected_candidate_returns_the_highlighted_one() {
+        let b = AbbrBox::new();
+        b.set_candidates(vec![cand("first"), cand("second")]);
+        assert_eq!(
+            b.selected_candidate().map(|c| c.command),
+            Some("first".into())
+        );
+        b.move_selection(1);
+        assert_eq!(
+            b.selected_candidate().map(|c| c.command),
+            Some("second".into())
+        );
+    }
+
+    /// 提交请求只消费一次（回车按下 + 抬起不能执行两次）。
+    #[test]
+    fn take_submit_consumes_once() {
+        let b = AbbrBox::new();
+        assert_eq!(b.take_submit(), None);
+        b.request_submit("cw".into());
+        assert_eq!(b.take_submit(), Some("cw".into()));
+        assert_eq!(b.take_submit(), None, "取走后必须为空，否则重复执行");
+    }
+
+    /// 清空候选同时复位高亮与提交请求。
+    #[test]
+    fn clear_candidates_resets_everything() {
+        let b = AbbrBox::new();
+        b.set_candidates(vec![cand("a"), cand("b")]);
+        b.move_selection(1);
+        b.request_submit("a".into());
+
+        b.clear_candidates();
+        assert_eq!(b.candidate_count(), 0);
+        assert_eq!(b.selected_index(), 0);
+        assert_eq!(b.take_submit(), None, "会话结束必须清掉残留提交");
+    }
     /// 打开请求带作用域，取出后复位为 capslock。
     #[test]
     fn take_open_returns_scope_and_resets() {

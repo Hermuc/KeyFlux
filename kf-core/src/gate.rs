@@ -237,7 +237,32 @@ impl Gate {
     /// 处理一个按键事件，给出「拦不拦 + 做什么」。
     ///
     /// **绝不阻塞**：全部是内存查表 + 状态机推进。
+    /// 判定一次按键（不看窗口守卫）。
+    ///
+    /// 等价于 `decide_with_window(ev, mods, None)` —— 有守卫的绑定会因
+    /// 「窗口未知」被拦下（见 `HotkeyGuard::allows`）。
     pub fn decide(&mut self, ev: KeyEvent, mods: Mods) -> Decision {
+        self.decide_with_window(ev, mods, None)
+    }
+
+    /// 判定一次按键，带前台窗口信息（HK-07 的窗口守卫）。
+    ///
+    /// # 为什么是独立方法而不是改 `decide` 的签名
+    ///
+    /// `decide` 有 40+ 个调用点，绝大多数是测试，它们不关心窗口。
+    /// 改签名会让全部测试加一个 `None` 参数 —— 噪声大、易错，
+    /// 而这个参数只在**主循环**那一个调用点有意义。
+    ///
+    /// # `window` 传 `None` 的含义
+    ///
+    /// 「当前不知道前台窗口」。无守卫的绑定照常通过（生产配置 259 条全无守卫），
+    /// 有守卫的被拦下 —— 无法确认条件时不该放行。
+    pub fn decide_with_window(
+        &mut self,
+        ev: KeyEvent,
+        mods: Mods,
+        window: Option<&crate::winaction::WindowInfo>,
+    ) -> Decision {
         let vk = match ev {
             KeyEvent::Down { vk, .. } | KeyEvent::Up { vk, .. } => vk,
         };
@@ -324,7 +349,15 @@ impl Gate {
         }
 
         // 4. 查当前模式表
-        match self.registry.lookup(vk, mods) {
+        // 🔴 HK-07：查表时按窗口守卫筛选。
+        //
+        // `lookup_with` 的谓词在**修饰符匹配之后、返回之前**执行，
+        // 所以「精确修饰符但守卫不过」会继续尝试「通配修饰符且守卫过」的那条 ——
+        // 这正是 AHK `ActionList.Run()` 的「取第一个条件命中的」语义。
+        match self
+            .registry
+            .lookup_with(vk, mods, |b| b.guard.allows(window))
+        {
             Some(b) => {
                 if b.action_id.is_empty() {
                     Decision::Swallow
@@ -432,9 +465,68 @@ mod tests {
             require_ctrl: false,
             require_alt: false,
             require_win: false,
+            guard: Default::default(),
         }
     }
 
+    /// 🔴 HK-07：带守卫的绑定在条件不满足时**不触发**。
+    ///
+    /// 这条测试守的是「多做」类缺陷：没有守卫时，用户在设置面板给某动作
+    /// 设了「仅 Chrome 生效」，Rust 会在**所有**窗口触发 ——
+    /// 比「不生效」更难察觉。
+    #[test]
+    fn guarded_binding_is_blocked_when_condition_fails() {
+        use crate::winaction::WindowInfo;
+        let mut g = Gate::new();
+        let m = g.registry.add_mode();
+        g.leader.bind_leader(VK_CAPS, m);
+        // 绑定 `*i`，守卫要求前台是 chrome.exe
+        let mut b = binding("CapsLock:*i");
+        b.guard = crate::hotkeyguard::HotkeyGuard::from_config(1, Some("ahk_exe chrome.exe"));
+        g.registry.table_mut(m).insert(VK_I, b);
+
+        g.decide(down(VK_CAPS, 0), no_mods());
+
+        // 前台是记事本 ⇒ 守卫不通过 ⇒ 不该触发
+        let notepad = WindowInfo {
+            title: "记事本".into(),
+            class: "Notepad".into(),
+            exe: "notepad.exe".into(),
+        };
+        let d = g.decide_with_window(down(VK_I, 100), no_mods(), Some(&notepad));
+        assert_eq!(d, Decision::Pass, "守卫不满足时不该触发动作");
+
+        // 前台是 Chrome ⇒ 守卫通过 ⇒ 触发
+        let chrome = WindowInfo {
+            title: "Chrome".into(),
+            class: "Chrome_WidgetWin_1".into(),
+            exe: "chrome.exe".into(),
+        };
+        let d2 = g.decide_with_window(down(VK_I, 200), no_mods(), Some(&chrome));
+        assert_eq!(
+            d2,
+            Decision::SwallowAndRun {
+                action_id: "CapsLock:*i".into()
+            },
+            "守卫满足时应触发"
+        );
+    }
+
+    /// 无守卫的绑定不受窗口影响 —— 生产配置 248 条全是这种。
+    #[test]
+    fn unguarded_binding_ignores_window() {
+        let mut g = gate_with_mode();
+        g.decide(down(VK_CAPS, 0), no_mods());
+        // 传 None（窗口未知）也要能触发
+        let d = g.decide_with_window(down(VK_I, 100), no_mods(), None);
+        assert_eq!(
+            d,
+            Decision::SwallowAndRun {
+                action_id: "CapsLock:*i".into()
+            },
+            "无守卫时窗口未知也要触发"
+        );
+    }
     fn gate_with_mode() -> Gate {
         let mut g = Gate::new();
         let m = g.registry.add_mode();
@@ -960,7 +1052,13 @@ mod tests {
         g.leader.bind_leader(0x46, 1); // 兼容：wildcard = true（任意修饰符）
 
         // 无修饰符的 f → 进入挂起
-        let d = g.decide(KeyEvent::Down { vk: 0x46, at_ms: 1000 }, Mods::default());
+        let d = g.decide(
+            KeyEvent::Down {
+                vk: 0x46,
+                at_ms: 1000,
+            },
+            Mods::default(),
+        );
         assert!(d.blocks(), "裸 f 应被吞（进入挂起）");
 
         // Shift+F → 也进入挂起（wildcard = true）
@@ -968,8 +1066,14 @@ mod tests {
         g2.registry.enter(1);
         g2.leader.bind_leader(0x46, 1);
         let d2 = g2.decide(
-            KeyEvent::Down { vk: 0x46, at_ms: 1000 },
-            Mods { shift: true, ..Default::default() },
+            KeyEvent::Down {
+                vk: 0x46,
+                at_ms: 1000,
+            },
+            Mods {
+                shift: true,
+                ..Default::default()
+            },
         );
         assert!(d2.blocks(), "wildcard = true 时 Shift+F 也命中");
     }

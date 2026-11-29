@@ -104,6 +104,12 @@ jobs:
       - name: Build command-input (fresh, so leg C is enforced)
         run: make command-input
 
+      # 2026-11-29 审计 BD-03: 打包段是 `cp -r bin` ⇒ 引擎 kf-engine.exe 必须也在 bin/ 里,
+      # 否则发布包只有 AHK 壳 KeyFlux.exe 而没有真引擎 (用户装完跑的还是 AHK)。
+      # 与 command-input 同款: 显式重建, 保证打进包的是当前源码的构建。
+      - name: Build kf-engine (fresh, so the package ships the real engine)
+        run: make kf-engine
+
       - name: Verify deploy legs (built == staged, and the legs differ)
         run: make verify-deploy
 

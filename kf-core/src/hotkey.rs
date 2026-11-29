@@ -94,6 +94,8 @@ pub fn parse_hotkey_name(name: &str) -> Option<(u16, Binding)> {
             require_ctrl,
             require_alt,
             require_win,
+            // 「选中动作」是特殊热键，不参与窗口守卫（HK-07）。
+            guard: Default::default(),
         },
     ))
 }
@@ -118,6 +120,17 @@ pub struct Binding {
     pub require_ctrl: bool,
     pub require_alt: bool,
     pub require_win: bool,
+    /// 窗口守卫（HK-07）。
+    ///
+    /// # 为什么放在 `Binding` 而不是动作层
+    ///
+    /// AHK 的守卫是**热键级**的（`KeymapManager.ahk:184-190` 的 `conditionMap`
+    /// 挂在 `ActionList` 上，而 `ActionList` 属于一条热键）。
+    /// 放到动作层会变成「执行了才发现条件不满足」—— 动作已经开始跑了。
+    ///
+    /// 绝大多数绑定是 `HotkeyGuard::none()`（生产配置 259 条全无守卫），
+    /// 判定成本是一次 `is_unguarded()` 的枚举比较，可忽略。
+    pub guard: crate::hotkeyguard::HotkeyGuard,
 }
 
 /// 一个模式的热键表。
@@ -166,7 +179,26 @@ impl ModeTable {
     }
 
     /// 查表：一次数组索引 + 少量比较。
-    pub fn lookup(&self, vk: u16, mods: Mods) -> Option<&Binding> {
+    ///
+    /// # HK-07：按窗口守卫筛选
+    ///
+    /// `allows` 决定一条绑定的守卫是否放行。传 `|_| true` 即「不看守卫」
+    /// （等于旧行为，供不关心窗口的调用方使用）。
+    ///
+    /// # 🔴 语义照抄 AHK `ActionList.Run()`（`KeymapManager.ahk:192-210`）
+    ///
+    /// AHK 遍历同一键的所有动作，**取第一个条件命中的**执行（`break`），
+    /// 且 `conditionType == 0` 的那条只作兜底（记住但不 break）。
+    ///
+    /// 所以这里的顺序是「先找精确修饰符 + 守卫通过的，再找通配修饰符 + 守卫通过的」，
+    /// 而不是「先按修饰符挑一个，再看守卫」——
+    /// 后者会在守卫不通过时直接返回 None，即使后面还有一条守卫能通过的。
+    pub fn lookup_with(
+        &self,
+        vk: u16,
+        mods: Mods,
+        allows: impl Fn(&Binding) -> bool,
+    ) -> Option<&Binding> {
         if vk > 255 {
             return None;
         }
@@ -174,8 +206,13 @@ impl ModeTable {
         // 优先级：精确修饰符匹配 > 通配（`*`）匹配。
         // 例：`^a` 与 `*a` 共存时，按 Ctrl+A 命中 `^a`，单独按 A 命中 `*a`。
         list.iter()
-            .find(|b| !b.wildcard && b.matches_exactly(mods))
-            .or_else(|| list.iter().find(|b| b.wildcard))
+            .find(|b| !b.wildcard && b.matches_exactly(mods) && allows(b))
+            .or_else(|| list.iter().find(|b| b.wildcard && allows(b)))
+    }
+
+    /// 查表（不看窗口守卫）。
+    pub fn lookup(&self, vk: u16, mods: Mods) -> Option<&Binding> {
+        self.lookup_with(vk, mods, |_| true)
     }
 }
 
@@ -274,11 +311,25 @@ impl ModeRegistry {
     ///
     /// 那是全局表本身，查一次就够了。
     pub fn lookup(&self, vk: u16, mods: Mods) -> Option<&Binding> {
-        let hit = self.tables[self.current].lookup(vk, mods);
+        self.lookup_with(vk, mods, |_| true)
+    }
+
+    /// 带窗口守卫筛选的查表（HK-07）。
+    ///
+    /// `allows` 的语义与 [`ModeTable::lookup_with`] 相同：
+    /// 它在修饰符匹配之后、返回之前执行，所以守卫不通过的绑定
+    /// 不会挡住同一 vk 上后面那条守卫能通过的。
+    pub fn lookup_with(
+        &self,
+        vk: u16,
+        mods: Mods,
+        allows: impl Fn(&Binding) -> bool,
+    ) -> Option<&Binding> {
+        let hit = self.tables[self.current].lookup_with(vk, mods, &allows);
         if hit.is_some() || self.current == 0 {
             return hit;
         }
-        self.tables[0].lookup(vk, mods)
+        self.tables[0].lookup_with(vk, mods, allows)
     }
 
     /// 当前模式是否「未命中就退出并透传」。
@@ -718,6 +769,7 @@ mod tests {
             require_ctrl: false,
             require_alt: false,
             require_win: false,
+            guard: Default::default(),
         }
     }
 
@@ -796,6 +848,7 @@ mod tests {
                 require_ctrl: false,
                 require_alt: false,
                 require_win: false,
+                guard: Default::default(),
             },
         );
         // 模式表放另一个键
@@ -808,6 +861,7 @@ mod tests {
                 require_ctrl: false,
                 require_alt: false,
                 require_win: false,
+                guard: Default::default(),
             },
         );
 
@@ -915,6 +969,7 @@ mod tests {
             require_ctrl: false,
             require_alt: false,
             require_win: false,
+            guard: Default::default(),
         };
         reg.table_mut(0).insert(0x46, mk("global_f"));
         reg.table_mut(mode).insert(0x46, mk("mode_f"));
@@ -977,6 +1032,7 @@ mod tests {
                 require_ctrl: true,
                 require_alt: false,
                 require_win: false,
+                guard: Default::default(),
             },
         );
         assert_eq!(t.lookup(0x41, Mods::default()).unwrap().action_id, "plain");
@@ -1165,6 +1221,7 @@ mod tests {
                 require_ctrl: true,
                 require_alt: false,
                 require_win: false,
+                guard: Default::default(),
             },
         );
         let ctrl = Mods {
@@ -1366,7 +1423,10 @@ mod tests {
         let mut m = LeaderMachine::new();
         m.bind_leader(0x46, 9);
         assert_eq!(
-            m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 }),
+            m.on_event(KeyEvent::Down {
+                vk: 0x46,
+                at_ms: 1000
+            }),
             KeyOutcome::EnterMode { mode: 9 }
         );
     }
@@ -1379,7 +1439,10 @@ mod tests {
         let mut m = LeaderMachine::new();
         leader_with_delay(&mut m, 0x46, 9, 100);
         assert_eq!(
-            m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 }),
+            m.on_event(KeyEvent::Down {
+                vk: 0x46,
+                at_ms: 1000
+            }),
             KeyOutcome::Swallow,
             "delay 窗口内引导键的 Down 必须吞掉"
         );
@@ -1393,9 +1456,15 @@ mod tests {
     fn up_within_delay_cancels_and_replays() {
         let mut m = LeaderMachine::new();
         leader_with_delay(&mut m, 0x46, 9, 100);
-        let _ = m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 });
+        let _ = m.on_event(KeyEvent::Down {
+            vk: 0x46,
+            at_ms: 1000,
+        });
         assert_eq!(
-            m.on_event(KeyEvent::Up { vk: 0x46, at_ms: 1050 }),
+            m.on_event(KeyEvent::Up {
+                vk: 0x46,
+                at_ms: 1050
+            }),
             KeyOutcome::SwallowAndReplay { vk: 0x46 },
             "窗口内松开应吞掉 Up 并补发 f"
         );
@@ -1409,9 +1478,15 @@ mod tests {
     fn other_key_within_delay_cancels_and_passes_through() {
         let mut m = LeaderMachine::new();
         leader_with_delay(&mut m, 0x46, 9, 100);
-        let _ = m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 });
+        let _ = m.on_event(KeyEvent::Down {
+            vk: 0x46,
+            at_ms: 1000,
+        });
         assert_eq!(
-            m.on_event(KeyEvent::Down { vk: 0x4F, at_ms: 1030 }),
+            m.on_event(KeyEvent::Down {
+                vk: 0x4F,
+                at_ms: 1030
+            }),
             KeyOutcome::PassAndReplay { vk: 0x46 },
             "应放行 o 并补发 f"
         );
@@ -1423,7 +1498,10 @@ mod tests {
     fn tick_after_delay_enters_mode() {
         let mut m = LeaderMachine::new();
         leader_with_delay(&mut m, 0x46, 9, 100);
-        let _ = m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 });
+        let _ = m.on_event(KeyEvent::Down {
+            vk: 0x46,
+            at_ms: 1000,
+        });
         assert_eq!(m.on_tick(1099), KeyOutcome::PassThrough, "未到期不动");
         assert_eq!(
             m.on_tick(1100),
@@ -1440,10 +1518,22 @@ mod tests {
     fn delay_window_never_leaves_a_key_stuck() {
         let mut m = LeaderMachine::new();
         leader_with_delay(&mut m, 0x46, 9, 100);
-        let down = m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 });
-        let up = m.on_event(KeyEvent::Up { vk: 0x46, at_ms: 1050 });
-        let down_swallowed = matches!(down, KeyOutcome::Swallow | KeyOutcome::SwallowAndReplay { .. });
-        let up_swallowed = matches!(up, KeyOutcome::Swallow | KeyOutcome::SwallowAndReplay { .. });
+        let down = m.on_event(KeyEvent::Down {
+            vk: 0x46,
+            at_ms: 1000,
+        });
+        let up = m.on_event(KeyEvent::Up {
+            vk: 0x46,
+            at_ms: 1050,
+        });
+        let down_swallowed = matches!(
+            down,
+            KeyOutcome::Swallow | KeyOutcome::SwallowAndReplay { .. }
+        );
+        let up_swallowed = matches!(
+            up,
+            KeyOutcome::Swallow | KeyOutcome::SwallowAndReplay { .. }
+        );
         assert_eq!(
             down_swallowed, up_swallowed,
             "Down 与 Up 必须同为吞或同为放行；不一致会让前台认为键一直按着（Down 吞={down_swallowed} Up 吞={up_swallowed}）"
@@ -1467,19 +1557,28 @@ mod tests {
 
         // 1. f 按下 → 吞（挂起）
         assert_eq!(
-            m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 }),
+            m.on_event(KeyEvent::Down {
+                vk: 0x46,
+                at_ms: 1000
+            }),
             KeyOutcome::Swallow,
             "f 的 Down 应被吞"
         );
         // 2. o 按下（60ms 后，窗口内）→ 放行 o 并补发 f
         assert_eq!(
-            m.on_event(KeyEvent::Down { vk: 0x4F, at_ms: 1060 }),
+            m.on_event(KeyEvent::Down {
+                vk: 0x4F,
+                at_ms: 1060
+            }),
             KeyOutcome::PassAndReplay { vk: 0x46 },
             "o 应放行并补发 f"
         );
         // 3. f 抬起时状态已 Idle → 放行（不吞）
         assert_eq!(
-            m.on_event(KeyEvent::Up { vk: 0x46, at_ms: 1130 }),
+            m.on_event(KeyEvent::Up {
+                vk: 0x46,
+                at_ms: 1130
+            }),
             KeyOutcome::PassThrough,
             "f 抬起必须放行，否则前台认为 f 一直按着"
         );
@@ -1492,8 +1591,15 @@ mod tests {
     fn holding_f_enters_the_mode_after_the_delay() {
         let mut m = LeaderMachine::new();
         m.bind_leader_with_delay(0x46, 9, 100);
-        let _ = m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 });
-        assert_eq!(m.on_tick(1150), KeyOutcome::EnterMode { mode: 9 }, "150ms 时应进模式");
+        let _ = m.on_event(KeyEvent::Down {
+            vk: 0x46,
+            at_ms: 1000,
+        });
+        assert_eq!(
+            m.on_tick(1150),
+            KeyOutcome::EnterMode { mode: 9 },
+            "150ms 时应进模式"
+        );
     }
 
     /// 🔴 长按引导键的重复事件必须取消进模式（与 AHK 一致）。
@@ -1511,18 +1617,28 @@ mod tests {
         m.bind_leader_with_delay(0x46, 9, 100);
         // 1. f 按下 → 吞，挂起
         assert_eq!(
-            m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 }),
+            m.on_event(KeyEvent::Down {
+                vk: 0x46,
+                at_ms: 1000
+            }),
             KeyOutcome::Swallow
         );
         // 2. 33ms 后重复事件（还是 f，还是 Down）→ 必须取消进模式，补发
         assert_eq!(
-            m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1033 }),
+            m.on_event(KeyEvent::Down {
+                vk: 0x46,
+                at_ms: 1033
+            }),
             KeyOutcome::SwallowAndReplay { vk: 0x46 },
             "重复事件应像 AHK 一样取消进模式并补发"
         );
         assert_eq!(m.state, SessionState::Idle, "取消后必须回到 Idle");
         // 3. 之后 tick 绝不能再进模式
-        assert_eq!(m.on_tick(1200), KeyOutcome::PassThrough, "取消后不得再进模式");
+        assert_eq!(
+            m.on_tick(1200),
+            KeyOutcome::PassThrough,
+            "取消后不得再进模式"
+        );
     }
 
     /// 🔴 快速点按仍应进模式（不回归）。
@@ -1533,7 +1649,10 @@ mod tests {
     fn quick_tap_still_enters_the_mode_after_delay() {
         let mut m = LeaderMachine::new();
         m.bind_leader_with_delay(0x46, 9, 100);
-        let _ = m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 });
+        let _ = m.on_event(KeyEvent::Down {
+            vk: 0x46,
+            at_ms: 1000,
+        });
         // 没有重复事件，到期进模式
         assert_eq!(m.on_tick(1100), KeyOutcome::EnterMode { mode: 9 });
     }
@@ -1551,10 +1670,19 @@ mod tests {
         let mut m = LeaderMachine::new();
         m.bind_leader_with_delay(0x46, 9, 100);
         // 1. f 按下 → 吞，挂起
-        assert_eq!(m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 }), KeyOutcome::Swallow);
+        assert_eq!(
+            m.on_event(KeyEvent::Down {
+                vk: 0x46,
+                at_ms: 1000
+            }),
+            KeyOutcome::Swallow
+        );
         // 2. 第一次重复 → 取消进模式，补发（AHK 行为）
         assert_eq!(
-            m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1033 }),
+            m.on_event(KeyEvent::Down {
+                vk: 0x46,
+                at_ms: 1033
+            }),
             KeyOutcome::SwallowAndReplay { vk: 0x46 },
             "第一次重复应取消并补发"
         );
@@ -1563,7 +1691,10 @@ mod tests {
         //    AHK 的 KeyWait 只等物理松开，重复事件不再触发任何逻辑。
         //    没有这段，每次重复都重新挂起 → 模式快速进出 + 重复注入。
         assert_eq!(
-            m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1066 }),
+            m.on_event(KeyEvent::Down {
+                vk: 0x46,
+                at_ms: 1066
+            }),
             KeyOutcome::PassThrough,
             "取消后的重复应直接放行，不再重新挂起"
         );

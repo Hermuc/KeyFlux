@@ -248,7 +248,6 @@ impl CommandTable {
     }
 }
 
-
 /// 按 `(scope, command)` 取出**全部**动作 id，按动作序号升序。
 ///
 /// # 为什么需要这个函数
@@ -447,10 +446,22 @@ mod tests {
     #[test]
     fn action_ids_for_matches_scope_and_command_and_keeps_order() {
         let actions = vec![
-            ("capslock:cw:0".to_string(), "Command:capslock:cw:0".to_string()),
-            ("capslock:cw:1".to_string(), "Command:capslock:cw:1".to_string()),
-            ("capslock:dl:0".to_string(), "Command:capslock:dl:0".to_string()),
-            ("semicolon:cw:0".to_string(), "Command:semicolon:cw:0".to_string()),
+            (
+                "capslock:cw:0".to_string(),
+                "Command:capslock:cw:0".to_string(),
+            ),
+            (
+                "capslock:cw:1".to_string(),
+                "Command:capslock:cw:1".to_string(),
+            ),
+            (
+                "capslock:dl:0".to_string(),
+                "Command:capslock:dl:0".to_string(),
+            ),
+            (
+                "semicolon:cw:0".to_string(),
+                "Command:semicolon:cw:0".to_string(),
+            ),
         ];
 
         assert_eq!(
