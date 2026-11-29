@@ -444,6 +444,25 @@ mod win_impl {
                             //    要靠超时补。每来一个按键事件就顺带检查一次。
                             let _ = gate.on_tick(win_impl::now_ms());
                             
+                            // 🔴 命令框可见时，再按 CapsLock = 关闭命令框（对齐 AHK）。
+                            //
+                            //    AHK 的 `EnterCapslockAbbr()` 在 `KeymapManager.Wait()` 里**阻塞**执行，
+                            //    所以模式栈在整个命令框会话期间保持（`Stack` 没弹）。再按 CapsLock 时
+                            //    InputHook 的 EndKey 捕获它 → 会话结束 → 才 `Stack.Pop()`。
+                            //
+                            //    Rust 的动作非阻塞：CapsLock 一抬起就 `ExitMode` 弹栈，命令框打开时
+                            //    模式已退到全局表。再按 CapsLock 会被判成「第一次进入模式」→ 关不掉
+                            //    （用户实测）。这里直接按「命令框可见」判定，绕开已失效的模式栈。
+                            const VK_CAPITAL: u16 = 0x14;
+                            if down
+                                && vk == VK_CAPITAL
+                                && ABBR_BOX_VISIBLE.load(std::sync::atomic::Ordering::SeqCst)
+                            {
+                                ABBR_BOX_VISIBLE.store(false, std::sync::atomic::Ordering::SeqCst);
+                                ABBR_CLOSE_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+                return LRESULT(1); // 吞掉，别让 CapsLock 切到大写状态
+                            }
+                            
                             let d = gate.decide(ev, current_mods());
                             // 诊断开关：`KF_DEBUG_DECIDE=1` 时打印每次判定的结果。
                             //
