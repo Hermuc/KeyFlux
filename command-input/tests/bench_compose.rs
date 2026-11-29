@@ -20,7 +20,7 @@ fn bench_composite_full_frame() {
 }
 
 fn plan_big() -> cmdinput::compose::Plan {
-    use cmdinput::compose::{Plan, Shadow, Shape};
+    use cmdinput::compose::{CornerLayer, Plan, Shadow, Shape};
     use cmdinput::skin::Rgb;
     Plan {
         w: 926,
@@ -41,6 +41,12 @@ fn plan_big() -> cmdinput::compose::Plan {
             opacity: 0.30,
             sigma: 3.0,
             dy: 2.0,
+        },
+        // 基准测试测的是最坏路径：四角**开启**，让合成多走一段。
+        // 用 0.0 会让这段逻辑被短路，测不到真实耗时。
+        corner: CornerLayer {
+            rgb: Rgb(0, 0, 0),
+            alpha: 0.5,
         },
         badge: None,
     }

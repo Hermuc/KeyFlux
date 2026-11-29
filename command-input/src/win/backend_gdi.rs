@@ -340,6 +340,13 @@ impl GdiBackend {
             },
             // 搜索徽标 (2026-10-04): 插件经 0x40A 指定字形, 命令框只认编号; 颜色由
             // 既有皮肤键派生 (同网格内容色空间, 见 skin::badge_color)。
+            // 🔴 ST-03: 四角填充。此前 `cornerColor`/`cornerOpacity` 在设置面板
+            // 可编辑但**零消费**，用户改完画面毫无变化。
+            // 生产默认 `cornerOpacity = 0.0` ⇒ 观感与改动前一致。
+            corner: compose::CornerLayer {
+                rgb: s.corner_color,
+                alpha: s.corner_opacity.clamp(0.0, 1.0),
+            },
             badge: state.badge.and_then(|glyph| {
                 if !crate::badge::is_known(glyph) {
                     return None;

@@ -155,6 +155,40 @@ pub struct Plan {
     /// 搜索徽标 (2026-10-04; None = 不绘制)。绘制在**内容之上**、填充 alpha 之内
     /// (徽标是查询区内部元素, 不改变面板净透明度)。
     pub badge: Option<BadgeLayer>,
+    /// 🔴 四角填充 (ST-03, 2026-11-29 审计)。
+    ///
+    /// # 几何
+    ///
+    /// 「四角」= **包围盒内、圆角矩形外**的四块区域。圆角由 `border_radius`
+    /// 的 AA 决定，圆角半径越大，这四块越大。
+    ///
+    /// # 为什么以前没有
+    ///
+    /// 皮肤里有 `cornerColor` / `cornerOpacity` 两个键（设置面板可编辑），
+    /// 但 `compose` 与 `backend_gdi` 从未消费 —— 用户改了画面毫无变化。
+    /// AHK 参考实现同样不画，但它**没有设置入口**，所以不会误导。
+    ///
+    /// # 默认不可见
+    ///
+    /// 生产配置 `cornerOpacity = 0.0`，即完全透明。实现后默认观感**不变**；
+    /// 用户把它调大才会看到四角被填色 —— 这正是这个键该有的行为。
+    pub corner: CornerLayer,
+}
+
+/// 四角填充层。
+#[derive(Debug, Clone, Copy)]
+pub struct CornerLayer {
+    /// 填充色。
+    pub rgb: Rgb,
+    /// 不透明度 0..1。0 = 完全透明（生产默认），等于不画。
+    pub alpha: f64,
+}
+
+impl CornerLayer {
+    /// 是否真的会画出东西。`alpha == 0` 时整段逻辑可跳过。
+    pub fn visible(&self) -> bool {
+        self.alpha > 0.0
+    }
 }
 
 impl Plan {
@@ -199,16 +233,49 @@ impl Plan {
         } else {
             0.0
         };
+        // 🔴 ST-03: 四角填充。
+        //
+        // 位置 = 「框外」且「在包围盒内」。`cov` 是框的覆盖率：
+        //   cov == 1 → 完全在框内（不是四角）
+        //   cov == 0 → 完全在框外（可能是阴影区，也可能是四角）
+        //
+        // 四角与阴影的区别在于「是否在包围盒内」：阴影允许外扩，四角只填
+        // 包围盒内那四块被圆角切掉的区域。所以这里用 `frame` 的包围盒判断，
+        // 而不是靠距离 —— 阴影的 `coverage(d)` 已经把「框外」算进去了。
+        let corner_a = if self.corner.visible() && cov < 1.0 {
+            let inside_bbox = fx >= self.frame.l
+                && fx <= self.frame.r
+                && fy >= self.frame.t
+                && fy <= self.frame.b;
+            if inside_bbox {
+                (1.0 - cov) * self.corner.alpha
+            } else {
+                0.0
+            }
+        } else {
+            0.0
+        };
         let a_out = a_frame + a_sh * (1.0 - a_frame);
+        // 四角画在**框之后、阴影之上**：它属于框体的一部分（填充被圆角切掉的角落），
+        // 不该被阴影盖住。
+        let a_with_corner = a_out + corner_a * (1.0 - a_out);
         let sr = self.shadow.color.0 as f64;
         let sg = self.shadow.color.1 as f64;
         let sb = self.shadow.color.2 as f64;
+        // 四角的颜色是 `corner_color`，不参与框体的 mix（它是独立图层）。
+        let cr = self.corner.rgb.0 as f64;
+        let cg = self.corner.rgb.1 as f64;
+        let cb = self.corner.rgb.2 as f64;
+        // 各层预乘后相加（over 合成）。四角作为最后一层叠上去。
+        let base_r = fr * a_frame + sr * a_sh * (1.0 - a_frame);
+        let base_g = fg * a_frame + sg * a_sh * (1.0 - a_frame);
+        let base_b = fb * a_frame + sb * a_sh * (1.0 - a_frame);
         (
-            a_out,
+            a_with_corner,
             [
-                fr * a_frame + sr * a_sh * (1.0 - a_frame),
-                fg * a_frame + sg * a_sh * (1.0 - a_frame),
-                fb * a_frame + sb * a_sh * (1.0 - a_frame),
+                base_r + cr * corner_a * (1.0 - a_out),
+                base_g + cg * corner_a * (1.0 - a_out),
+                base_b + cb * corner_a * (1.0 - a_out),
             ],
         )
     }
@@ -428,6 +495,84 @@ pub fn composite_rect(
 mod tests {
     use super::*;
 
+    // ── ST-03：四角填充
+
+    /// 🔴 `cornerOpacity = 0` 时**不改变任何像素**。
+    ///
+    /// 生产配置就是这个值。实现四角后若这里变了，说明改动破坏了既有观感 ——
+    /// 那会让所有用户的命令框突然多出四个角块。
+    #[test]
+    fn zero_corner_alpha_leaves_pixels_unchanged() {
+        let mut off = plan();
+        off.corner.alpha = 0.0;
+        let mut on_but_zero = plan();
+        on_but_zero.corner.rgb = Rgb(255, 0, 0);
+        on_but_zero.corner.alpha = 0.0;
+
+        for y in 0..off.h {
+            for x in 0..off.w {
+                let a = off.pixel(x, y, [10.0, 20.0, 30.0]);
+                let b = on_but_zero.pixel(x, y, [10.0, 20.0, 30.0]);
+                assert_eq!(a, b, "corner alpha=0 时 ({x},{y}) 应与未实现时一致");
+            }
+        }
+    }
+
+    /// 🔴 圆角**外**的角部区域会被填色。
+    ///
+    /// `plan()` 的 frame 是 (10,10)-(90,50)、radius 8。
+    /// 左上角 (10,10) 正是圆角切掉的位置：离角点很近，SDF > 0。
+    #[test]
+    fn corner_fills_the_area_cut_away_by_the_radius() {
+        let mut p = plan();
+        p.shadow.opacity = 0.0;
+        p.corner.rgb = Rgb(255, 0, 0);
+        p.corner.alpha = 1.0;
+
+        // 角点附近：圆角之外。
+        let (a_corner, rgb_corner) = p.pixel(11, 11, [0.0, 0.0, 0.0]);
+        assert!(a_corner > 0.0, "角部应被填充，实际 alpha={a_corner}");
+        assert!(
+            rgb_corner[0] > rgb_corner[1],
+            "角部应偏红，实际 {rgb_corner:?}"
+        );
+
+        // 框内部：不该有四角色。
+        let (a_in, rgb_in) = p.pixel(50, 30, [0.0, 0.0, 0.0]);
+        assert!(a_in > 0.0, "框内应不透明");
+        assert!(
+            rgb_in[0] <= rgb_in[1] + 1.0,
+            "框内不该偏红，实际 {rgb_in:?}"
+        );
+    }
+
+    /// 四角只填**包围盒内**：框外的阴影区不该被填成角色。
+    #[test]
+    fn corner_does_not_bleed_outside_the_bounding_box() {
+        let mut p = plan();
+        p.shadow.opacity = 0.0;
+        p.corner.rgb = Rgb(255, 0, 0);
+        p.corner.alpha = 1.0;
+
+        // (0,0) 在 frame.l=10 / frame.t=10 之外，属于阴影区。
+        let (a, _) = p.pixel(0, 0, [0.0, 0.0, 0.0]);
+        assert_eq!(a, 0.0, "包围盒外不该被四角填充");
+    }
+
+    /// `visible()` 在 alpha=0 时为假，让 `pixel` 跳过整段逻辑。
+    #[test]
+    fn corner_visible_only_when_alpha_positive() {
+        assert!(!CornerLayer {
+            rgb: Rgb(0, 0, 0),
+            alpha: 0.0
+        }
+        .visible());
+        assert!(CornerLayer {
+            rgb: Rgb(0, 0, 0),
+            alpha: 0.01
+        }
+        .visible());
+    }
     fn plan() -> Plan {
         Plan {
             w: 100,
@@ -448,6 +593,11 @@ mod tests {
                 opacity: 0.0,
                 sigma: 5.0,
                 dy: 2.0,
+            },
+            // 默认透明 —— 与生产配置一致，保证既有测试的期望值不变。
+            corner: CornerLayer {
+                rgb: Rgb(0, 0, 0),
+                alpha: 0.0,
             },
             badge: None,
         }

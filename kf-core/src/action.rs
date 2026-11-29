@@ -70,6 +70,23 @@ impl std::fmt::Display for ActionError {
 impl std::error::Error for ActionError {}
 
 /// 执行型动作契约。对应 CONTRACTS §3.2 `IAction`。
+///
+/// # 🔴 `Preview` 有意不移植（FW-02，2026-11-29 审计）
+///
+/// AHK 的 `IAction.ahk:34-36` 声明了 `Preview`，但：
+///
+/// | 事实 | 来源 |
+/// |---|---|
+/// | 只有默认空实现 | `IAction.ahk:34-36` |
+/// | **没有任何动作实现它** | 全仓 grep 无实现方 |
+/// | 没有任何调用点 | 设置面板的「模拟测试」走的是别的路径 |
+///
+/// 也就是说 AHK 侧它就是个**从未被使用过的空壳**。照搬过来会多一个
+/// 永远返回「无预览」的 trait 方法，让后来者以为「实现了就能预览」。
+///
+/// 这里**刻意不声明**它，并把理由写在这里 —— 审计原话是「不要留空缺口
+/// 让人误判」。将来真要做动作预览，先确定预览的数据形态（是文本？是
+/// 窗口截图？是执行计划？），再加方法，而不是先占一个名字。
 pub trait Action: Send + Sync {
     /// 唯一标识，如 `activateOrRun` / `sendKeys` / `plugin:quick_switch:goto`
     fn type_id(&self) -> &str;
