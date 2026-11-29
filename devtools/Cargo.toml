@@ -2,6 +2,7 @@
 name = "kf-devtools"
 version = "1.0.0"
 edition = "2024"
+rust-version = "1.98"
 description = "KeyFlux 开发/CI 工具集：原 tools/*.py 与部分 tools/*.ps1 脚本的 Rust 移植（逻辑 + 单测在本 crate，bin 只做 argv→退出码映射）。"
 # 非发布物（与 config-ui-reactor / command-input 同口径）：只随仓库开发使用、不上 crates.io。
 # 置 private 后由 deny.toml 的 [licenses] private = { ignore = true } 豁免。

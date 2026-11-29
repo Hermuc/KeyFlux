@@ -1293,312 +1293,24 @@ fn main() {
     // 用法：`kf-engine --menu-test`，2 秒后自动按 `2`（模拟用户选择），
     // 打印选中项后退出。加 `--menu-test-wait` 则等人按键。
 
-    // 2.57 --qs-test：QuickSwitch 对话框层自检。
-    //
-    // 用途：判别层与读目录层已完整移植并有 24 个单元测试，但**没有调用方** ——
-    // 单元测试用的是构造出来的 ChildStats，不是真实窗口。
-    // 这个入口让它在真机上跑一遍：列出当前所有 #32770 窗口，逐个判别并读目录。
-    //
-    // 用法：先打开一个文件对话框，再运行 `kf-engine --qs-test`。
     if args.iter().any(|a| a == "--qs-test") {
-        println!("=== QuickSwitch 对话框层自检 ===");
-        let mut found = 0u32;
-        for hwnd in crate::dialoginspector::all_dialog_windows() {
-            found += 1;
-            let kind = crate::dialoginspector::classify_window(hwnd);
-            let title = crate::dialoginspector::window_title(hwnd);
-            println!("  hwnd={:?}", hwnd.0);
-            println!("    标题: {title}");
-            println!(
-                "    分类: {} (可处理={})",
-                kind.name(),
-                kind.is_file_dialog()
-            );
-            if kind.is_file_dialog() {
-                let d = crate::dialoginspector::read_dir(hwnd);
-                match &d.path {
-                    Some(p) => println!("    目录: {p}  (变体={:?})", d.variant),
-                    None => println!(
-                        "    目录: 读不到  (w_fail={}, a_fail={})",
-                        d.w_fail, d.a_fail
-                    ),
-                }
-            }
-        }
-        if found == 0 {
-            println!("  （没找到 #32770 窗口 —— 先打开一个文件对话框再试）");
-        } else {
-            println!("  共 {found} 个对话框窗口");
-        }
+        run_qs_test();
         return;
     }
-
-    // 2.59 --qs-overlay-test：浮层渲染自检。
-    //
-    // 用途：浮层窗口层已实现，但「真的画出来了没有」只能真跑才知道。
-    // 单元测试能验证几何与命中，验证不了「窗口里有没有像素」。
-    //
-    // 做法：在屏幕左上角造一个假的对话框矩形，显示浮层，
-    // 然后回读窗口像素，报告非背景色的像素数。
     if args.iter().any(|a| a == "--qs-overlay-test") {
-        println!("=== QuickSwitch 浮层自检 ===");
-        let mut ow = quickswitchoverlay::OverlayWindow::new();
-        // 造一个 800x600 的假对话框，放在 (200,150)。
-        let dlg = quickswitchui::Rect {
-            x: 200,
-            y: 150,
-            w: 800,
-            h: 600,
-        };
-        // 1920x1040 的工作区（1920x1080 减 40px 任务栏）。
-        let work = quickswitchui::Rect {
-            x: 0,
-            y: 0,
-            w: 1920,
-            h: 1040,
-        };
-        let rows: Vec<String> = vec![
-            "D:\\UserData\\Downloads\t30 次 · 刚刚".to_string(),
-            "D:\\PortableApps\\optics-report\t2 次 · 3 天前".to_string(),
-            "D:\\Repos\\KeyFlux-source\t1 次 · 11-20".to_string(),
-            "C:\\Users\\An1\t5 次 · 昨天".to_string(),
-        ];
-        match ow.show(dlg, work, &rows) {
-            Some(p) => {
-                println!(
-                    "  面板: ({},{}) {}x{} 行={} 放置={}",
-                    p.x,
-                    p.y,
-                    p.w,
-                    p.h,
-                    p.rows,
-                    p.placement.name()
-                );
-                // 🔴 必须自己跑消息泵，否则 `WM_PAINT` 永远到不了 wndproc。
-                //
-                //    `WM_PAINT` 是投递到**线程消息队列**的，只有 `PeekMessage`
-                //    + `DispatchMessage` 才会把它分发给窗口过程。
-                //    早先这里只 `sleep`，结果窗口可见、矩形正确、内容却是
-                //    终端窗口的残影 —— 因为 paint 从未被调用过。
-                //
-                //    主循环本身有消息泵（`pump_once`），所以生产路径没这个问题；
-                //    只有这条自检路径需要显式泵。
-                for _ in 0..20 {
-                    pump_messages_for(20);
-                    std::thread::sleep(std::time::Duration::from_millis(10));
-                }
-                if let Some((cw, ch)) = ow.client_size() {
-                    println!("  客户区: {cw}x{ch}");
-                }
-                match ow.debug_state() {
-                    Some((vis, r, ws)) => println!(
-                        "  诊断: IsWindowVisible={vis} WS_VISIBLE={ws} 实际矩形=({},{}) {}x{}",
-                        r.x, r.y, r.w, r.h
-                    ),
-                    None => println!("  诊断: 无窗口句柄"),
-                }
-                // 命中自检。
-                let s = quickswitchui::LayoutSpec::default();
-                for (name, px, py) in [
-                    ("标题区", 10, 5),
-                    ("第0行", 10, s.chrome_h + 5),
-                    ("第1行", 10, s.chrome_h + s.row_h + 5),
-                    ("空白行", 10, s.chrome_h + 6 * s.row_h + 5),
-                    ("窗口外", -5, 5),
-                ] {
-                    println!("  命中[{name}] -> {:?}", ow.hit(px, py));
-                }
-                // ── 像素回读：证明真的画了东西
-                //
-                // 只看「窗口创建成功」不够 —— 空窗口也是创建成功。
-                // 必须确认客户区里有非背景色的像素（文字/高亮）。
-                match ow.read_back_pixels() {
-                    Some(hist) => {
-                        let total: usize = hist.values().sum();
-                        let mut sorted: Vec<_> = hist.iter().collect();
-                        sorted.sort_by(|a, b| b.1.cmp(a.1));
-                        println!("  像素回读: 采样={total} 不同颜色={}", hist.len());
-                        for (c, n) in sorted.iter().take(5) {
-                            let c = **c;
-                            let n = *n;
-                            // COLORREF = 0x00BBGGRR
-                            let b = (c >> 16) & 0xFF;
-                            let g = (c >> 8) & 0xFF;
-                            let r = c & 0xFF;
-                            println!("    0x{c:06X} (R{r:02X} G{g:02X} B{b:02X}): {n}");
-                        }
-                        let bg = quickswitchoverlay::OverlayWindow::bg_colorref();
-                        let bg_n = hist.get(&bg).copied().unwrap_or(0);
-                        let non_bg = total.saturating_sub(bg_n);
-                        println!("  背景色命中: {bg_n} / {total}，非背景: {non_bg}");
-                        if total == 0 {
-                            println!("  ✗ 失败：一个像素都没读到");
-                        } else if bg_n == 0 {
-                            println!("  ✗ 失败：背景色一像素未命中 —— 绘制没生效");
-                        } else if non_bg == 0 {
-                            println!("  ✗ 失败：只有背景色，文字没画出来");
-                        } else {
-                            println!("  ✓ 通过：底色 {bg_n} px + 内容 {non_bg} px");
-                        }
-                    }
-                    None => println!("  ✗ 失败：回读返回空"),
-                }
-
-                // ── 点击链路自检：模拟点第 1 行，确认能取回行号与路径
-                //
-                // 不真的发鼠标事件（那需要屏幕坐标且会受 DPI 影响），
-                // 而是直接投递 `WM_LBUTTONUP` 到浮层窗口 ——
-                // 走的正是真实点击会走的那条 wndproc 分支。
-                {
-                    use windows::Win32::Foundation::{LPARAM, WPARAM};
-                    use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_LBUTTONUP};
-                    let s = quickswitchui::LayoutSpec::default();
-                    let click_y = s.chrome_h + s.row_h + 5; // 第 1 行
-                    let lp = ((click_y as isize) << 16) | 10isize;
-                    if let Some(h) = ow.raw_hwnd() {
-                        let posted = unsafe { PostMessageW(Some(h), WM_LBUTTONUP, WPARAM(0), LPARAM(lp)) };
-                        println!("  投递 WM_LBUTTONUP(第1行) -> {posted:?}");
-                        pump_messages_for(20);
-                        match ow.take_click() {
-                            Some(Some(row)) => {
-                                let text = ow.row_text(row).unwrap_or_default();
-                                let path = text.split('\t').next().unwrap_or("");
-                                println!("  ✓ 点击命中第 {row} 行，路径={path}");
-                            }
-                            Some(None) => println!("  ✗ 点击未命中任何行"),
-                            None => println!("  ✗ 没取到点击记录"),
-                        }
-                    }
-                }
-
-                // 🔴 写标记文件供外部抓屏同步：
-                //    单纯 sleep 无法与外部脚本对齐（谁先谁后不确定），
-                //    标记文件出现 = 浮层已经在屏幕上。
-                let _ = std::fs::write("D:\\PortableApps\\_Temp\\qs_overlay_ready.flag", format!("{} {} {} {}", p.x, p.y, p.w, p.h));
-                println!("  浮层保持显示 6 秒供截图...");
-                std::thread::sleep(std::time::Duration::from_millis(6000));
-                let _ = std::fs::remove_file("D:\\PortableApps\\_Temp\\qs_overlay_ready.flag");
-                ow.hide();
-                println!("=== 自检结束 ===");
-            }
-            None => println!("  ✗ 浮层创建失败"),
-        }
+        run_qs_overlay_test();
         return;
     }
-
-    // 2.58 --qs-poll-test：QuickSwitch 轮询自检。
-    //
-    // 用途：轮询已接进主循环，但「切到文件对话框会不会真的 Collect」
-    // 只能真跑才能验证 —— 单元测试用的是构造出来的 Foreground。
-    //
-    // 用法：`kf-engine --qs-poll-test`，它会连续采样若干次并打印每次的结果。
-    // 期间请切换前台窗口（打开一个「打开文件」对话框再切回）。
     if args.iter().any(|a| a == "--qs-poll-test") {
-        println!("=== QuickSwitch 轮询自检（每 800ms 采样一次，共 12 次 ≈ 10 秒）===");
-        println!("  提示：期间打开一个「打开文件」对话框，看是否触发 Collect。");
-        let mut st = quickswitchui::PollState::new();
-        // 自检在插件加载之前，`plugins_dir` 还没建 —— 就地按同样的规则推。
-        // 🔴 规则必须与主循环一致：`<config 目录>/plugins`。
-        let pdir = std::path::Path::new(&config_path)
-            .parent()
-            .map(|p| p.join("plugins"))
-            .unwrap_or_else(|| std::path::PathBuf::from("plugins"));
-        let hist = pluginhost::quick_switch_history_path(&pdir);
-        println!("  历史文件: {}", hist.display());
-        for i in 0..12 {
-            let fg = quickswitchpoll::sample_foreground();
-            let out = quickswitchpoll::poll_once(&mut st, true, Some(hist.as_path()));
-            println!(
-                "  [{:>2}] hwnd=0x{:x} dialog={} explorer={} -> {} ({})",
-                i + 1,
-                fg.hwnd,
-                fg.is_file_dialog as u8,
-                fg.is_explorer as u8,
-                match out.action {
-                    quickswitchui::PollAction::None => "None",
-                    quickswitchui::PollAction::HideOverlay => "HideOverlay",
-                    quickswitchui::PollAction::NoteExplorer => "NoteExplorer",
-                    quickswitchui::PollAction::Collect => "Collect",
-                    quickswitchui::PollAction::ShowOverlay => "ShowOverlay",
-                },
-                out.summary()
-            );
-            std::thread::sleep(std::time::Duration::from_millis(
-                quickswitchpoll::DEFAULT_POLL_INTERVAL_MS,
-            ));
-        }
-        println!("=== 自检结束 ===");
+        run_qs_poll_test(&config_path);
         return;
     }
-
-    // 2.56 --box-test：命令框连通性自检。
-    //
-    // 用途：`find_command_box()` 走 `FindWindowW`，而探针用 `EnumWindows` 能看到
-    // 窗口却 `FindWindowW` 找不到 —— 这种「窗口存在但查不到」必须由**引擎自己**
-    // 判定，跨进程探针分不清是权限、窗口站还是类名不匹配。
-    //
-    // 输出：句柄、`WM_GETTEXTLENGTH` 返回值、一次真实 `WM_GETTEXT` 读回。
     if args.iter().any(|a| a == "--box-test") {
-        println!("=== 命令框连通性自检 ===");
-        match commandbox::find_command_box() {
-            Some(h) => {
-                println!("  find_command_box -> hwnd={:?}", h.0);
-                let text = commandbox::read_box_text(h);
-                println!("  read_box_text    -> {:?}", text);
-            }
-            None => {
-                println!("  find_command_box -> None（FindWindowW 查不到）");
-                println!("  尝试启动命令框...");
-                match commandbox::ensure_running() {
-                    Ok(()) => println!("  ensure_running -> Ok"),
-                    Err(e) => println!("  ensure_running -> Err({e})"),
-                }
-                // 给它 2 秒建窗
-                std::thread::sleep(std::time::Duration::from_millis(2000));
-                match commandbox::find_command_box() {
-                    Some(h) => println!("  重试 -> hwnd={:?}", h.0),
-                    None => println!("  重试 -> 仍然 None"),
-                }
-            }
-        }
+        run_box_test();
         return;
     }
     if args.iter().any(|a| a == "--menu-test") {
-        use kf_core::samenu::{build_menu, MenuEntryRef};
-        let refs = [
-            MenuEntryRef {
-                key: 1,
-                name: "第一项 alpha",
-            },
-            MenuEntryRef {
-                key: 2,
-                name: "第二项 beta",
-            },
-            MenuEntryRef {
-                key: 3,
-                name: "第三项 gamma",
-            },
-        ];
-        let layout = build_menu(&refs).expect("build_menu 失败");
-        println!("  菜单文本:\n{}", layout.text());
-
-        let auto = !args.iter().any(|a| a == "--menu-test-wait");
-        if auto {
-            // 模拟用户按 `2`：等窗口出来再投键。
-            let h = std::thread::spawn(|| {
-                std::thread::sleep(std::time::Duration::from_millis(600));
-                push_menu_key(0x32, true); // '2'
-            });
-            let chosen = actionhost::run_menu(&layout);
-            let _ = h.join();
-            match chosen {
-                Some(i) => println!("  ✓ 选中下标 {i}（期望 1 = 第二项）"),
-                None => println!("  ✗ 取消（期望选中）"),
-            }
-            return;
-        }
-        let chosen = actionhost::run_menu(&layout);
-        println!("  结果: {chosen:?}");
+        run_menu_test(&args);
         return;
     }
     if args.iter().any(|a| a == "--dry-run") {
@@ -3272,6 +2984,314 @@ fn expand_if_needed(plan: ActionPlan) -> Result<ActionPlan, String> {
     kf_core::planexpand::expand_plan(&plan, &ctx).map_err(|e| format!("展开模板失败: {e}"))
 }
 
+
+
+/// `--qs-overlay-test` 自检入口（原 `main()` 内联块，抽出以缩小 main）。
+/// 2.59 --qs-overlay-test：浮层渲染自检。
+//
+/// 用途：浮层窗口层已实现，但「真的画出来了没有」只能真跑才知道。
+/// 单元测试能验证几何与命中，验证不了「窗口里有没有像素」。
+//
+/// 做法：在屏幕左上角造一个假的对话框矩形，显示浮层，
+/// 然后回读窗口像素，报告非背景色的像素数。
+fn run_qs_overlay_test() {
+    println!("=== QuickSwitch 浮层自检 ===");
+    let mut ow = quickswitchoverlay::OverlayWindow::new();
+    // 造一个 800x600 的假对话框，放在 (200,150)。
+    let dlg = quickswitchui::Rect {
+        x: 200,
+        y: 150,
+        w: 800,
+        h: 600,
+    };
+    // 1920x1040 的工作区（1920x1080 减 40px 任务栏）。
+    let work = quickswitchui::Rect {
+        x: 0,
+        y: 0,
+        w: 1920,
+        h: 1040,
+    };
+    let rows: Vec<String> = vec![
+        "D:\\UserData\\Downloads\t30 次 · 刚刚".to_string(),
+        "D:\\PortableApps\\optics-report\t2 次 · 3 天前".to_string(),
+        "D:\\Repos\\KeyFlux-source\t1 次 · 11-20".to_string(),
+        "C:\\Users\\An1\t5 次 · 昨天".to_string(),
+    ];
+    match ow.show(dlg, work, &rows) {
+        Some(p) => {
+            println!(
+                "  面板: ({},{}) {}x{} 行={} 放置={}",
+                p.x,
+                p.y,
+                p.w,
+                p.h,
+                p.rows,
+                p.placement.name()
+            );
+            // 🔴 必须自己跑消息泵，否则 `WM_PAINT` 永远到不了 wndproc。
+            //
+            //    `WM_PAINT` 是投递到**线程消息队列**的，只有 `PeekMessage`
+            //    + `DispatchMessage` 才会把它分发给窗口过程。
+            //    早先这里只 `sleep`，结果窗口可见、矩形正确、内容却是
+            //    终端窗口的残影 —— 因为 paint 从未被调用过。
+            //
+            //    主循环本身有消息泵（`pump_once`），所以生产路径没这个问题；
+            //    只有这条自检路径需要显式泵。
+            for _ in 0..20 {
+                pump_messages_for(20);
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            if let Some((cw, ch)) = ow.client_size() {
+                println!("  客户区: {cw}x{ch}");
+            }
+            match ow.debug_state() {
+                Some((vis, r, ws)) => println!(
+                    "  诊断: IsWindowVisible={vis} WS_VISIBLE={ws} 实际矩形=({},{}) {}x{}",
+                    r.x, r.y, r.w, r.h
+                ),
+                None => println!("  诊断: 无窗口句柄"),
+            }
+            // 命中自检。
+            let s = quickswitchui::LayoutSpec::default();
+            for (name, px, py) in [
+                ("标题区", 10, 5),
+                ("第0行", 10, s.chrome_h + 5),
+                ("第1行", 10, s.chrome_h + s.row_h + 5),
+                ("空白行", 10, s.chrome_h + 6 * s.row_h + 5),
+                ("窗口外", -5, 5),
+            ] {
+                println!("  命中[{name}] -> {:?}", ow.hit(px, py));
+            }
+            // ── 像素回读：证明真的画了东西
+            //
+            // 只看「窗口创建成功」不够 —— 空窗口也是创建成功。
+            // 必须确认客户区里有非背景色的像素（文字/高亮）。
+            match ow.read_back_pixels() {
+                Some(hist) => {
+                    let total: usize = hist.values().sum();
+                    let mut sorted: Vec<_> = hist.iter().collect();
+                    sorted.sort_by(|a, b| b.1.cmp(a.1));
+                    println!("  像素回读: 采样={total} 不同颜色={}", hist.len());
+                    for (c, n) in sorted.iter().take(5) {
+                        let c = **c;
+                        let n = *n;
+                        // COLORREF = 0x00BBGGRR
+                        let b = (c >> 16) & 0xFF;
+                        let g = (c >> 8) & 0xFF;
+                        let r = c & 0xFF;
+                        println!("    0x{c:06X} (R{r:02X} G{g:02X} B{b:02X}): {n}");
+                    }
+                    let bg = quickswitchoverlay::OverlayWindow::bg_colorref();
+                    let bg_n = hist.get(&bg).copied().unwrap_or(0);
+                    let non_bg = total.saturating_sub(bg_n);
+                    println!("  背景色命中: {bg_n} / {total}，非背景: {non_bg}");
+                    if total == 0 {
+                        println!("  ✗ 失败：一个像素都没读到");
+                    } else if bg_n == 0 {
+                        println!("  ✗ 失败：背景色一像素未命中 —— 绘制没生效");
+                    } else if non_bg == 0 {
+                        println!("  ✗ 失败：只有背景色，文字没画出来");
+                    } else {
+                        println!("  ✓ 通过：底色 {bg_n} px + 内容 {non_bg} px");
+                    }
+                }
+                None => println!("  ✗ 失败：回读返回空"),
+            }
+
+            // ── 点击链路自检：模拟点第 1 行，确认能取回行号与路径
+            //
+            // 不真的发鼠标事件（那需要屏幕坐标且会受 DPI 影响），
+            // 而是直接投递 `WM_LBUTTONUP` 到浮层窗口 ——
+            // 走的正是真实点击会走的那条 wndproc 分支。
+            {
+                use windows::Win32::Foundation::{LPARAM, WPARAM};
+                use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_LBUTTONUP};
+                let s = quickswitchui::LayoutSpec::default();
+                let click_y = s.chrome_h + s.row_h + 5; // 第 1 行
+                let lp = ((click_y as isize) << 16) | 10isize;
+                if let Some(h) = ow.raw_hwnd() {
+                    let posted = unsafe { PostMessageW(Some(h), WM_LBUTTONUP, WPARAM(0), LPARAM(lp)) };
+                    println!("  投递 WM_LBUTTONUP(第1行) -> {posted:?}");
+                    pump_messages_for(20);
+                    match ow.take_click() {
+                        Some(Some(row)) => {
+                            let text = ow.row_text(row).unwrap_or_default();
+                            let path = text.split('\t').next().unwrap_or("");
+                            println!("  ✓ 点击命中第 {row} 行，路径={path}");
+                        }
+                        Some(None) => println!("  ✗ 点击未命中任何行"),
+                        None => println!("  ✗ 没取到点击记录"),
+                    }
+                }
+            }
+
+            // 🔴 写标记文件供外部抓屏同步：
+            //    单纯 sleep 无法与外部脚本对齐（谁先谁后不确定），
+            //    标记文件出现 = 浮层已经在屏幕上。
+            let _ = std::fs::write("D:\\PortableApps\\_Temp\\qs_overlay_ready.flag", format!("{} {} {} {}", p.x, p.y, p.w, p.h));
+            println!("  浮层保持显示 6 秒供截图...");
+            std::thread::sleep(std::time::Duration::from_millis(6000));
+            let _ = std::fs::remove_file("D:\\PortableApps\\_Temp\\qs_overlay_ready.flag");
+            ow.hide();
+            println!("=== 自检结束 ===");
+        }
+        None => println!("  ✗ 浮层创建失败"),
+    }
+}
+
+/// `--qs-poll-test` 自检入口（原 `main()` 内联块，抽出以缩小 main）。
+/// 2.58 --qs-poll-test：QuickSwitch 轮询自检。
+//
+/// 用途：轮询已接进主循环，但「切到文件对话框会不会真的 Collect」
+/// 只能真跑才能验证 —— 单元测试用的是构造出来的 Foreground。
+//
+/// 用法：`kf-engine --qs-poll-test`，它会连续采样若干次并打印每次的结果。
+/// 期间请切换前台窗口（打开一个「打开文件」对话框再切回）。
+fn run_qs_poll_test(config_path: &str) {
+    println!("=== QuickSwitch 轮询自检（每 800ms 采样一次，共 12 次 ≈ 10 秒）===");
+    println!("  提示：期间打开一个「打开文件」对话框，看是否触发 Collect。");
+    let mut st = quickswitchui::PollState::new();
+    // 自检在插件加载之前，`plugins_dir` 还没建 —— 就地按同样的规则推。
+    // 🔴 规则必须与主循环一致：`<config 目录>/plugins`。
+    let pdir = std::path::Path::new(&config_path)
+        .parent()
+        .map(|p| p.join("plugins"))
+        .unwrap_or_else(|| std::path::PathBuf::from("plugins"));
+    let hist = pluginhost::quick_switch_history_path(&pdir);
+    println!("  历史文件: {}", hist.display());
+    for i in 0..12 {
+        let fg = quickswitchpoll::sample_foreground();
+        let out = quickswitchpoll::poll_once(&mut st, true, Some(hist.as_path()));
+        println!(
+            "  [{:>2}] hwnd=0x{:x} dialog={} explorer={} -> {} ({})",
+            i + 1,
+            fg.hwnd,
+            fg.is_file_dialog as u8,
+            fg.is_explorer as u8,
+            match out.action {
+                quickswitchui::PollAction::None => "None",
+                quickswitchui::PollAction::HideOverlay => "HideOverlay",
+                quickswitchui::PollAction::NoteExplorer => "NoteExplorer",
+                quickswitchui::PollAction::Collect => "Collect",
+                quickswitchui::PollAction::ShowOverlay => "ShowOverlay",
+            },
+            out.summary()
+        );
+        std::thread::sleep(std::time::Duration::from_millis(
+            quickswitchpoll::DEFAULT_POLL_INTERVAL_MS,
+        ));
+    }
+    println!("=== 自检结束 ===");
+}
+
+/// `--box-test` 自检入口（原 `main()` 内联块，抽出以缩小 main）。
+/// 2.56 --box-test：命令框连通性自检。
+//
+/// 用途：`find_command_box()` 走 `FindWindowW`，而探针用 `EnumWindows` 能看到
+/// 窗口却 `FindWindowW` 找不到 —— 这种「窗口存在但查不到」必须由**引擎自己**
+/// 判定，跨进程探针分不清是权限、窗口站还是类名不匹配。
+//
+/// 输出：句柄、`WM_GETTEXTLENGTH` 返回值、一次真实 `WM_GETTEXT` 读回。
+fn run_box_test() {
+    println!("=== 命令框连通性自检 ===");
+    match commandbox::find_command_box() {
+        Some(h) => {
+            println!("  find_command_box -> hwnd={:?}", h.0);
+            let text = commandbox::read_box_text(h);
+            println!("  read_box_text    -> {:?}", text);
+        }
+        None => {
+            println!("  find_command_box -> None（FindWindowW 查不到）");
+            println!("  尝试启动命令框...");
+            match commandbox::ensure_running() {
+                Ok(()) => println!("  ensure_running -> Ok"),
+                Err(e) => println!("  ensure_running -> Err({e})"),
+            }
+            // 给它 2 秒建窗
+            std::thread::sleep(std::time::Duration::from_millis(2000));
+            match commandbox::find_command_box() {
+                Some(h) => println!("  重试 -> hwnd={:?}", h.0),
+                None => println!("  重试 -> 仍然 None"),
+            }
+        }
+    }
+}
+
+/// `--menu-test` 自检入口（原 `main()` 内联块，抽出以缩小 main）。
+fn run_menu_test(args: &[String]) {
+    use kf_core::samenu::{build_menu, MenuEntryRef};
+    let refs = [
+        MenuEntryRef {
+            key: 1,
+            name: "第一项 alpha",
+        },
+        MenuEntryRef {
+            key: 2,
+            name: "第二项 beta",
+        },
+        MenuEntryRef {
+            key: 3,
+            name: "第三项 gamma",
+        },
+    ];
+    let layout = build_menu(&refs).expect("build_menu 失败");
+    println!("  菜单文本:\n{}", layout.text());
+
+    let auto = !args.iter().any(|a| a == "--menu-test-wait");
+    if auto {
+        // 模拟用户按 `2`：等窗口出来再投键。
+        let h = std::thread::spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(600));
+            push_menu_key(0x32, true); // '2'
+        });
+        let chosen = actionhost::run_menu(&layout);
+        let _ = h.join();
+        match chosen {
+            Some(i) => println!("  ✓ 选中下标 {i}（期望 1 = 第二项）"),
+            None => println!("  ✗ 取消（期望选中）"),
+        }
+        return;
+    }
+    let chosen = actionhost::run_menu(&layout);
+    println!("  结果: {chosen:?}");
+}
+/// `--qs-test`：QuickSwitch 对话框层自检。
+///
+/// 单元测试用的是构造出来的 `ChildStats`，不是真实窗口；这个入口让它在真机上
+/// 跑一遍：列出当前所有 `#32770` 窗口，逐个判别并读目录。
+///
+/// 用法：先打开一个文件对话框，再运行 `kf-engine --qs-test`。
+fn run_qs_test() {
+    println!("=== QuickSwitch 对话框层自检 ===");
+    let mut found = 0u32;
+    for hwnd in crate::dialoginspector::all_dialog_windows() {
+        found += 1;
+        let kind = crate::dialoginspector::classify_window(hwnd);
+        let title = crate::dialoginspector::window_title(hwnd);
+        println!("  hwnd={:?}", hwnd.0);
+        println!("    标题: {title}");
+        println!(
+            "    分类: {} (可处理={})",
+            kind.name(),
+            kind.is_file_dialog()
+        );
+        if kind.is_file_dialog() {
+            let d = crate::dialoginspector::read_dir(hwnd);
+            match &d.path {
+                Some(p) => println!("    目录: {p}  (变体={:?})", d.variant),
+                None => println!(
+                    "    目录: 读不到  (w_fail={}, a_fail={})",
+                    d.w_fail, d.a_fail
+                ),
+            }
+        }
+    }
+    if found == 0 {
+        println!("  （没找到 #32770 窗口 —— 先打开一个文件对话框再试）");
+    } else {
+        println!("  共 {found} 个对话框窗口");
+    }
+}
 fn run_exec_test(action_id: &str, cfg: &LegacyConfig, config_path: &str) -> Result<(), String> {
     let mut ex = winexec::WinExecutor::from_env();
     ex.scroll_lines = cfg.options.scroll.once_line_count_value();

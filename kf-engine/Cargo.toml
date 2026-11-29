@@ -4,7 +4,7 @@
 name = "kf-engine"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.79"
+rust-version = "1.98"
 description = "KeyFlux Rust engine - shadow recorder and controlled executor"
 license = "GPL-3.0-only"
 publish = false

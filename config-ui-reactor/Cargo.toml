@@ -1,7 +1,8 @@
 [package]
 name = "config-ui-reactor"
 version = "1.0.0"          # 与 KeyFlux 版本联动（构建溯源用）
-edition = "2024"           # 与官方 windows-reactor 样例一致
+edition = "2024"
+rust-version = "1.98"           # 与官方 windows-reactor 样例一致
 publish = false
 
 [[bin]]
