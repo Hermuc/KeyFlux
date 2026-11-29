@@ -2151,7 +2151,7 @@ impl Executor for WinExecutor {
         use kf_core::enginehost::EngineHost;
         use kf_core::sysaction::KeyfluxAction as K;
         // 需要引擎状态的动作走 EngineHost；纯 Win32 的留在这里。
-        let mut host = super::RealEngineHost;
+        let mut host = super::hosts::RealEngineHost;
         match action {
             K::ToggleSuspend => {
                 host.toggle_suspend();
@@ -2165,7 +2165,7 @@ impl Executor for WinExecutor {
                 host.exit();
                 // 🔴 不在这里 std::process::exit：动作在独立线程里跑，
                 //    直接退出会跳过队列里剩下的动作。让主循环看到标志后正常收尾。
-                super::REQUEST_EXIT.store(true, std::sync::atomic::Ordering::SeqCst);
+                super::hosts::REQUEST_EXIT.store(true, std::sync::atomic::Ordering::SeqCst);
                 Ok(())
             }
             K::OpenSettings => host.open_settings().map_err(ExecError::Platform),

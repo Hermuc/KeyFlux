@@ -46,6 +46,7 @@ mod quickswitchpoll;
 mod quickswitchui;
 mod regkey;
 mod esearchcmd;
+mod hosts;
 mod selftest;
 mod searchbridge;
 
@@ -58,10 +59,8 @@ use kf_core::actionplan::ActionPlan;
 use kf_core::binding::BindingPlan;
 use kf_core::config::legacy::LegacyConfig;
 use kf_core::eventbus::{EventBus, EventData, EventType};
-use kf_core::expr::{EvalError, Host, Value};
 use kf_core::gate::Gate;
 use kf_core::hotkey::{KeyEvent, LeaderMachine, ModeRegistry, Mods, StackChange};
-use kf_core::platform::{FolderResolver, KnownFolder};
 
 #[cfg(windows)]
 /// 命令框输入会话的字符事件通道。
@@ -427,9 +426,9 @@ mod win_impl {
                             }
                             // 🔴 挂起时只放行免疫动作（actions.rs:438 给 valueID 1/2 补 S）。
                             //    否则用户按下挂起键后就再也按不到它，无法恢复。
-                            if is_suspended() {
+                            if hosts::is_suspended() {
                                 // 免疫集合在启动时算好（钩子回调里不能碰配置）
-                                let immune = d.action_id().map(is_suspend_immune).unwrap_or(false);
+                                let immune = d.action_id().map(hosts::is_suspend_immune).unwrap_or(false);
                                 if !immune {
                                     return CallNextHookEx(None, ncode, wparam, lparam);
                                 }
@@ -441,8 +440,8 @@ mod win_impl {
                             //
                             // 与挂起同款问题：判定必须在这里做，而「哪些键免疫」
                             // 只能在启动时算好（钩子回调不能碰配置）。
-                            if is_locked() {
-                                let immune = d.action_id().map(is_lock_immune).unwrap_or(false);
+                            if hosts::is_locked() {
+                                let immune = d.action_id().map(hosts::is_lock_immune).unwrap_or(false);
                                 if !immune {
                                     return CallNextHookEx(None, ncode, wparam, lparam);
                                 }
@@ -1350,8 +1349,8 @@ fn main() {
     let mut cfg = load_config_or_exit(&config_path);
 
     // 2. 建热键表（走 BindingPlan：会检查 enable、区分伪热键/鼠标键、注册子热键）
-    register_suspend_immune(&cfg);
-    register_lock_immune(&cfg);
+    hosts::register_suspend_immune(&cfg);
+    hosts::register_lock_immune(&cfg);
     let plan = BindingPlan::from_config(&cfg);
     let (registry, leader, mode_names) = build_mode_tables(&cfg);
 
@@ -1723,7 +1722,7 @@ fn main() {
     while win_impl::running() {
         // 动作线程可能请求退出（KeyFluxExit）—— 必须在主循环收尾，
         // 不能在动作线程里直接 exit：那会跳过钩子卸载与日志刷新。
-        if REQUEST_EXIT.load(std::sync::atomic::Ordering::SeqCst) {
+        if hosts::REQUEST_EXIT.load(std::sync::atomic::Ordering::SeqCst) {
             println!("  收到退出请求，正在收尾");
             win_impl::RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
         }
@@ -1734,7 +1733,7 @@ fn main() {
         // 🔴 安全前提：GATE 是 `static mut`，钩子回调与主循环**必须同线程**。
         //    `on_hook_thread()` 检查这一点；不一致就拒绝重载 ——
         //    宁可不能热重载，也不能让 static mut 并发访问（UB）。
-        if take_reload_request() {
+        if hosts::take_reload_request() {
             println!("  ⟳ 收到重载请求");
             if !win_impl::on_hook_thread() {
                 println!("  ✗ 当前不在钩子线程，拒绝重载（替换 GATE 会与回调竞争）");
@@ -1973,7 +1972,7 @@ fn main() {
                 }
                 tray::TrayCommand::Reload => {
                     println!("  -> 托盘请求重新加载");
-                    RELOAD_REQUESTED.store(true, Ordering::SeqCst);
+                    hosts::RELOAD_REQUESTED.store(true, Ordering::SeqCst);
                 }
                 tray::TrayCommand::Settings => {
                     println!("  -> 托盘请求打开设置");
@@ -2375,243 +2374,6 @@ fn main() {
     println!("钩子已卸载，退出。");
 }
 
-/// 接真实 Windows 的表达式求值宿主。
-struct RealHost {
-    working_dir: std::path::PathBuf,
-    folders: Box<dyn FolderResolver>,
-}
-
-impl RealHost {
-    fn new() -> Self {
-        #[cfg(windows)]
-        let folders: Box<dyn FolderResolver> = Box::new(kf_core::platform::WinFolderResolver);
-        #[cfg(not(windows))]
-        let folders: Box<dyn FolderResolver> = Box::new(NoopFolders);
-        Self {
-            working_dir: std::env::current_dir().unwrap_or_default(),
-            folders,
-        }
-    }
-}
-
-#[cfg(not(windows))]
-struct NoopFolders;
-#[cfg(not(windows))]
-impl FolderResolver for NoopFolders {
-    fn resolve(&self, _f: KnownFolder) -> Option<std::path::PathBuf> {
-        None
-    }
-}
-
-impl Host for RealHost {
-    fn builtin_var(&self, name: &str) -> Option<String> {
-        match name {
-            "A_WorkingDir" => Some(self.working_dir.to_string_lossy().into_owned()),
-            "A_Desktop" => self
-                .folders
-                .resolve(KnownFolder::Desktop)
-                .map(|p| p.to_string_lossy().into_owned()),
-            "A_MyDocuments" => self
-                .folders
-                .resolve(KnownFolder::Documents)
-                .map(|p| p.to_string_lossy().into_owned()),
-            // 时间类：用 Win32 GetLocalTime（chrono 不在依赖里）
-            "A_YYYY" | "A_MM" | "A_DD" | "A_Hour" | "A_Min" => {
-                let st = local_time();
-                Some(match name {
-                    "A_YYYY" => format!("{:04}", st.0),
-                    "A_MM" => format!("{:02}", st.1),
-                    "A_DD" => format!("{:02}", st.2),
-                    "A_Hour" => format!("{:02}", st.3),
-                    _ => format!("{:02}", st.4),
-                })
-            }
-            _ => None,
-        }
-    }
-
-    fn call(&self, name: &str, args: &[Value]) -> Result<Value, EvalError> {
-        // 这两个是 TypeID 8 的 ahkCode 里用到的宿主函数。
-        // 阶段 2 只**记录**调用，真正执行留给后续动作实现。
-        match name {
-            "CenterAndResizeWindow" => {
-                println!("    [host] CenterAndResizeWindow({args:?})");
-                Ok(Value::Str(String::new()))
-            }
-            "ProcessExistSendKeyOrRun" => {
-                println!("    [host] ProcessExistSendKeyOrRun({args:?})");
-                Ok(Value::Str(String::new()))
-            }
-            _ => Err(EvalError::UnknownFunc(name.to_string())),
-        }
-    }
-}
-
-/// 本地时间 (年, 月, 日, 时, 分)。
-#[cfg(windows)]
-fn local_time() -> (u16, u16, u16, u16, u16) {
-    let st = unsafe { windows::Win32::System::SystemInformation::GetLocalTime() };
-    (st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute)
-}
-
-#[cfg(not(windows))]
-fn local_time() -> (u16, u16, u16, u16, u16) {
-    (1970, 1, 1, 0, 0)
-}
-
-/// 执行单个动作（受控验证）。
-/// 免疫挂起的动作 id 集合（启动时算好）。
-///
-/// 🔴 必须在启动时预计算：钩子回调里不能遍历配置（那会拖慢回调，
-///    Windows 会因超时卸载钩子）。
-static SUSPEND_IMMUNE: std::sync::OnceLock<std::collections::HashSet<String>> =
-    std::sync::OnceLock::new();
-
-/// 计算并登记免疫挂起的动作 id。
-fn register_suspend_immune(cfg: &LegacyConfig) {
-    let host = RealHost::new();
-    let mut set = std::collections::HashSet::new();
-    for (km, key, act) in cfg.all_actions() {
-        if let Ok(ActionPlan::Keyflux { action }) = ActionPlan::from_legacy(act, &host) {
-            if action.immune_to_suspend() {
-                set.insert(kf_core::binding::make_action_id(&km.name, key));
-            }
-        }
-    }
-    if !set.is_empty() {
-        println!("  挂起免疫动作: {}", set.len());
-    }
-    let _ = SUSPEND_IMMUNE.set(set);
-}
-
-/// 该动作 id 是否免疫挂起。
-fn is_suspend_immune(action_id: &str) -> bool {
-    SUSPEND_IMMUNE
-        .get()
-        .map(|s| s.contains(action_id))
-        .unwrap_or(false)
-}
-
-/// 锁定模式下仍可用的动作 id 集合（启动时算好）。
-///
-/// 🔴 与 `SUSPEND_IMMUNE` 同款理由：钩子回调里不能遍历配置。
-///
-/// 锁定后模式表不再响应子热键（`KeymapManager.ahk:105`），但**锁定键自身
-/// 必须仍可响应** —— 否则用户锁上就再也解不开，只能杀进程。
-static LOCK_IMMUNE: std::sync::OnceLock<std::collections::HashSet<String>> =
-    std::sync::OnceLock::new();
-
-/// 计算并登记锁定模式下仍可用的动作 id。
-///
-/// 只放行 `ToggleLock`（解锁）与 `Reload`（配置改坏了还能救回来）。
-/// 不放行 `Exit`：锁定时误按退出会让人以为程序崩了。
-fn register_lock_immune(cfg: &LegacyConfig) {
-    let host = RealHost::new();
-    let mut set = std::collections::HashSet::new();
-    for (km, key, act) in cfg.all_actions() {
-        if let Ok(ActionPlan::Keyflux { action }) = ActionPlan::from_legacy(act, &host) {
-            if action.immune_to_lock() {
-                set.insert(kf_core::binding::make_action_id(&km.name, key));
-            }
-        }
-    }
-    let _ = LOCK_IMMUNE.set(set);
-}
-
-/// 该动作在锁定时是否仍可执行。
-fn is_lock_immune(action_id: &str) -> bool {
-    LOCK_IMMUNE
-        .get()
-        .map(|s| s.contains(action_id))
-        .unwrap_or(false)
-}
-
-// ───────────────────── 引擎状态（EngineHost）─────────────────────
-
-/// 全局挂起标志。
-///
-/// 🔴 挂起时钩子必须**只放行免疫动作**，否则用户按什么都没反应、也没法解除挂起。
-static SUSPENDED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// 锁定模式标志：模式表不再响应子热键。
-static LOCKED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// 请求重载配置（主循环看到就重建模式表）。
-static RELOAD_REQUESTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// 请求退出（动作线程设置，主循环收尾）。
-pub static REQUEST_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// 真实引擎状态。
-pub struct RealEngineHost;
-
-impl kf_core::enginehost::EngineHost for RealEngineHost {
-    fn toggle_suspend(&mut self) -> bool {
-        use std::sync::atomic::Ordering;
-        let now = !SUSPENDED.load(Ordering::SeqCst);
-        SUSPENDED.store(now, Ordering::SeqCst);
-        println!(
-            "  {} KeyFlux",
-            if now {
-                "⏸ 已挂起"
-            } else {
-                "▶ 已恢复"
-            }
-        );
-        now
-    }
-
-    fn is_suspended(&self) -> bool {
-        SUSPENDED.load(std::sync::atomic::Ordering::SeqCst)
-    }
-
-    fn reload(&mut self) -> kf_core::enginehost::EngineOutcome {
-        RELOAD_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
-        println!("  ↻ 请求重载配置");
-        kf_core::enginehost::EngineOutcome::ShouldReload
-    }
-
-    fn exit(&mut self) -> kf_core::enginehost::EngineOutcome {
-        println!("  ⏻ 请求退出");
-        kf_core::enginehost::EngineOutcome::ShouldExit
-    }
-
-    fn open_settings(&mut self) -> Result<(), String> {
-        // AHK 的 KeyFluxOpenSettings 是 Run(bin\ui\KeyFlux.Settings.exe)。
-        // 路径相对引擎工作目录，与 AHK 一致。
-        crate::winexec::shell_execute("bin\\ui\\KeyFlux.Settings.exe", None)
-    }
-
-    fn toggle_lock(&mut self) -> bool {
-        use std::sync::atomic::Ordering;
-        let now = !LOCKED.load(Ordering::SeqCst);
-        LOCKED.store(now, Ordering::SeqCst);
-        println!(
-            "  {} 模式锁定",
-            if now {
-                "🔒 已锁定"
-            } else {
-                "🔓 已解锁"
-            }
-        );
-        now
-    }
-}
-
-/// 当前是否挂起（供钩子判定使用）。
-pub fn is_suspended() -> bool {
-    SUSPENDED.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-/// 当前是否锁定模式表。
-pub fn is_locked() -> bool {
-    LOCKED.load(std::sync::atomic::Ordering::SeqCst)
-}
-
-/// 是否有人请求重载。
-pub fn take_reload_request() -> bool {
-    RELOAD_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst)
-}
 
 /// 把一个 `MoveStep` 落到实际注入。移动和滚动共用这条出口。
 fn apply_step(exec: &mut winexec::WinExecutor, step: kf_core::mouserepeat::MoveStep) {
@@ -2631,7 +2393,7 @@ fn apply_step(exec: &mut winexec::WinExecutor, step: kf_core::mouserepeat::MoveS
 /// 依据 `KeymapManager.ahk:501-543`：只有 `_moveMouse` 和 `_scrollWheel`
 /// 有「首次 → delay1 → 重复 → delay2」的加速结构，点击类都是单次。
 fn hold_kind_of(action_id: &str, cfg: &LegacyConfig) -> Option<kf_core::mouserepeat::HoldKind> {
-    let host = RealHost::new();
+    let host = hosts::RealHost::new();
     let amount = cfg.options.scroll.once_line_count_value();
     for (km, key, act) in cfg.all_actions() {
         if kf_core::binding::make_action_id(&km.name, key) == action_id {
@@ -2808,7 +2570,7 @@ fn run_action_by_id(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
     }
     let mut ex = winexec::WinExecutor::from_env();
     ex.scroll_lines = cfg.options.scroll.once_line_count_value();
-    let host = RealHost::new();
+    let host = hosts::RealHost::new();
     for (km, key, act) in cfg.all_actions() {
         if kf_core::binding::make_action_id(&km.name, key) == action_id {
             let plan = ActionPlan::from_legacy(act, &host).map_err(|e| e.to_string())?;
@@ -3083,7 +2845,7 @@ fn run_exec_test(action_id: &str, cfg: &LegacyConfig, config_path: &str) -> Resu
             parsed.plugin_id, parsed.action_id
         ));
     }
-    let host = RealHost::new();
+    let host = hosts::RealHost::new();
     for (km, key, act) in cfg.all_actions() {
         if kf_core::binding::make_action_id(&km.name, key) == action_id {
             let plan = ActionPlan::from_legacy(act, &host).map_err(|e| e.to_string())?;
