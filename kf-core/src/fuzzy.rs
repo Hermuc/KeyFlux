@@ -31,6 +31,22 @@
 /// 默认值逐条对齐 `FuzzyStrategy.ahk:44-48`。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FuzzyOptions {
+    /// 🔴 模糊层总开关。**默认关闭** —— 对齐 AHK 的部署形态。
+    ///
+    /// # 为什么默认关
+    ///
+    /// AHK 的 `FuzzyStrategy.ahk:354` 有一行「载入即挂接」：
+    /// `CommandResolver.Strategy := FuzzyStrategy`，但**部署用的 `KeyFlux.ahk`
+    /// 从来没有 `#Include FuzzyStrategy.ahk`** —— 于是 `CommandResolver.Strategy`
+    /// 一直是 `""`（未挂接），模糊层**完全不跑**。
+    ///
+    /// Rust 版把模糊层接上了，结果是实测缺陷（2026-11-29）：
+    /// 在命令框里打 `a` → `aa`（例如长按 a），`aa` 与命令 `ka` 编辑距离 1
+    /// ⇒ 唯一候选 ⇒ **静默执行「酷安」**，会话当场结束，后续按键全部无声。
+    ///
+    /// 关掉之后逐字符只剩「精确后缀 + 建议候选」，与 AHK 部署版一致：
+    /// 长按任意字母都只是累积输入，不会误触发命令。
+    pub enabled: bool,
     /// 编辑距离阈值。冻结契约口径是「编辑距离 ≤ 1」。
     pub threshold: usize,
     /// 候选提示最多条数，按 `(距离, 字典序)` 升序截断。
@@ -42,6 +58,8 @@ pub struct FuzzyOptions {
 impl Default for FuzzyOptions {
     fn default() -> Self {
         Self {
+            // 见字段文档：AHK 部署版未挂接 FuzzyStrategy，这里同口径。
+            enabled: false,
             threshold: 1,
             max_candidates: 5,
             min_input_len: 2,
@@ -202,6 +220,11 @@ pub fn decide(
     input: &str,
     opts: FuzzyOptions,
 ) -> FuzzyDecision {
+    // ⓪ 总开关：AHK 部署版未挂接 FuzzyStrategy，默认不跑这一层。
+    if !opts.enabled {
+        return FuzzyDecision::Silent;
+    }
+
     // ① 长度门槛
     //
     // 注：这一条在某些输入下是**冗余**的 —— 例如 1 字符输入且存在以其
@@ -368,12 +391,23 @@ mod tests {
         );
     }
 
+    /// 测试用：显式启用模糊层。
+    ///
+    /// 默认是**关**的（`FuzzyOptions::enabled`，对齐 AHK 部署版未挂接
+    /// FuzzyStrategy）；这些测试验的是「开启后」的行为，所以显式打开。
+    fn enabled() -> FuzzyOptions {
+        FuzzyOptions {
+            enabled: true,
+            ..FuzzyOptions::default()
+        }
+    }
+
     #[test]
     fn unique_candidate_executes_silently() {
         // 没有前缀命令，只有一个距离 1 的候选
         let r = vec![("capslock", "cw")];
         assert_eq!(
-            decide(&r, "capslock", "cx", FuzzyOptions::default()),
+            decide(&r, "capslock", "cx", enabled()),
             FuzzyDecision::Execute("cw".into())
         );
     }
@@ -381,7 +415,7 @@ mod tests {
     #[test]
     fn multiple_candidates_only_hint() {
         let r = vec![("capslock", "cw"), ("capslock", "cv")];
-        match decide(&r, "capslock", "cx", FuzzyOptions::default()) {
+        match decide(&r, "capslock", "cx", enabled()) {
             FuzzyDecision::HintOnly(v) => assert_eq!(v, vec!["cv", "cw"]),
             other => panic!("应为 HintOnly，实际 {other:?}"),
         }
@@ -393,6 +427,38 @@ mod tests {
         assert_eq!(
             decide(&r, "capslock", "cw", FuzzyOptions::default()),
             FuzzyDecision::Silent
+        );
+    }
+
+    /// 🔴 模糊层默认关闭（对齐 AHK 部署形态：FuzzyStrategy 未 #Include）。
+    ///
+    /// 回归 2026-11-29：命令框里打 `a`→`aa` 被编辑距离匹配到命令 `ka`
+    /// 并静默执行，会话当场结束、后续按键全部无声（用户实测「长按只有
+    /// 第一个字母有音效」）。
+    #[test]
+    fn fuzzy_layer_is_off_by_default() {
+        let registry: Vec<(&str, &str)> = vec![("capslock", "ka"), ("capslock", "cw")];
+        let opts = FuzzyOptions::default();
+        assert!(!opts.enabled, "默认必须关闭");
+        assert_eq!(
+            decide(&registry, "capslock", "aa", opts),
+            FuzzyDecision::Silent,
+            "默认配置下 aa 绝不能匹配到 ka"
+        );
+    }
+
+    /// 显式打开后行为保持原样（开关不是把功能删掉，而是默认不启用）。
+    #[test]
+    fn enabling_fuzzy_restores_previous_behaviour() {
+        let registry: Vec<(&str, &str)> = vec![("capslock", "ka")];
+        let opts = FuzzyOptions {
+            enabled: true,
+            ..FuzzyOptions::default()
+        };
+        assert_eq!(
+            decide(&registry, "capslock", "aa", opts),
+            FuzzyDecision::Execute("ka".to_string()),
+            "显式开启后 aa 仍按编辑距离匹配 ka"
         );
     }
 }

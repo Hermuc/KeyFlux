@@ -249,7 +249,12 @@ mod tests {
             "capslock",
             "cx",
             SuggestOptions::default(),
-            FuzzyOptions::default(),
+            // 🔴 显式开启：本测试验的是「建议层空时容错层会执行」，
+            //    而默认配置已关闭容错层（对齐 AHK 部署形态）。
+            FuzzyOptions {
+                enabled: true,
+                ..FuzzyOptions::default()
+            },
         ) {
             AbbrOutcome::FuzzyExecute { command, .. } => assert_eq!(command, "cw"),
             other => panic!("容错层应执行，实际 {other:?}"),

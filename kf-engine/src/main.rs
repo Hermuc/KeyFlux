@@ -2312,6 +2312,12 @@ fn main() {
                         println!("  ✗ 字符回显失败: {err}");
                     }
                 }
+                // 🔴 临时诊断：长按时每个字符是否都到了、是否都投递了。
+                crate::hooklog::push(format!(
+                    "[char] '{ch}' active={} echo={}",
+                    abbr_session.is_active(),
+                    kf_core::echo::echo_char(echo_mode, ch).is_some(),
+                ));
                 match abbr_session.push_char(ch, &abbr_table, &abbr_registry) {
                     kf_core::session::CharEffect::ShowCandidates(cands) => {
                         let payload = kf_core::resultpayload::candidates_to_payload(&cands, -1);

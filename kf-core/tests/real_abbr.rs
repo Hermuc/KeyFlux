@@ -1,4 +1,7 @@
-//! 用**真实生产配置**的缩写表跑完整三层链路。
+//! 用**真实生产配置**的缩写表跑完整链路。
+//!
+//! ⚠️ 容错层默认**关闭**（`FuzzyOptions::enabled`，对齐 AHK 部署版未
+//! `#Include FuzzyStrategy.ahk`）。验容错层的用例会显式打开它。
 //!
 //! # 为什么必须有这个文件
 //!
@@ -134,7 +137,13 @@ fn misspelled_command_is_offered_not_executed_when_ambiguous() {
         .iter()
         .map(|c| (c.scope.as_str(), c.command.as_str()))
         .collect();
-    let cands = kf_core::fuzzy::candidates(&flat, "capslock", "sf", FuzzyOptions::default(), false);
+    // 🔴 显式启用容错层：默认是**关**的（对齐 AHK 部署版未挂接 FuzzyStrategy）。
+    //    本测试验的是「容错层开启时」的行为，所以显式打开。
+    let fuzzy_on = FuzzyOptions {
+        enabled: true,
+        ..FuzzyOptions::default()
+    };
+    let cands = kf_core::fuzzy::candidates(&flat, "capslock", "sf", fuzzy_on, false);
     // 无论几个候选，decide 的行为必须与之匹配
     match decide(
         &t,
@@ -142,7 +151,7 @@ fn misspelled_command_is_offered_not_executed_when_ambiguous() {
         "capslock",
         "sf",
         SuggestOptions::default(),
-        FuzzyOptions::default(),
+        fuzzy_on,
     ) {
         AbbrOutcome::FuzzyExecute { command, .. } => {
             assert_eq!(cands.len(), 1, "唯一候选才可执行");

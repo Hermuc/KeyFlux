@@ -75,7 +75,17 @@ impl SoundBackend for WinmmSound {
         //    在 WndProc 线程上等 = 界面卡住（最长 0.55 秒）。
         //    每条线程一条 HWAVEOUT，这就是「连续单击每次都能响」的实现方式。
         std::thread::spawn(move || {
-            let _ = play_wav_blocking(&bytes);
+            if let Err(e) = play_wav_blocking(&bytes) {
+                // 🔴 临时诊断：音效失败必须留痕，否则「没声音」无从判断。
+                if let Ok(mut f) = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(std::env::temp_dir().join("kf-sound-fail.log"))
+                {
+                    use std::io::Write;
+                    let _ = writeln!(f, "{key:?}: {e}");
+                }
+            }
         });
     }
 }
@@ -112,15 +122,15 @@ fn find_chunk<'a>(data: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
 // 🔴 `while hdr.dwFlags` 会被 clippy 判为「条件不变」—— 那是静态分析盲区：
 //    `dwFlags` 由 waveOut 驱动在别的线程写，Rust 侧看不到赋值。
 #[allow(clippy::while_immutable_condition)]
-fn play_wav_blocking(bytes: &[u8]) -> bool {
+fn play_wav_blocking(bytes: &[u8]) -> Result<(), String> {
     let Some(fmt) = find_chunk(bytes, b"fmt ") else {
-        return false;
+        return Err("no fmt chunk".into());
     };
     let Some(pcm) = find_chunk(bytes, b"data") else {
-        return false;
+        return Err("no data chunk".into());
     };
     if fmt.len() < 16 || pcm.is_empty() {
-        return false;
+        return Err("fmt too short or empty pcm".into());
     }
 
     let wf = WAVEFORMATEX {
@@ -139,8 +149,9 @@ fn play_wav_blocking(bytes: &[u8]) -> bool {
 
     let mut hwo = HWAVEOUT::default();
     // CALLBACK_NULL = 0：不需要回调，靠轮询 WHDR_DONE
-    if unsafe { waveOutOpen(Some(&mut hwo), WAVE_MAPPER, &wf, None, None, CALLBACK_NULL) } != 0 {
-        return false; // 设备忙/不可用：静默
+    let open_rc = unsafe { waveOutOpen(Some(&mut hwo), WAVE_MAPPER, &wf, None, None, CALLBACK_NULL) };
+    if open_rc != 0 {
+        return Err(format!("waveOutOpen rc={open_rc}")); // 设备忙/不可用
     }
 
     // 缓冲区与 WAVEHDR 必须存活到播放结束 —— waveOut 只持有指针。
@@ -155,12 +166,13 @@ fn play_wav_blocking(bytes: &[u8]) -> bool {
     let prepared = unsafe { waveOutPrepareHeader(hwo, &mut hdr, hdr_size) } == 0;
     if !prepared {
         let _ = unsafe { waveOutClose(hwo) };
-        return false;
+        return Err("waveOutPrepareHeader failed".into());
     }
-    if unsafe { waveOutWrite(hwo, &mut hdr, hdr_size) } != 0 {
+    let write_rc = unsafe { waveOutWrite(hwo, &mut hdr, hdr_size) };
+    if write_rc != 0 {
         let _ = unsafe { waveOutUnprepareHeader(hwo, &mut hdr, hdr_size) };
         let _ = unsafe { waveOutClose(hwo) };
-        return false;
+        return Err(format!("waveOutWrite rc={write_rc}"));
     }
 
     // 等播完。`dwFlags` 是位标志，`WHDR_DONE` 置位即完成。
@@ -180,7 +192,7 @@ fn play_wav_blocking(bytes: &[u8]) -> bool {
 
     let _ = unsafe { waveOutUnprepareHeader(hwo, &mut hdr, hdr_size) };
     let _ = unsafe { waveOutClose(hwo) };
-    true
+    Ok(())
 }
 
 #[cfg(test)]
