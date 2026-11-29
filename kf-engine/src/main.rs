@@ -3274,6 +3274,10 @@ fn main() {
             &mut qs_state,
             &qs_history,
             qs_auto_show,
+            &mut TipPair {
+                state: &mut tip,
+                renderer: &mut tip_renderer,
+            },
             &mut log,
         );
 
@@ -3563,9 +3567,18 @@ fn run_action_by_id(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
     Err(format!("找不动作: {action_id}"))
 }
 
+/// 返回串里带提示文案时的标记前缀（QS-07）。
+///
+/// `handle_qs_pick` 是纯函数（只碰 path/history/overlay），拿不到 `tip`。
+/// 但「目录已不存在」必须让用户看见 —— AHK 会 `Tip(qs_cancel_jump, -1500)`。
+///
+/// 所以把文案附在返回串里，由调用方拆出来显示。用标记而不是改签名，
+/// 是因为这个函数有既有测试按「返回一行日志」断言，改签名会波及它们。
+const TIP_MARKER: &str = "\u{1}tip:";
+
 /// 处理浮层点选：在对话框内跳转，成功后关闭浮层。
 ///
-/// 返回一行日志。
+/// 返回一行日志（可能附带 [`TIP_MARKER`] 前缀的提示文案）。
 ///
 /// # 为什么失败时不关浮层
 ///
@@ -3601,7 +3614,42 @@ fn handle_qs_pick(
             let _ = kf_core::quickswitch::history::save(history, &store, 100);
             format!("  [qs] 已跳转到 {path}，浮层关闭")
         }
-        Err(e) => format!("  [qs] 跳转失败（浮层保留）: {e}"),
+        Err(e) => {
+            // 🔴 QS-07（2026-11-29 审计）：失败必须**让用户看见**，且按原因分流。
+            //
+            // AHK `QuickSwitch.ahk:413-418`：
+            //
+            // ```ahk
+            // if (res.reason = "dir_missing") {
+            //   Tip(Translation().qs_cancel_jump, -1500)
+            //   QSUIRemovePath(path)
+            // }
+            // ```
+            //
+            // 只有 `dir_missing`（目录被删/改名）才弹提示**并从列表里剔除** ——
+            // 那种情况下这一行永远跳不过去，留着只会让用户反复点。
+            // 其余原因（对话框切走、焦点没抢到）是暂时的，重按即可，不剔除。
+            //
+            // 旧实现只返回一行日志字符串：GUI 子系统下用户什么都看不到，
+            // 只感觉「点了没反应」。
+            if e.contains("dir_missing") {
+                // 剔除失效行：这一行永远跳不过去，留着只会让用户反复点。
+                let (mut store, _) = kf_core::quickswitch::history::load(history);
+                store.remove(path);
+                let _ = kf_core::quickswitch::history::save(history, &store, 100);
+                // 提示文案与日志分开：日志给排查用，提示给用户看。
+                // 本函数拿不到 `tip`（是纯函数，只有 path/history/overlay），
+                // 所以把文案带回去由调用方显示 —— 见 `QS_PICK_TIP` 标记。
+                let msg = kf_core::translation::Translation::for_language("zh-CN")
+                    .get("qs_cancel_jump")
+                    .unwrap_or("目录已不存在，跳转已取消");
+                kf_core::pluginlog::warn("quick_switch", "handle_qs_pick", &e);
+                format!("  [qs] 跳转失败（目录已不存在，已从历史剔除）: {e}\n{TIP_MARKER}{msg}")
+            } else {
+                kf_core::pluginlog::warn("quick_switch", "handle_qs_pick", &e);
+                format!("  [qs] 跳转失败（浮层保留）: {e}")
+            }
+        }
     }
 }
 
@@ -3688,12 +3736,40 @@ fn expand_if_needed(plan: ActionPlan) -> Result<ActionPlan, String> {
 ///
 /// 从 `main()` 的事件循环里抽出：这段有 6 个协作对象（浮层、调度器、状态机、
 /// 历史路径、autoShow、待刷日志），留在循环体里会淹没「主循环到底在做什么」。
+/// 提示窗的两件套：状态 + 渲染器。
+///
+/// # 为什么打成一个结构体
+///
+/// QS-07 要求「目录已不存在」时弹提示（`QuickSwitch.ahk:415`），
+/// 而提示窗归主循环独占持有 —— 不能被多个地方同时改。
+///
+/// 两个参数直接传会让 `pump_quickswitch` 涨到 8 个参数，
+/// 超过 clippy 的 `too_many_arguments` 阈值（7）。
+/// 打包成一个借用结构既解决计数，也表达「这两者必须成对使用」。
+struct TipPair<'a> {
+    state: &'a mut kf_core::inputtip::TipState,
+    renderer: &'a mut tipwin::WinTipRenderer,
+}
+
+impl TipPair<'_> {
+    /// 显示一条提示（替换上一次，不叠加）。
+    fn show(&mut self, text: &str) {
+        show_tip(self.state, self.renderer, text, false);
+    }
+}
+
+/// # 为什么需要 `tip` 参数
+///
+/// QS-07 要求「目录已不存在」时弹提示（AHK `QuickSwitch.ahk:415`）。
+/// 提示窗归主循环持有（它不能被多个地方同时改），所以这里传引用进来，
+/// 而不是让本函数自己建一个 —— 自建会导致两个 `TipState` 争同一个窗口。
 fn pump_quickswitch(
     qs_overlay: &mut quickswitchoverlay::OverlayWindow,
     qs_poll: &mut quickswitchpoll::PollScheduler,
     qs_state: &mut quickswitchui::PollState,
     qs_history: &std::path::Path,
     qs_auto_show: bool,
+    tip: &mut TipPair<'_>,
     log: &mut LogSink,
 ) {
     // ── QuickSwitch 浮层点击处理
@@ -3707,8 +3783,18 @@ fn pump_quickswitch(
                     // 行文本是 `<path>\t<附加信息>`，切出路径部分。
                     let path = text.split('\t').next().unwrap_or("").to_string();
                     let msg = handle_qs_pick(&path, qs_history, qs_overlay);
-                    println!("{msg}");
-                    log.push(msg);
+                    // 🔴 QS-07：返回串可能带 `TIP_MARKER` 前缀的提示文案。
+                    // 拆出来弹提示，日志里只留前半段（提示是给用户看的，
+                    // 混进日志会让 grep 出噪声）。
+                    let (log_part, tip_part) = match msg.split_once(TIP_MARKER) {
+                        Some((a, b)) => (a.trim_end().to_string(), Some(b.to_string())),
+                        None => (msg.clone(), None),
+                    };
+                    if let Some(t) = tip_part {
+                        tip.show(&t);
+                    }
+                    println!("{log_part}");
+                    log.push(log_part);
                 }
             }
             None => {

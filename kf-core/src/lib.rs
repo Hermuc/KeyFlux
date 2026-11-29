@@ -102,6 +102,7 @@ pub mod platform;
 pub mod pluginaction;
 pub mod pluginconfig;
 pub mod pluginload;
+pub mod pluginlog;
 pub mod pluginmgr;
 pub mod quickswitch;
 pub mod resultpayload;

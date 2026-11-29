@@ -177,9 +177,33 @@ pub fn record(store: &mut Store, path: &str, ts: i64) -> bool {
 
 /// 路径是否命中任一排除前缀（大小写不敏感）。
 ///
-/// 对应 `HistIsExcluded`。AHK 的 `SubStr(path,1,StrLen(pre)) = pre` 是**区分大小写**的，
-/// 但注释说「大小写不敏感, 与 Windows 路径语义一致」—— 注释与实现不一致。
-/// 这里按注释（Windows 语义）实现：`D:\Foo` 与 `d:\foo` 是同一个目录。
+/// 对应 `HistoryStore.ahk:168-182` 的 `HistIsExcluded`：
+///
+/// ```ahk
+/// ; 路径是否命中任一排除前缀 (大小写不敏感, 与 Windows 路径语义一致)。
+/// HistIsExcluded(path, prefixes) {
+///   ...
+///   if (SubStr(path, 1, StrLen(pre)) = pre) {
+///     return true
+///   }
+/// ```
+///
+/// # 🔴 AHK v2 的 `=` 对字符串默认大小写不敏感
+///
+/// 这条曾被 T21 审计（QS-12）误报为「注释与实现不一致」，理由是
+/// 「`SubStr(...) = pre` 区分大小写」。**那个判断是错的**：
+///
+/// | 运算符 | AHK v2 语义 |
+/// |---|---|
+/// | `=` / `!=` | **大小写不敏感**（可用 `StringCaseSense` 全局改，但默认关） |
+/// | `==` / `!==` | 大小写敏感 |
+/// | `~=` / `RegExMatch` | 看正则选项 |
+///
+/// 所以 `HistIsExcluded` 的注释与实现**本来就一致**，不需要「按注释修正实现」——
+/// 两侧行为相同，这个函数只是把它照抄过来。
+///
+/// 保留小写化实现（而不是改成区分大小写）：Windows 路径确实大小写不敏感，
+/// 且 AHK 的实际行为也是不敏感 —— 两者在这里没有分歧。
 pub fn is_excluded(path: &str, prefixes: &[String]) -> bool {
     if path.is_empty() {
         return false;
