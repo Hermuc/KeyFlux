@@ -1207,6 +1207,55 @@ impl LogSink {
     }
 }
 
+
+/// 读并解析配置；任一失败直接退出进程。
+///
+/// # 为什么错误分两步报
+///
+/// 读盘失败（路径不存在、权限）与解析失败（JSON 语法、字段类型）是两回事。
+/// 合并成一条「加载配置失败」会让用户不知道去改路径还是改语法。
+fn load_config_or_exit(config_path: &str) -> LegacyConfig {
+    let text = match std::fs::read_to_string(config_path) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("读取配置失败: {e}");
+            std::process::exit(2);
+        }
+    };
+    let cfg = match LegacyConfig::from_json(&text) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("解析配置失败: {e}");
+            std::process::exit(2);
+        }
+    };
+    println!(
+        "已加载: {} 个模式, {} 个叶子字段",
+        cfg.keymaps.len(),
+        cfg.count_leaves()
+    );
+    cfg
+}
+
+/// 引擎入口。
+///
+/// # 结构
+///
+/// 这个函数长，是因为它在做三件本质上串行的事。按出现顺序：
+///
+/// 1. **命令行分发** —— 20 余个子命令（`--exec-test` / `--qs-overlay-test` /
+///    `--brightness` / `--collect-text` …）。每个都以 `return` 或
+///    `process::exit` 结束，不会落到后面的引擎路径。多数已抽成独立函数；
+///    留在本函数里的是分发本身。
+/// 2. **引擎装配** —— 加载配置 → 建热键表 → 装钩子 → 起托盘 → 开日志。
+///    这一段按依赖顺序初始化，顺序不可重排（例：亮度调节必须在配置加载之前）。
+/// 3. **事件循环** —— 每 5ms 一轮，处理钩子事件、托盘命令、插件回调、
+///    QuickSwitch 轮询、命令框会话、日志落盘。循环体里的每一段都由一个
+///    `// ──` 分节标题带出，按标题跳读即可。
+///
+/// 🔴 改动前先读第 3 段的「为什么必须在这里做」注释：钩子回调阻塞会被系统
+///    卸载钩子（LowLevelHooksTimeout），所以凡是可能阻塞的动作都排到主循环。
+///
 fn main() {
     // 🔴 必须在做任何事之前：两个实例会互相踩踏钩子链（见 kf-core/HOOK-CHAIN.md）。
     //    句柄绑定到 `_instance_guard` 的生命周期，进程结束才释放。
@@ -1296,27 +1345,8 @@ fn main() {
     }
 
 
-    // 1. 加载配置
-    let text = match std::fs::read_to_string(&config_path) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("读取配置失败: {e}");
-            std::process::exit(2);
-        }
-    };
-    // mut：热重载会整体替换它（见主循环的重载分支）。
-    let mut cfg = match LegacyConfig::from_json(&text) {
-        Ok(c) => c,
-        Err(e) => {
-            eprintln!("解析配置失败: {e}");
-            std::process::exit(2);
-        }
-    };
-    println!(
-        "已加载: {} 个模式, {} 个叶子字段",
-        cfg.keymaps.len(),
-        cfg.count_leaves()
-    );
+    // 1. 加载配置（读盘与解析的错误分开报，否则用户分不清是路径错还是语法错）
+    let mut cfg = load_config_or_exit(&config_path);
 
     // 2. 建热键表（走 BindingPlan：会检查 enable、区分伪热键/鼠标键、注册子热键）
     register_suspend_immune(&cfg);
@@ -3987,5 +4017,58 @@ fn esearch_init_channel() {
 fn esearch_debug(msg: &str) {
     if std::env::var("KF_DEBUG_ESEARCH").as_deref() == Ok("1") {
         println!("    [esearch] {msg}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn argv(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    /// 正常：flag 后面跟着值。
+    #[test]
+    fn arg_value_reads_the_token_after_the_flag() {
+        assert_eq!(
+            arg_value(&argv(&["exe", "--log", "a.log"]), "--log"),
+            Some("a.log".to_string())
+        );
+    }
+
+    /// flag 不在命令行里。
+    #[test]
+    fn arg_value_returns_none_when_flag_absent() {
+        assert_eq!(arg_value(&argv(&["exe", "--log", "a.log"]), "--config"), None);
+    }
+
+    /// flag 是最后一个参数（用户忘了给值）。
+    #[test]
+    fn arg_value_returns_none_when_flag_is_last() {
+        assert_eq!(arg_value(&argv(&["exe", "--log"]), "--log"), None);
+    }
+
+    /// 🔴 边界：flag 后面跟的是**另一个 flag** 时，当前实现会把它当成值返回。
+    ///
+    /// 例：`--log --config c.json` 会把 `--config` 当成日志路径。
+    /// 这不是理想行为，但本测试**记录现状**而不是顺手改掉 —— 改它会改变
+    /// 所有子命令的参数解析，需要单独评估。将来谁动了 `arg_value`，
+    /// 这条会立刻暴露行为变化。
+    #[test]
+    fn arg_value_treats_a_following_flag_as_a_value() {
+        assert_eq!(
+            arg_value(&argv(&["exe", "--log", "--config", "c.json"]), "--log"),
+            Some("--config".to_string())
+        );
+    }
+
+    /// 重复 flag 取第一个出现的位置。
+    #[test]
+    fn arg_value_takes_the_first_occurrence() {
+        assert_eq!(
+            arg_value(&argv(&["exe", "--log", "a.log", "--log", "b.log"]), "--log"),
+            Some("a.log".to_string())
+        );
     }
 }
