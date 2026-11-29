@@ -27,7 +27,6 @@
 //! - 不实现窗口条件（`winTitle` / `windowGroupID`）——判定只看 vk + 修饰符
 //! - 不执行动作，只报告「会命中哪个动作」
 
-use std::io::Write;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::OnceLock;
@@ -1126,6 +1125,88 @@ fn acquire_single_instance() -> SingleInstance {
     }
 }
 
+
+/// 日志缓冲：攒够一秒再落盘。
+///
+/// # 为什么需要它
+///
+/// 主循环每 5ms 一轮，按键事件密集时每轮都可能产生日志行。每行一次
+/// `write` + `flush` 是系统调用，会拖慢消费速度、进而拖慢钩子回调。
+///
+/// # 为什么单独成类型
+///
+/// 这套「入队 → 每秒落盘 → 退出前兜底刷完」的逻辑原先散在 `main()` 里：
+/// 初始化 24 行、托盘退出时手刷一遍、循环末尾每秒刷一次、退出前再刷一次 ——
+/// 同一段三写。封装后只有 `flush_all` 与 `flush_if_due` 两个出口，
+/// 不可能漏掉某处。
+struct LogSink {
+    file: Option<std::fs::File>,
+    pending: Vec<String>,
+    last_flush: std::time::Instant,
+}
+
+impl LogSink {
+    /// 打开日志文件。
+    ///
+    /// 🔴 追加而不是覆盖：崩溃后重启时，上次的记录正是排查依据。
+    ///    `File::create` 会把它清掉 —— 那等于每次重启都销毁现场。
+    ///    父目录不存在时先建，否则 `--log logs\x.log` 会静默失败。
+    fn open(log_path: Option<&str>) -> Self {
+        let file = log_path.and_then(|p| {
+            if let Some(dir) = std::path::Path::new(p).parent() {
+                if !dir.as_os_str().is_empty() {
+                    let _ = std::fs::create_dir_all(dir);
+                }
+            }
+            use std::io::Write;
+            match std::fs::OpenOptions::new().create(true).append(true).open(p) {
+                Ok(mut f) => {
+                    let _ = writeln!(f, "\n=== kf-engine 启动 {} ===", now_stamp());
+                    Some(f)
+                }
+                Err(e) => {
+                    eprintln!("警告: 无法打开日志文件 {p}: {e}");
+                    None
+                }
+            }
+        });
+        Self {
+            file,
+            pending: Vec::new(),
+            last_flush: std::time::Instant::now(),
+        }
+    }
+
+    /// 入队一行。只入队，不落盘。
+    fn push(&mut self, line: impl Into<String>) {
+        self.pending.push(line.into());
+    }
+
+    /// 到点才落盘；没到点什么都不做。
+    fn flush_if_due(&mut self) {
+        if self.last_flush.elapsed() < std::time::Duration::from_secs(1) {
+            return;
+        }
+        self.flush_all();
+    }
+
+    /// 无条件写完并清空（退出路径用）。
+    fn flush_all(&mut self) {
+        use std::io::Write;
+        match self.file.as_mut() {
+            Some(f) => {
+                for l in self.pending.drain(..) {
+                    let _ = writeln!(f, "{l}");
+                }
+                let _ = f.flush();
+            }
+            // 没有日志文件时也要清空，否则 `pending` 会无限增长。
+            None => self.pending.clear(),
+        }
+        self.last_flush = std::time::Instant::now();
+    }
+}
+
 fn main() {
     // 🔴 必须在做任何事之前：两个实例会互相踩踏钩子链（见 kf-core/HOOK-CHAIN.md）。
     //    句柄绑定到 `_instance_guard` 的生命周期，进程结束才释放。
@@ -1426,30 +1507,7 @@ fn main() {
     // 🔴 追加而不是覆盖：崩溃后重启时，上次的记录正是排查依据。
     //    `File::create` 会把它清掉 —— 那等于每次重启都销毁现场。
     //    父目录不存在时先建，否则 `--log logs\x.log` 会静默失败。
-    let mut log_file = log_path.and_then(|p| {
-        if let Some(dir) = std::path::Path::new(&p).parent() {
-            if !dir.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(dir);
-            }
-        }
-        match std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&p)
-        {
-            Ok(mut f) => {
-                use std::io::Write;
-                let _ = writeln!(f, "\n=== kf-engine 启动 {} ===", now_stamp());
-                Some(f)
-            }
-            Err(e) => {
-                eprintln!("警告: 无法打开日志文件 {p}: {e}");
-                None
-            }
-        }
-    });
-    let mut pending: Vec<String> = Vec::new();
-    let mut last_flush = Instant::now();
+    let mut log = LogSink::open(log_path.as_deref());
 
     let started = Instant::now();
 
@@ -1929,12 +1987,7 @@ fn main() {
                     //    手动 unwind 容易漏掉某个 Drop（托盘图标会残留在托盘区
                     //    直到用户把鼠标移过去）。
                     //    日志的尾部 flush 在循环外，这里先手动刷一次。
-                    if let Some(f) = log_file.as_mut() {
-                        for l in pending.drain(..) {
-                            let _ = writeln!(f, "{l}");
-                        }
-                        let _ = f.flush();
-                    }
+                    log.flush_all();
                     std::process::exit(0);
                 }
             }
@@ -2171,7 +2224,7 @@ fn main() {
                     if mods.win { "W" } else { "-" },
                 );
                 println!("{line}");
-                pending.push(line);
+                log.push(line);
 
                 let depth = win_impl::gate_depth();
                 if depth != last_depth {
@@ -2190,7 +2243,7 @@ fn main() {
                         name
                     );
                     println!("{msg}");
-                    pending.push(msg);
+                    log.push(msg);
                     events.publish(
                         if entering {
                             EventType::ModeEnter
@@ -2226,21 +2279,21 @@ fn main() {
                 outcome
             );
             println!("{line}");
-            pending.push(line);
+            log.push(line);
 
             // 应用模式切换，并检测状态机与栈是否失步
             let change = reg.apply(outcome);
             if change.is_desync() {
                 let warn = format!("  !! 失步（状态机与模式栈不一致）: {change:?}");
                 println!("{warn}");
-                pending.push(warn);
+                log.push(warn);
             } else {
                 match change {
                     StackChange::Entered(m) => {
                         let name = mode_names.get(&m).cloned().unwrap_or_else(|| "?".into());
                         let msg = format!("  -> 进入模式 {} (深度 {})", name, reg.depth());
                         println!("{msg}");
-                        pending.push(msg);
+                        log.push(msg);
                         // 🔴 慢事件点发布（KeymapManager.ahk:13）：这里在主循环，
                         //    不在钩子回调里，符合「EventBus 不进快路径」的红线。
                         events.publish(EventType::ModeEnter, &EventData::new().with("name", name));
@@ -2261,7 +2314,7 @@ fn main() {
                             reg.depth()
                         );
                         println!("{msg}");
-                        pending.push(msg);
+                        log.push(msg);
                         events.publish(EventType::ModeExit, &EventData::new().with("name", name));
                     }
                     StackChange::None => {}
@@ -2275,32 +2328,17 @@ fn main() {
         &mut qs_state,
         &qs_history,
         qs_auto_show,
-        &mut pending,
+        &mut log,
     );
 
         // 每秒最多 flush 一次，避免每键一次 write+flush 系统调用
-        if last_flush.elapsed() >= Duration::from_secs(1) {
-            if let Some(f) = log_file.as_mut() {
-                for l in pending.drain(..) {
-                    let _ = writeln!(f, "{l}");
-                }
-                let _ = f.flush();
-            } else {
-                pending.clear();
-            }
-            last_flush = Instant::now();
-        }
+        log.flush_if_due();
 
         std::thread::sleep(Duration::from_millis(5));
     }
 
     // 退出前把剩余日志刷完
-    if let Some(f) = log_file.as_mut() {
-        for l in pending.drain(..) {
-            let _ = writeln!(f, "{l}");
-        }
-        let _ = f.flush();
-    }
+    log.flush_all();
 
     win_impl::uninstall(hook);
     println!("钩子已卸载，退出。");
@@ -2870,28 +2908,28 @@ fn show_qs_overlay(
     overlay: &mut quickswitchoverlay::OverlayWindow,
     state: &quickswitchui::PollState,
     candidates: &[kf_core::quickswitch::rank::Candidate],
-    pending: &mut Vec<String>,
+    log: &mut LogSink,
 ) {
     use windows::Win32::Foundation::HWND;
 
     // 需要对话框句柄来算锚点与工作区。
     let hwnd = HWND(state.dialog_hwnd() as *mut std::ffi::c_void);
     if hwnd.0.is_null() {
-        pending.push("  [qs] 浮层跳过：没有对话框句柄".to_string());
+        log.push("  [qs] 浮层跳过：没有对话框句柄".to_string());
         return;
     }
 
     let Some(dlg) = quickswitchoverlay::window_rect(hwnd) else {
-        pending.push("  [qs] 浮层跳过：读不到对话框矩形".to_string());
+        log.push("  [qs] 浮层跳过：读不到对话框矩形".to_string());
         return;
     };
     let Some(work) = quickswitchoverlay::work_area(hwnd) else {
-        pending.push("  [qs] 浮层跳过：读不到工作区".to_string());
+        log.push("  [qs] 浮层跳过：读不到工作区".to_string());
         return;
     };
 
     if candidates.is_empty() {
-        pending.push("  [qs] 浮层跳过：没有候选".to_string());
+        log.push("  [qs] 浮层跳过：没有候选".to_string());
         return;
     }
 
@@ -2903,7 +2941,7 @@ fn show_qs_overlay(
         .collect();
 
     match overlay.show(dlg, work, &rows) {
-        Some(p) => pending.push(format!(
+        Some(p) => log.push(format!(
             "  [qs] 浮层显示于 ({},{}) {}x{} 行={} 放置={}",
             p.x,
             p.y,
@@ -2912,7 +2950,7 @@ fn show_qs_overlay(
             p.rows,
             p.placement.name()
         )),
-        None => pending.push("  [qs] 浮层创建失败".to_string()),
+        None => log.push("  [qs] 浮层创建失败".to_string()),
     }
 }
 
@@ -3218,7 +3256,7 @@ fn pump_quickswitch(
     qs_state: &mut quickswitchui::PollState,
     qs_history: &std::path::Path,
     qs_auto_show: bool,
-    pending: &mut Vec<String>,
+    log: &mut LogSink,
 ) {
     // ── QuickSwitch 浮层点击处理
     //
@@ -3232,12 +3270,12 @@ fn pump_quickswitch(
                     let path = text.split('\t').next().unwrap_or("").to_string();
                     let msg = handle_qs_pick(&path, qs_history, qs_overlay);
                     println!("{msg}");
-                    pending.push(msg);
+                    log.push(msg);
                 }
             }
             None => {
                 // 点了标题区或空白行：不跳转，但要留痕便于排查。
-                pending.push("  [qs] 点击未命中有效行".to_string());
+                log.push("  [qs] 点击未命中有效行".to_string());
             }
         }
     }
@@ -3261,11 +3299,11 @@ fn pump_quickswitch(
         //    不碰窗口 —— 那样它才能脱离 GUI 测试。
         match outcome.action {
             quickswitchui::PollAction::ShowOverlay => {
-                show_qs_overlay(qs_overlay, qs_state, &outcome.candidates, pending);
+                show_qs_overlay(qs_overlay, qs_state, &outcome.candidates, log);
             }
             quickswitchui::PollAction::HideOverlay if qs_overlay.is_created() => {
                 qs_overlay.hide();
-                pending.push("  [qs] 浮层已隐藏".to_string());
+                log.push("  [qs] 浮层已隐藏".to_string());
             }
             _ => {}
         }
@@ -3273,7 +3311,7 @@ fn pump_quickswitch(
         if outcome.is_notable() {
             let msg = format!("  [qs] {}", outcome.summary());
             println!("{msg}");
-            pending.push(msg);
+            log.push(msg);
         }
     }
 }
