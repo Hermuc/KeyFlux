@@ -395,6 +395,11 @@ pub enum SessionState {
         mode: usize,
         start_ms: u64,
         other_key_pressed: bool,
+        /// 🔴 延迟进模式的截止时刻（`Some` = 仍在 delay 窗口内，尚未进模式）。
+        ///
+        /// 对应 AHK `KeymapManager.ahk:46-67` 的 `_handleDelay`：
+        /// 引导键按下后等 `delay` 毫秒；窗口内松开或按别的键就取消进模式。
+        pending_until: Option<u64>,
     },
 }
 
@@ -420,6 +425,17 @@ pub enum KeyOutcome {
     ExitMode { mode: usize, single_press: bool },
     /// 触发模式进入
     EnterMode { mode: usize },
+    /// 🔴 吞掉本事件，并**补发**一个按键（delay 窗口取消进模式时用）。
+    ///
+    /// 对应 AHK `_handleDelay` 的 `Send("{blind}{" WaitKey "}")`：
+    /// 引导键在窗口内被吞了，取消进模式后必须补发出去，
+    /// 否则用户点一下 `f` 什么也得不到。
+    SwallowAndReplay { vk: u16 },
+    /// 🔴 放行本事件，并**补发**一个按键（delay 窗口内来了别的键）。
+    ///
+    /// 典型路径：用户打 `fo` ⇒ `f` 的 Down 已吞，`o` 到达时
+    /// 放行 `o` 并补发 `f`，前台依次收到 `f` `o`。
+    PassAndReplay { vk: u16 },
 }
 
 /// 450ms 单击判定阈值。来源：KeymapManager.ahk:339。
@@ -428,7 +444,7 @@ pub const SINGLE_PRESS_MS: u64 = 450;
 pub struct LeaderMachine {
     pub state: SessionState,
     /// 引导键 → 模式表下标
-    leader_bindings: HashMap<u16, usize>,
+    leader_bindings: HashMap<u16, (usize, u64)>,
 }
 
 impl LeaderMachine {
@@ -440,59 +456,111 @@ impl LeaderMachine {
     }
 
     pub fn bind_leader(&mut self, vk: u16, mode: usize) {
-        self.leader_bindings.insert(vk, mode);
+        self.leader_bindings.insert(vk, (mode, 0));
+    }
+
+    /// 绑定引导键，并指定进入模式的延迟（毫秒）。
+    ///
+    /// `delay = 0` 与 [`bind_leader`] 完全等价。
+    /// `delay > 0` 时按下先挂起，见 [`SessionState::AwaitRelease::pending_until`]。
+    pub fn bind_leader_with_delay(&mut self, vk: u16, mode: usize, delay_ms: u64) {
+        self.leader_bindings.insert(vk, (mode, delay_ms));
     }
 
     /// 处理一个按键事件。**绝不阻塞**。
+    ///
+    /// # delay 语义（对齐 AHK `KeymapManager.ahk:46-67` 的 `_handleDelay`）
+    ///
+    /// 引导键配了 `delay > 0` 时，按下**先吞掉**，进入窗口期：
+    ///
+    /// | 窗口内发生 | 结果 |
+    /// |---|---|
+    /// | 松开引导键 | 取消进模式，补发这一击（`SwallowAndReplay`） |
+    /// | 按了别的键 | 取消进模式，放行该键 + 补发引导键（`PassAndReplay`） |
+    /// | 什么也没发生，到期 | 进模式（`EnterMode`，由 `on_tick` 产出） |
+    ///
+    /// 🔴 **Down 必须被吞**：放行会让用户先看到一个 f 再进模式。
+    /// 🔴 **取消时必须补发**：引导键的 Down 已被吞，不补发就等于丢键。
     pub fn on_event(&mut self, ev: KeyEvent) -> KeyOutcome {
         match (self.state.clone(), ev) {
-            // 引导键按下 → 进入等待状态，立即返回
+            // 引导键按下
             (SessionState::Idle, KeyEvent::Down { vk, at_ms }) => {
-                match self.leader_bindings.get(&vk) {
-                    Some(&mode) => {
-                        self.state = SessionState::AwaitRelease {
-                            leader_vk: vk,
-                            mode,
-                            start_ms: at_ms,
-                            other_key_pressed: false,
-                        };
-                        KeyOutcome::EnterMode { mode }
+                match self.leader_bindings.get(&vk).copied() {
+                    Some((mode, delay_ms)) => {
+                        if delay_ms == 0 {
+                            self.state = SessionState::AwaitRelease {
+                                leader_vk: vk,
+                                mode,
+                                start_ms: at_ms,
+                                other_key_pressed: false,
+                                pending_until: None,
+                            };
+                            KeyOutcome::EnterMode { mode }
+                        } else {
+                            self.state = SessionState::AwaitRelease {
+                                leader_vk: vk,
+                                mode,
+                                start_ms: at_ms,
+                                other_key_pressed: false,
+                                pending_until: Some(at_ms.saturating_add(delay_ms)),
+                            };
+                            // 🔴 吞掉：AHK 的 InputHook 期间引导键不落到前台。
+                            KeyOutcome::Swallow
+                        }
                     }
                     None => KeyOutcome::PassThrough,
                 }
             }
-            // 等待期间按了别的键 → 标记「不是单击」，但仍放行
+            // 等待期间按了别的键
             (
                 SessionState::AwaitRelease {
                     leader_vk,
                     mode,
                     start_ms,
+                    pending_until,
                     ..
                 },
                 KeyEvent::Down { vk, .. },
             ) if vk != leader_vk => {
+                if pending_until.is_some() {
+                    // 🔴 delay 窗口内 ⇒ 用户在正常打字，引导键只是恰好同键。
+                    //    取消进模式：放行当前键 + 补发引导键。
+                    //    对应 AHK `Send("{blind}{" WaitKey "}{" EndKey "}")`。
+                    self.state = SessionState::Idle;
+                    return KeyOutcome::PassAndReplay { vk: leader_vk };
+                }
                 self.state = SessionState::AwaitRelease {
                     leader_vk,
                     mode,
                     start_ms,
                     other_key_pressed: true,
+                    pending_until,
                 };
                 KeyOutcome::PassThrough
             }
-            // 引导键释放 → 判定是否单击（对应 A_PriorKey + 450ms）
+            // 引导键释放
             (
                 SessionState::AwaitRelease {
                     leader_vk,
                     mode,
                     start_ms,
                     other_key_pressed,
+                    pending_until,
                 },
                 KeyEvent::Up { vk, at_ms },
             ) if vk == leader_vk => {
                 self.state = SessionState::Idle;
+                if pending_until.is_some() {
+                    // 🔴 窗口内松开 ⇒ 用户只是点了一下引导键（打字）。
+                    //    取消进模式，**补发这一击**（Down 已被吞）。
+                    //    AHK 同款：`Send("{blind}{" WaitKey "}")`。
+                    //
+                    //    🔴 上一版的缺陷正是这里：返回 EnterMode 让 Up 被吞，
+                    //    而 Down 被放行 ⇒ 前台见按下不见抬起 ⇒ 键卡住。
+                    return KeyOutcome::SwallowAndReplay { vk: leader_vk };
+                }
                 let is_single =
                     !other_key_pressed && at_ms.saturating_sub(start_ms) < SINGLE_PRESS_MS;
-                // 无论如何都要退出模式；单击是附加判定
                 KeyOutcome::ExitMode {
                     mode,
                     single_press: is_single,
@@ -502,13 +570,33 @@ impl LeaderMachine {
         }
     }
 
-    /// 超时驱动：即使 key-up 丢失（如系统吞键），也不能永久卡在等待态。
-    /// AHK 版靠 KeyWait 的阻塞保证；Rust 版必须显式超时。
+    /// 超时驱动：delay 到期进模式；key-up 丢失时兜底退出。
+    ///
+    /// AHK 版靠 `InputHook` 的 `T` 超时与 `KeyWait` 的阻塞保证；
+    /// Rust 版必须显式驱动 —— 调用方每轮调一次。
     pub fn on_tick(&mut self, now_ms: u64) -> KeyOutcome {
+        // 🔴 delay 到期 ⇒ 现在才真正进模式（AHK 的 Timeout 分支）。
+        if let SessionState::AwaitRelease {
+            mode,
+            leader_vk,
+            pending_until: Some(deadline),
+            ..
+        } = self.state
+        {
+            if now_ms >= deadline {
+                self.state = SessionState::AwaitRelease {
+                    leader_vk,
+                    mode,
+                    start_ms: now_ms,
+                    other_key_pressed: false,
+                    pending_until: None,
+                };
+                return KeyOutcome::EnterMode { mode };
+            }
+        }
         if let SessionState::AwaitRelease { mode, start_ms, .. } = self.state {
             if now_ms.saturating_sub(start_ms) > SINGLE_PRESS_MS * 4 {
                 self.state = SessionState::Idle;
-                // 超时同样必须退出模式，否则会永久卡在某个模式里
                 return KeyOutcome::ExitMode {
                     mode,
                     single_press: false,
@@ -518,7 +606,6 @@ impl LeaderMachine {
         KeyOutcome::PassThrough
     }
 }
-
 impl Default for LeaderMachine {
     fn default() -> Self {
         Self::new()
@@ -1172,5 +1259,102 @@ mod tests {
         assert!(r.current_exit_and_forward(), "在鼠标模式里透传");
         r.exit();
         assert!(!r.current_exit_and_forward(), "退回 CapsLock 后又不透传");
+    }
+
+    // ---- delay：AHK _handleDelay 的等价实现 ----
+
+    /// 辅助：绑一个带 delay 的引导键。
+    fn leader_with_delay(m: &mut LeaderMachine, vk: u16, mode: usize, delay: u64) {
+        m.bind_leader_with_delay(vk, mode, delay);
+    }
+
+    /// 🔴 delay=0：按下即进模式（旧行为不变）。
+    #[test]
+    fn delay_zero_enters_mode_on_down() {
+        let mut m = LeaderMachine::new();
+        m.bind_leader(0x46, 9);
+        assert_eq!(
+            m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 }),
+            KeyOutcome::EnterMode { mode: 9 }
+        );
+    }
+
+    /// 🔴 delay>0：按下先吞掉，不立即进模式（AHK 的 InputHook 等待期）。
+    ///
+    /// 关键：**Down 必须被吞**。若放行，用户会先看到一个 f 再进模式。
+    #[test]
+    fn delay_positive_swallows_the_down() {
+        let mut m = LeaderMachine::new();
+        leader_with_delay(&mut m, 0x46, 9, 100);
+        assert_eq!(
+            m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 }),
+            KeyOutcome::Swallow,
+            "delay 窗口内引导键的 Down 必须吞掉"
+        );
+    }
+
+    /// 🔴 delay 窗口内松开引导键 ⇒ 取消进模式，补发这一击。
+    ///
+    /// 用户快速点一下 f（打字）走这条路径：f 被吞了，必须补发回来。
+    /// 对应 AHK `Send("{blind}{" WaitKey "}{" EndKey "}")`。
+    #[test]
+    fn up_within_delay_cancels_and_replays() {
+        let mut m = LeaderMachine::new();
+        leader_with_delay(&mut m, 0x46, 9, 100);
+        let _ = m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 });
+        assert_eq!(
+            m.on_event(KeyEvent::Up { vk: 0x46, at_ms: 1050 }),
+            KeyOutcome::SwallowAndReplay { vk: 0x46 },
+            "窗口内松开应吞掉 Up 并补发 f"
+        );
+        assert_eq!(m.state, SessionState::Idle, "取消后必须回到 Idle");
+    }
+
+    /// 🔴 delay 窗口内按了别的键 ⇒ 取消进模式，补发引导键，当前键放行。
+    ///
+    /// 用户打 `fo` 走这条：补发 f + 放行 o = `fo`。
+    #[test]
+    fn other_key_within_delay_cancels_and_passes_through() {
+        let mut m = LeaderMachine::new();
+        leader_with_delay(&mut m, 0x46, 9, 100);
+        let _ = m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 });
+        assert_eq!(
+            m.on_event(KeyEvent::Down { vk: 0x4F, at_ms: 1030 }),
+            KeyOutcome::PassAndReplay { vk: 0x46 },
+            "应放行 o 并补发 f"
+        );
+        assert_eq!(m.state, SessionState::Idle, "取消后必须回到 Idle");
+    }
+
+    /// 🔴 delay 到期 ⇒ 进模式，不补发（长按引导键的意图就是进模式）。
+    #[test]
+    fn tick_after_delay_enters_mode() {
+        let mut m = LeaderMachine::new();
+        leader_with_delay(&mut m, 0x46, 9, 100);
+        let _ = m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 });
+        assert_eq!(m.on_tick(1099), KeyOutcome::PassThrough, "未到期不动");
+        assert_eq!(
+            m.on_tick(1100),
+            KeyOutcome::EnterMode { mode: 9 },
+            "到期应进模式"
+        );
+    }
+
+    /// 🔴 不卡键：delay 窗口内 Down 与 Up 的拦截决定必须一致。
+    ///
+    /// 上一版缺陷：Down 放行、Up 走 EnterMode 被吞 ⇒ 前台见按下不见抬起 ⇒ 键卡住。
+    /// 用户实测「像自动按了 Ctrl」。本测试钉死这条。
+    #[test]
+    fn delay_window_never_leaves_a_key_stuck() {
+        let mut m = LeaderMachine::new();
+        leader_with_delay(&mut m, 0x46, 9, 100);
+        let down = m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 });
+        let up = m.on_event(KeyEvent::Up { vk: 0x46, at_ms: 1050 });
+        let down_swallowed = matches!(down, KeyOutcome::Swallow | KeyOutcome::SwallowAndReplay { .. });
+        let up_swallowed = matches!(up, KeyOutcome::Swallow | KeyOutcome::SwallowAndReplay { .. });
+        assert_eq!(
+            down_swallowed, up_swallowed,
+            "Down 与 Up 必须同为吞或同为放行；不一致会让前台认为键一直按着（Down 吞={down_swallowed} Up 吞={up_swallowed}）"
+        );
     }
 }

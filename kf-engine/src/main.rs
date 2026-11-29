@@ -434,6 +434,11 @@ mod win_impl {
                                 }
                             }
 
+                            // 🔴 先推进 delay 窗口：引导键配了 `delay` 时，按下那一刻不进模式，
+                            //    要靠超时补。每来一个按键事件就顺带检查一次 ——
+                            //    这样「按 f 后停 100ms 再按别的键」能正确进模式。
+                            let _ = gate.on_tick(win_impl::now_ms());
+                            
                             let d = gate.decide(ev, current_mods());
                             // 诊断开关：`KF_DEBUG_DECIDE=1` 时打印每次判定的结果。
                             //
@@ -477,6 +482,20 @@ mod win_impl {
                                     return CallNextHookEx(None, ncode, wparam, lparam);
                                 }
                             }
+                            // 🔴 delay 窗口取消进模式时，之前被吞掉的引导键必须补发。
+                            //
+                            //    对应 AHK `_handleDelay` 的 `Send("{blind}{" WaitKey "}")`。
+                            //    不补发就等于丢键：用户打 `f` 什么也得不到。
+                            //
+                            //    补发是 Down+Up 成对的（见 `winexec::tap_vk`）——
+                            //    只发 Down 会让前台认为键一直按着。
+                            if let Some(replay) = d.replay_vk() {
+                                // 失败只记日志：补发不成功也不该让钩子回调 panic。
+                                if let Err(e) = winexec::tap_vk(replay) {
+                                    crate::hooklog::push(format!("    [replay] 0x{replay:02X} 失败: {e}"));
+                                }
+                            }
+                            
                             if d.blocks() {
                                 // 单击动作要在**动作之后**退出模式，先记标记。
                                 if d.exits_after_action() {
@@ -504,6 +523,13 @@ mod win_impl {
     ///
     /// 用 `GetAsyncKeyState` 而非解析事件流，因为它反映的是**此刻**的真实状态，
     /// 不受漏事件影响。
+    /// 当前单调时钟（毫秒），与 `GetTickCount64` 同源。
+    ///
+    /// 钩子回调与主循环都用它推进 delay 窗口。
+    pub fn now_ms() -> u64 {
+        unsafe { GetTickCount64() }
+    }
+
     pub fn current_mods() -> Mods {
         unsafe {
             let down = |vk: i32| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
@@ -1021,7 +1047,7 @@ fn build_mode_tables(
         mode_names.insert(*idx, name.clone());
         if let Some(m) = plan.modes.iter().find(|m| &m.name == name) {
             if let Some(l) = m.leader {
-                leader.bind_leader(l.vk, *idx);
+                leader.bind_leader_with_delay(l.vk, *idx, m.delay_ms);
             }
         }
     }
