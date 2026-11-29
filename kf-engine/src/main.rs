@@ -833,6 +833,42 @@ fn run_brightness(spec: &str) -> i32 {
 /// 现在只写一个常量而不是散落字面量，是为了让上面这处扩展有唯一定位点。
 const ABBR_SCOPE: &str = "capslock";
 
+/// 分号缩写的作用域（`Abbreviation` 模式，`hotkey = "semicolonAbbr"`）。
+const ABBR_SCOPE_SEMICOLON: &str = "semicolon";
+
+/// 本次缩写会话该用哪个作用域查表。
+///
+/// # 为什么需要它
+///
+/// 缩写有两个入口：CapsLock（`capslock`）与分号（`semicolon`）。
+/// `EnterCapslockAbbr` / `EnterSemicolonAbbr` 在动作线程里只置标志，
+/// 真正的 `InputSession` 由主循环创建 —— 那时已经分不清是哪个入口了。
+///
+/// 所以在动作线程里把作用域写进这个原子量，主循环读它决定 `InputSession::new(...)`。
+/// 用原子量而非普通变量：动作跑在独立线程（`winexec.rs` 的 `K::Enter*Abbr` 分支）。
+static ABBR_SCOPE_REQUESTED: std::sync::Mutex<&'static str> =
+
+    std::sync::Mutex::new(ABBR_SCOPE);
+
+/// 记录下一次缩写会话该用的作用域（动作线程调用）。
+pub fn set_abbr_scope(scope: &'static str) {
+    if let Ok(mut g) = ABBR_SCOPE_REQUESTED.lock() {
+        *g = scope;
+    }
+}
+
+/// 读取并重置作用域（主循环调用）。读后恢复 capslock，避免上次的 semicolon 泄漏到下次。
+fn take_abbr_scope() -> &'static str {
+    match ABBR_SCOPE_REQUESTED.lock() {
+        Ok(mut g) => {
+            let v = *g;
+            *g = ABBR_SCOPE;
+            v
+        }
+        Err(_) => ABBR_SCOPE,
+    }
+}
+
 /// `--tip-test` 子命令：显示提示窗若干毫秒后退出。
 ///
 /// # 为什么需要它
@@ -988,18 +1024,21 @@ fn build_abbr_tables(
     // (缩写命令, 动作 ID) —— 动作 ID 形如 "Command:cw"，供 run_action_by_id 查表
     let mut action_ids: Vec<(String, String)> = Vec::new();
 
-    for (cmd, actions) in cfg.command_mode_hotkeys() {
-        // 🔴 一个缩写可以配**多个**动作（AHK `CommandResolver.Register` 收数组）。
-        //    每个动作注册成一个 step，`StepAction::Custom` 携带
-        //    `<缩写>:<动作序号>` —— 执行路径据此定位到具体那一个动作。
-        //
-        //    早先这里只注册一个 step、动作 id 写 `Command:<cmd>`，
-        //    结果是「配了 N 个动作只执行第 1 个」。
+    // 🔴 两个缩写模式，作用域不同：
+    //    Command      hotkey=capslockAbbr   → scope "capslock"
+    //    Abbreviation hotkey=semicolonAbbr  → scope "semicolon"
+    //
+    //    早先只读 command_mode_hotkeys()（硬编码 name == "Command"），
+    //    分号模式的缩写全部丢失（生产配置里是 18 条）。
+    for (scope, cmd, actions) in cfg.abbr_mode_hotkeys() {
+        // 一个缩写可以配**多个**动作（AHK `CommandResolver.Register` 收数组）。
+        // 每个动作注册成一个 step，`StepAction::Custom` 携带
+        // `<scope>:<缩写>:<动作序号>` —— 执行路径据此定位到具体那一个动作。
         let steps: Vec<CommandStep> = actions
             .iter()
             .enumerate()
             .map(|(idx, _)| CommandStep {
-                action: StepAction::Custom(format!("{cmd}:{idx}")),
+                action: StepAction::Custom(format!("{scope}:{cmd}:{idx}")),
                 // 守卫条件当前配置里不存在（全配置 windowGroupID 全 0），
                 // 生成端 actions.rs 也只在 window_group_id != 0 时才写守卫。
                 win_title: String::new(),
@@ -1011,15 +1050,18 @@ fn build_abbr_tables(
             continue;
         }
 
-        if table.register(ABBR_SCOPE, &cmd, steps) {
+        if table.register(scope, &cmd, steps) {
             reg.push(kf_core::abbrsuggest::RegisteredCommand {
-                scope: ABBR_SCOPE.into(),
+                scope: scope.into(),
                 command: cmd.clone(),
                 note: String::new(),
             });
             // 每个动作一条 id，供执行路径按序取用。
             for idx in 0..actions.len() {
-                action_ids.push((format!("{cmd}:{idx}"), format!("Command:{cmd}:{idx}")));
+                action_ids.push((
+                    format!("{scope}:{cmd}:{idx}"),
+                    format!("Command:{scope}:{cmd}:{idx}"),
+                ));
             }
         }
     }
@@ -1852,6 +1894,10 @@ fn main() {
         if ABBR_OPEN_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
             match commandbox::foreground_hwnd() {
                 Some(h) => {
+                    // 🔴 按入口切换作用域：CapsLock 用 capslock 表，分号用 semicolon 表。
+                    //    `InputSession` 的 scope 是构造时固定的，所以要重建而不是只 begin。
+                    let scope = take_abbr_scope();
+                    abbr_session = kf_core::session::InputSession::new(scope);
                     abbr_session.begin(h);
                     // Everything 搜索会话与缩写会话同生命周期（AHK 的
                     // `CommandInputHooks.BeginSession` 会通知所有 provider）。
@@ -2588,16 +2634,20 @@ fn run_action_by_id(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
     // 缩写走独立路径：它的 key 是缩写串而非按键，且一个缩写可配多个动作，
     // 所以不能用 `make_action_id` 的 `<模式>:<键>` 形式匹配。
     if let Some(rest) = action_id.strip_prefix("Command:") {
-        if let Some((cmd, idx_str)) = rest.rsplit_once(':') {
+        // 格式：`Command:<scope>:<缩写>:<序号>`
+        if let Some((head, idx_str)) = rest.rsplit_once(':') {
             let idx: usize = idx_str
                 .parse()
                 .map_err(|_| format!("缩写动作序号非法: {action_id}"))?;
+            let (scope, cmd) = head
+                .split_once(':')
+                .ok_or_else(|| format!("缩写动作 id 格式错: {action_id}（应为 Command:<scope>:<缩写>:<序号>）"))?;
             let actions = cfg
-                .command_mode_hotkeys()
+                .abbr_mode_hotkeys()
                 .into_iter()
-                .find(|(c, _)| c == cmd)
-                .map(|(_, a)| a)
-                .ok_or_else(|| format!("找不到缩写: {cmd}"))?;
+                .find(|(sc, c, _)| *sc == scope && c == cmd)
+                .map(|(_, _, a)| a)
+                .ok_or_else(|| format!("找不到缩写: {scope}:{cmd}"))?;
             let act = actions
                 .get(idx)
                 .ok_or_else(|| format!("缩写 {cmd} 没有第 {idx} 个动作"))?;
@@ -2889,6 +2939,35 @@ fn run_exec_test(action_id: &str, cfg: &LegacyConfig, config_path: &str) -> Resu
         ));
     }
     let host = hosts::RealHost::new();
+    // ── 缩写命令动作：`Command:<缩写>:<动作序号>`
+    //
+    // 与 `run_action_by_id` 保持同一解析规则（那边是生产路径，这边是验证入口）。
+    if let Some(rest) = action_id.strip_prefix("Command:") {
+        // 格式：`Command:<scope>:<缩写>:<序号>`
+        if let Some((head, idx_str)) = rest.rsplit_once(':') {
+            let idx: usize = idx_str
+                .parse()
+                .map_err(|_| format!("缩写动作序号非法: {action_id}"))?;
+            let (scope, cmd) = head
+                .split_once(':')
+                .ok_or_else(|| format!("缩写动作 id 格式错: {action_id}（应为 Command:<scope>:<缩写>:<序号>）"))?;
+            let actions = cfg
+                .abbr_mode_hotkeys()
+                .into_iter()
+                .find(|(sc, c, _)| *sc == scope && c == cmd)
+                .map(|(_, _, a)| a)
+                .ok_or_else(|| format!("找不到缩写: {scope}:{cmd}"))?;
+            let act = actions
+                .get(idx)
+                .ok_or_else(|| format!("缩写 {cmd} 没有第 {idx} 个动作"))?;
+            let plan = ActionPlan::from_legacy(act, &host).map_err(|e| e.to_string())?;
+            let plan = expand_if_needed(plan)?;
+            println!("  plan = {plan:?}");
+            ex.current_action_id = action_id.to_string();
+            ex.current_hold_ms = LAST_HOLD_MS.swap(u64::MAX, Ordering::SeqCst);
+            return plan.execute(&mut ex).map_err(|e| e.to_string());
+        }
+    }
     for (km, key, act) in cfg.all_actions() {
         if kf_core::binding::make_action_id(&km.name, key) == action_id {
             let plan = ActionPlan::from_legacy(act, &host).map_err(|e| e.to_string())?;
@@ -3220,6 +3299,47 @@ mod tests {
             .map(|(_, a)| a)
             .expect("应能找到 aa");
         assert!(actions.get(2).is_none(), "第 2 个动作不存在，应返回 None");
+    }
+
+
+    /// 🔴 回归：分号缩写（`semicolonAbbr` 模式）必须被注册到 `semicolon` 作用域。
+    ///
+    /// # 缺陷（2026-11-29 发现）
+    ///
+    /// `build_abbr_tables` 只读 `command_mode_hotkeys()`，而后者硬编码
+    /// `find(|k| k.name == "Command")`。生产配置里分号缩写住在
+    /// `Abbreviation` 模式（`hotkey = "semicolonAbbr"`），**完全没被读到**。
+    ///
+    /// 叠加第二个缺陷：`InputSession` 的作用域硬编码为 `ABBR_SCOPE = "capslock"`
+    /// （见 `main.rs` 的 `InputSession::new(ABBR_SCOPE)`），
+    /// 而 `EnterSemicolonAbbr` 与 `EnterCapslockAbbr` 在 `winexec.rs` 里被合并成
+    /// 同一个动作 ⇒ 按 `;` 进来也用 capslock 作用域查表，永远查不到分号缩写。
+    ///
+    /// # 本测试
+    ///
+    /// 断言 `semicolon` 作用域里能查到分号模式的命令。
+    #[test]
+    fn semicolon_abbreviations_are_registered_under_the_semicolon_scope() {
+        let json = r#"{
+            "keymaps": [
+                {"id": 1, "name": "Command", "enable": true, "hotkey": "capslockAbbr",
+                 "hotkeys": {"cw": [{"actionTypeID": 6, "actionValueID": 0}]}},
+                {"id": 2, "name": "Abbreviation", "enable": true, "hotkey": "semicolonAbbr",
+                 "hotkeys": {"dq": [{"actionTypeID": 6, "actionValueID": 0}]}}
+            ]
+        }"#;
+        let cfg = LegacyConfig::from_json(json).expect("测试配置应可解析");
+        let (table, _reg, _ids) = build_abbr_tables(&cfg);
+
+        assert!(
+            table.get("capslock", "cw").is_some(),
+            "Command 模式的 cw 应注册到 capslock 作用域"
+        );
+        assert!(
+            table.get("semicolon", "dq").is_some(),
+            "Abbreviation 模式的 dq 应注册到 semicolon 作用域；\
+             当前只读了 Command 模式 ⇒ 分号缩写全部丢失"
+        );
     }
 
 }

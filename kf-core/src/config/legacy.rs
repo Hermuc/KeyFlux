@@ -316,6 +316,35 @@ impl LegacyConfig {
     /// 🔴 `Abbreviation` 模式**不是**命令框缩写：它是普通热键表
     /// （`dk`→插入 `{}`、`i love nia`→文本替换），走的是热键路径而非
     /// 命令框路径。混淆这两个会让命令框误拦截普通打字。
+    /// 两个缩写模式的命令表，带作用域：`(scope, command, actions)`。
+    ///
+    /// # 为什么需要它
+    ///
+    /// 缩写有两个入口，引导键不同、作用域也不同：
+    ///
+    /// | 模式名 | `hotkey` | 作用域 | 进入动作 |
+    /// |---|---|---|---|
+    /// | `Command` | `capslockAbbr` | `capslock` | `EnterCapslockAbbr` |
+    /// | `Abbreviation` | `semicolonAbbr` | `semicolon` | `EnterSemicolonAbbr` |
+    ///
+    /// 只读 `Command` 会让分号缩写全部丢失 —— 生产配置里那是 18 条。
+    /// 作用域名与 `CommandResolver.ahk:24` 的 `scope` 取值一致。
+    pub fn abbr_mode_hotkeys(&self) -> Vec<(&'static str, String, Vec<LegacyAction>)> {
+        const ABBR_MODES: &[(&str, &str)] = &[
+            ("Command", "capslock"),
+            ("Abbreviation", "semicolon"),
+        ];
+        let mut out = Vec::new();
+        for (mode_name, scope) in ABBR_MODES {
+            if let Some(k) = self.keymaps.iter().find(|k| k.enable && k.name == *mode_name) {
+                for (cmd, acts) in &k.hotkeys {
+                    out.push((*scope, cmd.clone(), acts.clone()));
+                }
+            }
+        }
+        out
+    }
+
     pub fn command_mode_hotkeys(&self) -> Vec<(String, Vec<LegacyAction>)> {
         self.keymaps
             .iter()
@@ -451,4 +480,43 @@ mod tests {
         assert_eq!(o.delay2_ms(), 30, "脏数据回落默认 0.03s");
         assert_eq!(o.once_line_count_value(), 1);
     }
+
+    // ---- abbr_mode_hotkeys：双作用域 ----
+
+    /// 两个缩写模式分别映射到自己的作用域。
+    #[test]
+    fn abbr_modes_map_to_their_own_scopes() {
+        let json = r#"{
+            "keymaps": [
+                {"id": 1, "name": "Command", "enable": true, "hotkey": "capslockAbbr",
+                 "hotkeys": {"cw": [{"actionTypeID": 6, "actionValueID": 0}]}},
+                {"id": 2, "name": "Abbreviation", "enable": true, "hotkey": "semicolonAbbr",
+                 "hotkeys": {"dq": [{"actionTypeID": 6, "actionValueID": 0}]}}
+            ]
+        }"#;
+        let cfg = LegacyConfig::from_json(json).unwrap();
+        let v = cfg.abbr_mode_hotkeys();
+        assert!(v.iter().any(|(s, c, _)| *s == "capslock" && c == "cw"));
+        assert!(v.iter().any(|(s, c, _)| *s == "semicolon" && c == "dq"));
+    }
+
+    /// 🔴 禁用的模式不进表 —— 与 `command_mode_hotkeys` 同口径。
+    ///
+    /// 生产配置里 `Abbreviation` 就是 `enable=false`（用户关掉了分号缩写），
+    /// 所以那 18 条不该被注册。若哪天用户在面板里打开它，这条测试会继续成立。
+    #[test]
+    fn disabled_abbr_mode_is_excluded() {
+        let json = r#"{
+            "keymaps": [
+                {"id": 2, "name": "Abbreviation", "enable": false, "hotkey": "semicolonAbbr",
+                 "hotkeys": {"dq": [{"actionTypeID": 6, "actionValueID": 0}]}}
+            ]
+        }"#;
+        let cfg = LegacyConfig::from_json(json).unwrap();
+        assert!(
+            cfg.abbr_mode_hotkeys().is_empty(),
+            "enable=false 的模式不应产出任何命令"
+        );
+    }
+
 }

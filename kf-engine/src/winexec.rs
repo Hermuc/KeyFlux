@@ -2174,7 +2174,18 @@ impl Executor for WinExecutor {
             // 两个动作语义相同 —— AHK 里 EnterSemicolonAbbr / EnterCapslockAbbr
             // 都是「进入命令框输入模式」，只是引导键不同（`;` vs CapsLock）。
             // Rust 版用同一个会话，scope 由主循环的 InputSession 决定。
-            K::EnterCapslockAbbr | K::EnterSemicolonAbbr => {
+            // 缩写会话：只置标志，由主循环动命令框（理由见 ABBR_OPEN_REQUESTED）。
+            //
+            // 🔴 两个入口的**作用域不同**：CapsLock 用 capslock 表，分号用 semicolon 表。
+            //    早先合并成同一分支、作用域硬编码 capslock，导致分号模式的 18 条缩写
+            //    永远查不到（用户按 `;` 输入 dq 毫无反应）。
+            K::EnterCapslockAbbr => {
+                super::set_abbr_scope(super::ABBR_SCOPE);
+                super::ABBR_OPEN_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            }
+            K::EnterSemicolonAbbr => {
+                super::set_abbr_scope(super::ABBR_SCOPE_SEMICOLON);
                 super::ABBR_OPEN_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
                 Ok(())
             }
