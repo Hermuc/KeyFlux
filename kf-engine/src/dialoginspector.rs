@@ -19,10 +19,6 @@
 //! 必须先判文件夹选择器（1152），否则 1152 会被当成文件名输入框。
 //! 原实现的注释明确警告过这一点（`DialogInspector.ahk:83-84`）。
 
-// 本模块刚落地，判别层已完整但编排层（`QuickSwitch`）还没接上调用方。
-// `#[allow(dead_code)]` 是**临时**的：接线后必须删掉，否则会掩盖真正的死代码。
-#![allow(dead_code)]
-
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::WindowsAndMessaging::{EnumChildWindows, GetClassNameW, GetDlgCtrlID};

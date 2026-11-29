@@ -14,12 +14,11 @@
 //!
 //! 反过来（浮层抢焦点）会让用户打一半的文件名跑进浮层，是灾难。
 //!
-//! # 当前进度
+//! # 分层
 //!
-//! 锚点几何已完整移植并有 11 个测试。窗口渲染层待接（需要 `WS_EX_NOACTIVATE` +
-//! 自绘列表，与 `menusurface` 同款做法）。
-
-#![allow(dead_code)]
+//! 本模块只有**纯逻辑**：锚点几何、命中测试、轮询状态机。Win32 窗口层在
+//! [`crate::quickswitchoverlay`]（`WS_EX_NOACTIVATE` + GDI 自绘，与 `menusurface` 同款）。
+//! 分开是为了让这部分能脱离窗口测试。
 
 // ── 浮层锚点几何 ─────────────────────────────────────────────
 //
@@ -233,6 +232,10 @@ pub fn hit_test(panel: PanelRect, spec: LayoutSpec, px: i32, py: i32, candidate_
 }
 
 /// 一行在窗口内的矩形（用于绘制与命中高亮）。
+///
+/// 🔴 只给测试用：绘制在 [`crate::quickswitchoverlay`] 里按同一公式自己算，
+///    这里保留一份是为了断言「画在哪就该点到哪」（`hit_test` 与它一致）。
+#[cfg(test)]
 pub fn row_rect(panel: PanelRect, spec: LayoutSpec, row: usize) -> Rect {
     Rect {
         x: 0,
@@ -305,6 +308,11 @@ impl PollState {
         Self::default()
     }
 
+    /// 浮层当前是否处于「已显示」状态。
+    ///
+    /// 🔴 只给测试用：生产代码在 `tick` 内部直接读写 `self.overlay_visible`，
+    ///    不需要外部访问器。
+    #[cfg(test)]
     pub fn overlay_visible(&self) -> bool {
         self.overlay_visible
     }
@@ -354,6 +362,10 @@ impl PollState {
     }
 
     /// 标记浮层已隐藏（用户点了关闭、或跳转完成）。
+    ///
+    /// 🔴 只给测试用：生产代码的隐藏走 `tick` 返回 `HideOverlay`，
+    ///    主循环拿到后调 `OverlayWindow::hide()` 并让下一 tick 自然复位。
+    #[cfg(test)]
     pub fn mark_overlay_hidden(&mut self) {
         self.overlay_visible = false;
     }

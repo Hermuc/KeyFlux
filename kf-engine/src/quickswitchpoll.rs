@@ -25,8 +25,6 @@
 //! （`QuickSwitch.ahk:173` 「绝不在每 tick 重复」）在这里由
 //! `PollState::tick` 的状态机保证 —— 句柄没变就返回 `None`。
 
-#![allow(dead_code)]
-
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
 
@@ -63,6 +61,12 @@ impl PollScheduler {
         }
     }
 
+    /// 当前周期（毫秒）。
+    ///
+    /// 🔴 只给测试用：生产代码只关心 `should_poll` 的布尔结果，不读周期值。
+    ///    标 `cfg(test)` 而不是留着 `allow(dead_code)`，是因为后者会让本模块
+    ///    将来新增的真死代码一起隐身。
+    #[cfg(test)]
     pub fn interval_ms(&self) -> u64 {
         self.interval.as_millis() as u64
     }

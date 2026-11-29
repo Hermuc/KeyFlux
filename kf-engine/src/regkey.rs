@@ -13,7 +13,7 @@
 //! 会让首次使用**必定失败**。
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{ERROR_SUCCESS, WIN32_ERROR};
+use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
     HKEY_CLASSES_ROOT, HKEY_CURRENT_CONFIG, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS,
@@ -218,15 +218,6 @@ fn delete_key(key_path: &str) -> Result<(), String> {
     }
     let _ = KEY_WRITE;
     Ok(())
-}
-
-/// 把 `WIN32_ERROR` 转成可读名字（仅日志用）。
-#[allow(dead_code)]
-pub fn error_name(rc: WIN32_ERROR) -> &'static str {
-    match rc {
-        ERROR_SUCCESS => "ERROR_SUCCESS",
-        _ => "其他错误",
-    }
 }
 
 #[cfg(test)]
