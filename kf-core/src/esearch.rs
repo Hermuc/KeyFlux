@@ -79,6 +79,73 @@ pub fn resolve_es(configured: &str, everything_exe: &str) -> Option<PathBuf> {
     None
 }
 
+/// 把用户输入的检索词归一成 es.exe 能安全接受的形式。
+///
+/// 对应 `EverythingProviders.ahk:246-254` 的 `_QuerySuffix`：
+///
+/// ```ahk
+/// _QuerySuffix(query) {
+///   q := Trim(RegExReplace(query, "\s+", " "), " ")   ; ① 折叠空白
+///   q := StrReplace(q, '"', " ")                        ; ② 双引号换空格
+///   if (q = "")
+///     return ""
+///   if (SubStr(q, 1, 1) = "-")
+///     return ' -- "' q '"'                              ; ③ 以 - 开头则前置 --
+///   return ' "' q '"'
+/// }
+/// ```
+///
+/// # 🔴 为什么必须做（实测 2026-11-29）
+///
+/// 直接传 `-setup` 给 es.exe：
+///
+/// ```text
+/// es.exe -n 3 -full-path-and-name -setup
+/// → Error 6: Unknown switch.      (exit 6)
+/// ```
+///
+/// 加 `--` 之后：
+///
+/// ```text
+/// es.exe -n 3 -full-path-and-name -- -setup
+/// → Error 8: Everything IPC not found.   (exit 8)
+/// ```
+///
+/// 第二个错误是「Everything 没运行」，与检索词无关 —— 说明 `-setup`
+/// 已经被正确当成**检索词**而不是开关。这就是 `--` 的作用：
+/// 官方约定的「到此为止，后面都是位置参数」。
+///
+/// # 三步各自的理由
+///
+/// 1. **折叠空白**：`Command::arg` 不会把参数拆成多个，但用户从别处
+///    粘贴的检索词常带换行/制表符，Everything 的匹配语义里它们是普通
+///    分隔符，折叠成单个空格才与 AHK 一致。
+/// 2. **双引号换空格**：命令行里我们**自己**会加一对引号包住检索词，
+///    用户输入里的引号会提前闭合，让后面的内容变成新的命令行参数。
+///    换成空格而不是直接删掉，是为了不把 `foo"bar` 粘成 `foobar`。
+/// 3. **前置 `--`**：见上面的实测。
+///
+/// # 返回空串的含义
+///
+/// 归一后为空（用户只输了空格或引号）⇒ 返回空串，调用方**不该调用 es.exe**。
+/// 空检索词会让 es.exe 导出全部文件。
+pub fn normalize_query(q: &str) -> String {
+    // ① 折叠空白：把任意空白序列压成单个空格，再掐掉首尾
+    let collapsed = q.split_whitespace().collect::<Vec<_>>().join(" ");
+    // ② 双引号换空格
+    let unquoted = collapsed.replace('"', " ");
+    // 再折叠一次：上一步可能造出连续空格
+    let cleaned = unquoted.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cleaned.is_empty() {
+        return String::new();
+    }
+    // ③ 以 `-` 开头时前置 `--`，告诉 es.exe「后面不是开关」
+    if cleaned.starts_with('-') {
+        format!("-- {cleaned}")
+    } else {
+        cleaned
+    }
+}
 /// 用 `es.exe` 查一次（降级通道）。
 ///
 /// # 参数
@@ -100,12 +167,26 @@ pub fn query_es(es: &Path, query: &str, max: u32) -> Result<Vec<(String, String,
     #[cfg(windows)]
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
+    // 🔴 ESE-07（2026-11-29 审计）：检索词必须先归一。
+    //
+    // 不归一时 `-setup` 会被 es.exe 当成开关（实测 `Error 6: Unknown switch`）；
+    // 含双引号时会让命令行解析歧义。见 `normalize_query` 的文档。
+    let normalized = normalize_query(query);
+    // 归一后为空 = 用户只输了空白/引号。空检索词会让 es.exe 导出全部文件，
+    // 所以直接返回空结果，不启动进程。
+    if normalized.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let mut cmd = Command::new(es);
     cmd.arg("-n")
         .arg(max.to_string())
         // 只输出完整路径（一行一条），避免解析多列。
         .arg("-full-path-and-name")
-        .arg(query)
+        // `--` 已在 `normalize_query` 里按需前置，这里作为**单个参数**传入。
+        // es.exe 把 `-- -setup` 视为一个位置参数（含空格），
+        // 与 AHK 拼命令行 `-- "-setup"` 等价。
+        .arg(&normalized)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
@@ -265,5 +346,80 @@ mod tests {
             let got = path.rsplit(['\\', '/']).next().unwrap();
             assert_eq!(got, want, "路径 {path}");
         }
+    }
+
+    // ── ESE-07：检索词归一
+
+    /// 以 `-` 开头的检索词必须前置 `--`。
+    ///
+    /// 实测：不前置时 `es.exe ... -setup` 返回 `Error 6: Unknown switch`。
+    #[test]
+    fn leading_dash_gets_double_dash_prefix() {
+        assert_eq!(normalize_query("-setup"), "-- -setup");
+        assert_eq!(normalize_query("--help"), "-- --help");
+        assert_eq!(normalize_query("-a -b"), "-- -a -b");
+    }
+
+    /// 不以 `-` 开头时不加前缀。
+    #[test]
+    fn plain_query_has_no_prefix() {
+        assert_eq!(normalize_query("setup"), "setup");
+        assert_eq!(normalize_query("a b c"), "a b c");
+        assert_eq!(normalize_query("文件 名"), "文件 名");
+    }
+
+    /// 空白折叠：连续空白压成一个空格，首尾掐掉。
+    #[test]
+    fn whitespace_is_collapsed() {
+        assert_eq!(normalize_query("  a   b  "), "a b");
+        assert_eq!(normalize_query("a\tb"), "a b", "制表符也是空白");
+        assert_eq!(normalize_query("a\nb"), "a b", "换行也是空白");
+        assert_eq!(normalize_query("a\r\nb"), "a b");
+    }
+
+    /// 双引号换成空格，不是直接删掉。
+    ///
+    /// 直接删会让 `foo\"bar` 粘成 `foobar` —— 两个词的匹配语义变成
+    /// 一个不存在的词，结果为空且用户无从理解。
+    #[test]
+    fn double_quotes_become_spaces_not_removed() {
+        assert_eq!(normalize_query("\"foo bar\""), "foo bar");
+        assert_eq!(normalize_query("foo\"bar"), "foo bar", "不能粘成 foobar");
+        assert_eq!(normalize_query("a\"\"b"), "a b", "连续引号也折叠");
+    }
+
+    /// 只含空白或引号时返回空串。
+    ///
+    /// 调用方据此**不启动 es.exe** —— 空检索词会让它导出全部文件。
+    #[test]
+    fn blank_query_becomes_empty() {
+        assert_eq!(normalize_query(""), "");
+        assert_eq!(normalize_query("   "), "");
+        assert_eq!(normalize_query("\t\n"), "");
+        assert_eq!(normalize_query("\"\""), "");
+        assert_eq!(normalize_query("  \"  \"  "), "");
+    }
+
+    /// 归一后以 `-` 开头才加 `--`，不是看原始输入。
+    ///
+    /// `  -setup` 原始输入首字符是空格，但归一后是 `-setup`，必须加前缀。
+    #[test]
+    fn prefix_check_happens_after_trimming() {
+        assert_eq!(normalize_query("  -setup"), "-- -setup");
+        assert_eq!(normalize_query("\t-setup\n"), "-- -setup");
+    }
+
+    /// 引号归一后可能露出 `-`，也要加前缀。
+    #[test]
+    fn prefix_check_happens_after_quote_replacement() {
+        // `"-setup` → 引号换空格 → ` -setup` → 折叠 → `-setup` → 加前缀
+        assert_eq!(normalize_query("\"-setup"), "-- -setup");
+    }
+
+    /// 中文检索词不受影响（回归保护）。
+    #[test]
+    fn chinese_query_passes_through() {
+        assert_eq!(normalize_query("项目 方案"), "项目 方案");
+        assert_eq!(normalize_query(" 报告.pdf "), "报告.pdf");
     }
 }
