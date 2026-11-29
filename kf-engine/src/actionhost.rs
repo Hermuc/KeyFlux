@@ -239,7 +239,22 @@ mod tests {
     ///
     /// 这条测试**绕开 get_selection**，直接验 `execute` 的行为，
     /// 把「动作执行」与「取选中内容」两个环节分开证明。
+    ///
+    /// # 🔴 为什么必须 `#[ignore]`
+    ///
+    /// 它会**真的**启动 `regedit.exe`、**真的**写 `HKCU\...\Applets\Regedit` 的
+    /// `LastKey`、再强杀 regedit。以前它是默认跑的 —— 于是每次 `cargo test`
+    /// 都在用户屏幕上弹一个注册表窗口（用户实测「每次编辑或测试总是弹出一个
+    /// 注册表窗口」）。
+    ///
+    /// 单元测试不该产生系统副作用：改用户的注册表值、抢用户的焦点。
+    /// 需要这条端到端验证时手动跑：
+    ///
+    /// ```text
+    /// cargo test -p kf-engine -- --ignored registry_path_actually_launches_regedit
+    /// ```
     #[test]
+    #[ignore = "会真的启动 regedit 并写 HKCU 注册表；只在手动端到端验证时跑"]
     fn registry_path_actually_launches_regedit() {
         use kf_core::selectedaction::{execute, Executed, Rule};
 
