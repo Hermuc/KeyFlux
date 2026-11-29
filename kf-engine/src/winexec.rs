@@ -2358,64 +2358,6 @@ unsafe extern "system" fn enum_title_proc(
     windows::core::BOOL(1)
 }
 
-
-    /// 🔴 补发一次完整的按键（Down + Up）。
-    ///
-    /// # 用途
-    ///
-    /// 引导键配了 `delay` 时，它的 Down 会被吞掉（等 `delay` 毫秒看用户
-    /// 是不是在打字）。若窗口内取消进模式，那个 Down 必须还给前台 ——
-    /// 这就是 AHK `_handleDelay` 里的 `Send("{blind}{" WaitKey "}")`。
-    ///
-    /// 不补发的后果：用户打 `f` 什么也得不到（键被吞了）。
-    ///
-    /// # 为什么必须带 InjectGuard
-    ///
-    /// `SendInput` 不会卸载我们自己的 `WH_KEYBOARD_LL`，注入的键会再次
-    /// 进钩子回调。没有 guard 就会「补发 → 判定 → 再补发」无限循环。
-    ///
-    /// # 为什么 Down 和 Up 一起发
-    ///
-    /// 只发 Down 会让前台认为键一直按着（用户实测「像自动按了 Ctrl」）。
-    pub(crate) fn tap_vk(vk: u16) -> Result<(), ExecError> {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{
-            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-            KEYEVENTF_KEYUP, VIRTUAL_KEY,
-        };
-
-        fn key(vk: u16, up: bool) -> INPUT {
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(vk),
-                        wScan: 0,
-                        dwFlags: if up {
-                            KEYEVENTF_KEYUP
-                        } else {
-                            KEYBD_EVENT_FLAGS(0)
-                        },
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            }
-        }
-
-        // Down 与 Up 必须成对：只发 Down 会让前台认为键卡住。
-        let inputs = [key(vk, false), key(vk, true)];
-        let _guard = InjectGuard::enter();
-        // SAFETY: inputs 是本地数组，长度正确。
-        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-        if sent as usize != inputs.len() {
-            return Err(ExecError::Platform(format!(
-                "SendInput(tap_vk 0x{vk:02X}) 只发送 {sent}/{}",
-                inputs.len()
-            )));
-        }
-        Ok(())
-    }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2807,5 +2749,4 @@ mod tests {
             "命令行开关 --exec 必须存在：计划任务 XML 用它替代环境变量"
         );
     }
-
 }

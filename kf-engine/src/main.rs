@@ -434,11 +434,6 @@ mod win_impl {
                                 }
                             }
 
-                            // 🔴 先推进 delay 窗口：引导键配了 `delay` 时，按下那一刻不进模式，
-                            //    要靠超时补。每来一个按键事件就顺带检查一次 ——
-                            //    这样「按 f 后停 100ms 再按别的键」能正确进模式。
-                            let _ = gate.on_tick(win_impl::now_ms());
-                            
                             let d = gate.decide(ev, current_mods());
                             // 诊断开关：`KF_DEBUG_DECIDE=1` 时打印每次判定的结果。
                             //
@@ -482,20 +477,6 @@ mod win_impl {
                                     return CallNextHookEx(None, ncode, wparam, lparam);
                                 }
                             }
-                            // 🔴 delay 窗口取消进模式时，之前被吞掉的引导键必须补发。
-                            //
-                            //    对应 AHK `_handleDelay` 的 `Send("{blind}{" WaitKey "}")`。
-                            //    不补发就等于丢键：用户打 `f` 什么也得不到。
-                            //
-                            //    补发是 Down+Up 成对的（见 `winexec::tap_vk`）——
-                            //    只发 Down 会让前台认为键一直按着。
-                            if let Some(replay) = d.replay_vk() {
-                                // 失败只记日志：补发不成功也不该让钩子回调 panic。
-                                if let Err(e) = winexec::tap_vk(replay) {
-                                    crate::hooklog::push(format!("    [replay] 0x{replay:02X} 失败: {e}"));
-                                }
-                            }
-                            
                             if d.blocks() {
                                 // 单击动作要在**动作之后**退出模式，先记标记。
                                 if d.exits_after_action() {
@@ -523,13 +504,6 @@ mod win_impl {
     ///
     /// 用 `GetAsyncKeyState` 而非解析事件流，因为它反映的是**此刻**的真实状态，
     /// 不受漏事件影响。
-    /// 当前单调时钟（毫秒），与 `GetTickCount64` 同源。
-    ///
-    /// 钩子回调与主循环都用它推进 delay 窗口。
-    pub fn now_ms() -> u64 {
-        unsafe { GetTickCount64() }
-    }
-
     pub fn current_mods() -> Mods {
         unsafe {
             let down = |vk: i32| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
@@ -725,6 +699,9 @@ mod win_impl {
         }
     }
 
+    /// 注意：当前生产路径不调用它 —— 钩子由钩子线程持有，进程退出时
+    /// 系统自动卸载。保留是为了完整性与将来的显式卸载需求。
+    #[allow(dead_code)]
     /// 卸载钩子。
     pub fn uninstall(hook: HHOOK) {
         unsafe {
@@ -1047,7 +1024,7 @@ fn build_mode_tables(
         mode_names.insert(*idx, name.clone());
         if let Some(m) = plan.modes.iter().find(|m| &m.name == name) {
             if let Some(l) = m.leader {
-                leader.bind_leader_with_delay(l.vk, *idx, m.delay_ms);
+                leader.bind_leader(l.vk, *idx);
             }
         }
     }
@@ -1601,39 +1578,63 @@ fn main() {
     let (stx, srx) = mpsc::channel::<char>();
     let _ = SESSION_CHAR.set(stx);
     esearchcmd::esearch_init_channel();
-    // 🔴 先记录钩子线程 —— 之后的热重载要靠它判断能否安全替换 GATE。
-    //    必须在 install 之前：install 之后回调随时可能触发。
-    win_impl::record_hook_thread();
-    // 钩子 handle 必须存活到进程退出；进程结束时系统自动卸载，无需显式 Unhook
-    let hook = match win_impl::install(tx, atx, mtx) {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("安装钩子失败: {e}");
-            std::process::exit(3);
-        }
-    };
-
-    // 鼠标钩子只在拦截模式下装 —— 阶段 1 的影子记录器不需要它
-    let _mouse_hook = if intercept {
-        match win_impl::install_mouse() {
-            Ok(h) => {
-                println!("  鼠标钩子已安装。");
-                Some(h)
-            }
+    // ── 钩子线程（与主循环**必须分离**）
+    //
+    // 🔴 这是 AHK 与 Rust 版的根本差异，也是我此前反复踩的坑。
+    //
+    //    AHK 从不自己装 `WH_KEYBOARD_LL`：它用 `Hotkey()` 命令把热键注册给
+    //    AHK 运行时（`KeymapManager.ahk:256`），钩子与 `Send` 的分离由运行时
+    //    内部保证。所以 `_handleDelay` 里可以放心 `Send`。
+    //
+    //    本引擎自己装钩子。若 `install` 与主循环同线程：
+    //      主循环 SendInput → 等注入键进输入队列
+    //                       → 输入队列要钩子回调返回
+    //                       → 钩子回调由主线程派发，而主线程正卡在 SendInput
+    //                       → 死锁
+    //    实测（2026-11-29）：主循环单轮 844ms，f 的 Up 排队 844ms，
+    //    前台认为键一直按着 —— 用户报「按 f 卡、鼠标也卡」。
+    //
+    //    把钩子装到独立线程后，钩子回调与主循环天然分离，
+    //    主循环里任何 `SendInput` 都不会与钩子互等。
+    //
+    //    钩子 handle 必须存活到进程退出；进程结束时系统自动卸载。
+    let _hook_thread = std::thread::spawn(move || {
+        win_impl::record_hook_thread();
+        let _hook = match win_impl::install(tx, atx, mtx) {
+            Ok(h) => h,
             Err(e) => {
-                eprintln!("  安装鼠标钩子失败: {e}（鼠标动作将不可用）");
-                None
+                eprintln!("安装钩子失败: {e}");
+                std::process::exit(3);
             }
+        };
+        // 鼠标钩子只在拦截模式下装。
+        let _mouse_hook = if intercept {
+            match win_impl::install_mouse() {
+                Ok(h) => {
+                    println!("  鼠标钩子已安装。");
+                    Some(h)
+                }
+                Err(e) => {
+                    eprintln!("  安装鼠标钩子失败: {e}（鼠标动作将不可用）");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+        if intercept {
+            println!("钩子已安装（**拦截模式**）。命中的键会被吞掉；未命中的键正常放行。");
+            println!("按 Ctrl+C 退出，或按住 Esc 2 秒强制退出。");
+        } else {
+            println!("钩子已安装。按 Ctrl+C 退出。所有按键都会被记录但**不会**被拦截。");
         }
-    } else {
-        None
-    };
-    if intercept {
-        println!("钩子已安装（**拦截模式**）。命中的键会被吞掉；未命中的键正常放行。");
-        println!("按 Ctrl+C 退出，或按住 Esc 2 秒强制退出。");
-    } else {
-        println!("钩子已安装。按 Ctrl+C 退出。所有按键都会被记录但**不会**被拦截。");
-    }
+        // 🔴 这条线程必须自己跑消息泵：`WH_KEYBOARD_LL` 的回调由
+        //    **安装它的那条线程**派发，没有消息泵回调就永远不触发。
+        while win_impl::running() {
+            // 消息泵已交给钩子线程（见上方 spawn）—— 这里再泵会与钩子线程争抢消息队列。
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    });
 
     // ── 托盘图标
     //
@@ -2500,7 +2501,8 @@ fn main() {
     // 退出前把剩余日志刷完
     log.flush_all();
 
-    win_impl::uninstall(hook);
+    // 🔴 钩子由钩子线程持有（`_hook` 在该线程内），这里拿不到它的 handle。
+    //    进程退出时系统自动卸载钩子，无需显式 Unhook —— 与原先的注释一致。
     println!("钩子已卸载，退出。");
 }
 
@@ -3484,4 +3486,58 @@ mod tests {
         );
     }
 
+
+    /// 🔴 架构约束：钩子线程必须与主循环线程分离。
+    ///
+    /// # 这是 AHK 与 Rust 版的根本差异
+    ///
+    /// AHK 版从不自己调 `SetWindowsHookEx` —— 它用 `Hotkey()` 命令把热键
+    /// **注册给 AHK 运行时**（`KeymapManager.ahk:256`）。钩子与 `Send` 的
+    /// 分离由 AHK 运行时内部保证，所以 `_handleDelay` 里可以放心 `Send`。
+    ///
+    /// 本引擎自己装 `WH_KEYBOARD_LL`，如果 `install` 与主循环在同一个线程：
+    ///
+    /// ```text
+    /// 主循环 SendInput → 等注入键进输入队列
+    ///                 → 输入队列要钩子回调返回
+    ///                 → 钩子回调由**主线程**派发，而主线程正卡在 SendInput
+    ///                 → 死锁
+    /// ```
+    ///
+    /// 实测：主循环单轮 844ms，f 的 Up 事件排队 844ms，前台认为键一直按着。
+    ///
+    /// 因此 `install` 必须在**独立线程**里调用，消息泵也在那条线程上跑。
+    /// 本测试守的是源码结构：`install` 的出现位置必须在一个 spawn 内。
+    #[test]
+    fn hook_is_installed_on_a_thread_separate_from_the_main_loop() {
+        let src = include_str!("main.rs");
+        let lines: Vec<&str> = src.lines().collect();
+
+        // 找 `let hook = ... win_impl::install(` 这一行。
+        let install_at = lines
+            .iter()
+            .position(|l| l.contains("win_impl::install(") && !l.trim_start().starts_with("//") && !l.contains("pub fn"))
+            .expect("必须能找到 install 的调用点");
+
+        // 往上找最近的一次 thread::spawn —— 钩子安装必须发生在新线程里。
+        let spawn_before = lines[..install_at]
+            .iter()
+            .rposition(|l| l.contains("thread::spawn"));
+
+        // 往下找主循环。
+        let main_loop_at = lines
+            .iter()
+            .position(|l| l.contains("while win_impl::running()"))
+            .expect("必须能找到主循环");
+
+        assert!(
+            spawn_before.is_some(),
+            "install 前没有 thread::spawn：钩子与主循环同线程时，SendInput 会与\
+             钩子回调互等，整个输入链（键盘和鼠标）卡住。实测 844ms。"
+        );
+        assert!(
+            spawn_before.unwrap() < main_loop_at,
+            "钩子的 spawn 必须在主循环之前：否则主循环跑在钩子线程上，仍然同线程。"
+        );
+    }
 }

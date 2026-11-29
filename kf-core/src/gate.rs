@@ -54,39 +54,12 @@ pub enum Decision {
         /// 该模式的 `singlePress` 动作 id。空串 = 该模式没配，只退出不执行。
         action_id: String,
     },
-    /// 🔴 吞掉本事件，并**补发**一个按键（delay 窗口取消进模式）。
-    ///
-    /// 对应 AHK `_handleDelay` 的 `Send("{blind}{" WaitKey "}")`：
-    /// 引导键的 Down 已被吞，取消进模式后必须补发，否则丢键。
-    SwallowAndReplay {
-        /// 要补发的虚拟键码。
-        vk: u16,
-    },
-    /// 🔴 放行本事件，并**补发**一个按键（delay 窗口内来了别的键）。
-    ///
-    /// 前台应依次收到「补发的引导键」+「本事件」。
-    PassAndReplay {
-        /// 要补发的虚拟键码。
-        vk: u16,
-    },
 }
 
 impl Decision {
     /// 是否需要拦截（返回 1 而非 `CallNextHookEx`）。
     pub fn blocks(&self) -> bool {
-        // `PassAndReplay` 放行本事件，所以不算拦截。
-        !matches!(self, Decision::Pass | Decision::PassAndReplay { .. })
-    }
-
-    /// 本决定要求补发的按键（虚拟键码）。
-    ///
-    /// 调用方拿到 `Some(vk)` 必须真的注入一次 —— 那是之前被吞掉、
-    /// 必须还给前台的引导键。不补发就等于丢键。
-    pub fn replay_vk(&self) -> Option<u16> {
-        match self {
-            Decision::SwallowAndReplay { vk } | Decision::PassAndReplay { vk } => Some(*vk),
-            _ => None,
-        }
+        !matches!(self, Decision::Pass)
     }
 
     /// 动作执行完之后，调用方是否还要退出当前模式。
@@ -247,14 +220,6 @@ impl Gate {
 
         // 2. 状态机有明确结论时优先
         match &outcome {
-            // 🔴 delay 窗口取消进模式：两个新变体都直接映射到同名 Decision。
-            //    补发由调用方读 `Decision::replay_vk()` 后真正注入。
-            KeyOutcome::SwallowAndReplay { vk } => {
-                return Decision::SwallowAndReplay { vk: *vk };
-            }
-            KeyOutcome::PassAndReplay { vk } => {
-                return Decision::PassAndReplay { vk: *vk };
-            }
             KeyOutcome::EnterMode { mode } => {
                 // 🔴 已经在某个模式里，再按同一个引导键 = **要关掉它**（Round 89e）。
                 //
@@ -379,31 +344,6 @@ impl Gate {
     }
 
     /// 当前是否在某个模式里。
-    /// 时间驱动：推进 delay 窗口，到期则真正进模式。
-    ///
-    /// # 为什么必须显式调用
-    ///
-    /// `decide` 只在**按键事件**时被调用。引导键配了 `delay` 时，按下那一刻
-    /// 不进模式（挂起），要靠超时补 —— 中间没有任何按键事件。
-    /// 调用方（钩子回调或主循环）应每轮调用一次。
-    pub fn on_tick(&mut self, now_ms: u64) -> Decision {
-        match self.leader.on_tick(now_ms) {
-            KeyOutcome::EnterMode { mode } => {
-                if self.registry.depth() > 1 && self.registry.current_index() == mode {
-                    self.registry.exit();
-                    self.in_mode = self.registry.depth() > 1;
-                    return Decision::SwallowExitAndRun {
-                        action_id: String::new(),
-                    };
-                }
-                self.registry.enter(mode);
-                self.in_mode = true;
-                Decision::Swallow
-            }
-            _ => Decision::Pass,
-        }
-    }
-
     pub fn in_mode(&self) -> bool {
         self.in_mode
     }
