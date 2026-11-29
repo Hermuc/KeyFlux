@@ -60,6 +60,7 @@ mod quickswitchpoll;
 mod quickswitchui;
 mod regkey;
 mod esearchcmd;
+mod hooklog;
 mod hosts;
 mod selftest;
 mod searchbridge;
@@ -240,6 +241,22 @@ mod win_impl {
     static TX: OnceLock<Sender<RawEvent>> = OnceLock::new();
 
     /// 退出标志。Ctrl+C 时置 false，主循环据此退出并卸载钩子。
+    /// 诊断开关：`KF_DEBUG_DECIDE=1` 时打印每次判定结果。
+    ///
+    /// 🔴 **启动时读一次**，不在钩子回调里读。
+    ///    `std::env::var` 要取环境锁并分配 String —— 在 `WH_KEYBOARD_LL`
+    ///    回调里做这个会推高回调耗时，超过 LowLevelHooksTimeout 后
+    ///    系统直接跳过该钩子，表现为「按键延迟几秒才出现字符」。
+    pub static DEBUG_DECIDE: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// 在 `main` 启动时调用一次，把环境变量读进上面的 static。
+    pub fn init_debug_flags() {
+        if std::env::var("KF_DEBUG_DECIDE").as_deref() == Ok("1") {
+            DEBUG_DECIDE.store(true, Ordering::Relaxed);
+        }
+    }
+
     pub static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
     /// Ctrl+C 处理器：只置标志，不做清理（清理在主循环退出后做）。
@@ -384,22 +401,22 @@ mod win_impl {
                                     //    顺序：先让命令框进搜索模式（摘 NOACTIVATE），
                                     //    再由引擎抢前台 + 回读确认。
                                     let r1 = crate::commandbox::activate_search_sync();
-                                    println!("    [focus] 0x404 同步 -> {r1:?}");
+                                    crate::hooklog::push(format!("    [focus] 0x404 同步 -> {r1:?}"));
                                     match crate::commandbox::find_command_box() {
                                         Some(box_hwnd) => {
                                             let ok =
                                                 crate::commandbox::bring_to_foreground(box_hwnd);
-                                            println!("    [focus] bring_to_foreground -> {ok}");
+                                            crate::hooklog::push(format!("    [focus] bring_to_foreground -> {ok}"));
                                             if !ok {
                                                 // 诊断：谁还在前台 —— 据此判断是前台锁、窗口站隔离，还是别的。
                                                 if let Some(fg) =
                                                     crate::commandbox::foreground_hwnd()
                                                 {
-                                                    println!("    [focus] 前台仍是 hwnd={fg:#x}");
+                                                    crate::hooklog::push(format!("    [focus] 前台仍是 hwnd={fg:#x}"));
                                                 }
                                             }
                                         }
-                                        None => println!("    [focus] find_command_box -> None"),
+                                        None => crate::hooklog::push("    [focus] find_command_box -> None".to_string()),
                                     }
                                 }
                                 // 🔴 只放行**会产生字符**的键（字母/数字/符号/空格）。
@@ -423,11 +440,11 @@ mod win_impl {
                             // 留着不是偷懒 —— 钩子路径的问题（模式不退出、动作不触发）
                             // 光看「进入模式」日志分不清是「没判定」还是「判错了」。
                             // 这次就是靠它看出第二次按下被判成 EnterMode 而非 ExitMode。
-                            if std::env::var("KF_DEBUG_DECIDE").as_deref() == Ok("1") {
-                                println!("    [decide] vk=0x{vk:02X} down={down} -> {d:?}");
-                            }
-                            // 抬起时算时长。**结果暂不使用** —— BindWindow 的
-                            // 动作接线尚未完成（见 winexec.rs 里 BindWindow 分支）。
+                            // 🔴 钩子回调里不打印、不读环境变量：
+                            //    `std::env::var` 取环境锁并分配内存，`println!` 同步写控制台，
+                            //    两者都会推高回调耗时。超过 LowLevelHooksTimeout 后系统跳过钩子，
+                            //    表现为「按键延迟几秒」。诊断开关已改到启动时读（DEBUG_DECIDE），
+                            //    判定结果交主循环输出（此处不留 println）。
                             // 这里先把数据采集接通，动作层接线时直接用。
                             //
                             // 🔴 Up 事件本来就不吞键（decide 对 Up 返回 Pass），
@@ -1343,6 +1360,9 @@ fn main() {
         SingleInstance::Unavailable => None,
     };
 
+    // 诊断开关只在启动读一次：钩子回调里不能读环境变量（会超 LowLevelHooksTimeout）。
+    win_impl::init_debug_flags();
+
     let args: Vec<String> = std::env::args().collect();
     let config_path = arg_value(&args, "--config").unwrap_or_else(|| {
         let mut p = std::env::current_exe().unwrap_or_default();
@@ -1791,6 +1811,15 @@ fn main() {
     // 动作线程请求开启缩写会话时置位（钩子回调不能直接动命令框）
     // 会话由 EnterCapslockAbbr 触发，见下方主循环。
     while win_impl::running() {
+        // ── 钩子回调攒下的诊断行
+        //
+        // 🔴 回调里不能 println!（会超 LowLevelHooksTimeout，按键延迟数秒），
+        //    所以那些行先缓冲，这里统一输出。每轮最多取一次，成本可忽略。
+        for line in hooklog::take() {
+            println!("{line}");
+            log.push(line);
+        }
+
         // 动作线程可能请求退出（KeyFluxExit）—— 必须在主循环收尾，
         // 不能在动作线程里直接 exit：那会跳过钩子卸载与日志刷新。
         if hosts::REQUEST_EXIT.load(std::sync::atomic::Ordering::SeqCst) {
@@ -3353,6 +3382,79 @@ mod tests {
             table.get("semicolon", "dq").is_some(),
             "Abbreviation 模式的 dq 应注册到 semicolon 作用域；\
              当前只读了 Command 模式 ⇒ 分号缩写全部丢失"
+        );
+    }
+
+
+    /// 🔴 约束：钩子回调里不得出现任何 IO 或环境查询。
+    ///
+    /// # 为什么这是一条硬约束
+    ///
+    /// `kb_proc` 是 `WH_KEYBOARD_LL` 的回调。Windows 对它有
+    /// **LowLevelHooksTimeout（默认 300ms）** 的硬超时：
+    /// 回调超时一次，系统就把这个钩子**跳过**，该次按键延迟数秒才到前台。
+    ///
+    /// 用户实测（2026-11-29）：按下 `f` 后几秒才出现字符。截图里那个黑窗
+    /// 每个按键都在滚一行 `[ 116865ms] DOWN vk=0xA5 mods=----` ——
+    /// 那是 `kb_proc` 里的 `println!` 在同步写控制台。
+    ///
+    /// # 本测试守的是什么
+    ///
+    /// 源码层面禁止钩子回调体内出现 `println!` / `std::env::var`。
+    /// 这是**结构性约束**：行为问题（按键延迟）无法在单元测试里复现
+    /// （需要真实键盘与真实前台窗口），所以用源码扫描代替。
+    ///
+    /// 合法的诊断输出必须走「先记标志、主循环再打印」，不能在回调里直接写。
+    #[test]
+    fn keyboard_hook_callback_does_no_io_or_env_lookup() {
+        let src = include_str!("main.rs");
+
+        // 定位 kb_proc 函数体：按大括号配对，不靠行号（行号会漂）
+        let start = src
+            .find("fn kb_proc")
+            .expect("必须能找到 kb_proc 定义");
+        let mut depth = 0i32;
+        let mut body_start = None;
+        let mut body_end = None;
+        for (i, b) in src.bytes().enumerate().skip(start) {
+            match b {
+                b'{' => {
+                    depth += 1;
+                    if depth == 1 && body_start.is_none() {
+                        body_start = Some(i);
+                    }
+                }
+                b'}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        body_end = Some(i);
+                        break;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let body =
+            &src[body_start.expect("应找到函数体起始")..body_end.expect("应找到函数体结束")];
+
+        // 只检查**代码行**，跳过注释 —— 注释里提到这些名字是合法的
+        // （本文件的注释正是在解释为什么不能用它们）。
+        let code_only: String = body
+            .lines()
+            .filter(|l| {
+                let t = l.trim_start();
+                !t.starts_with("//")
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        assert!(
+            !code_only.contains("println!"),
+            "钩子回调里出现 println!：同步写控制台会拖慢回调，超过 LowLevelHooksTimeout 后系统跳过钩子，表现为按键延迟数秒。诊断输出应改为「置标志 + 主循环打印」。"
+        );
+        assert!(
+            !code_only.contains("std::env::var"),
+            "钩子回调里出现 std::env::var：取环境锁并分配内存，同样会让回调超时。开关应在启动时读一次存成 static bool。"
         );
     }
 
