@@ -410,6 +410,15 @@ pub enum KeyEvent {
     Up { vk: u16, at_ms: u64 },
 }
 
+impl KeyEvent {
+    /// 事件的时刻（毫秒）。
+    pub fn at_ms(&self) -> u64 {
+        match self {
+            Self::Down { at_ms, .. } | Self::Up { at_ms, .. } => *at_ms,
+        }
+    }
+}
+
 /// 状态机输出。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeyOutcome {
@@ -445,6 +454,15 @@ pub struct LeaderMachine {
     pub state: SessionState,
     /// 引导键 → 模式表下标
     leader_bindings: HashMap<u16, (usize, u64)>,
+    /// 🔴 最近被 delay 窗口取消的引导键（vk, 取消时刻）。
+    ///
+    /// AHK 的 `_handleDelay` 取消后，后续重复事件直接放行（`KeyWait` 只等物理松开）。
+    /// 而 Rust 版若每次都重新挂起，会造成模式快速进出 + 重复注入 ——
+    /// 用户实测「电脑卡顿、磁盘占用高」。
+    ///
+    /// 用这个标记区分「取消后的重复」与「新的按下」：
+    /// 同一键在取消后短时间内再次按下，直接放行，不重新挂起。
+    cancelled_leader: Option<(u16, u64)>,
 }
 
 impl LeaderMachine {
@@ -452,6 +470,7 @@ impl LeaderMachine {
         Self {
             state: SessionState::Idle,
             leader_bindings: HashMap::new(),
+            cancelled_leader: None,
         }
     }
 
@@ -485,6 +504,21 @@ impl LeaderMachine {
         match (self.state.clone(), ev) {
             // 引导键按下
             (SessionState::Idle, KeyEvent::Down { vk, at_ms }) => {
+                // 🔴 若这是「刚被取消的引导键」的重复，直接放行（AHK 的 KeyWait 行为）。
+                //
+                //    AHK 取消进模式后只等物理松开，重复事件不再触发任何逻辑。
+                //    没有这段，每次重复都会重新挂起，造成模式快速进出 + 重复注入。
+                if let Some((cancelled_vk, cancelled_at)) = self.cancelled_leader {
+                    // 🔴 短时间内同一键的再次按下 = 取消后的重复，直接放行。
+                    //    窗口取 200ms：覆盖一次按键重复周期（~33ms）的数倍。
+                    if cancelled_vk == vk && at_ms.saturating_sub(cancelled_at) < 200 {
+                        return KeyOutcome::PassThrough;
+                    }
+                    // 超时则清除标记，不影响后续正常按下
+                    if at_ms.saturating_sub(cancelled_at) >= 200 {
+                        self.cancelled_leader = None;
+                    }
+                }
                 match self.leader_bindings.get(&vk).copied() {
                     Some((mode, delay_ms)) => {
                         if delay_ms == 0 {
@@ -554,6 +588,7 @@ impl LeaderMachine {
                 KeyEvent::Down { vk, .. },
             ) if vk == leader_vk => {
                 self.state = SessionState::Idle;
+                self.cancelled_leader = Some((leader_vk, ev.at_ms())); // 0 = 占位，见下方说明
                 KeyOutcome::SwallowAndReplay { vk: leader_vk }
             }
             // 引导键释放
@@ -575,6 +610,7 @@ impl LeaderMachine {
                     //
                     //    🔴 上一版的缺陷正是这里：返回 EnterMode 让 Up 被吞，
                     //    而 Down 被放行 ⇒ 前台见按下不见抬起 ⇒ 键卡住。
+                    self.cancelled_leader = Some((leader_vk, at_ms));
                     return KeyOutcome::SwallowAndReplay { vk: leader_vk };
                 }
                 let is_single =
@@ -1462,5 +1498,38 @@ mod tests {
         let _ = m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 });
         // 没有重复事件，到期进模式
         assert_eq!(m.on_tick(1100), KeyOutcome::EnterMode { mode: 9 });
+    }
+
+    /// 🔴 重复事件只补发**一次**（与 AHK 一致）。
+    ///
+    /// AHK 的 `_handleDelay` 用 `InputHook`：重复事件第一次到达就结束循环，
+    /// 只 `Send` 一次。而我的实现每次重复都返回 `SwallowAndReplay`，
+    /// 按住 1 秒 = 30 次注入 —— 这就是用户实测的「电脑卡顿、磁盘占用高」。
+    ///
+    /// 正确行为：重复事件取消进模式后回到 Idle，后续重复只是普通按键，
+    /// 不再触发补发。
+    #[test]
+    fn key_repeat_replays_only_once_not_every_time() {
+        let mut m = LeaderMachine::new();
+        m.bind_leader_with_delay(0x46, 9, 100);
+        // 1. f 按下 → 吞，挂起
+        assert_eq!(m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 }), KeyOutcome::Swallow);
+        // 2. 第一次重复 → 取消进模式，补发（AHK 行为）
+        assert_eq!(
+            m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1033 }),
+            KeyOutcome::SwallowAndReplay { vk: 0x46 },
+            "第一次重复应取消并补发"
+        );
+        assert_eq!(m.state, SessionState::Idle, "取消后回 Idle");
+        // 3. 🔴 第二次重复（短时间内同一键）→ 直接放行，**不再重新挂起**
+        //    AHK 的 KeyWait 只等物理松开，重复事件不再触发任何逻辑。
+        //    没有这段，每次重复都重新挂起 → 模式快速进出 + 重复注入。
+        assert_eq!(
+            m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1066 }),
+            KeyOutcome::PassThrough,
+            "取消后的重复应直接放行，不再重新挂起"
+        );
+        // 4. 之后 tick 绝不能再进模式（已回 Idle 且标记未清除）
+        assert_eq!(m.on_tick(1166), KeyOutcome::PassThrough);
     }
 }
