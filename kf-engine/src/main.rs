@@ -166,6 +166,9 @@ static LAST_HOLD_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 static ABBR_NEEDS_FOCUS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// 焦点夺回的重试计数（每次开框归零）。
+static ABBR_FOCUS_TRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
 /// 🔴 退格待处理（钩子置位 → 主循环消费）。
 ///
 /// # 为什么必须由引擎投递
@@ -424,6 +427,42 @@ mod win_impl {
                             //    CapsLock 模式的 `*s` 子热键（`CenterAndResizeWindow`），
                             //    浏览器窗口当场被缩小（用户实测 2026-11-29）。
                             let abbr_box = ABBR_BOX_VISIBLE.load(std::sync::atomic::Ordering::SeqCst);
+                            // 🔴 命令框刚弹出时，**在钩子回调里**夺焦点（对齐 AHK）。
+                            //
+                            //    `CommandDisplay.ActivateCommandWindow` 跑在 AHK 的热键线程上 ——
+                            //    也就是钩子回调上下文。那一刻本进程刚收到用户按键，
+                            //    `SetForegroundWindow` 的前台锁**对我们是豁免的**。
+                            //
+                            //    之前在**主循环**里做同样的调用：主循环晚了几毫秒、也没有输入事件，
+                            //    前台锁不豁免 ⇒ `SetForegroundWindow` 静默失败，
+                            //    焦点留在用户原来的输入框 ⇒ 命令框和它同时收字符（用户实测复发）。
+                            //
+                            //    另外主循环里每次重试要阻塞最多 180ms，40 次就是 7 秒 ——
+                            //    会把整个主循环拖死，所以那版也撑不住。
+                            if ABBR_NEEDS_FOCUS.load(std::sync::atomic::Ordering::SeqCst)
+                                && ABBR_BOX_VISIBLE.load(std::sync::atomic::Ordering::SeqCst)
+                            {
+                                const MAX_FOCUS_TRIES: u32 = 6;
+                                let n = ABBR_FOCUS_TRIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                                match commandbox::find_command_box() {
+                                    Some(hwnd) => {
+                                        if commandbox::bring_to_foreground(hwnd) {
+                                            ABBR_NEEDS_FOCUS.store(false, std::sync::atomic::Ordering::SeqCst);
+                                            crate::hooklog::push(format!("    [focus] 钩子内第 {n} 次成功"));
+                                        } else if n >= MAX_FOCUS_TRIES {
+                                            ABBR_NEEDS_FOCUS.store(false, std::sync::atomic::Ordering::SeqCst);
+                                            crate::hooklog::push(format!("    [focus] 钩子内第 {n} 次失败，放弃"));
+                                        }
+                                    }
+                                    None => {
+                                        if n >= MAX_FOCUS_TRIES {
+                                            ABBR_NEEDS_FOCUS.store(false, std::sync::atomic::Ordering::SeqCst);
+                                            crate::hooklog::push(format!("    [focus] 钩子内 {n} 次找不到窗口"));
+                                        }
+                                    }
+                                }
+                            }
+                            
                             if esearchcmd::ESEARCH_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
                                 || abbr_box
                             {
@@ -2117,26 +2156,10 @@ fn main() {
                         ABBR_BOX_VISIBLE.store(true, std::sync::atomic::Ordering::SeqCst);
                         // 🔴 记下「需要夺焦点」，由主循环在窗口真正可见后执行。
                         ABBR_NEEDS_FOCUS.store(true, std::sync::atomic::Ordering::SeqCst);
+                        ABBR_FOCUS_TRIES.store(0, std::sync::atomic::Ordering::SeqCst);
                     }
                 }
                 None => println!("  ! 取不到前台窗口，缩写会话未开始"),
-            }
-        }
-        // 🔴 命令框弹出后夺焦点（AHK `CommandDisplay.ActivateCommandWindow` 等价）。
-        //
-        //    `show()` 是 PostMessage，返回时窗口可能还没显示 —— 这里每轮重试，
-        //    窗口一可见就 `bring_to_foreground`（SetForegroundWindow + AttachThreadInput
-        //    兜底），成功后清除标志。
-        //
-        //    不做的后果：焦点留在用户原来的输入框，命令框和它**同时**收到字符。
-        if ABBR_NEEDS_FOCUS.load(std::sync::atomic::Ordering::SeqCst)
-            && ABBR_BOX_VISIBLE.load(std::sync::atomic::Ordering::SeqCst)
-        {
-            if let Some(hwnd) = commandbox::find_command_box() {
-                if commandbox::bring_to_foreground(hwnd) {
-                    ABBR_NEEDS_FOCUS.store(false, std::sync::atomic::Ordering::SeqCst);
-                    println!("  · 命令框已获得键盘焦点");
-                }
             }
         }
         
