@@ -42,11 +42,7 @@ use crate::generator::template::{render_command_input_skin, render_keyflux_ahk};
 /// * `false`（运行时路径）：只写命令框要的皮肤。部署树里不再产生
 ///   `KeyFlux.ahk` / `abbr-hints.gen.txt` —— 没有消费者的文件不该出现在生产树。
 /// * `true`（parity / 调试）：三份都写，保持与 Go 逐字节可比。
-pub fn generate_scripts(
-    config: &mut Config,
-    exe_dir: &Path,
-    include_ahk: bool,
-) -> io::Result<()> {
+pub fn generate_scripts(config: &mut Config, exe_dir: &Path, include_ahk: bool) -> io::Result<()> {
     let config_path = Path::new(CONFIG_REL_PATH);
     let catalog = behaviors::load_catalog_for_config(config_path, exe_dir);
     preprocess(config);
@@ -67,7 +63,10 @@ pub fn generate_scripts(
     // 但必须留痕，否则等于没报。
     if let Err(e) = crate::generator::font::install_command_font(&config.options.command_font, "") {
         eprintln!("⚠ 命令字体安装失败（命令框将沿用旧字体）: {e}");
-        eprintln!("  检查配置项 commandFont.sourcePath: {}", config.options.command_font.source_path);
+        eprintln!(
+            "  检查配置项 commandFont.sourcePath: {}",
+            config.options.command_font.source_path
+        );
     }
 
     // 🔴 产品必需：命令框的皮肤。无论 AHK 在不在都要写。
