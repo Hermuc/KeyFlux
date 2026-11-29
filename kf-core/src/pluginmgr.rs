@@ -175,6 +175,25 @@ impl PluginEntry {
 /// `entry.kind == "script"`、`settings`/`provides` 自洽这些是
 /// **生成端**的职责（`config-ui-reactor` 的 `validate_manifest_body`）。
 /// 这里只做运行时最后一道防线：id 非空、entry 存在、permissions 在词表内。
+///
+/// # 为什么两份 Manifest 不合并（2026-11-29 登记，T21 审计 PLG-02）
+///
+/// 审计建议「把 `validate_manifest_body` 下沉到 `kf-core`，
+/// `config-ui-reactor` 改调同一份」。核实后**不采纳**，理由：
+///
+/// | | `config-ui-reactor::generator::plugins::Manifest` | 本结构 |
+/// |---|---|---|
+/// | 字段数 | 11（含 `specVersion`/`settings`/`provides`/`bundled`） | 3 |
+/// | 用途 | 导入/保存时拦坏包，错误要给人看 | 运行时注册，只关心能不能跑 |
+/// | 依赖 | 需要 `ids` 模块做词表校验 | 不需要 |
+///
+/// 两个 crate **互不依赖**（`kf-core` 只依赖 `serde` + `windows`），
+/// 所以「下沉」不是搬移，而是在这里重写一份完整的 `Manifest` + 校验 + `ids`。
+/// 那会让 `kf-core` 多出 11 个字段的类型、约 120 行校验和整个 `ids` 模块，
+/// 只为了给引擎一份它**不需要**的结构知识。
+///
+/// 分层是有意的：坏包在**生成端**就被拒（用户看得见、能改），
+/// 引擎侧只保证「拿到手的清单不会让注册崩掉」。两层职责不同，不重复。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PluginManifest {
     /// 插件 ID。空串 = 拒绝注册。

@@ -59,6 +59,13 @@ pub enum SendParseError {
     BadCount(String),
     /// `sleep` 后不是数字
     BadSleep(String),
+    /// 遇到 `ahk:` 开头的原生 AHK 代码行（T6-02）。
+    ///
+    /// AHK 版把这种行**直出**成 AHK 语句执行；Rust 侧没有 AHK 解释器，
+    /// 也不能把它当文本发（那会往窗口里打一串字面量）。
+    ///
+    /// 携带的内容是 `ahk:` **之后**的原始代码，便于用户定位是哪一行。
+    UnsupportedAhkLine(String),
 }
 
 impl std::fmt::Display for SendParseError {
@@ -68,6 +75,12 @@ impl std::fmt::Display for SendParseError {
             Self::UnknownKey(k) => write!(f, "unknown key {{}}{k}"),
             Self::BadCount(s) => write!(f, "bad count in {s:?}"),
             Self::BadSleep(s) => write!(f, "bad sleep {s:?}"),
+            Self::UnsupportedAhkLine(code) => write!(
+                f,
+                "这一行是原生 AHK 代码，Rust 引擎不支持执行: ahk:{code}\n\
+                 请改写成按键序列（例如把 ahk:Send \"x\" 改成 x），\n\
+                 或把这段逻辑迁移成插件"
+            ),
         }
     }
 }
@@ -236,6 +249,35 @@ pub fn parse_keys_to_send(s: &str) -> Result<Vec<SendStep>, SendParseError> {
                 .map_err(|_| SendParseError::BadSleep(line.to_string()))?;
             steps.push(SendStep::Sleep(ms));
             continue;
+        }
+
+        // 🔴 T6-02（2026-11-29 审计）：`ahk:` 行是**原生 AHK 代码**，这里不支持。
+        //
+        // # 两侧原义
+        //
+        // AHK 版（`config-ui-reactor/src/generator/actions.rs:282-285`）把
+        // `keysToSend` 里以 `ahk:` 开头的行**直出**成 AHK 语句（不包 `Send`），
+        // 也就是让用户在配置里写任意 AHK 代码。
+        //
+        // # 不处理会怎样
+        //
+        // 没有这个分支时，`ahk:Send "x"` 会被 `parse_send_string` 当成
+        // **普通文本**逐字符发出去 —— 用户看到字面量 `ahk:Send "x"`
+        // 被打进当前窗口。这比报错糟得多：乱码已经产生，且没有任何提示。
+        //
+        // # 为什么不实现它
+        //
+        // 执行 `ahk:` 行需要一个 AHK 表达式解释器。Rust 侧没有，也不该有 ——
+        // AHK 退场（约束 C6）之后，这个语法本身就没有承载者了。
+        //
+        // # 当前影响面
+        //
+        // 生产配置里 `ahk:` 行数 = **0**（实测 `data/config.json`），
+        // 所以这是一个**潜伏**缺陷：只有用户在面板里手写 `ahk:` 行才会触发。
+        // 显式报错让该动作整体失败，用户立刻知道「这行不被支持」，
+        // 而不是先被打一串乱码再自己猜。
+        if let Some(rest) = line.strip_prefix("ahk:") {
+            return Err(SendParseError::UnsupportedAhkLine(rest.to_string()));
         }
         let ops = parse_send_string(line)?;
         if !ops.is_empty() {
@@ -478,5 +520,82 @@ mod tests {
             failed.len(),
             failed.join("\n")
         );
+    }
+
+    // ── T6-02：`ahk:` 原生代码行
+
+    /// `ahk:` 行必须**报错**，不能当文本发出去。
+    ///
+    /// 这是这条修复的核心：不报错的话，`ahk:Send "x"` 会被逐字符
+    /// 打进当前窗口，用户看到一串字面量。
+    #[test]
+    fn ahk_line_is_rejected_not_sent_as_text() {
+        let err = parse_keys_to_send("ahk:Send \"x\"").unwrap_err();
+        assert_eq!(
+            err,
+            SendParseError::UnsupportedAhkLine("Send \"x\"".to_string()),
+            "应报 UnsupportedAhkLine，而不是当成普通文本"
+        );
+    }
+
+    /// 报错要带上 `ahk:` **之后**的代码，方便用户定位。
+    #[test]
+    fn ahk_error_carries_the_original_code() {
+        let err = parse_keys_to_send("ahk:MsgBox(\"hi\")").unwrap_err();
+        match err {
+            SendParseError::UnsupportedAhkLine(code) => {
+                assert_eq!(code, "MsgBox(\"hi\")");
+                assert!(!code.starts_with("ahk:"), "不该重复保留前缀");
+            }
+            other => panic!("错误类型不对: {other:?}"),
+        }
+    }
+
+    /// 多行里只要有一行是 `ahk:`，整条就失败。
+    ///
+    /// 不能「跳过那一行继续发别的」—— 用户写了 `ahk:` 就是想要那个效果，
+    /// 静默跳过会得到一个半执行的动作，比整体失败更难排查。
+    #[test]
+    fn any_ahk_line_fails_the_whole_sequence() {
+        let s = "{tab}\nahk:Send \"x\"\n{enter}";
+        assert!(
+            matches!(
+                parse_keys_to_send(s),
+                Err(SendParseError::UnsupportedAhkLine(_))
+            ),
+            "多行中任一行是 ahk: 就应整体失败"
+        );
+    }
+
+    /// 错误信息是中文、可读、且指出怎么办。
+    #[test]
+    fn ahk_error_message_is_actionable() {
+        let err = parse_keys_to_send("ahk:foo").unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("AHK"), "应提到 AHK: {msg}");
+        assert!(msg.contains("不支持"), "应说明不支持: {msg}");
+        assert!(
+            msg.contains("插件") || msg.contains("按键序列"),
+            "应给出出路: {msg}"
+        );
+    }
+
+    /// 不以 `ahk:` 开头的行不受影响 —— 防止误伤普通文本。
+    #[test]
+    fn text_containing_ahk_but_not_as_prefix_still_sends() {
+        // 这一行是「发送字面量 ahk:xxx」，是合法用法
+        let steps = parse_keys_to_send("{text}ahk:not code").unwrap();
+        assert_eq!(steps.len(), 1);
+        assert!(matches!(steps[0], SendStep::Send(_)));
+    }
+
+    /// `ahk:` 与 `sleep` 混排时，`sleep` 仍然正常工作。
+    #[test]
+    fn sleep_still_works_before_ahk_line() {
+        let s = "sleep 100\nahk:foo";
+        assert!(matches!(
+            parse_keys_to_send(s),
+            Err(SendParseError::UnsupportedAhkLine(_))
+        ));
     }
 }

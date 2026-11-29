@@ -37,7 +37,20 @@ pub struct ParsedPlugin {
     /// 延迟初始化函数名。缺失为空串。
     ///
     /// `quick_switch` 用了这个字段：`"late": "InitQuickSwitch"`。
-    /// 它与会 `func` 的区别是**执行时机**，不是内容。
+    /// 它与 `func` 的区别是**执行时机**，不是内容。
+    ///
+    /// # 🔴 解析但不消费 —— 有意留白，不是遗漏
+    ///
+    /// 引擎侧（`kf-engine/src/pluginhost.rs` 的 `load_all`）**不调用**这个字段，
+    /// 也没有 `run_late` 钩子。原因：
+    ///
+    /// `kind = script` 意味着入口是 AHK 脚本文件。C6 说 AHK 必须完全退场，
+    /// 所以这个形状无法原样存活。`PluginEntry` 只有 `func` —— 没有位置放
+    /// `kind`/`file`/`late`，硬塞进去等于顺手把架构定了。
+    ///
+    /// 实测 AHK 侧同样没有消费该字段。**两侧都没实现。**
+    ///
+    /// 契约见 `docs/CONTRACTS.md` §4 的 `late` 条目（2026-11-29 登记）。
     pub entry_late: String,
     /// 插件目录的绝对路径。
     pub dir: String,

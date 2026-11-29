@@ -1062,6 +1062,76 @@ v4.1 焦点降级语义 + 延后收尾状态 + 终止字符强制投递语义) +
   (`^[A-Za-z_][A-Za-z0-9_]{0,63}$`), 生成端渲染进 `PLUGIN_LATE_INIT` 扩展点为**无参**调用
   (配置由插件运行时自取, P5 定式); 空省略 = 无晚初始化, 空块零字节。
   消费切换(P7b)后 quick_switch 的晚初始化特判将改走本声明。
+
+  > 🔴 **`late` 在 Rust 侧已解析但不消费 —— 这是有意留白, 不是遗漏** (2026-11-29 登记)。
+  >
+  > `kf_core::pluginload::ParsedPlugin.entry_late` 如实解析该字段并有单测
+  > (`tests/real_plugins.rs` 断言 `quick_switch` 的 `late` 是 `InitQuickSwitch`),
+  > 但 `kf-engine` 的 `pluginhost::load_all` **不调用它**, 也没有 `run_late` 钩子。
+  >
+  > 原因写在引入解析层的提交 `8922dec`:
+  >
+  > > `kind = script` 意味着入口是 AHK 脚本文件。C6 说 AHK 必须完全退场,
+  > > 所以这个形状无法原样存活。`PluginEntry` 只有 `func` —— 它没有位置放
+  > > `kind`/`file`/`late`, 硬塞进去等于**顺手把架构定了**。
+  >
+  > 也就是说: `late` 的语义依赖「script 型入口如何变成 Rust 入口」这个尚未决定的
+  > 设计。在它定下来之前实现 `run_late`, 得到的会是一个**没有函数可调**的空钩子 ——
+  > `quick_switch` 的初始化已经在 `quick_switch_main` 里一次做完, 没有两段式的需求。
+  >
+  > 实测 AHK 侧同样没有消费该字段(在 `bin/lib` 与 `plugins/` 全树搜索 `late`,
+  > 命中全部是 `LoopRelatedWindows`/`template` 之类的同名片段)。**两侧都没实现。**
+  >
+  > 因此 T21 审计的 PLG-01(「`pluginhost.rs` 增加 `fn run_late`」)不采纳。
+  > 若将来重做插件入口形态, 从本条继续。
+
+- 🔴 **清单校验分两层, 不合并 (2026-11-29 登记, T21 审计 PLG-02)**:
+
+  | 层 | 位置 | 做什么 |
+  |---|---|---|
+  | 生成端 | `config-ui-reactor/src/generator/plugins.rs` 的 `validate_manifest_body` | 完整结构校验: `id` 词表 / `specVersion == 1` / `name` 非空 / `entry.kind == "script"` / `entry.late` 词表 / `settings` 自洽 / `provides` 自洽 |
+  | 运行时 | `kf-core/src/pluginmgr.rs` 的 `register` | 最后一道防线: `id` 非空 / `entry` 存在 / `permissions` 在词表内 |
+
+  审计曾建议把 `validate_manifest_body` 下沉到 `kf-core`, 让两端共用一份。
+  **不采纳**, 因为两个 crate **互不依赖**(`kf-core` 只依赖 `serde` + `windows`),
+  所谓「下沉」实际是**重写一份**:
+
+  - `config-ui-reactor` 的 `Manifest` 有 11 个字段(含 `specVersion`/`settings`/
+    `provides`/`bundled`), 校验约 120 行, 还要 `ids` 模块做词表;
+  - `kf-core` 的 `PluginManifest` 只有 3 个字段(`id`/`entry`/`permissions`)。
+
+  合并会让 `kf-core` 多出它**不需要**的结构知识, 而收益只是少一份代码。
+  分层的意义是: 坏包在**生成端**被拒(用户看得见、能改), 引擎侧只保证
+  「拿到手的清单不会让注册崩掉」。两层职责不同, 不重复。
+
+- 🔴 **插件能力接口: AHK 经 APIBridge, Rust 直接调函数 (2026-11-29 登记, T21 审计 PLG-04)**:
+
+  AHK 的 `bin/lib/plugins/APIBridge.ahk` 有 23 个能力方法:
+  `GetSelectedText` / `GetSelectedFiles` / `ActivateWindow` / `SmartCloseWindow` /
+  `LoopRelatedWindows` / `GoToLastWindow` / `MinimizeWindow` / `MaximizeWindow` /
+  `CenterAndResizeWindow` / `ToggleWindowTopMost` / `MoveWindowToNextMonitor` /
+  `SendText` / `SendKeys` / `RunProgram` / `RunScript` / `ActivateOrRun` /
+  `Tip` / `ConfirmBox` / `RegisterAction` / `GetSetting` / `SetSetting` /
+  `Subscribe` / `Unsubscribe`。
+
+  Rust 侧的 `kf_core::apibridge::ApiView` **只有权限查询**:
+  `has` / `check` / `plugin_id` / `permissions` / `granted`。没有一个能力调用。
+
+  **这不是缺口, 是入口形态决定的**:
+
+  | | AHK | Rust |
+  |---|---|---|
+  | 插件形态 | 外部 `.ahk` 脚本, 独立进程 | 编译进主程序的 Rust 函数 |
+  | 拿能力的方式 | 必须经 `APIBridge` 跨边界调用 | 直接调同进程的公开函数 |
+  | 签名 | `__New(permissions, pluginId)` + 23 方法 | `fn xxx_main(api: &ApiView, dir: &Path) -> Result<Vec<PendingAction>, String>` |
+
+  给 Rust 插件再加一层 `PluginApi` trait 会得到**纯转发**的方法体,
+  只增加间接层, 不带来隔离或可测性收益。
+
+  `ApiView` 的职责保留且明确: 插件自检权限(`api.has(Namespace::Window)`)、
+  在越界时返回可读错误。实测两个随包插件(`everything_search` / `quick_switch`)
+  只用到 `api.has()` 与 `api.plugin_id()`, 没有任何能力调用 ——
+  这也印证了「插件需要的是权限判断, 不是能力转发」。
 - `permissions` 词表(冻结): `selection` / `window` / `run` / `settings` / `events`
   (`clipboard` 经 APIBridge 归并到 selection 命名空间)。**声明 `settings` 必须同时申请
   `settings` 权限**(校验器拒绝自相矛盾声明)。APIBridge 命名空间映射见
