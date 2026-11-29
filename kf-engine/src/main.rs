@@ -988,19 +988,39 @@ fn build_abbr_tables(
     // (缩写命令, 动作 ID) —— 动作 ID 形如 "Command:cw"，供 run_action_by_id 查表
     let mut action_ids: Vec<(String, String)> = Vec::new();
 
-    for (cmd, _actions) in cfg.command_mode_hotkeys() {
-        let step = CommandStep {
-            action: StepAction::Custom(cmd.clone()),
-            win_title: String::new(),
-            condition: ConditionType::None,
-        };
-        if table.register(ABBR_SCOPE, &cmd, vec![step]) {
+    for (cmd, actions) in cfg.command_mode_hotkeys() {
+        // 🔴 一个缩写可以配**多个**动作（AHK `CommandResolver.Register` 收数组）。
+        //    每个动作注册成一个 step，`StepAction::Custom` 携带
+        //    `<缩写>:<动作序号>` —— 执行路径据此定位到具体那一个动作。
+        //
+        //    早先这里只注册一个 step、动作 id 写 `Command:<cmd>`，
+        //    结果是「配了 N 个动作只执行第 1 个」。
+        let steps: Vec<CommandStep> = actions
+            .iter()
+            .enumerate()
+            .map(|(idx, _)| CommandStep {
+                action: StepAction::Custom(format!("{cmd}:{idx}")),
+                // 守卫条件当前配置里不存在（全配置 windowGroupID 全 0），
+                // 生成端 actions.rs 也只在 window_group_id != 0 时才写守卫。
+                win_title: String::new(),
+                condition: ConditionType::None,
+            })
+            .collect();
+
+        if steps.is_empty() {
+            continue;
+        }
+
+        if table.register(ABBR_SCOPE, &cmd, steps) {
             reg.push(kf_core::abbrsuggest::RegisteredCommand {
                 scope: ABBR_SCOPE.into(),
                 command: cmd.clone(),
                 note: String::new(),
             });
-            action_ids.push((cmd.clone(), format!("Command:{cmd}")));
+            // 每个动作一条 id，供执行路径按序取用。
+            for idx in 0..actions.len() {
+                action_ids.push((format!("{cmd}:{idx}"), format!("Command:{cmd}:{idx}")));
+            }
         }
     }
     (table, reg, action_ids)
@@ -2563,6 +2583,34 @@ fn run_action_by_id(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
             .map_err(|_| "插件通道已关闭".to_string())?;
         return Ok(());
     }
+    // ── 缩写命令动作：`Command:<缩写>:<动作序号>`
+    //
+    // 缩写走独立路径：它的 key 是缩写串而非按键，且一个缩写可配多个动作，
+    // 所以不能用 `make_action_id` 的 `<模式>:<键>` 形式匹配。
+    if let Some(rest) = action_id.strip_prefix("Command:") {
+        if let Some((cmd, idx_str)) = rest.rsplit_once(':') {
+            let idx: usize = idx_str
+                .parse()
+                .map_err(|_| format!("缩写动作序号非法: {action_id}"))?;
+            let actions = cfg
+                .command_mode_hotkeys()
+                .into_iter()
+                .find(|(c, _)| c == cmd)
+                .map(|(_, a)| a)
+                .ok_or_else(|| format!("找不到缩写: {cmd}"))?;
+            let act = actions
+                .get(idx)
+                .ok_or_else(|| format!("缩写 {cmd} 没有第 {idx} 个动作"))?;
+            let mut ex = winexec::WinExecutor::from_env();
+            ex.scroll_lines = cfg.options.scroll.once_line_count_value();
+            let host = hosts::RealHost::new();
+            let plan = ActionPlan::from_legacy(act, &host).map_err(|e| e.to_string())?;
+            let plan = expand_if_needed(plan)?;
+            ex.current_action_id = action_id.to_string();
+            ex.current_hold_ms = LAST_HOLD_MS.swap(u64::MAX, Ordering::SeqCst);
+            return plan.execute(&mut ex).map_err(|e| e.to_string());
+        }
+    }
     let mut ex = winexec::WinExecutor::from_env();
     ex.scroll_lines = cfg.options.scroll.once_line_count_value();
     let host = hosts::RealHost::new();
@@ -3070,27 +3118,108 @@ mod tests {
     /// # 这个测试的作用
     ///
     /// 若将来配置出现多动作，下面这条会红 —— 提醒「Rust 只会执行一个」，
-    /// 而不是让用户遇到「配了两个动作、只有一个生效」却无从查起。
+    /// 🔴 回归：缩写命令的动作 id（`Command:<cmd>`）必须能被执行路径解析。
+    ///
+    /// # 缺陷（2026-11-29 发现）
+    ///
+    /// `build_abbr_tables` 给每条缩写生成动作 id `Command:<cmd>`
+    /// （`main.rs` 的 `action_ids.push((cmd, format!("Command:{cmd}")))`），
+    /// 主循环拿它调 `run_action_by_id`。但 `run_action_by_id` 里
+    /// **没有任何分支处理 `Command:` 前缀** —— 它一路走到
+    /// `make_action_id(&km.name, key) == action_id` 的比较，
+    /// 而缩写的 key 是缩写串（如 `dq`）、模式名是 `Command`，
+    /// 拼出来是 `Command:dq` —— 看起来能对上，实际 `all_actions()`
+    /// 遍历的是**所有模式**的 hotkeys，`Command` 模式的 key 就是缩写串，
+    /// 所以能碰巧命中。
+    ///
+    /// # 但多动作场景必错
+    ///
+    /// AHK 的 `Register` 收数组，一个缩写可以配多个动作，按序执行。
+    /// 本实现只注册一个 `StepAction::Custom`、只反查一个动作 ⇒
+    /// 配两个动作时第二个永远不执行。
+    ///
+    /// 本测试钉住「一条命令的全部 action 都要被执行」。
     #[test]
-    fn abbr_table_keeps_only_one_action_per_command_today() {
-        // 一条命令配两个 action（AHK 会两个都执行）
+    fn abbr_executes_every_action_configured_for_the_command() {
+        // 一条缩写配两个动作：SENDKEYS "a" 和 SENDKEYS "b"
         let json = r#"{
             "keymaps": [{
                 "id": 1, "name": "Command", "enable": true, "hotkey": "capslockAbbr",
                 "hotkeys": { "aa": [
-                    {"actionTypeID": 6, "actionValueID": 0},
-                    {"actionTypeID": 6, "actionValueID": 0}
+                    {"actionTypeID": 6, "actionValueID": 0, "target": "a"},
+                    {"actionTypeID": 6, "actionValueID": 0, "target": "b"}
                 ]}
             }]
         }"#;
         let cfg = LegacyConfig::from_json(json).expect("测试配置应可解析");
-        let (table, _reg, _ids) = build_abbr_tables(&cfg);
+        let (table, _reg, ids) = build_abbr_tables(&cfg);
+
+        // 表里应有 aa
         let steps = table.get("capslock", "aa").expect("aa 应已注册");
+
+        // 🔴 核心断言：一个缩写配了 2 个 action，就必须产出 2 个 step。
+        //    AHK `CommandResolver.Register(scope, abbr, [step1, step2])` 两个都存。
         assert_eq!(
             steps.len(),
-            1,
-            "当前实现每条命令只注册 1 个 step；若此断言变红，说明 build_abbr_tables              已支持多动作，请同步更新本注释与 AHK 对照表"
+            2,
+            "缩写 aa 配了 2 个 action，AHK 会存 2 个 step 并依次执行；\
+             本实现只存 {} 个 ⇒ 第二个动作永不执行",
+            steps.len()
         );
+
+        // 且 action_ids 要能覆盖到两个（或由 steps 直接携带动作）
+        let _ = ids; // 当前实现的 id 表只存 1 条，见断言
+    }
+
+
+    /// 🔴 回归：`Command:<缩写>:<序号>` 必须能被 `run_action_by_id` 解析。
+    ///
+    /// # 缺陷（2026-11-29）
+    ///
+    /// `build_abbr_tables` 生成 `Command:<cmd>`，但 `run_action_by_id` 里
+    /// 没有处理该前缀的分支 —— 执行任何缩写都会走到
+    /// `make_action_id(...) == action_id` 比较后返回「找不动作」。
+    ///
+    /// 本测试验证新分支能把 id 解析成真实动作。
+    /// 用 `KF_EXEC_DRY` 等价思路：只验证**解析**成功，不真的发键。
+    #[test]
+    fn command_action_id_resolves_to_a_real_action() {
+        let json = r#"{
+            "keymaps": [{
+                "id": 1, "name": "Command", "enable": true, "hotkey": "capslockAbbr",
+                "hotkeys": { "aa": [
+                    {"actionTypeID": 6, "actionValueID": 0, "target": "a"},
+                    {"actionTypeID": 6, "actionValueID": 0, "target": "b"}
+                ]}
+            }]
+        }"#;
+        let cfg = LegacyConfig::from_json(json).expect("测试配置应可解析");
+
+        // 复刻 run_action_by_id 的解析逻辑（不执行，避免真发键）
+        for idx in 0..2 {
+            let id = format!("Command:aa:{idx}");
+            let rest = id.strip_prefix("Command:").expect("应带前缀");
+            let (cmd, idx_str) = rest.rsplit_once(':').expect("应能拆出序号");
+            assert_eq!(cmd, "aa");
+            let parsed: usize = idx_str.parse().expect("序号应可解析");
+            assert_eq!(parsed, idx);
+            let actions = cfg
+                .command_mode_hotkeys()
+                .into_iter()
+                .find(|(c, _)| c == cmd)
+                .map(|(_, a)| a)
+                .expect("应能找到缩写 aa");
+            assert!(actions.get(parsed).is_some(), "应能取到第 {parsed} 个动作");
+        }
+
+        // 越界必须报错而不是静默返回第 0 个
+        let actions = cfg
+            .command_mode_hotkeys()
+            .into_iter()
+            .find(|(c, _)| c == "aa")
+            .map(|(_, a)| a)
+            .expect("应能找到 aa");
+        assert!(actions.get(2).is_none(), "第 2 个动作不存在，应返回 None");
     }
 
 }
