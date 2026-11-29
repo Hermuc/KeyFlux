@@ -538,6 +538,24 @@ impl LeaderMachine {
                 };
                 KeyOutcome::PassThrough
             }
+            // 🔴 等待期间**重复**按了引导键（Windows 的按键重复）
+            //
+            // 按住 F 时系统每 ~33ms 发一次 `Down`。AHK 的 `InputHook` 把
+            // 「所有键」都设为 EndKey（`KeymapManager.ahk:49`），重复事件一到就
+            // `EndReason != Timeout` → 取消进模式 → 补发。所以 AHK 版**长按 F 不进模式**。
+            //
+            // 对齐这个行为：重复事件也取消进模式并补发。
+            (
+                SessionState::AwaitRelease {
+                    leader_vk,
+                    pending_until: Some(_),
+                    ..
+                },
+                KeyEvent::Down { vk, .. },
+            ) if vk == leader_vk => {
+                self.state = SessionState::Idle;
+                KeyOutcome::SwallowAndReplay { vk: leader_vk }
+            }
             // 引导键释放
             (
                 SessionState::AwaitRelease {
@@ -1402,5 +1420,47 @@ mod tests {
         m.bind_leader_with_delay(0x46, 9, 100);
         let _ = m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 });
         assert_eq!(m.on_tick(1150), KeyOutcome::EnterMode { mode: 9 }, "150ms 时应进模式");
+    }
+
+    /// 🔴 长按引导键的重复事件必须取消进模式（与 AHK 一致）。
+    ///
+    /// Windows 的按键重复：按住 F 时系统每 ~33ms 发一次 `Down`。
+    /// AHK 的 `InputHook` 把「任何键」都设为 EndKey（`KeymapManager.ahk:49`），
+    /// 重复事件一到就 `EndReason != Timeout` → 取消进模式 → 补发。
+    /// 所以 AHK 版**长按 F 不会进模式**（用户 2026-11-29 指出的正确行为）。
+    ///
+    /// 而当前实现：重复 `Down` 落在 `_ => PassThrough`，不取消等待，
+    /// 等 100ms 到期后 `on_tick` 进模式 —— 这是行为偏差。
+    #[test]
+    fn key_repeat_cancels_the_delay_like_ahk_does() {
+        let mut m = LeaderMachine::new();
+        m.bind_leader_with_delay(0x46, 9, 100);
+        // 1. f 按下 → 吞，挂起
+        assert_eq!(
+            m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 }),
+            KeyOutcome::Swallow
+        );
+        // 2. 33ms 后重复事件（还是 f，还是 Down）→ 必须取消进模式，补发
+        assert_eq!(
+            m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1033 }),
+            KeyOutcome::SwallowAndReplay { vk: 0x46 },
+            "重复事件应像 AHK 一样取消进模式并补发"
+        );
+        assert_eq!(m.state, SessionState::Idle, "取消后必须回到 Idle");
+        // 3. 之后 tick 绝不能再进模式
+        assert_eq!(m.on_tick(1200), KeyOutcome::PassThrough, "取消后不得再进模式");
+    }
+
+    /// 🔴 快速点按仍应进模式（不回归）。
+    ///
+    /// 点按 = Down 后 100ms 内没有重复事件（用户立刻松开），
+    /// 此时 tick 到期进模式。
+    #[test]
+    fn quick_tap_still_enters_the_mode_after_delay() {
+        let mut m = LeaderMachine::new();
+        m.bind_leader_with_delay(0x46, 9, 100);
+        let _ = m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 });
+        // 没有重复事件，到期进模式
+        assert_eq!(m.on_tick(1100), KeyOutcome::EnterMode { mode: 9 });
     }
 }
