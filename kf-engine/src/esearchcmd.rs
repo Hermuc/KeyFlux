@@ -349,8 +349,8 @@ pub(crate) fn handle_esearch_key(vk: u16) -> bool {
             println!("  · Everything 搜索取消（Esc）");
             esearch_end();
             let _ = crate::commandbox::cancel();
-            crate::ABBR_CLOSE_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
-            crate::ABBR_BOX_VISIBLE.store(false, std::sync::atomic::Ordering::SeqCst);
+            crate::abbrbox::ABBR.request_close();
+            crate::abbrbox::ABBR.mark_hidden();
             true
         }
         _ => true,

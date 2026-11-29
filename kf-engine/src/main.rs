@@ -66,6 +66,7 @@ mod selftest;
 mod searchbridge;
 
 mod runenv;
+pub mod abbrbox;
 mod tipwin;
 mod tray;
 mod winexec;
@@ -100,43 +101,6 @@ static SESSION_CHAR: OnceLock<Sender<char>> = OnceLock::new();
 ///    用户看得到，不必让调用方等。
 static PLUGIN_CALL: OnceLock<Sender<(String, String)>> = OnceLock::new();
 
-/// 动作线程请求开启缩写会话。
-///
-/// 🔴 钩子回调与动作线程都不能直接动命令框：前者不能阻塞，后者的
-///    `PostMessage` 会被 UIPI 挡（实测 ERROR_ACCESS_DENIED）。
-///    统一由主循环执行。
-static ABBR_OPEN_REQUESTED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// 动作线程请求关闭缩写会话。
-static ABBR_CLOSE_REQUESTED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// 命令框当前是否可见（缩写会话进行中）。
-///
-/// # 为什么需要这个独立标志
-///
-/// AHK 的 `EnterCapslockAbbr` 是**阻塞**的 —— 它 `Wait()` 等用户输入，
-/// 期间那个函数还没返回，所以「会话开着」是天然的状态。
-///
-/// Rust 版非阻塞：动作只置 `ABBR_OPEN_REQUESTED` 就返回了。于是「会话开着」
-/// 没有任何地方记录，主循环无从判断「用户按第二下是要关掉」。
-///
-/// 用它来对齐 AHK 的语义：
-///   - `EnterCapslockAbbr` 打开命令框时置 true
-///   - 用户再次按同一个引导键时，主循环看到它为 true → 关闭并清回 false
-static ABBR_BOX_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
-/// 🔴 用户主动取消命令框（CapsLock 再按 / Esc）——走 `cancel()`（0x403）**有音效**。
-///
-/// 与 `ABBR_CLOSE_REQUESTED` 的区别（对齐 AHK `type9_keyflux.ahk:77-96`）：
-///   - 用户取消（EndKey）→ `CANCEL_COMMAND_INPUT` → cancel 音效
-///   - 普通收尾（命中执行完）→ `HIDE_COMMAND_INPUT` → 无音效
-///
-/// 之前两者都走 `hide()`，用户实测「关闭命令框没有音效」。
-static ABBR_CANCEL_REQUESTED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 /// 最近一次按键**抬起时的按下时长**（毫秒）。
 ///
 /// # 为什么用原子量而不是队列
@@ -153,49 +117,6 @@ static ABBR_CANCEL_REQUESTED: std::sync::atomic::AtomicBool =
 /// 下一次 —— 用户短按一次（0.1s）再长按一次（0.8s），如果长按那次没更新，
 /// 就会读到 0.1s 而被当成短按，把已有绑定覆盖掉。
 static LAST_HOLD_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
-
-/// 🔴 命令框弹出后需要把键盘焦点夺过来（AHK `CommandDisplay.ActivateCommandWindow`）。
-///
-/// 不夺焦点的后果：用户按 CapsLock 前正在某个输入框里，弹框后打字，
-/// **命令框和原输入框同时收到字符**（用户实测 2026-11-29）。
-///
-/// 为什么用「待办标志 + 主循环重试」而不是当场做一次：
-/// `commandbox::show()` 是 `PostMessage`（异步），返回时窗口可能还没显示，
-/// `SetForegroundWindow` 对不可见窗口无效。AHK 用 `WinWait(..., 0.5)` 等，
-/// 这里用主循环每轮重试（5ms 一轮）等价的等待，且不阻塞。
-static ABBR_NEEDS_FOCUS: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// 🔴 会话期间「字符靠投递显示」还是「物理键直显」。
-///
-/// `true` = `EchoMode::Deliver`（历史形态，AHK `CommandImeGuard` 非搜索会话的形态）：
-/// 物理键必须由钩子**吞掉**，字符由引擎投递 `WM_CHAR` 进命令框。
-///   → 不吞键的后果：物理键进了用户原来的输入框，引擎又往命令框投一份 ⇒ **两个都在输入**
-///     （用户实测 2026-11-29 复发）。
-///
-/// `false` = `EchoMode::PassThrough`（透传形态）：物理键放行，命令框靠消息循环自己产生 WM_CHAR，
-/// 引擎不投递（否则双显）。代价是需要真正夺到键盘焦点（见 `ABBR_NEEDS_FOCUS`）。
-static ABBR_ECHO_DELIVER: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(true);
-
-/// 焦点夺回的重试计数（每次开框归零）。
-static ABBR_FOCUS_TRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-/// 🔴 退格待处理（钩子置位 → 主循环消费）。
-///
-/// # 为什么必须由引擎投递
-///
-/// `CommandDisplay.ahk:132-143` 有反汇编证据：命令框 exe 全二进制只有**一处**
-/// `WM_CHAR(0x0102)` 比较点，退格分支（`wParam == 0x08`）完全嵌套在其中；
-/// `WM_KEYDOWN(0x0100)` 比较点为 **0 个**。
-///
-/// ⇒ 物理 Backspace（WM_KEYDOWN）在命令框里**没有任何删除行为**。
-///   唯一的删除来源是「引擎投递 WM_CHAR(0x08)」——即 `echo_backspace()`。
-///
-/// 不投递的后果：用户按退格，候选列表更新了、但框里的文字删不掉
-/// （用户实测 2026-11-29「command命令框里按backspace键没用」）。
-static ABBR_BACKSPACE_PENDING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
 
 mod win_impl {
     use super::*;
@@ -438,7 +359,7 @@ mod win_impl {
                             //    缩写会话没有这层保护，按 `s` 会漏到 `gate.decide`，命中
                             //    CapsLock 模式的 `*s` 子热键（`CenterAndResizeWindow`），
                             //    浏览器窗口当场被缩小（用户实测 2026-11-29）。
-                            let abbr_box = ABBR_BOX_VISIBLE.load(std::sync::atomic::Ordering::SeqCst);
+                            let abbr_box = abbrbox::ABBR.is_visible();
                             // 🔴 命令框刚弹出时，**在钩子回调里**夺焦点（对齐 AHK）。
                             //
                             //    `CommandDisplay.ActivateCommandWindow` 跑在 AHK 的热键线程上 ——
@@ -451,24 +372,24 @@ mod win_impl {
                             //
                             //    另外主循环里每次重试要阻塞最多 180ms，40 次就是 7 秒 ——
                             //    会把整个主循环拖死，所以那版也撑不住。
-                            if ABBR_NEEDS_FOCUS.load(std::sync::atomic::Ordering::SeqCst)
-                                && ABBR_BOX_VISIBLE.load(std::sync::atomic::Ordering::SeqCst)
+                            if abbrbox::ABBR.needs_focus()
+                                && abbrbox::ABBR.is_visible()
                             {
                                 const MAX_FOCUS_TRIES: u32 = 6;
-                                let n = ABBR_FOCUS_TRIES.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                                let n = abbrbox::ABBR.next_focus_try();
                                 match commandbox::find_command_box() {
                                     Some(hwnd) => {
                                         if commandbox::bring_to_foreground(hwnd) {
-                                            ABBR_NEEDS_FOCUS.store(false, std::sync::atomic::Ordering::SeqCst);
+                                            abbrbox::ABBR.clear_focus();
                                             crate::hooklog::push(format!("    [focus] 钩子内第 {n} 次成功"));
                                         } else if n >= MAX_FOCUS_TRIES {
-                                            ABBR_NEEDS_FOCUS.store(false, std::sync::atomic::Ordering::SeqCst);
+                                            abbrbox::ABBR.clear_focus();
                                             crate::hooklog::push(format!("    [focus] 钩子内第 {n} 次失败，放弃"));
                                         }
                                     }
                                     None => {
                                         if n >= MAX_FOCUS_TRIES {
-                                            ABBR_NEEDS_FOCUS.store(false, std::sync::atomic::Ordering::SeqCst);
+                                            abbrbox::ABBR.clear_focus();
                                             crate::hooklog::push(format!("    [focus] 钩子内 {n} 次找不到窗口"));
                                         }
                                     }
@@ -543,9 +464,9 @@ mod win_impl {
                                 //    必须单独处理；否则它会落到 `gate.decide` 被当成普通键吞掉，
                                 //    命令框永远关不上（用户实测 2026-11-29「按 esc 无法关闭」）。
                                 if abbr_box && down && vk == 0x1B {
-                                    ABBR_BOX_VISIBLE.store(false, std::sync::atomic::Ordering::SeqCst);
-                                    ABBR_NEEDS_FOCUS.store(false, std::sync::atomic::Ordering::SeqCst);
-                                    ABBR_CANCEL_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    abbrbox::ABBR.mark_hidden();
+                                    abbrbox::ABBR.clear_focus();
+                                    abbrbox::ABBR.request_cancel();
                                     return LRESULT(1);
                                 }
 
@@ -566,7 +487,7 @@ mod win_impl {
                                     //
                                     //    注意 `raw` 事件在上面已经 `tx.send` 过了 —— 吞键不影响主循环收到它，
                                     //    所以投递链路照常工作。
-                                    if ABBR_ECHO_DELIVER.load(std::sync::atomic::Ordering::SeqCst)
+                                    if abbrbox::ABBR.echo_deliver()
                                         && keychar::vk_to_char(vk).is_some()
                                     {
                                         return LRESULT(1);
@@ -580,9 +501,9 @@ mod win_impl {
                                     //
                                     //    吞掉这个键：CapsLock 若透传会切换大写状态，用户下次打字全是大写。
                                     if down && vk == 0x14 {
-                                        ABBR_BOX_VISIBLE.store(false, std::sync::atomic::Ordering::SeqCst);
-                                        ABBR_NEEDS_FOCUS.store(false, std::sync::atomic::Ordering::SeqCst);
-                                        ABBR_CANCEL_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+                                        abbrbox::ABBR.mark_hidden();
+                                        abbrbox::ABBR.clear_focus();
+                                        abbrbox::ABBR.request_cancel();
                                         return LRESULT(1);
                                     }
                                 
@@ -1004,84 +925,6 @@ fn run_brightness(spec: &str) -> i32 {
             eprintln!("DDC/CI 写入尚未实现");
             3
         }
-    }
-}
-
-/// 缩写命令表。
-///
-/// # 为什么值存「动作 ID」而不是「要发的键」
-///
-/// 实测生产配置的 43 条 Command 命令，TypeID 分布是：
-///
-/// ```text
-/// TypeID 1（打开程序/路径）  32 条
-/// TypeID 2（系统动作）        4 条
-/// TypeID 3（窗口动作）        2 条
-/// TypeID 6（发键）            3 条
-/// TypeID 9（KeyFlux 动作）    2 条
-/// ```
-///
-/// **只有 7% 是发键**。第一版只认 `keysToSend`，40 条被跳过 —— 覆盖率 7%，
-/// 等于没做。这个错误是靠实际运行二进制、看它打印「3 条可执行」才发现的。
-///
-/// 这些动作 `run_action_by_id` 已经全部能执行（前几轮实现），所以这里只需
-/// 记下「哪个模式里的哪个键」，执行时复用同一条路径，不必重新解释动作。
-/// 缩写命令的 scope。
-///
-/// # 为什么只有 capslock
-///
-/// AHK 生成器支持两个 scope（`template.rs:224-238`）：
-///
-/// | scope | 来源 | 生产配置状态 |
-/// |---|---|---|
-/// | `capslock` | `Command` 模式 | **启用**，43 条 |
-/// | `semicolon` | `Abbreviation` 模式 | **禁用**，0 条 |
-///
-/// 实测生成产物 `bin/KeyFlux.ahk` 里 `CommandResolver.Register` 全部是
-/// `capslock`，共 43 条，没有 `semicolon`。
-///
-/// 所以这里只建 capslock 一张表 —— 与生产配置的实际行为一致。
-/// 若将来用户启用分号缩写，需要：
-///   1. 加 `semicolon_abbr()` 到 `LegacyConfig`（对应 `Abbreviation` 模式）
-///   2. 这里按 scope 建两张表
-///   3. `InputSession` 的 scope 随之切换
-///
-/// 现在只写一个常量而不是散落字面量，是为了让上面这处扩展有唯一定位点。
-const ABBR_SCOPE: &str = "capslock";
-
-/// 分号缩写的作用域（`Abbreviation` 模式，`hotkey = "semicolonAbbr"`）。
-const ABBR_SCOPE_SEMICOLON: &str = "semicolon";
-
-/// 本次缩写会话该用哪个作用域查表。
-///
-/// # 为什么需要它
-///
-/// 缩写有两个入口：CapsLock（`capslock`）与分号（`semicolon`）。
-/// `EnterCapslockAbbr` / `EnterSemicolonAbbr` 在动作线程里只置标志，
-/// 真正的 `InputSession` 由主循环创建 —— 那时已经分不清是哪个入口了。
-///
-/// 所以在动作线程里把作用域写进这个原子量，主循环读它决定 `InputSession::new(...)`。
-/// 用原子量而非普通变量：动作跑在独立线程（`winexec.rs` 的 `K::Enter*Abbr` 分支）。
-static ABBR_SCOPE_REQUESTED: std::sync::Mutex<&'static str> =
-
-    std::sync::Mutex::new(ABBR_SCOPE);
-
-/// 记录下一次缩写会话该用的作用域（动作线程调用）。
-pub fn set_abbr_scope(scope: &'static str) {
-    if let Ok(mut g) = ABBR_SCOPE_REQUESTED.lock() {
-        *g = scope;
-    }
-}
-
-/// 读取并重置作用域（主循环调用）。读后恢复 capslock，避免上次的 semicolon 泄漏到下次。
-fn take_abbr_scope() -> &'static str {
-    match ABBR_SCOPE_REQUESTED.lock() {
-        Ok(mut g) => {
-            let v = *g;
-            *g = ABBR_SCOPE;
-            v
-        }
-        Err(_) => ABBR_SCOPE,
     }
 }
 
@@ -1891,7 +1734,7 @@ fn main() {
     //
     // 🔴 会话**不在启动时打开**（Round 32 的实现错误）：那样引擎一启动就
     //    弹出命令框。正确行为是按下 CapsLock 时由 EnterCapslockAbbr 动作触发。
-    let mut abbr_session = kf_core::session::InputSession::new(ABBR_SCOPE);
+    let mut abbr_session = kf_core::session::InputSession::new(abbrbox::SCOPE_CAPSLOCK);
     // IME 守卫链：ImeInputHost 恒透传，CommandImeGuard 在非搜索会话覆盖为锁英文。
     //
     // 🔴 两者都只在主循环里被调用，绝不在钩子回调里：它们要写显示层标志，
@@ -2154,12 +1997,9 @@ fn main() {
         //
         // EnterCapslockAbbr / EnterSemicolonAbbr 动作只置标志，真正动命令框
         // 必须在这里做（钩子回调不能阻塞，动作线程会被 UIPI 挡）。
-        if ABBR_OPEN_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        if let Some(scope) = abbrbox::ABBR.take_open() {
             match commandbox::foreground_hwnd() {
                 Some(h) => {
-                    // 🔴 按入口切换作用域：CapsLock 用 capslock 表，分号用 semicolon 表。
-                    //    `InputSession` 的 scope 是构造时固定的，所以要重建而不是只 begin。
-                    let scope = take_abbr_scope();
                     abbr_session = kf_core::session::InputSession::new(scope);
                     abbr_session.begin(h);
                     // Everything 搜索会话与缩写会话同生命周期（AHK 的
@@ -2179,18 +2019,12 @@ fn main() {
                     echo_mode =
                         kf_core::echo::EchoMode::from_suppress_keycap(guard_effect.suppress_keycap);
                     // 🔴 把形态同步给钩子：`Deliver` 时钩子要吞字符键（见 ABBR_ECHO_DELIVER 的说明）。
-                    ABBR_ECHO_DELIVER.store(
-                        echo_mode == kf_core::echo::EchoMode::Deliver,
-                        std::sync::atomic::Ordering::SeqCst,
-                    );
+                    abbrbox::ABBR.set_echo_deliver(echo_mode == kf_core::echo::EchoMode::Deliver);
                     println!("  · IME: 会话开始，EchoMode={:?}", echo_mode);
                     if let Err(e) = commandbox::show() {
                         println!("  ✗ 打开命令框失败: {e}");
                     } else {
-                        ABBR_BOX_VISIBLE.store(true, std::sync::atomic::Ordering::SeqCst);
-                        // 🔴 记下「需要夺焦点」，由主循环在窗口真正可见后执行。
-                        ABBR_NEEDS_FOCUS.store(true, std::sync::atomic::Ordering::SeqCst);
-                        ABBR_FOCUS_TRIES.store(0, std::sync::atomic::Ordering::SeqCst);
+                        abbrbox::ABBR.mark_visible();
                     }
                 }
                 None => println!("  ! 取不到前台窗口，缩写会话未开始"),
@@ -2198,13 +2032,13 @@ fn main() {
         }
         
         // 🔴 用户主动取消：走 `cancel()`（0x403）—— 有 cancel 音效。
-        if ABBR_CANCEL_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        if abbrbox::ABBR.take_cancel() {
             let _ = commandbox::cancel();
             abbr_session.end();
             esearchcmd::esearch_end();
             end_ime_session(&mut ime_host, &mut ime_guard);
         }
-        if ABBR_CLOSE_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+        if abbrbox::ABBR.take_close() {
             let _ = commandbox::hide();
             abbr_session.end();
             esearchcmd::esearch_end();
@@ -2263,7 +2097,7 @@ fn main() {
         // 判据用 `ABBR_BOX_VISIBLE` 而不是 `is_active()`：
         //   `singlePress` 在抬起时执行，那一刻会话刚 `begin()` 还没结束，
         //   `is_active()` 为 true，用它会把刚弹出的框立刻关掉（实测句柄恒 0）。
-        if ABBR_BOX_VISIBLE.load(std::sync::atomic::Ordering::SeqCst) && win_impl::gate_depth() <= 1
+        if abbrbox::ABBR.is_visible() && win_impl::gate_depth() <= 1
         {
             // 🔴 用 `cancel()`（0x403）而不是 `hide()`（0x402）。
             //
@@ -2285,9 +2119,9 @@ fn main() {
             // IME 与提示窗的收尾交给既有的 `ABBR_CLOSE_REQUESTED` 路径 ——
             // 它们需要 `ImeInputHost` / `TipState` 的可变借用，这里拿不到。
             // 命令框关掉后用户已经看到结果，那两个是锦上添花。
-            ABBR_CLOSE_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
-            ABBR_BOX_VISIBLE.store(false, std::sync::atomic::Ordering::SeqCst);
-            ABBR_NEEDS_FOCUS.store(false, std::sync::atomic::Ordering::SeqCst);
+            abbrbox::ABBR.request_close();
+            abbrbox::ABBR.mark_hidden();
+            abbrbox::ABBR.clear_focus();
             println!("  -> 关闭命令框（再次按引导键）");
         }
 
@@ -2397,7 +2231,7 @@ fn main() {
             //      2. `abbr_session.backspace()` —— 引擎缓冲回退并重新匹配候选。
             //
             //    只做 1 = 显示删了但候选还是旧的；只做 2 = 候选更新了但框里文字没删。
-            if ABBR_BACKSPACE_PENDING.swap(false, std::sync::atomic::Ordering::SeqCst)
+            if abbrbox::ABBR.take_backspace()
                 && abbr_session.is_active()
             {
                 if let Err(e) = commandbox::echo(kf_core::echo::echo_backspace()) {
@@ -2589,7 +2423,7 @@ fn main() {
                         // 🔴 Backspace 单独走标志：它不产生字符（`vk_to_char` 返回 None），
                         //    但命令框需要一次 WM_CHAR(0x08) 才能删除显示。
                         if raw.vk == 0x08 {
-                            ABBR_BACKSPACE_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
+                            abbrbox::ABBR.request_backspace();
                         }
                         if let Some(ch) = keychar::vk_to_char(raw.vk) {
                             let _ = tx.send(ch);
@@ -3629,8 +3463,8 @@ mod tests {
     /// `find(|k| k.name == "Command")`。生产配置里分号缩写住在
     /// `Abbreviation` 模式（`hotkey = "semicolonAbbr"`），**完全没被读到**。
     ///
-    /// 叠加第二个缺陷：`InputSession` 的作用域硬编码为 `ABBR_SCOPE = "capslock"`
-    /// （见 `main.rs` 的 `InputSession::new(ABBR_SCOPE)`），
+    /// 叠加第二个缺陷：`InputSession` 的作用域硬编码为 `abbrbox::SCOPE_CAPSLOCK = "capslock"`
+    /// （见 `main.rs` 的 `InputSession::new(abbrbox::SCOPE_CAPSLOCK)`），
     /// 而 `EnterSemicolonAbbr` 与 `EnterCapslockAbbr` 在 `winexec.rs` 里被合并成
     /// 同一个动作 ⇒ 按 `;` 进来也用 capslock 作用域查表，永远查不到分号缩写。
     ///

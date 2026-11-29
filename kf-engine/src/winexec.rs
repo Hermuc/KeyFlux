@@ -2199,13 +2199,11 @@ impl Executor for WinExecutor {
             //    早先合并成同一分支、作用域硬编码 capslock，导致分号模式的 18 条缩写
             //    永远查不到（用户按 `;` 输入 dq 毫无反应）。
             K::EnterCapslockAbbr => {
-                super::set_abbr_scope(super::ABBR_SCOPE);
-                super::ABBR_OPEN_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+                super::abbrbox::ABBR.request_open(super::abbrbox::SCOPE_CAPSLOCK);
                 Ok(())
             }
             K::EnterSemicolonAbbr => {
-                super::set_abbr_scope(super::ABBR_SCOPE_SEMICOLON);
-                super::ABBR_OPEN_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+                super::abbrbox::ABBR.request_open(super::abbrbox::SCOPE_SEMICOLON);
                 Ok(())
             }
             K::ToggleLock => {
