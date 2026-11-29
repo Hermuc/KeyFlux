@@ -434,6 +434,10 @@ mod win_impl {
                                 }
                             }
 
+                            // 🔴 推进 delay 窗口：引导键配了 `delay` 时按下那一刻不进模式，
+                            //    要靠超时补。每来一个按键事件就顺带检查一次。
+                            let _ = gate.on_tick(win_impl::now_ms());
+                            
                             let d = gate.decide(ev, current_mods());
                             // 诊断开关：`KF_DEBUG_DECIDE=1` 时打印每次判定的结果。
                             //
@@ -477,6 +481,18 @@ mod win_impl {
                                     return CallNextHookEx(None, ncode, wparam, lparam);
                                 }
                             }
+                            // 🔴 delay 窗口取消进模式时，之前被吞掉的引导键必须补发。
+                            //
+                            //    对应 AHK `_handleDelay` 的 `Send("{blind}{" WaitKey "}")`。
+                            //    不补发就等于丢键：用户打 `f` 什么也得不到。
+                            //
+                            //    ✅ 现在可以安全地在这里注入：钩子装在**独立线程**上
+                            //    （见 `_hook_thread` 的 spawn），与主循环天然分离。
+                            //    此前注入与钩子同线程，`SendInput` 与钩子回调互等，实测卡 844ms。
+                            if let Some(replay) = d.replay_vk() {
+                                let _ = winexec::tap_vk(replay);
+                            }
+                            
                             if d.blocks() {
                                 // 单击动作要在**动作之后**退出模式，先记标记。
                                 if d.exits_after_action() {
@@ -504,6 +520,13 @@ mod win_impl {
     ///
     /// 用 `GetAsyncKeyState` 而非解析事件流，因为它反映的是**此刻**的真实状态，
     /// 不受漏事件影响。
+    /// 当前单调时钟（毫秒），与 `GetTickCount64` 同源。
+    ///
+    /// 钩子回调与主循环都用它推进 delay 窗口。
+    pub fn now_ms() -> u64 {
+        unsafe { GetTickCount64() }
+    }
+
     pub fn current_mods() -> Mods {
         unsafe {
             let down = |vk: i32| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
@@ -1024,7 +1047,7 @@ fn build_mode_tables(
         mode_names.insert(*idx, name.clone());
         if let Some(m) = plan.modes.iter().find(|m| &m.name == name) {
             if let Some(l) = m.leader {
-                leader.bind_leader(l.vk, *idx);
+                leader.bind_leader_with_delay(l.vk, *idx, m.delay_ms);
             }
         }
     }

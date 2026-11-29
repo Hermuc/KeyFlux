@@ -47,9 +47,16 @@ pub fn take() -> Vec<String> {
 mod tests {
     use super::*;
 
+    /// 🔴 三个测试共用同一个全局队列，并行跑会互相清空对方的数据。
+    ///
+    /// cargo test 默认多线程，实测会随机失败（"队列应有上限 64"）。
+    /// 用互斥锁把这一组串起来 —— 比要求调用方加 --test-threads=1 更可靠。
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     /// push 后能 take 到。
     #[test]
     fn push_then_take_returns_the_line() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = take(); // 清空，避免其他测试的残留
         push("hello".to_string());
         assert_eq!(take(), vec!["hello".to_string()]);
@@ -58,6 +65,7 @@ mod tests {
     /// take 是取走式的：第二次取应为空。
     #[test]
     fn take_drains_the_queue() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = take();
         push("a".to_string());
         let _ = take();
@@ -69,6 +77,7 @@ mod tests {
     /// 🔴 这条守的是「回调不会因为队列无限增长而变慢」。
     #[test]
     fn queue_is_bounded() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = take();
         for i in 0..(MAX_PENDING + 10) {
             push(format!("line {i}"));
