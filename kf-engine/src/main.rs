@@ -3046,4 +3046,51 @@ mod tests {
             Some("a.log".to_string())
         );
     }
+
+    /// 🔴 钉住「一个缩写只执行一个动作」这个当前限制。
+    ///
+    /// # AHK 的语义
+    ///
+    /// `CommandResolver.Register(scope, command, [step, ...])` 收的是**数组**，
+    /// `Resolve` 按序执行：无守卫的执行后继续，带守卫的命中即停。
+    /// 所以 AHK 支持「一个缩写 → 多个动作」。
+    ///
+    /// # Rust 的现状
+    ///
+    /// `build_abbr_tables` 忽略 `command_mode_hotkeys()` 返回的 actions 列表
+    /// （形参写作 `_actions`），只按命令名注册**一个** `StepAction::Custom`，
+    /// 执行时用 `Command:<cmd>` 反查单个动作。
+    ///
+    /// # 为什么当前无害
+    ///
+    /// 生产配置实测（2026-11-29）：Command 模式 42 条命令**全部只有 1 个 action**，
+    /// 且全配置 `windowGroupID != 0` 的 action **为 0 个** ⇒ 所有 CommandStep 都是
+    /// 无守卫的，单动作等价。
+    ///
+    /// # 这个测试的作用
+    ///
+    /// 若将来配置出现多动作，下面这条会红 —— 提醒「Rust 只会执行一个」，
+    /// 而不是让用户遇到「配了两个动作、只有一个生效」却无从查起。
+    #[test]
+    fn abbr_table_keeps_only_one_action_per_command_today() {
+        // 一条命令配两个 action（AHK 会两个都执行）
+        let json = r#"{
+            "keymaps": [{
+                "id": 1, "name": "Command", "enable": true, "hotkey": "capslockAbbr",
+                "hotkeys": { "aa": [
+                    {"actionTypeID": 6, "actionValueID": 0},
+                    {"actionTypeID": 6, "actionValueID": 0}
+                ]}
+            }]
+        }"#;
+        let cfg = LegacyConfig::from_json(json).expect("测试配置应可解析");
+        let (table, _reg, _ids) = build_abbr_tables(&cfg);
+        let steps = table.get("capslock", "aa").expect("aa 应已注册");
+        assert_eq!(
+            steps.len(),
+            1,
+            "当前实现每条命令只注册 1 个 step；若此断言变红，说明 build_abbr_tables              已支持多动作，请同步更新本注释与 AHK 对照表"
+        );
+    }
+
 }
