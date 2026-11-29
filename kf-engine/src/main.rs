@@ -194,6 +194,9 @@ mod win_impl {
         HOOK_THREAD.store(tid, std::sync::atomic::Ordering::SeqCst);
     }
 
+    /// 注意：当前生产路径不调用它 —— AHK 行为改为重启后，不再需要检查钩子线程。
+    /// 保留是为了将来的热重载需求。
+    #[allow(dead_code)]
     /// 当前线程是否就是钩子线程。
     ///
     /// 用于热重载的安全断言：只有同线程才能安全替换 `GATE`。
@@ -1466,7 +1469,7 @@ fn main() {
 
 
     // 1. 加载配置（读盘与解析的错误分开报，否则用户分不清是路径错还是语法错）
-    let mut cfg = load_config_or_exit(&config_path);
+    let cfg = load_config_or_exit(&config_path);
 
     // 2. 建热键表（走 BindingPlan：会检查 enable、区分伪热键/鼠标键、注册子热键）
     hosts::register_suspend_immune(&cfg);
@@ -1761,7 +1764,7 @@ fn main() {
     // 惰性建窗：构造时不创建任何窗口，首次 show 才建。
     let mut tip = kf_core::inputtip::TipState::new();
     let mut tip_renderer = tipwin::WinTipRenderer::with_defaults();
-    let (mut abbr_table, mut abbr_registry, mut abbr_actions) = build_abbr_tables(&cfg);
+    let (abbr_table, abbr_registry, abbr_actions) = build_abbr_tables(&cfg);
     println!("  缩写命令: {} 条", abbr_table.len());
 
     // ── 插件加载（方案 A：编译进主程序）
@@ -1888,45 +1891,12 @@ fn main() {
         //    `on_hook_thread()` 检查这一点；不一致就拒绝重载 ——
         //    宁可不能热重载，也不能让 static mut 并发访问（UB）。
         if hosts::take_reload_request() {
-            println!("  ⟳ 收到重载请求");
-            if !win_impl::on_hook_thread() {
-                println!("  ✗ 当前不在钩子线程，拒绝重载（替换 GATE 会与回调竞争）");
-            } else {
-                // 自己读文件再 from_json —— legacy 模块只暴露 from_json，
-                // 读盘失败与解析失败要分开报，否则用户不知道是路径错还是语法错。
-                let reloaded = std::fs::read_to_string(&config_path)
-                    .map_err(|e| format!("读配置失败: {e}"))
-                    .and_then(|t| {
-                        LegacyConfig::from_json(&t).map_err(|e| format!("解析配置失败: {e}"))
-                    });
-                match reloaded {
-                    Ok(new_cfg) => {
-                        // 1. 缩写表
-                        let (t, r, a) = build_abbr_tables(&new_cfg);
-                        abbr_table = t;
-                        abbr_registry = r;
-                        abbr_actions = a;
-                        // 2. 模式表 + GATE
-                        let (reg, lead, names) = build_mode_tables(&new_cfg);
-                        if intercept {
-                            let mut g = Gate::new();
-                            g.registry = reg;
-                            g.leader = lead;
-                            g.mode_names = names;
-                            win_impl::set_gate(g);
-                        } else {
-                            shadow = Some((reg, lead));
-                        }
-                        cfg = new_cfg;
-                        println!(
-                            "  ✓ 重载完成：{} 个模式，{} 条缩写",
-                            cfg.keymaps.len(),
-                            abbr_table.len()
-                        );
-                    }
-                    Err(e) => println!("  ✗ 重载失败，沿用旧配置: {e}"),
-                }
-            }
+            println!("  ⟳ 收到重载请求（AHK 行为：重启）");
+            // 🔴 AHK 的 `KeyFluxReload()` = `Tip("Reload")` + `Run("KeyFlux.exe")`。
+            //
+            //    不是热重载，是**重启**：计划任务拉起新进程，自身退出。
+            //    用户 2026-11-29 明确要求「和 AHK 一致，不做修改」。
+            win_impl::RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
         }
         // 先泵消息 —— 钩子必须靠消息泵才能持续收到回调
         win_impl::pump_once();
