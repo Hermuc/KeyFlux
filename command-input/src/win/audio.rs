@@ -158,10 +158,14 @@ mod tests {
     use super::*;
 
     /// 队列容量必须是有限正数 —— 无限队列会让 `spaceKey.wav` 连按后声音严重滞后。
+    ///
+    /// 用 `const` 块让它在**编译期**就成立，而不是等到跑测试。
     #[test]
     fn queue_capacity_is_bounded_and_positive() {
-        assert!(QUEUE_CAP > 0);
-        assert!(QUEUE_CAP <= 32, "队列太长会让声音滞后于按键");
+        const {
+            assert!(QUEUE_CAP > 0);
+            assert!(QUEUE_CAP <= 32, "队列太长会让声音滞后于按键");
+        }
     }
 
     /// 缺文件时构造不 panic、播放静默返回。
