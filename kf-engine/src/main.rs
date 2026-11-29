@@ -2269,62 +2269,14 @@ fn main() {
             }
         }
 
-        // ── QuickSwitch 浮层点击处理
-        //
-        // 浮层的鼠标消息由它自己的 wndproc 收（`WS_EX_NOACTIVATE` 只挡激活，
-        // 不挡鼠标），这里每轮取走结果。取走式而非只读，避免重复跳转。
-        if let Some(clicked) = qs_overlay.take_click() {
-            match clicked {
-                Some(row) => {
-                    if let Some(text) = qs_overlay.row_text(row) {
-                        // 行文本是 `<path>\t<附加信息>`，切出路径部分。
-                        let path = text.split('\t').next().unwrap_or("").to_string();
-                        let msg = handle_qs_pick(&path, &qs_history, &mut qs_overlay);
-                        println!("{msg}");
-                        pending.push(msg);
-                    }
-                }
-                None => {
-                    // 点了标题区或空白行：不跳转，但要留痕便于排查。
-                    pending.push("  [qs] 点击未命中有效行".to_string());
-                }
-            }
-        }
-
-        // ── QuickSwitch 轮询
-        //
-        // 🔴 这里只做「到点了吗」的判断（每轮 5ms 一次，很便宜）；
-        //    真正的采样与采集按 800ms 节拍跑。
-        if qs_poll.should_poll(Instant::now()) {
-            // `autoShow` 在启动时读一次（见上方 `qs_auto_show`）。
-            // 🔴 不在这里每 800ms 读配置文件：那是周期性磁盘 IO，
-            //    而设置改动本来就要重载引擎才生效（与其他设置一致）。
-            let outcome = quickswitchpoll::poll_once(
-                &mut qs_state,
-                qs_auto_show,
-                Some(qs_history.as_path()),
-            );
-            // ── 落副作用：显示/隐藏浮层
-            //
-            // 🔴 这里才真正建窗。`poll_once` 只判断「该做什么」，
-            //    不碰窗口 —— 那样它才能脱离 GUI 测试。
-            match outcome.action {
-                quickswitchui::PollAction::ShowOverlay => {
-                    show_qs_overlay(&mut qs_overlay, &qs_state, &outcome.candidates, &mut pending);
-                }
-                quickswitchui::PollAction::HideOverlay if qs_overlay.is_created() => {
-                    qs_overlay.hide();
-                    pending.push("  [qs] 浮层已隐藏".to_string());
-                }
-                _ => {}
-            }
-
-            if outcome.is_notable() {
-                let msg = format!("  [qs] {}", outcome.summary());
-                println!("{msg}");
-                pending.push(msg);
-            }
-        }
+    pump_quickswitch(
+        &mut qs_overlay,
+        &mut qs_poll,
+        &mut qs_state,
+        &qs_history,
+        qs_auto_show,
+        &mut pending,
+    );
 
         // 每秒最多 flush 一次，避免每键一次 write+flush 系统调用
         if last_flush.elapsed() >= Duration::from_secs(1) {
@@ -3254,6 +3206,76 @@ fn run_menu_test(args: &[String]) {
     }
     let chosen = actionhost::run_menu(&layout);
     println!("  结果: {chosen:?}");
+}
+
+/// 每轮处理 QuickSwitch 的点击与轮询，并把副作用落到浮层上。
+///
+/// 从 `main()` 的事件循环里抽出：这段有 6 个协作对象（浮层、调度器、状态机、
+/// 历史路径、autoShow、待刷日志），留在循环体里会淹没「主循环到底在做什么」。
+fn pump_quickswitch(
+    qs_overlay: &mut quickswitchoverlay::OverlayWindow,
+    qs_poll: &mut quickswitchpoll::PollScheduler,
+    qs_state: &mut quickswitchui::PollState,
+    qs_history: &std::path::Path,
+    qs_auto_show: bool,
+    pending: &mut Vec<String>,
+) {
+    // ── QuickSwitch 浮层点击处理
+    //
+    // 浮层的鼠标消息由它自己的 wndproc 收（`WS_EX_NOACTIVATE` 只挡激活，
+    // 不挡鼠标），这里每轮取走结果。取走式而非只读，避免重复跳转。
+    if let Some(clicked) = qs_overlay.take_click() {
+        match clicked {
+            Some(row) => {
+                if let Some(text) = qs_overlay.row_text(row) {
+                    // 行文本是 `<path>\t<附加信息>`，切出路径部分。
+                    let path = text.split('\t').next().unwrap_or("").to_string();
+                    let msg = handle_qs_pick(&path, qs_history, qs_overlay);
+                    println!("{msg}");
+                    pending.push(msg);
+                }
+            }
+            None => {
+                // 点了标题区或空白行：不跳转，但要留痕便于排查。
+                pending.push("  [qs] 点击未命中有效行".to_string());
+            }
+        }
+    }
+
+    // ── QuickSwitch 轮询
+    //
+    // 🔴 这里只做「到点了吗」的判断（每轮 5ms 一次，很便宜）；
+    //    真正的采样与采集按 800ms 节拍跑。
+    if qs_poll.should_poll(Instant::now()) {
+        // `autoShow` 在启动时读一次（见上方 `qs_auto_show`）。
+        // 🔴 不在这里每 800ms 读配置文件：那是周期性磁盘 IO，
+        //    而设置改动本来就要重载引擎才生效（与其他设置一致）。
+        let outcome = quickswitchpoll::poll_once(
+            qs_state,
+            qs_auto_show,
+            Some(qs_history),
+        );
+        // ── 落副作用：显示/隐藏浮层
+        //
+        // 🔴 这里才真正建窗。`poll_once` 只判断「该做什么」，
+        //    不碰窗口 —— 那样它才能脱离 GUI 测试。
+        match outcome.action {
+            quickswitchui::PollAction::ShowOverlay => {
+                show_qs_overlay(qs_overlay, qs_state, &outcome.candidates, pending);
+            }
+            quickswitchui::PollAction::HideOverlay if qs_overlay.is_created() => {
+                qs_overlay.hide();
+                pending.push("  [qs] 浮层已隐藏".to_string());
+            }
+            _ => {}
+        }
+
+        if outcome.is_notable() {
+            let msg = format!("  [qs] {}", outcome.summary());
+            println!("{msg}");
+            pending.push(msg);
+        }
+    }
 }
 /// `--qs-test`：QuickSwitch 对话框层自检。
 ///
