@@ -1379,7 +1379,7 @@ fn load_config_or_exit(config_path: &str) -> LegacyConfig {
 fn main() {
     // 🔴 必须在做任何事之前：两个实例会互相踩踏钩子链（见 kf-core/HOOK-CHAIN.md）。
     //    句柄绑定到 `_instance_guard` 的生命周期，进程结束才释放。
-    let _instance_guard = match acquire_single_instance() {
+    let mut instance_guard = match acquire_single_instance() {
         SingleInstance::Acquired(h) => Some(h),
         // 🔴 只有这一种情况该退出：确实已有实例。
         SingleInstance::AlreadyRunning => {
@@ -1891,11 +1891,22 @@ fn main() {
         //    `on_hook_thread()` 检查这一点；不一致就拒绝重载 ——
         //    宁可不能热重载，也不能让 static mut 并发访问（UB）。
         if hosts::take_reload_request() {
-            println!("  ⟳ 收到重载请求（AHK 行为：重启）");
-            // 🔴 AHK 的 `KeyFluxReload()` = `Tip("Reload")` + `Run("KeyFlux.exe")`。
+            // 🔴 AHK 行为：`KeyFluxReload()` = `Tip("Reload")` + `Run("KeyFlux.exe")`。
             //
-            //    不是热重载，是**重启**：计划任务拉起新进程，自身退出。
-            //    用户 2026-11-29 明确要求「和 AHK 一致，不做修改」。
+            //    是**重启**：先启动新进程，再退出自身。
+            //
+            //    顺序很重要 —— 必须先释放单实例锁，否则新进程会因
+            //    `AlreadyRunning` 直接退出（用户实测：点了 Reload 程序从托盘消失）。
+            if let Some(h) = instance_guard.take() {
+                let _ = unsafe { windows::Win32::Foundation::CloseHandle(h) };
+            }
+            if let Ok(exe) = std::env::current_exe() {
+                let args: Vec<String> = std::env::args().skip(1).collect();
+                match std::process::Command::new(&exe).args(&args).spawn() {
+                    Ok(_) => println!("  ⟳ 已启动新实例，本进程退出"),
+                    Err(e) => println!("  ✗ 启动新实例失败: {e}（将退出）"),
+                }
+            }
             win_impl::RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
         }
         // 先泵消息 —— 钩子必须靠消息泵才能持续收到回调
