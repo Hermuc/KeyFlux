@@ -60,6 +60,14 @@ pub struct LoadedMode {
     pub leader: Option<ParsedHotkey>,
     /// 模式下层的按键绑定
     pub bindings: Vec<LoadedBinding>,
+    /// 🔴 进入模式的延迟（毫秒，配置字段 `delay`）。
+    ///
+    /// 对应 AHK `KeymapManager.ahk:46-67` 的 `_handleDelay`：引导键按下后
+    /// 等这么久再进模式；窗口内若按了别的键，取消进入并把引导键当普通输入发出。
+    ///
+    /// 生产配置里 `F 模式`（引导键 = 裸 `f`）配的是 100ms。
+    /// 没有它，打一个 `f` 会立刻被吞进模式 —— 用户看到的是「f 打不出来」。
+    pub delay_ms: u64,
 }
 
 /// 跳过一项的原因（可审计）。
@@ -205,6 +213,8 @@ impl BindingPlan {
                 name: km.name.clone(),
                 leader: Some(leader),
                 bindings,
+                // 配置里的 `delay` 是 Option<i64>；负数/缺失按 0 处理。
+                delay_ms: km.delay.unwrap_or(0).max(0) as u64,
             });
         }
 

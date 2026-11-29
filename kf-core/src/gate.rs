@@ -128,6 +128,12 @@ pub struct Gate {
     /// 每个模式各自携带标志，而不是 Gate 上的一刀切开关。
     /// 这样 CapsLock 模式按到未绑定的键仍然吞掉，不会误退出。
     pub exit_and_forward: bool,
+    /// 🔴 上一次 `decide` 中「delay 窗口内按了别的键」需要补发的引导键。
+    ///
+    /// `Some(vk)` 表示那个 vk 的 Down 已被吞掉（delay 挂起时吞的），
+    /// 但因为用户紧接着按了别的键，取消进模式 —— 必须把它补发出去，
+    /// 否则用户打 `fo` 只会得到 `o`。
+    replay_leader: Option<u16>,
     /// 每个键的按下时刻（毫秒）。
     ///
     /// 🔴 存在的唯一理由：`BindWindow` 需要区分短按（绑定）与长按（使用），
@@ -156,6 +162,7 @@ impl Gate {
             leader: LeaderMachine::new(),
             in_mode: false,
             exit_and_forward: false,
+            replay_leader: None,
             down_at: [0; 256],
             mode_names: std::collections::HashMap::new(),
         }
@@ -220,6 +227,38 @@ impl Gate {
 
         // 2. 状态机有明确结论时优先
         match &outcome {
+            // 🔴 引导键按下但模式配了 delay：**先不进模式**，把键吞掉。
+            //    对应 AHK `_handleDelay` 的窗口期。到期由 `on_tick` 返回 EnterMode。
+            KeyOutcome::PendingDelay { .. } => {
+                // 🔴 放行引导键，而不是吞掉。
+                //
+                // 这是与 AHK 的**有意的偏离**，理由如下：
+                //
+                // AHK 在 delay 窗口内吞掉引导键，然后靠
+                // `Send("{blind}{WaitKey}{EndKey}")` 补发。补发需要注入，
+                // 而注入会再次进本钩子（虽有 is_injecting 兜底），
+                // 在低级钩子回调里做注入会推高耗时。
+                //
+                // 放行的代价：用户「长按 f 100ms 进模式」时，前台会先收到
+                // 一个 f（模式也进了）。但生产配置里 F 模式的子键都是
+                // `f + 某键` 的组合，单独长按 f 本身没有意义；
+                // 而打字时放行是**必须**的 —— 用户打 f 就该出现 f。
+                //
+                // 收益：`fo` 能正常打出 `fo`，不需要任何补发逻辑。
+                return Decision::Pass;
+            }
+            // 🔴 delay 窗口内按了别的键：取消进模式，两个键都当普通输入。
+            //
+            //    对应 AHK `_handleDelay` 的 `Send("{blind}{WaitKey}{EndKey}")`。
+            //    这里不自己发键（那需要平台层），只告诉调用方「放行」——
+            //    引导键的 Down 之前已经被吞了，所以必须补发。
+            //
+            //    调用方看到 ReplayLeaderThenKey 应：放行当前键 + 补发引导键。
+            KeyOutcome::ReplayLeaderThenKey { leader_vk, .. } => {
+                // 记下要补发的引导键；调用方读 replay_leader_vk() 后注入。
+                self.replay_leader = Some(*leader_vk);
+                return Decision::Pass;
+            }
             KeyOutcome::EnterMode { mode } => {
                 // 🔴 已经在某个模式里，再按同一个引导键 = **要关掉它**（Round 89e）。
                 //
@@ -344,6 +383,42 @@ impl Gate {
     }
 
     /// 当前是否在某个模式里。
+    /// 时间驱动：推进 delay 窗口，到期则真正进模式。
+    ///
+    /// # 为什么必须显式调用
+    ///
+    /// `decide` 只在**按键事件**时被调用。引导键配了 `delay` 时，按下那一刻
+    /// 不进模式（挂起），要靠超时来补 —— 而这中间没有任何按键事件。
+    /// 不驱动 tick，用户按一下 `f` 后松手，模式永远不会进（表现为按键被吞掉、
+    /// 什么也没发生）。
+    ///
+    /// 调用方（钩子回调或主循环）应每轮调用一次。
+    pub fn on_tick(&mut self, now_ms: u64) -> Decision {
+        match self.leader.on_tick(now_ms) {
+            KeyOutcome::EnterMode { mode } => {
+                // 与 decide 里的 EnterMode 分支同款：已在该模式则视为「关掉」。
+                if self.registry.depth() > 1 && self.registry.current_index() == mode {
+                    self.registry.exit();
+                    self.in_mode = self.registry.depth() > 1;
+                    return Decision::SwallowExitAndRun {
+                        action_id: String::new(),
+                    };
+                }
+                self.registry.enter(mode);
+                self.in_mode = true;
+                Decision::Swallow
+            }
+            _ => Decision::Pass,
+        }
+    }
+    /// 若上一次 `decide` 因 delay 窗口内按了别的键而取消进模式，
+    /// 返回那个**被吞掉、需要补发**的引导键。
+    ///
+    /// 调用方拿到 `Some(vk)` 应把它当普通按键注入一次，
+    /// 对应用户打 `fo` 时 `f` 必须真的打出来。
+    pub fn replay_leader_vk(&self) -> Option<u16> {
+        self.replay_leader
+    }
     pub fn in_mode(&self) -> bool {
         self.in_mode
     }

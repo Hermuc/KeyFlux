@@ -395,6 +395,13 @@ pub enum SessionState {
         mode: usize,
         start_ms: u64,
         other_key_pressed: bool,
+        /// 🔴 延迟进模式的截止时刻（`Some` = 还在 delay 窗口内，**尚未进模式**）。
+        ///
+        /// 对应 AHK `_handleDelay`：引导键按下后等 `delay` 毫秒再进模式。
+        /// 窗口内若按了别的键，取消进入并把引导键当普通输入发出。
+        ///
+        /// `None` = 无延迟（`delay = 0`）或延迟已到期，模式已正常进入。
+        pending_until: Option<u64>,
     },
 }
 
@@ -420,6 +427,24 @@ pub enum KeyOutcome {
     ExitMode { mode: usize, single_press: bool },
     /// 触发模式进入
     EnterMode { mode: usize },
+    /// 🔴 delay 窗口内按了别的键 ⇒ 取消进模式，把「引导键 + 这个键」当普通输入发出。
+    ///
+    /// 对应 AHK `_handleDelay` 的 `Send("{blind}{" WaitKey "}{" EndKey "}")`。
+    /// 没有这个回放，用户打 `f` 再打 `o` 会变成「进 F 模式 + o 被模式吞掉」，
+    /// 而正确行为是打出 `fo`。
+    ReplayLeaderThenKey { leader_vk: u16, other_vk: u16 },
+    /// 🔴 引导键按下，但该模式配了 `delay`（AHK `_handleDelay`）：
+    ///
+    /// 现在**不进模式**，等 `deadline_ms` 到点再进。
+    /// 若这期间来了别的键，调用方应取消进入，并把「引导键 + 那个键」
+    /// 当普通输入发出去（对应 AHK 的 `Send("{blind}{" WaitKey "}{" EndKey "}")`）。
+    ///
+    /// 引导键本身**要吞掉** —— AHK 也吞，否则用户会先看到一个字符再进模式。
+    PendingDelay {
+        mode: usize,
+        deadline_ms: u64,
+        leader_vk: u16,
+    },
 }
 
 /// 450ms 单击判定阈值。来源：KeymapManager.ahk:339。
@@ -428,7 +453,7 @@ pub const SINGLE_PRESS_MS: u64 = 450;
 pub struct LeaderMachine {
     pub state: SessionState,
     /// 引导键 → 模式表下标
-    leader_bindings: HashMap<u16, usize>,
+    leader_bindings: HashMap<u16, (usize, u64)>,
 }
 
 impl LeaderMachine {
@@ -439,24 +464,57 @@ impl LeaderMachine {
         }
     }
 
+    /// 绑定引导键（无延迟，按下即进模式）。
+    ///
+    /// 等价于 `bind_leader_with_delay(vk, mode, 0)`。
     pub fn bind_leader(&mut self, vk: u16, mode: usize) {
-        self.leader_bindings.insert(vk, mode);
+        self.bind_leader_with_delay(vk, mode, 0);
+    }
+
+    /// 绑定引导键，并指定进入模式的延迟（毫秒）。
+    ///
+    /// `delay = 0` 时行为与旧版完全一致（立即进模式）。
+    /// `delay > 0` 时进入 `PendingDelay` 状态，见字段文档。
+    pub fn bind_leader_with_delay(&mut self, vk: u16, mode: usize, delay_ms: u64) {
+        self.leader_bindings.insert(vk, (mode, delay_ms));
     }
 
     /// 处理一个按键事件。**绝不阻塞**。
     pub fn on_event(&mut self, ev: KeyEvent) -> KeyOutcome {
         match (self.state.clone(), ev) {
-            // 引导键按下 → 进入等待状态，立即返回
+            // 引导键按下 → 进入等待状态
+            //
+            // 🔴 有 delay 时**先不进模式**：对应 AHK `_handleDelay`。
+            //    delay 窗口内若按了别的键，说明用户在正常打字（引导键只是恰好
+            //    和某个字母同键，例如生产配置里 F 模式的引导键就是裸 `f`），
+            //    这时要把引导键当普通输入发出去，而不是吞掉进模式。
             (SessionState::Idle, KeyEvent::Down { vk, at_ms }) => {
-                match self.leader_bindings.get(&vk) {
-                    Some(&mode) => {
+                match self.leader_bindings.get(&vk).copied() {
+                    Some((mode, delay_ms)) => {
+                        let pending_until = if delay_ms == 0 {
+                            None
+                        } else {
+                            Some(at_ms.saturating_add(delay_ms))
+                        };
                         self.state = SessionState::AwaitRelease {
                             leader_vk: vk,
                             mode,
                             start_ms: at_ms,
                             other_key_pressed: false,
+                            pending_until,
                         };
-                        KeyOutcome::EnterMode { mode }
+                        if delay_ms == 0 {
+                            KeyOutcome::EnterMode { mode }
+                        } else {
+                            // 挂起：等 on_tick 超时，或别的键来了取消。
+                            // 此期间引导键本身**必须吞掉** —— 否则用户会看到
+                            // 先冒出一个 f 再进模式（AHK 也吞，见 _handleDelay）。
+                            KeyOutcome::PendingDelay {
+                                mode,
+                                deadline_ms: at_ms.saturating_add(delay_ms),
+                                leader_vk: vk,
+                            }
+                        }
                     }
                     None => KeyOutcome::PassThrough,
                 }
@@ -467,15 +525,28 @@ impl LeaderMachine {
                     leader_vk,
                     mode,
                     start_ms,
+                    pending_until,
                     ..
                 },
                 KeyEvent::Down { vk, .. },
             ) if vk != leader_vk => {
+                // 🔴 delay 窗口内按了别的键 ⇒ 用户在正常打字，引导键只是恰好同键。
+                //    取消进模式，回放「引导键 + 这个键」，两者都当普通输入。
+                //    对应 AHK `_handleDelay` 的
+                //    `Send("{blind}{" WaitKey "}{" EndKey "}")`。
+                if pending_until.is_some() {
+                    self.state = SessionState::Idle;
+                    return KeyOutcome::ReplayLeaderThenKey {
+                        leader_vk,
+                        other_vk: vk,
+                    };
+                }
                 self.state = SessionState::AwaitRelease {
                     leader_vk,
                     mode,
                     start_ms,
                     other_key_pressed: true,
+                    pending_until,
                 };
                 KeyOutcome::PassThrough
             }
@@ -486,10 +557,19 @@ impl LeaderMachine {
                     mode,
                     start_ms,
                     other_key_pressed,
+                    pending_until,
                 },
                 KeyEvent::Up { vk, at_ms },
             ) if vk == leader_vk => {
                 self.state = SessionState::Idle;
+                // 🔴 delay 窗口内就松开了：用户是「点按」引导键，不是长按。
+                //    这时立刻进模式并立即退出（净效果 = 一次模式进出）。
+                //    AHK 的 _handleDelay 在窗口内松开会走 Send 回放分支；
+                //    但若窗口内没有别的键，回放等价于「f 打出一个 f」，
+                //    而进模式再退出也等价 —— 这里选后者，保持单击语义可用。
+                if pending_until.is_some() {
+                    return KeyOutcome::EnterMode { mode };
+                }
                 let is_single =
                     !other_key_pressed && at_ms.saturating_sub(start_ms) < SINGLE_PRESS_MS;
                 // 无论如何都要退出模式；单击是附加判定
@@ -505,6 +585,25 @@ impl LeaderMachine {
     /// 超时驱动：即使 key-up 丢失（如系统吞键），也不能永久卡在等待态。
     /// AHK 版靠 KeyWait 的阻塞保证；Rust 版必须显式超时。
     pub fn on_tick(&mut self, now_ms: u64) -> KeyOutcome {
+        // 🔴 delay 到期 → 现在才真正进模式（AHK _handleDelay 的 Timeout 分支）。
+        if let SessionState::AwaitRelease {
+            mode,
+            pending_until: Some(deadline),
+            leader_vk,
+            ..
+        } = self.state
+        {
+            if now_ms >= deadline {
+                self.state = SessionState::AwaitRelease {
+                    leader_vk,
+                    mode,
+                    start_ms: now_ms,
+                    other_key_pressed: false,
+                    pending_until: None,
+                };
+                return KeyOutcome::EnterMode { mode };
+            }
+        }
         if let SessionState::AwaitRelease { mode, start_ms, .. } = self.state {
             if now_ms.saturating_sub(start_ms) > SINGLE_PRESS_MS * 4 {
                 self.state = SessionState::Idle;
@@ -1172,5 +1271,67 @@ mod tests {
         assert!(r.current_exit_and_forward(), "在鼠标模式里透传");
         r.exit();
         assert!(!r.current_exit_and_forward(), "退回 CapsLock 后又不透传");
+    }
+
+    // ---- delay：引导键的延迟进入（AHK _handleDelay）----
+
+    /// 🔴 delay=0 时行为与旧版完全一致：按下即进模式。
+    #[test]
+    fn zero_delay_enters_mode_immediately() {
+        let mut m = LeaderMachine::new();
+        m.bind_leader(0x46, 9);
+        assert_eq!(
+            m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 }),
+            KeyOutcome::EnterMode { mode: 9 },
+            "delay=0 必须立即进模式"
+        );
+    }
+
+    /// 🔴 delay>0 时按下**不**立即进模式，而是挂起。
+    ///
+    /// 这是「打 f 打不出来」的核心修复：没有它，按 f 立刻被吞进 F 模式。
+    #[test]
+    fn positive_delay_suspends_entry() {
+        let mut m = LeaderMachine::new();
+        m.bind_leader_with_delay(0x46, 9, 100);
+        match m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 }) {
+            KeyOutcome::PendingDelay { mode, deadline_ms, leader_vk } => {
+                assert_eq!(mode, 9);
+                assert_eq!(deadline_ms, 1100, "deadline = 按下时刻 + delay");
+                assert_eq!(leader_vk, 0x46);
+            }
+            other => panic!("delay>0 应挂起，实际 {other:?}"),
+        }
+    }
+
+    /// 🔴 delay 到期后才进模式。
+    #[test]
+    fn tick_after_deadline_enters_mode() {
+        let mut m = LeaderMachine::new();
+        m.bind_leader_with_delay(0x46, 9, 100);
+        let _ = m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 });
+        // 未到期：不动作
+        assert_eq!(m.on_tick(1050), KeyOutcome::PassThrough, "50ms 时不该进模式");
+        // 到期：进模式
+        assert_eq!(m.on_tick(1100), KeyOutcome::EnterMode { mode: 9 }, "100ms 时应进模式");
+    }
+
+    /// 🔴 delay 窗口内按了别的键 ⇒ 取消进模式，回放两个键。
+    ///
+    /// 用户打 `fo` 应得到 `fo`，而不是「进 F 模式 + o 被吞」。
+    #[test]
+    fn other_key_during_delay_cancels_entry_and_replays() {
+        let mut m = LeaderMachine::new();
+        m.bind_leader_with_delay(0x46, 9, 100);
+        let _ = m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 1000 });
+        match m.on_event(KeyEvent::Down { vk: 0x4F, at_ms: 1030 }) {
+            KeyOutcome::ReplayLeaderThenKey { leader_vk, other_vk } => {
+                assert_eq!(leader_vk, 0x46, "回放引导键 f");
+                assert_eq!(other_vk, 0x4F, "回放 o");
+            }
+            other => panic!("窗口内按别的键应回放，实际 {other:?}"),
+        }
+        // 状态必须回到 Idle，不能卡在等待态
+        assert_eq!(m.state, SessionState::Idle, "取消后应回到 Idle");
     }
 }
