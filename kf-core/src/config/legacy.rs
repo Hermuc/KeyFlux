@@ -89,6 +89,26 @@ pub struct LegacyAction {
     /// TypeID 5：重映射目标键
     #[serde(default, rename = "remapToKey")]
     pub remap_to_key: Option<String>,
+    /// TypeID 5：是否在 HotIf 上下文内重映射（`remapInHotIf`）。
+    ///
+    /// # 🔴 这个字段曾经缺失（2026-11-29 审计 T5-04）
+    ///
+    /// 生成端 `model.rs:110` 与 `actions.rs:262-266` 用它二选一：
+    ///
+    /// ```text
+    /// let func = if action.remap_in_hot_if { "RemapInHotIf" } else { "RemapKey" };
+    /// ```
+    ///
+    /// 字段缺失的后果：用户在面板里勾了「在 HotIf 内重映射」，
+    /// 生成端会写出 `km.RemapInHotIf(...)`，但 Rust 引擎解析配置时**丢掉了这个标志**，
+    /// 于是按普通 remap 执行 —— 勾选**静默无效**。
+    ///
+    /// 与 `conditionType`（HK-07）是同一类坑：字段没建模，配置里的值到不了执行层。
+    ///
+    /// 实测 `data/config.json`：248 个动作**全部没有**这个字段，所以当前无影响。
+    /// 补齐是为了让面板勾选真的生效，不是因为有人在用。
+    #[serde(default, rename = "remapInHotIf")]
+    pub remap_in_hot_if: bool,
     /// TypeID 8：内联 AHK 代码
     #[serde(default, rename = "ahkCode")]
     pub ahk_code: Option<String>,

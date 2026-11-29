@@ -124,6 +124,31 @@ pub enum ActionPlan {
     MouseAction { action: MouseAction },
     /// TypeID 5：按键重映射。
     RemapKey { target: String },
+    /// TypeID 5：在 HotIf 上下文内重映射（`remapInHotIf = true`）。
+    ///
+    /// # 与 [`ActionPlan::RemapKey`] 的区别
+    ///
+    /// 生成端 `actions.rs:262-266` 二选一：
+    ///
+    /// ```text
+    /// let func = if action.remap_in_hot_if { "RemapInHotIf" } else { "RemapKey" };
+    /// ```
+    ///
+    /// AHK 的 `RemapInHotIf`（`KeymapManager.ahk:453-466`）与 `RemapKey` 有三处不同：
+    ///
+    /// | | `RemapKey` | `RemapInHotIf` |
+    /// |---|---|---|
+    /// | 处理函数 | `Send("{blind}{b}")` | `"handled_in_hot_if"`（由 HotIf 机制接管） |
+    /// | `AltTab`/`ShiftAltTab` | 正常发送 | **直接 return，不注册** |
+    /// | 注册行数 | 一行 | 目标键是键名时注册 `*a` 与 `*a up` **两行** |
+    ///
+    /// # 为什么单列变体而不是加一个 bool 字段
+    ///
+    /// `AltTab` 那一条是**行为差异**：`RemapKey` 会真的发出 Alt+Tab，
+    /// 而 `RemapInHotIf` 什么都不做。用 bool 字段表达会让执行层里出现
+    /// 「`if remap_in_hot_if { if target == "AltTab" { return } }`」这种嵌套，
+    /// 而变体让「两种重映射」在类型层面就是两件事。
+    RemapInHotIf { target: String },
     /// TypeID 6：发送按键序列。
     SendKeys { keys: String },
     /// TypeID 7 的 `remap` 子类（45/85 处）：本质是按键重映射。
@@ -296,12 +321,22 @@ impl ActionPlan {
                     .ok_or_else(|| PlanError::InvalidValue(format!("mouse valueID {vid}")))?;
                 Ok(ActionPlan::MouseAction { action: parsed })
             }
-            5 => Ok(ActionPlan::RemapKey {
-                target: action
+            5 => {
+                let target = action
                     .remap_to_key
                     .clone()
-                    .ok_or(PlanError::MissingField("remapToKey"))?,
-            }),
+                    .ok_or(PlanError::MissingField("remapToKey"))?;
+                // 🔴 T5-04（2026-11-29 审计）：`remapInHotIf` 决定走哪个变体。
+                //
+                // 生成端 `actions.rs:262-266` 就是这么分的：为真写
+                // `km.RemapInHotIf(...)`，否则 `km.RemapKey(...)`。
+                // 字段曾经完全没建模 ⇒ 勾选后静默按 RemapKey 执行。
+                if action.remap_in_hot_if {
+                    Ok(ActionPlan::RemapInHotIf { target })
+                } else {
+                    Ok(ActionPlan::RemapKey { target })
+                }
+            }
             6 => {
                 let raw = action
                     .keys_to_send

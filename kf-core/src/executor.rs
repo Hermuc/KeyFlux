@@ -227,6 +227,46 @@ impl ActionPlan {
                     _ => ex.send_keys(&format!("{{blind}}{{{target}}}")),
                 }
             }
+            // 🔴 T5-04（2026-11-29 审计）：`remapInHotIf` 的重映射。
+            //
+            // # 与 `RemapKey` 的唯一实质差异
+            //
+            // AHK `KeymapManager.ahk:453-458`：
+            //
+            // ```ahk
+            // RemapInHotIf(a, b, winTitle := "", conditionType := 0) {
+            //   h := "handled_in_hot_if"
+            //   ; 跳过这两个特殊玩意, 因为无法引用他们的 handler
+            //   if b = "AltTab" || b = "ShiftAltTab" {
+            //     return
+            //   }
+            //   ...
+            // }
+            // ```
+            //
+            // `AltTab` 与 `ShiftAltTab` 是 AHK 的**内建伪键**（不是真实按键，
+            // 由 `Send` 特殊处理成「切换窗口」）。在 HotIf 上下文里无法引用它们的
+            // handler，所以 AHK 干脆**不注册这个热键** —— 按下原键时行为不变。
+            //
+            // 若照 `RemapKey` 那样发 `{blind}{AltTab}`，会真的触发 Alt+Tab
+            // （或在非 AHK 实现里变成一个无效键名），与「什么都不做」差很远。
+            //
+            // # 其余目标与 `RemapKey` 相同
+            //
+            // 修饰键按住、普通键盲发 —— 这两条与 `RemapKey` 一致，共用同一段逻辑。
+            ActionPlan::RemapInHotIf { target } => {
+                if target.eq_ignore_ascii_case("AltTab")
+                    || target.eq_ignore_ascii_case("ShiftAltTab")
+                {
+                    // 不注册、不发送：与 AHK 的 `return` 等价。
+                    Ok(())
+                } else {
+                    match crate::chord::key_name_to_vk_pub(target) {
+                        Some(vk) if is_modifier_key_name(target) => ex.hold_modifier(vk),
+                        _ => ex.send_keys(&format!("{{blind}}{{{target}}}")),
+                    }
+                }
+            }
             ActionPlan::MouseAction { action } => ex.mouse_action(*action),
             ActionPlan::WindowAction { action } => ex.window_action(*action),
             ActionPlan::SystemAction { action } => ex.system_action(*action),
@@ -709,6 +749,90 @@ mod tests {
         }
     }
 
+    // ── T5-04：`remapInHotIf`
+
+    /// 🔴 `AltTab` 必须**什么都不做**（AHK `KeymapManager.ahk:456-458`）。
+    ///
+    /// AHK 原文：
+    /// ```ahk
+    /// ; 跳过这两个特殊玩意, 因为无法引用他们的 handler
+    /// if b = "AltTab" || b = "ShiftAltTab" {
+    ///   return
+    /// }
+    /// ```
+    ///
+    /// 若照 `RemapKey` 发 `{blind}{AltTab}`，会真的切窗口 —— 与 AHK 相反。
+    #[test]
+    fn remap_in_hot_if_skips_alt_tab_targets() {
+        for target in ["AltTab", "ShiftAltTab"] {
+            let mut ex = MockExecutor::default();
+            ActionPlan::RemapInHotIf {
+                target: target.into(),
+            }
+            .execute(&mut ex)
+            .unwrap();
+            assert!(
+                ex.calls.is_empty(),
+                "remapInHotIf={target} 应什么都不做，实际调了 {:?}",
+                ex.calls
+            );
+        }
+    }
+
+    /// `AltTab` 的匹配大小写不敏感（AHK 的 `=` 在字符串上区分大小写，
+    /// 但配置里可能写成 `alttab`；这里放宽以容忍手工配置）。
+    #[test]
+    fn alt_tab_matching_is_case_insensitive() {
+        for target in ["alttab", "ALTTAB", "shiftalttab", "ShiftAltTab"] {
+            let mut ex = MockExecutor::default();
+            ActionPlan::RemapInHotIf {
+                target: target.into(),
+            }
+            .execute(&mut ex)
+            .unwrap();
+            assert!(ex.calls.is_empty(), "{target} 应被跳过");
+        }
+    }
+
+    /// 非 `AltTab` 的目标，`RemapInHotIf` 与 `RemapKey` 行为相同（普通键）。
+    #[test]
+    fn remap_in_hot_if_sends_plain_keys_like_remap_key() {
+        for target in ["F10", "Volume_Up", "a", "1"] {
+            let mut a = MockExecutor::default();
+            ActionPlan::RemapKey {
+                target: target.into(),
+            }
+            .execute(&mut a)
+            .unwrap();
+
+            let mut b = MockExecutor::default();
+            ActionPlan::RemapInHotIf {
+                target: target.into(),
+            }
+            .execute(&mut b)
+            .unwrap();
+
+            assert_eq!(a.calls, b.calls, "{target}: 两种重映射对普通键应一致");
+        }
+    }
+
+    /// 修饰键目标仍走「按住」（与 T5-01 一致）。
+    #[test]
+    fn remap_in_hot_if_holds_modifiers() {
+        for target in ["LControl", "RShift", "LAlt"] {
+            let mut ex = MockExecutor::default();
+            ActionPlan::RemapInHotIf {
+                target: target.into(),
+            }
+            .execute(&mut ex)
+            .unwrap();
+            assert!(
+                matches!(ex.calls.first(), Some(Call::HoldModifier(_))),
+                "remapInHotIf={target} 应走按住，实际 {:?}",
+                ex.calls
+            );
+        }
+    }
     /// 逐字对齐 AHK 正则 `i)control|ctrl|shift|alt|win` 的**子串**语义。
     ///
     /// 这条锁的是判定方式本身：不是「精确等于某个键名」，而是「包含这几个词之一」。
