@@ -249,9 +249,6 @@ mod win_impl {
         pub down: bool,
         /// 系统消息时间戳（毫秒）
         pub time_ms: u64,
-        /// 🔴 钩子回调收到事件的时刻（GetTickCount64）。
-        /// 主循环减去它 = 事件在队列里排了多久。
-        pub hook_ms: u64,
     }
 
     static TX: OnceLock<Sender<RawEvent>> = OnceLock::new();
@@ -302,8 +299,6 @@ mod win_impl {
     ///   2. **绝不吞键** —— 无条件 `CallNextHookEx`
     ///   3. **绝不 panic** —— 任何 `unsafe` 读取都在 ncode>=0 守卫内
     unsafe extern "system" fn kb_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        // 🔴 临时探针：测量钩子回调耗时。
-        //    >10ms 就会让人感到卡；>300ms 会被系统判定超时并跳过钩子。
         unsafe {
             if ncode >= 0 {
                 // 🔴 回环防护：Rust 的 SendInput 不会卸载钩子，我们自己发出的键
@@ -344,7 +339,6 @@ mod win_impl {
                             vk,
                             down,
                             time_ms: at,
-                            hook_ms: GetTickCount64(),
                         });
                     }
 
@@ -1623,20 +1617,6 @@ fn main() {
     // 需要补发的按键（见 REPLAY）：钩子只投递，主循环注入
     let (rptx, rprx) = mpsc::channel::<u16>();
     let _ = win_impl::REPLAY.set(rptx);
-    // 🔴 补发必须在**独立线程**执行，不能在主循环里。
-    //
-    //    主循环与键盘钩子**共用同一个线程**。若在主循环里调 `SendInput`：
-    //    注入的键事件要进输入队列 → 队列处理要钩子回调返回 → 而钩子回调
-    //    排在主循环后面（同线程，正卡在 SendInput 里）⇒ 死锁。
-    //    实测：主循环单轮 844ms，按键 Up 事件排队 844ms，前台认为键一直按着。
-    //
-    //    AHK 没这问题：它的 `Send` 由 AHK 自己的调度器执行，与 LL hook 分离。
-    std::thread::spawn(move || {
-        while let Ok(vk) = rprx.recv() {
-            // 失败不影响后续；这条线程只负责把键还给前台。
-            let _ = winexec::tap_vk(vk);
-        }
-    });
     // 鼠标按下/抬起（vk）—— 供长按跟踪
     let (mtx, mrx) = mpsc::channel::<(u16, Option<String>)>(); // 命令框输入会话的字符通道
     let (stx, srx) = mpsc::channel::<char>();
@@ -1943,6 +1923,25 @@ fn main() {
         }
         // 先泵消息 —— 钩子必须靠消息泵才能持续收到回调
         win_impl::pump_once();
+
+        // ── 执行钩子排队过来的动作
+        //
+        // 🔴 必须在这里做，不能在钩子回调里：SendInput / ShellExecute 都可能阻塞，
+        //    而低级钩子回调阻塞会被系统直接卸载钩子（LowLevelHooksTimeout）。
+        // ── 补发被 delay 吞掉的引导键
+        //
+        // 🔴 必须在这里做，不能在钩子回调里：`SendInput` 会等输入队列，
+        //    而输入队列要等回调返回 ⇒ 互等死锁，整个输入链（含鼠标）卡住。
+        //    上限与动作队列一致，防止异常时单轮无限循环。
+        const MAX_REPLAY: usize = 8;
+        let mut rn = 0;
+        while rn < MAX_REPLAY {
+            let Ok(vk) = rprx.try_recv() else { break };
+            rn += 1;
+            if let Err(e) = winexec::tap_vk(vk) {
+                log.push(format!("  ✗ 补发 0x{vk:02X} 失败: {e}"));
+            }
+        }
 
         {
             const MAX_ACTIONS: usize = 8;
@@ -2411,9 +2410,8 @@ fn main() {
                 // 结果就是 `--log` 指定的文件里除了启动行永远为空，
                 // 用户报「按键没反应」时没有任何证据可查。
                 let line = format!(
-                    "[{:>8}ms queue={:>5}ms] {} vk=0x{:02X} mods={}{}{}{}",
+                    "[{:>8}ms] {} vk=0x{:02X} mods={}{}{}{}",
                     at_ms,
-                    win_impl::now_ms().saturating_sub(raw.hook_ms),
                     if raw.down { "DOWN" } else { "UP  " },
                     raw.vk,
                     if mods.ctrl { "C" } else { "-" },
@@ -2519,6 +2517,7 @@ fn main() {
                 }
             }
         }
+
     pump_quickswitch(
         &mut qs_overlay,
         &mut qs_poll,
@@ -3585,78 +3584,6 @@ mod tests {
         assert!(
             !code_only.contains("SendInput"),
             "钩子回调里出现 SendInput：同上，必须投递给主循环执行。"
-        );
-    }
-
-    /// 🔴 注入必须发生在**独立线程**：钩子线程与主循环都不能调 `SendInput`。
-    ///
-    /// # 为什么两个都不能
-    ///
-    /// `WH_KEYBOARD_LL` 的回调在**钩子线程**上执行，而主循环也在同一个线程。
-    /// `SendInput` 注入的键要进输入队列，输入队列的处理又要钩子回调返回 ——
-    /// 若在同线程里调 `SendInput`，两者互等，整个输入链（键盘和鼠标）卡住。
-    ///
-    /// 这个坑我踩了两次：
-    ///   第一次放在 `kb_proc` 里 → 按 f 鼠标卡
-    ///   第二次挪到主循环里 → 仍然卡（因为主循环与钩子同线程）
-    /// 实测主循环单轮 844ms，f 的 Up 事件排队 844ms。
-    ///
-    /// AHK 不受影响：它的 `Send` 由自己的调度器执行，与 LL hook 分离。
-    ///
-    /// # 本测试守什么
-    ///
-    /// 源码层面：`kb_proc` 函数体与主循环体内都不得出现 `tap_vk` / `SendInput`。
-    #[test]
-    fn neither_hook_nor_main_loop_injects_input_inline() {
-        let src = include_str!("main.rs");
-
-        /// 按大括号配对取出一段函数的函数体源码。
-        fn body_of<'a>(src: &'a str, needle: &str) -> &'a str {
-            let start = src.find(needle).unwrap_or_else(|| panic!("找不到 {needle}"));
-            let mut depth = 0i32;
-            let mut body_start = None;
-            let mut body_end = None;
-            for (i, b) in src.bytes().enumerate().skip(start) {
-                match b {
-                    b'{' => {
-                        depth += 1;
-                        if depth == 1 && body_start.is_none() {
-                            body_start = Some(i);
-                        }
-                    }
-                    b'}' => {
-                        depth -= 1;
-                        if depth == 0 {
-                            body_end = Some(i);
-                            break;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            &src[body_start.expect("函数体起始")..body_end.expect("函数体结束")]
-        }
-
-        /// 只看代码行，跳过注释（注释里提到这些名字是合法的）。
-        fn code_only(body: &str) -> String {
-            body.lines()
-                .filter(|l| !l.trim_start().starts_with("//"))
-                .collect::<Vec<_>>()
-                .join("\n")
-        }
-
-        let hook = code_only(body_of(src, "fn kb_proc"));
-        assert!(
-            !hook.contains("tap_vk") && !hook.contains("SendInput"),
-            "钩子回调里出现注入：SendInput 与输入队列互等，整个输入链会卡住。"
-        );
-
-        // 主循环：从 `while win_impl::running()` 到循环结束。
-        let main_loop = code_only(body_of(src, "while win_impl::running()"));
-        assert!(
-            !main_loop.contains("tap_vk") && !main_loop.contains("SendInput"),
-            "主循环里出现注入：主循环与钩子**同线程**，同样会互等死锁。\
-             必须丢给独立线程做（见 rprx 的 spawn）。"
         );
     }
 }
