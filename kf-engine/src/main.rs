@@ -2734,6 +2734,16 @@ fn main() {
                     tray::set_paused(now_paused);
                     // 暂停 = 让钩子原样放行（不拦截），热键暂时失效但打字正常
                     win_impl::INTERCEPT.store(!now_paused, Ordering::SeqCst);
+                    // 🔴 HK-20（2026-11-29 审计）：暂停态换图标，让状态**看得见**。
+                    //
+                    // AHK `Functions.ahk:101` 暂停时 `TraySetIcon("./bin/icons/logo2.ico")`，
+                    // `:105` 恢复时换回 `logo.ico`。
+                    //
+                    // 没有这个，用户按了暂停只看到一行控制台输出 —— 而引擎是 GUI 子系统，
+                    // 那行输出根本看不到。托盘图标是唯一的视觉反馈。
+                    if !tray::set_icon_by_file(if now_paused { "logo2.ico" } else { "logo.ico" }) {
+                        crate::hooklog::push("  ! 托盘图标切换失败（图标文件缺失？）".to_string());
+                    }
                     println!(
                         "  -> {}",
                         if now_paused {

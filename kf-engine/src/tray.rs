@@ -47,6 +47,25 @@ static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 // Win32 绑定
 // ═══════════════════════════════════════════════════════════════
 
+/// 切换托盘图标（HK-20）。
+///
+/// AHK `Functions.ahk:101` 暂停时 `logo2.ico`，`:105` 恢复时 `logo.ico`。
+///
+/// 真正的加载与 `Shell_NotifyIconW` 在私有子模块 `imp` 里（那里持有窗口过程）。
+/// 这里转发一层，让主循环不必知道 `imp` 的存在。
+///
+/// 返回 `false` 表示没切成（图标文件缺失或托盘未就绪），调用方应记日志。
+#[cfg(windows)]
+pub fn set_icon_by_file(file: &str) -> bool {
+    imp::set_icon_by_file(file)
+}
+
+/// 非 Windows 构建：没有托盘，恒 false。
+#[cfg(not(windows))]
+pub fn set_icon_by_file(_file: &str) -> bool {
+    false
+}
+
 #[cfg(windows)]
 mod imp {
     use super::*;
@@ -132,14 +151,21 @@ mod imp {
     ///    实测：`target/release/../bin` = `target/bin`（不存在）。
     ///
     /// 都找不到就返回 None，调用方打印警告 —— 空白图标比「假装成功」诚实。
-    fn load_tray_icon() -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+    /// 🔴 HK-20（2026-11-29 审计）：文件名参数化，因为暂停态要换图标。
+    ///
+    /// AHK `Functions.ahk:101` 暂停时 `TraySetIcon("./bin/icons/logo2.ico")`，
+    /// `:105` 恢复时换回 `logo.ico`。用户一眼就能看出「现在是暂停的」。
+    ///
+    /// 只传文件名（`"logo.ico"` / `"logo2.ico"`）而不是完整路径 ——
+    /// 三处候选目录的解析逻辑对两个图标完全相同，传路径会把这段重复两遍。
+    fn load_tray_icon(file: &str) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
         use windows::core::PCWSTR;
         use windows::Win32::UI::WindowsAndMessaging::{HICON, IMAGE_ICON, LR_DEFAULTSIZE};
 
         let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
         let candidates = [
             // 部署态：exe 与 icons 同级（KeyFlux-compiled/bin/）
-            exe_dir.join("icons").join("logo.ico"),
+            exe_dir.join("icons").join(file),
             // 开发态：kf-engine/target/release/ -> 仓库根 -> bin/icons/
             exe_dir
                 .join("..")
@@ -147,9 +173,9 @@ mod imp {
                 .join("..")
                 .join("bin")
                 .join("icons")
-                .join("logo.ico"),
+                .join(file),
             // 兜底：上一级
-            exe_dir.join("..").join("icons").join("logo.ico"),
+            exe_dir.join("..").join("icons").join(file),
         ];
         for path in candidates {
             let Ok(path) = path.canonicalize() else {
@@ -181,6 +207,33 @@ mod imp {
             }
         }
         None
+    }
+
+    /// 供模块级 `set_icon_by_file` 调用（HK-20）。
+    pub(super) fn set_icon_by_file(file: &str) -> bool {
+        let raw = TRAY_HWND.load(Ordering::SeqCst);
+        if raw == 0 {
+            return false;
+        }
+        set_icon(HWND(raw as *mut core::ffi::c_void), file)
+    }
+
+    /// 换托盘图标（HK-20）。
+    ///
+    /// AHK `Functions.ahk:101,105`：暂停时 `logo2.ico`，恢复时 `logo.ico`。
+    ///
+    /// 找不到图标文件时**保持原样**并返回 false —— 图标不变比变成空白好。
+    /// 调用方据此决定是否记日志。
+    fn set_icon(hwnd: HWND, file: &str) -> bool {
+        use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIM_MODIFY};
+        let Some(h) = load_tray_icon(file) else {
+            return false;
+        };
+        let mut n = nid(hwnd);
+        n.uFlags = NIF_ICON;
+        n.hIcon = h;
+        // SAFETY: n 已按 nid() 设好 cbSize/hWnd/uID，hIcon 是刚加载的有效句柄。
+        unsafe { Shell_NotifyIconW(NIM_MODIFY, &n).as_bool() }
     }
 
     fn nid(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -360,7 +413,7 @@ mod imp {
         //
         // `LoadImageW` + `LR_LOADFROMFILE` 才能读 .ico 文件；
         // `LoadIconW` 只认 exe 内嵌资源。
-        if let Some(icon) = load_tray_icon() {
+        if let Some(icon) = load_tray_icon("logo.ico") {
             n.hIcon = icon;
         } else {
             eprintln!("  ⚠ 找不到托盘图标文件，图标将为空白");

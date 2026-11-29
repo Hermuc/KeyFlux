@@ -40,6 +40,23 @@ use std::sync::OnceLock;
 /// 用 `OnceLock` 而不是 `Mutex<Option<...>>`：只在启动时写一次，之后全是读。
 static LOG_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
 
+/// 🔴 EN-01（2026-11-29 审计）：**独立的** `engine_error.log` 路径。
+///
+/// # 为什么需要第二个文件
+///
+/// AHK 侧 `EngineOnError` 写 `logs\engine_error.log`，用户报障时的排查习惯是
+/// **先看那个文件**。Rust 侧只有 `--log` 指定的 `kf-engine.log`，里面混着
+/// 正常输出（每轮循环、每次按键的调试行），真正的问题被淹没。
+///
+/// 用户按 AHK 的习惯去找 `engine_error.log` 会**找不到文件** ——
+/// 这比「文件里有内容但看不懂」更糟：他会以为引擎根本没记录。
+///
+/// # 为什么双写而不是替换
+///
+/// `kf-engine.log` 是时间线（有上下文），`engine_error.log` 是问题清单
+/// （只有错误）。两者用途不同，双写代价只是一次 `write`。
+static ERRLOG_PATH: OnceLock<std::path::PathBuf> = OnceLock::new();
+
 /// 安装 panic hook。
 ///
 /// `log_path` 应与 `--log` 同一个文件（部署时是 `logs\kf-engine.log`），
@@ -52,6 +69,11 @@ pub fn install(log_path: Option<std::path::PathBuf>) {
         // 而 stderr 在计划任务下是黑洞。保持原样更诚实。
         return;
     };
+    // EN-01：同一目录下的 `engine_error.log`（与 AHK 同名同位置）。
+    // 取不到父目录就跳过 —— 双写失败不该阻止主日志。
+    if let Some(dir) = path.parent() {
+        let _ = ERRLOG_PATH.set(dir.join("engine_error.log"));
+    }
     if LOG_PATH.set(path).is_err() {
         return;
     }
@@ -90,18 +112,39 @@ fn write_entry(info: &std::panic::PanicHookInfo<'_>) -> std::io::Result<()> {
     let thread = std::thread::current();
     let thread_name = thread.name().unwrap_or("<unnamed>");
 
+    // 格式对齐 AHK `EngineOnError`（`Functions.ahk:63`）：
+    //   `yyyy-MM-dd HH:mm:ss [mode] 类型: 消息\n    file=... line=...`
+    // 这里用 `[panic]` 作 mode，便于 grep 时与 `[warn]` 区分。
+    let line = format!(
+        "{} [panic] thread={thread_name} at {location}\n    {payload}",
+        crate::now_stamp()
+    );
+
+    // 主日志：完整时间线。
+    append(path, &line)?;
+
+    // 🔴 EN-01：独立的 `engine_error.log`，与 AHK 同名同位置。
+    //
+    // 写失败**不能**影响主日志的返回值 —— 已经写成功了，
+    // 第二个文件失败只说明目录权限有问题，不该让调用方以为整体失败。
+    if let Some(errpath) = ERRLOG_PATH.get() {
+        let _ = append(errpath, &line);
+    }
+    Ok(())
+}
+
+/// 追加一行到指定文件，必要时建目录。
+fn append(path: &std::path::Path, line: &str) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        if !dir.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+    }
     let mut f = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
         .open(path)?;
-    // 格式对齐 AHK `EngineOnError`（`Functions.ahk:63`）：
-    //   `yyyy-MM-dd HH:mm:ss [mode] 类型: 消息\n    file=... line=...`
-    // 这里用 `[panic]` 作 mode，便于 grep 时与 `[warn]` 区分。
-    writeln!(
-        f,
-        "{} [panic] thread={thread_name} at {location}\n    {payload}",
-        crate::now_stamp()
-    )?;
+    writeln!(f, "{line}")?;
     f.flush()
 }
 

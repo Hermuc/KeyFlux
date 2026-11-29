@@ -2078,11 +2078,36 @@ impl WinExecutor {
     /// 必须有一个方向键输入才会真正开始跟随鼠标。
     fn make_draggable(&mut self, hwnd: HWND) -> Result<(), ExecError> {
         use windows::Win32::UI::WindowsAndMessaging::{
-            IsIconic, PostMessageW, ShowWindow, SW_RESTORE, WM_SYSCOMMAND,
+            GetWindowPlacement, PostMessageW, ShowWindow, SW_RESTORE, WINDOWPLACEMENT,
+            WM_SYSCOMMAND,
         };
 
-        // SAFETY: hwnd 有效。最小化的窗口要先还原，否则拖动无意义。
-        if unsafe { IsIconic(hwnd).as_bool() } {
+        // 🔴 HK-33（2026-11-29 审计）：**最大化也要先还原**，不只是最小化。
+        //
+        // AHK `type3_window.ahk:9-17`：
+        //
+        // ```ahk
+        // if (WindowMaxOrMin())
+        //   WinRestore("A")
+        // ```
+        //
+        // `WindowMaxOrMin()` 是 `WinGetMinMax()`（`WindowUtils.ahk:222-224`），
+        // 返回 **1=最大化 / -1=最小化 / 0=普通**，非零即还原。
+        //
+        // 旧实现只判 `IsIconic`（仅最小化）。对**最大化**的窗口发 `SC_MOVE` 时，
+        // Windows 会自己把窗口弹回普通尺寸 —— 但那个「弹回」不是 `SW_RESTORE`，
+        // 位置与尺寸可能不是用户原来的。显式还原保证与 AHK 一致：先回普通态再进入移动。
+        //
+        // 用 `GetWindowPlacement` 而不是 `IsZoomed || IsIconic`：
+        // 一次调用同时覆盖两种非普通态，与 `WinGetMinMax` 的三态语义一一对应。
+        let mut wp = WINDOWPLACEMENT {
+            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+            ..Default::default()
+        };
+        // SAFETY: hwnd 有效；wp 已设 length。
+        let got = unsafe { GetWindowPlacement(hwnd, &mut wp).is_ok() };
+        // showCmd: 1 = 普通，2 = 最小化，3 = 最大化 —— 非 1 都要还原。
+        if !got || wp.showCmd != 1 {
             // SAFETY: 同上。
             unsafe {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
@@ -2715,10 +2740,48 @@ impl Executor for WinExecutor {
                 Ok(())
             }
             WindowActionId::Maximize => {
-                use windows::Win32::UI::WindowsAndMessaging::SW_MAXIMIZE;
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    GetWindowPlacement, SW_MAXIMIZE, SW_RESTORE, WINDOWPLACEMENT,
+                };
+                // 🔴 HK-32（2026-11-29 审计）：`MaximizeWindow` 是 **toggle**，不是单向最大化。
+                //
+                // AHK `type3_window.ahk:82-92`：
+                //
+                // ```ahk
+                // if WindowMaxOrMin() {
+                //   WinRestore("A")
+                // } else {
+                //   WinMaximize("A")
+                // }
+                // ```
+                //
+                // `WindowMaxOrMin()` 是 `WinGetMinMax()`（`WindowUtils.ahk:222-224`），
+                // 返回 1=最大化 / -1=最小化 / 0=普通，**非零即还原**。
+                //
+                // 旧实现无条件 `SW_MAXIMIZE`：用户再按一次想还原，窗口纹丝不动。
+                // 这是「同一个键按两次应该回到原状」的直觉被破坏。
+                //
+                // 用 `GetWindowPlacement` 而不是 `IsZoomed`：
+                // 前者同时给出 `showCmd`，能区分「最大化」与「最小化」两种非零态，
+                // 与 AHK 的 `WinGetMinMax` 三态语义一一对应。
+                let mut wp = WINDOWPLACEMENT {
+                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
+                    ..Default::default()
+                };
+                // SAFETY: hwnd 来自 GetForegroundWindow，已校验非空；wp 已设 length。
+                let ok = unsafe { GetWindowPlacement(hwnd, &mut wp).is_ok() };
+                if !ok {
+                    // 取不到状态时退回「最大化」—— 与旧行为一致，不会更糟。
+                    unsafe {
+                        let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                    }
+                    return Ok(());
+                }
+                // showCmd: 1 = SW_SHOWNORMAL(普通)，2 = SW_SHOWMINIMIZED，3 = SW_SHOWMAXIMIZED
+                let maximized = wp.showCmd == 3;
                 // SAFETY: 同上。
                 unsafe {
-                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                    let _ = ShowWindow(hwnd, if maximized { SW_RESTORE } else { SW_MAXIMIZE });
                 }
                 Ok(())
             }
