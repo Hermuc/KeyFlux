@@ -236,20 +236,6 @@ mod win_impl {
         pub down: bool,
         /// 系统消息时间戳（毫秒）
         pub time_ms: u64,
-        /// 🔴 钩子回调**入口**时刻（`GetTickCount64`）。
-        ///
-        /// 主循环拿它和当前 `GetTickCount64` 相减，得到「按键到达钩子 → 主循环处理」
-        /// 的真实延迟。`time_ms` 是系统事件时间戳，在按键**发生**时就定了，
-        /// 量不出我们自己的处理延迟。
-        pub hook_ms: u64,
-        /// 🔴 `KBDLLHOOKSTRUCT.flags`。
-        ///
-        /// 关键位 `LLKHF_INJECTED (0x10)`：置位说明这个键**不是人按的**，
-        /// 而是某个程序用 SendInput/keybd_event 注入的。
-        ///
-        /// 用户报「没按过 Ctrl 却有 Ctrl 事件」时，靠这一位就能区分
-        /// 「物理键卡住」与「有程序在注入」。
-        pub flags: u32,
     }
 
     static TX: OnceLock<Sender<RawEvent>> = OnceLock::new();
@@ -340,8 +326,6 @@ mod win_impl {
                             vk,
                             down,
                             time_ms: at,
-                            hook_ms: GetTickCount64(),
-                            flags: data.flags.0,
                         });
                     }
 
@@ -450,11 +434,6 @@ mod win_impl {
                                 }
                             }
 
-                            // 🔴 先推进 delay 窗口：引导键配了 `delay` 时，按下那一刻不进模式，
-                            //    要靠超时补进。这里每来一个按键事件就顺带检查一次 —— 用户按 f 后
-                            //    若在 100ms 内没按别的键，下一次按键（或主循环 tick）就会让它进模式。
-                            let _ = gate.on_tick(win_impl::now_ms());
-                            
                             let d = gate.decide(ev, current_mods());
                             // 诊断开关：`KF_DEBUG_DECIDE=1` 时打印每次判定的结果。
                             //
@@ -498,7 +477,6 @@ mod win_impl {
                                     return CallNextHookEx(None, ncode, wparam, lparam);
                                 }
                             }
-                            
                             if d.blocks() {
                                 // 单击动作要在**动作之后**退出模式，先记标记。
                                 if d.exits_after_action() {
@@ -526,12 +504,6 @@ mod win_impl {
     ///
     /// 用 `GetAsyncKeyState` 而非解析事件流，因为它反映的是**此刻**的真实状态，
     /// 不受漏事件影响。
-    /// 当前单调时钟（毫秒），与 `GetTickCount64` 同源。
-    ///
-    /// 钩子回调与主循环都用它，相减得到端到端延迟。
-    pub fn now_ms() -> u64 {
-        unsafe { GetTickCount64() }
-    }
     pub fn current_mods() -> Mods {
         unsafe {
             let down = |vk: i32| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
@@ -1049,10 +1021,7 @@ fn build_mode_tables(
         mode_names.insert(*idx, name.clone());
         if let Some(m) = plan.modes.iter().find(|m| &m.name == name) {
             if let Some(l) = m.leader {
-                // 🔴 带上配置里的 `delay`：引导键按下后等这么久才进模式。
-                //    生产配置里 F 模式的引导键是裸 `f`、delay=100 —— 不实现它，
-                //    打一个 f 就被吞进模式（用户报「f 打不出来」）。
-                leader.bind_leader_with_delay(l.vk, *idx, m.delay_ms);
+                leader.bind_leader(l.vk, *idx);
             }
         }
     }
@@ -2378,23 +2347,11 @@ fn main() {
                 // 而**拦截模式是产品实际运行的唯一模式** ——
                 // 结果就是 `--log` 指定的文件里除了启动行永远为空，
                 // 用户报「按键没反应」时没有任何证据可查。
-                // 🔴 端到端延迟：钩子入口 → 此刻。
-                //
-                // 这是排查「按键几秒后才出现」的唯一可靠指标：
-                // 它把「系统/钩子链慢」与「主循环慢」分开。
-                // 主循环每轮 5ms，正常应 < 20ms；超过 100ms 就是异常。
-                let lag = win_impl::now_ms().saturating_sub(raw.hook_ms);
-                // 🔴 flags 位：LLKHF_INJECTED(0x10) 置位 = 程序注入，不是人按的。
-                //    LLKHF_EXTENDED(0x01) 置位 = 扩展键（右侧修饰键/方向键等）。
-                let inj = if raw.flags & 0x10 != 0 { "INJ" } else { "---" };
                 let line = format!(
-                    "[{:>8}ms lag={:>5}ms] {} vk=0x{:02X} {} flags=0x{:02X} mods={}{}{}{}",
+                    "[{:>8}ms] {} vk=0x{:02X} mods={}{}{}{}",
                     at_ms,
-                    lag,
                     if raw.down { "DOWN" } else { "UP  " },
                     raw.vk,
-                    inj,
-                    raw.flags,
                     if mods.ctrl { "C" } else { "-" },
                     if mods.alt { "A" } else { "-" },
                     if mods.shift { "S" } else { "-" },
