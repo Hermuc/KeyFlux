@@ -89,6 +89,31 @@ impl Decision {
         }
     }
 
+    /// 这个决定放行的当前键，是否会与补发的引导键产生**顺序歧义**。
+    ///
+    /// # 🔴 HK-05（2026-11-29 审计）：两种重放的顺序要求不同
+    ///
+    /// | 变体 | 语义 | 当前键是否投递 | 顺序 |
+    /// |---|---|---|---|
+    /// | [`Decision::SwallowAndReplay`] | 吞掉当前键，补发引导键 | 否 | 无关 |
+    /// | [`Decision::PassAndReplay`] | **放行**当前键，补发引导键 | 是 | 有歧义 |
+    ///
+    /// `PassAndReplay` 时引导键与当前键是两条独立路径（一个走补发队列、
+    /// 一个由系统投递给前台），没有顺序保证 —— 用户打 `fo` 可能得到 `of`。
+    ///
+    /// # 🔴 为什么这里只「报告歧义」而不「要求同步」
+    ///
+    /// 审计建议「先注入引导键再放行当前键」。**在钩子回调里做不到**：
+    /// 回调内调 `SendInput`/`keybd_event` 会与输入队列互等（前者等队列处理完，
+    /// 后者等回调返回），实测卡数百毫秒。`kf-engine` 有静态测试守着这条红线。
+    ///
+    /// 所以这个方法只暴露「这里存在顺序风险」这个事实，供调用方/日志/未来的
+    /// 架构改动使用。真正修复需要把补发移到钩子返回之后并排在放行键之前，
+    /// 那是架构层面的改动，不是回调内的一个分支。
+    pub fn replay_order_is_ambiguous(&self) -> bool {
+        matches!(self, Decision::PassAndReplay { .. })
+    }
+
     /// 动作执行完之后，调用方是否还要退出当前模式。
     ///
     /// # 为什么退出要延后到动作之后
@@ -469,6 +494,64 @@ mod tests {
         }
     }
 
+    // ── HK-05：补发的顺序歧义
+
+    /// 🔴 `PassAndReplay` 存在顺序歧义。
+    ///
+    /// 它放行当前键（由系统投递给前台），同时补发引导键。两条独立路径，
+    /// 没有顺序保证 —— 用户打 `fo`（`f` 是引导键）可能得到 `of`。
+    ///
+    /// # 🔴 这条测试锁的是「歧义存在」这个事实，不是「已经修好」
+    ///
+    /// 审计建议在回调里同步注入引导键。**做不到**：回调内调
+    /// `SendInput`/`keybd_event` 会与输入队列互等，实测卡数百毫秒。
+    /// `kf-engine` 的 `hook_and_main_loop_never_inject_input_inline` 守着这条红线。
+    ///
+    /// 所以这里如实报告歧义，供未来架构改动使用；不要把它当成已修复。
+    #[test]
+    fn pass_and_replay_has_order_ambiguity() {
+        assert!(
+            Decision::PassAndReplay { vk: 0x46 }.replay_order_is_ambiguous(),
+            "PassAndReplay 放行当前键，与补发键存在顺序歧义"
+        );
+    }
+
+    /// `SwallowAndReplay` 无歧义：当前键被吞掉，只剩补发这一条路径。
+    #[test]
+    fn swallow_and_replay_has_no_ambiguity() {
+        assert!(
+            !Decision::SwallowAndReplay { vk: 0x46 }.replay_order_is_ambiguous(),
+            "SwallowAndReplay 只有补发一条路径，顺序确定"
+        );
+    }
+
+    /// 不带补发的决定，两个方法都说「没有」。
+    #[test]
+    fn decisions_without_replay_report_nothing() {
+        for d in [
+            Decision::Pass,
+            Decision::Swallow,
+            Decision::SwallowAndRun {
+                action_id: "a".into(),
+            },
+        ] {
+            assert_eq!(d.replay_vk(), None, "{d:?} 不该有补发键");
+            assert!(
+                !d.replay_order_is_ambiguous(),
+                "{d:?} 没有补发，不存在顺序歧义"
+            );
+        }
+    }
+
+    /// 两个变体都通过 `replay_vk` 暴露引导键（调用方据此注入）。
+    #[test]
+    fn both_replay_variants_expose_the_key() {
+        assert_eq!(Decision::PassAndReplay { vk: 0x46 }.replay_vk(), Some(0x46));
+        assert_eq!(
+            Decision::SwallowAndReplay { vk: 0x46 }.replay_vk(),
+            Some(0x46)
+        );
+    }
     /// 🔴 HK-07：带守卫的绑定在条件不满足时**不触发**。
     ///
     /// 这条测试守的是「多做」类缺陷：没有守卫时，用户在设置面板给某动作
