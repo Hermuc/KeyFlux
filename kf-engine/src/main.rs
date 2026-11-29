@@ -1376,7 +1376,39 @@ fn load_config_or_exit(config_path: &str) -> LegacyConfig {
 /// 🔴 改动前先读第 3 段的「为什么必须在这里做」注释：钩子回调阻塞会被系统
 ///    卸载钩子（LowLevelHooksTimeout），所以凡是可能阻塞的动作都排到主循环。
 ///
+/// 对齐 AHK `KeyFlux.ahk:35-41` 的两个全局设置。
+///
+/// # 为什么要在最早期做
+///
+/// - DPI 感知必须在任何窗口创建之前设置，否则窗口按错误的缩放创建。
+/// - 优先级要在主循环开始前设置，避免启动阶段被降级调度。
+fn apply_global_settings() {
+    use windows::Win32::System::Threading::{GetCurrentProcess, SetPriorityClass, HIGH_PRIORITY_CLASS};
+    use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
+
+    // AHK: `try DllCall("SetThreadDpiAwarenessContext", "ptr", -3, "ptr")`
+    // -3 = DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
+    unsafe {
+        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+
+    // AHK: `ProcessSetPriority "High"`
+    unsafe {
+        if let Err(e) = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) {
+            eprintln!("警告: 设置进程优先级失败: {e}");
+        }
+    }
+}
+
 fn main() {
+    // 🔴 对齐 AHK `KeyFlux.ahk:35-41` 的全局设置。
+    //
+    //    1. DPI 感知：AHK 用 `SetThreadDpiAwarenessContext(-3)`（PER_MONITOR_AWARE_V2）。
+    //       不设置的话多显示器不同缩放比例下坐标会错位（AHK 注释明确说过）。
+    //    2. 进程优先级 High：AHK 用 `ProcessSetPriority "High"`。
+    //       输入处理对延迟敏感，低优先级会被后台任务挤压。
+    apply_global_settings();
+
     // 🔴 必须在做任何事之前：两个实例会互相踩踏钩子链（见 kf-core/HOOK-CHAIN.md）。
     //    句柄绑定到 `_instance_guard` 的生命周期，进程结束才释放。
     let mut instance_guard = match acquire_single_instance() {
