@@ -166,6 +166,22 @@ static LAST_HOLD_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 static ABBR_NEEDS_FOCUS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// 🔴 退格待处理（钩子置位 → 主循环消费）。
+///
+/// # 为什么必须由引擎投递
+///
+/// `CommandDisplay.ahk:132-143` 有反汇编证据：命令框 exe 全二进制只有**一处**
+/// `WM_CHAR(0x0102)` 比较点，退格分支（`wParam == 0x08`）完全嵌套在其中；
+/// `WM_KEYDOWN(0x0100)` 比较点为 **0 个**。
+///
+/// ⇒ 物理 Backspace（WM_KEYDOWN）在命令框里**没有任何删除行为**。
+///   唯一的删除来源是「引擎投递 WM_CHAR(0x08)」——即 `echo_backspace()`。
+///
+/// 不投递的后果：用户按退格，候选列表更新了、但框里的文字删不掉
+/// （用户实测 2026-11-29「command命令框里按backspace键没用」）。
+static ABBR_BACKSPACE_PENDING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 mod win_impl {
     use super::*;
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
@@ -2317,6 +2333,29 @@ fn main() {
         //    需要 1~2 个绘制周期才上屏（用户实测「最后一个字母不显示」）。
         //    故记下待执行时间，到点再跑 —— 主循环每轮都在跑，天然是定时器。
         {
+            // 🔴 先处理退格（对齐 `CommandDisplay.EchoBackspace`：恒投，不受开关管辖）。
+            //
+            //    两件事都要做，缺一不可：
+            //      1. 投递 `echo_backspace()` —— 命令框显示端的**唯一**删除来源；
+            //      2. `abbr_session.backspace()` —— 引擎缓冲回退并重新匹配候选。
+            //
+            //    只做 1 = 显示删了但候选还是旧的；只做 2 = 候选更新了但框里文字没删。
+            if ABBR_BACKSPACE_PENDING.swap(false, std::sync::atomic::Ordering::SeqCst)
+                && abbr_session.is_active()
+            {
+                if let Err(e) = commandbox::echo(kf_core::echo::echo_backspace()) {
+                    println!("  ✗ 退格投递失败: {e}");
+                }
+                if let kf_core::session::CharEffect::ShowCandidates(cands) =
+                    abbr_session.backspace(&abbr_table, &abbr_registry)
+                {
+                    let payload = kf_core::resultpayload::candidates_to_payload(&cands, -1);
+                    if let Err(e) = commandbox::post_results(&payload) {
+                        println!("  ✗ 退格后刷新候选失败: {e}");
+                    }
+                }
+            }
+            
             const MAX_CHARS: usize = 32;
             let mut cn = 0;
             while cn < MAX_CHARS {
@@ -2486,6 +2525,11 @@ fn main() {
                     //    `esearchcmd::ESEARCH_ACTIVE` 分支），字符已经由命令框原生接收。
                     //    这里再发一份会变成双份输入 —— 用户打 `a` 出现 `aa`。
                     if let Some(tx) = SESSION_CHAR.get() {
+                        // 🔴 Backspace 单独走标志：它不产生字符（`vk_to_char` 返回 None），
+                        //    但命令框需要一次 WM_CHAR(0x08) 才能删除显示。
+                        if raw.vk == 0x08 {
+                            ABBR_BACKSPACE_PENDING.store(true, std::sync::atomic::Ordering::SeqCst);
+                        }
                         if let Some(ch) = keychar::vk_to_char(raw.vk) {
                             let _ = tx.send(ch);
                         }

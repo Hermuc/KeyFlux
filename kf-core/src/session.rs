@@ -189,6 +189,48 @@ impl InputSession {
         }
     }
 
+    /// 处理退格（删除一个字符并重新判定）。
+    ///
+    /// # 对应 AHK
+    ///
+    /// - `CommandDisplay.ahk:155-157` 的 `EchoBackspace` 负责**投递** WM_CHAR(0x08)；
+    ///   那是命令框显示端**唯一**的删除来源（`CommandDisplay.ahk:132-143` 有反汇编证据：
+    ///   exe 全二进制只有一处 WM_CHAR 比较，退格分支嵌套其中，WM_KEYDOWN 比较点为 0）。
+    /// - 本方法负责**状态**：把缓冲回退一个字符并重新判定候选。
+    ///
+    /// 调用方必须两件都做：先投递 `echo_backspace()`，再调本方法。
+    /// 只做前者 → 显示删了但候选列表还是旧的；只做后者 → 候选更新了但框里文字没删。
+    pub fn backspace(
+        &mut self,
+        table: &CommandTable,
+        registry: &[RegisteredCommand],
+    ) -> CharEffect {
+        let buffer = match &mut self.state {
+            SessionState::Active { buffer, .. } => buffer,
+            // 非 Active（已命中待执行 / 已结束）→ 退格无意义
+            _ => return CharEffect::Continue,
+        };
+        if buffer.pop().is_none() {
+            // 已经是空串：仍要清一次候选（可能上次残留）
+            return CharEffect::ShowCandidates(Vec::new());
+        }
+    
+        // 退格**绝不**触发执行：只可能继续或更新候选。
+        // `decide` 的 Exact/FuzzyExecute 分支在这里一律降级成 Continue ——
+        // 用户按退格是想撤销，不是想执行。
+        match decide(
+            table,
+            registry,
+            &self.scope,
+            buffer,
+            self.suggest_opts,
+            self.fuzzy_opts,
+        ) {
+            AbbrOutcome::Suggest { candidates } => CharEffect::ShowCandidates(candidates),
+            _ => CharEffect::Continue,
+        }
+    }
+
     /// 当前缓冲内容（供调试与测试）。
     pub fn buffer(&self) -> Option<&str> {
         match &self.state {
@@ -410,5 +452,50 @@ mod tests {
     fn finish_delay_is_30ms_not_150() {
         // 实测值：150ms 被用户判为太慢，30ms ≈ 2 帧
         assert_eq!(FINISH_DELAY_MS, 30);
+    }
+
+    /// 🔴 退格必须回退缓冲，且**绝不触发执行**。
+    ///
+    /// 对应 `CommandDisplay.ahk:132-143`：命令框只认 WM_CHAR(0x08) 删除显示，
+    /// 而引擎侧缓冲也要一起回退，否则候选列表和框里的文字对不上。
+    ///
+    /// 关键：退格**不能**触发执行 —— 用户按退格是想撤销，不是想执行。
+    /// `decide` 在退格后可能返回 Exact（比如回退到某个完整缩写），
+    /// 这条测试守住「即使如此也不执行」。
+    #[test]
+    fn backspace_rewinds_buffer_and_never_executes() {
+        // 用不命中任何命令的字符，保持 Active 状态 —— 退格只在 Active 时有意义。
+        //
+        // 命中后状态变 `Ending`（等 150ms 延迟执行），AHK 同款：命中即 `ih.Stop()`
+        // 停钩（`CommandResolver.ahk:196`），退格进不来。所以那条路径不存在。
+        // 用空表：任何字符都不会命中，也不会走模糊容错
+        // （sx 会被 FuzzyStrategy 容错匹配到 sd，那样状态就进 Ending 了）。
+        let (table, registry) = setup(&[]);
+        let mut s = InputSession::new("capslock");
+        s.begin(0);
+
+        let e1 = s.push_char('a', &table, &registry);
+        assert!(!matches!(e1, CharEffect::Pending { .. }), "空表下 a 不该命中");
+        assert_eq!(s.buffer(), Some("a"));
+
+        let e2 = s.push_char('b', &table, &registry);
+        assert!(!matches!(e2, CharEffect::Pending { .. }), "空表下 ab 不该命中");
+        assert_eq!(s.buffer(), Some("ab"));
+
+        // 退格：缓冲回到 "s"，且**绝不**触发执行
+        let e3 = s.backspace(&table, &registry);
+        assert!(!matches!(e3, CharEffect::Pending { .. }), "退格绝不能触发执行");
+        assert_eq!(s.buffer(), Some("a"), "退格后缓冲应回退到 a");
+    }
+
+    /// 空缓冲退格：清空候选，不 panic。
+    #[test]
+    fn backspace_on_empty_buffer_is_safe() {
+        let (table, registry) = setup(&[]);
+        let mut s = InputSession::new("capslock");
+        s.begin(0);
+        let e = s.backspace(&table, &registry);
+        assert_eq!(e, CharEffect::ShowCandidates(Vec::new()), "空缓冲应清候选");
+        assert_eq!(s.buffer(), Some(""), "缓冲保持空串");
     }
 }
