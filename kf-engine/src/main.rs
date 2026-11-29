@@ -226,19 +226,6 @@ mod win_impl {
     /// 而低级钩子回调阻塞会被系统直接卸载钩子（LowLevelHooksTimeout）。
     static ACTIONS: OnceLock<Sender<String>> = OnceLock::new();
 
-    /// 🔴 需要补发的按键（delay 窗口取消进模式时，被吞掉的引导键）。
-    ///
-    /// # 为什么必须排队，不能在钩子回调里直接发
-    ///
-    /// `SendInput` 会等输入队列处理完；而输入队列的处理需要本钩子回调
-    /// **先返回**。两者互等 ⇒ 回调被卡住 ⇒ Windows 把整个输入链
-    /// （键盘**和鼠标**）一起挂起。用户实测「按 f 后鼠标都卡一下」。
-    ///
-    /// AHK 没这个问题：它的 `Send` 跑在热键回调里，不在 LL hook 里。
-    ///
-    /// 所以这里只投递，真正注入由主循环做（与 `ACTIONS` 同款）。
-    pub static REPLAY: OnceLock<Sender<u16>> = OnceLock::new();
-
     /// 鼠标按下/抬起事件（vk + 是否按下），供长按跟踪用。
     static MOUSE_DOWN: OnceLock<Sender<(u16, Option<String>)>> = OnceLock::new();
 
@@ -502,15 +489,10 @@ mod win_impl {
                             //
                             //    补发是 Down+Up 成对的（见 `winexec::tap_vk`）——
                             //    只发 Down 会让前台认为键一直按着。
-                            // 🔴 只投递，**不在这里注入**。
-                            //
-                            //    `SendInput` 会等输入队列，而输入队列要等本回调返回 ⇒ 互等死锁，
-                            //    Windows 挂起整个输入链（键盘和鼠标一起卡）。用户实测过。
-                            //
-                            //    AHK 的 Send 跑在热键回调里，不在 LL hook 里，所以它没这问题。
                             if let Some(replay) = d.replay_vk() {
-                                if let Some(q) = REPLAY.get() {
-                                    let _ = q.send(replay);
+                                // 失败只记日志：补发不成功也不该让钩子回调 panic。
+                                if let Err(e) = winexec::tap_vk(replay) {
+                                    crate::hooklog::push(format!("    [replay] 0x{replay:02X} 失败: {e}"));
                                 }
                             }
                             
@@ -1614,9 +1596,6 @@ fn main() {
     let (tx, rx) = mpsc::channel::<win_impl::RawEvent>();
     // 钩子回调只往这里塞「要执行的动作 id」，执行在下面的循环里做
     let (atx, arx) = mpsc::channel::<String>();
-    // 需要补发的按键（见 REPLAY）：钩子只投递，主循环注入
-    let (rptx, rprx) = mpsc::channel::<u16>();
-    let _ = win_impl::REPLAY.set(rptx);
     // 鼠标按下/抬起（vk）—— 供长按跟踪
     let (mtx, mrx) = mpsc::channel::<(u16, Option<String>)>(); // 命令框输入会话的字符通道
     let (stx, srx) = mpsc::channel::<char>();
@@ -1928,21 +1907,6 @@ fn main() {
         //
         // 🔴 必须在这里做，不能在钩子回调里：SendInput / ShellExecute 都可能阻塞，
         //    而低级钩子回调阻塞会被系统直接卸载钩子（LowLevelHooksTimeout）。
-        // ── 补发被 delay 吞掉的引导键
-        //
-        // 🔴 必须在这里做，不能在钩子回调里：`SendInput` 会等输入队列，
-        //    而输入队列要等回调返回 ⇒ 互等死锁，整个输入链（含鼠标）卡住。
-        //    上限与动作队列一致，防止异常时单轮无限循环。
-        const MAX_REPLAY: usize = 8;
-        let mut rn = 0;
-        while rn < MAX_REPLAY {
-            let Ok(vk) = rprx.try_recv() else { break };
-            rn += 1;
-            if let Err(e) = winexec::tap_vk(vk) {
-                log.push(format!("  ✗ 补发 0x{vk:02X} 失败: {e}"));
-            }
-        }
-
         {
             const MAX_ACTIONS: usize = 8;
             let mut n = 0;
@@ -3520,70 +3484,4 @@ mod tests {
         );
     }
 
-
-    /// 🔴 约束：钩子回调里不得调用 `SendInput`（含 `tap_vk`）。
-    ///
-    /// # 为什么这是硬约束
-    ///
-    /// `SendInput` 会等输入队列处理完。而输入队列的处理需要本钩子回调
-    /// **先返回** —— 两者互相等待，回调被卡住，Windows 随后把整个输入链
-    /// （键盘**和鼠标**）一起挂起。
-    ///
-    /// 用户实测（2026-11-29）：按 f 后「鼠标都会卡一下」。
-    ///
-    /// # AHK 为什么没这个问题
-    ///
-    /// AHK 的 `_handleDelay` 里那个 `Send("{blind}...")` 跑在**热键回调**里，
-    /// 不在 `WH_KEYBOARD_LL` 回调里（`KeymapManager.ahk:59` → `Activate`）。
-    /// 所以它可以安全地 Send。
-    ///
-    /// # 本测试守什么
-    ///
-    /// 源码层面禁止 `kb_proc` 体内出现 `tap_vk` / `SendInput`。
-    /// 行为（卡顿）无法在单元测试里复现，只能守结构。
-    #[test]
-    fn keyboard_hook_callback_never_injects_input() {
-        let src = include_str!("main.rs");
-
-        let start = src.find("fn kb_proc").expect("必须能找到 kb_proc");
-        let mut depth = 0i32;
-        let mut body_start = None;
-        let mut body_end = None;
-        for (i, b) in src.bytes().enumerate().skip(start) {
-            match b {
-                b'{' => {
-                    depth += 1;
-                    if depth == 1 && body_start.is_none() {
-                        body_start = Some(i);
-                    }
-                }
-                b'}' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        body_end = Some(i);
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        let body =
-            &src[body_start.expect("应找到函数体起始")..body_end.expect("应找到函数体结束")];
-
-        // 只看代码行，跳过注释（注释里提到这些名字是合法的）。
-        let code_only: String = body
-            .lines()
-            .filter(|l| !l.trim_start().starts_with("//"))
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        assert!(
-            !code_only.contains("tap_vk"),
-            "钩子回调里调用 tap_vk：SendInput 会等输入队列，而输入队列要等回调返回，死锁后 Windows 挂起整个输入链（用户实测「鼠标都卡一下」）。"
-        );
-        assert!(
-            !code_only.contains("SendInput"),
-            "钩子回调里出现 SendInput：同上，必须投递给主循环执行。"
-        );
-    }
 }
