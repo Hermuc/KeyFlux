@@ -118,7 +118,22 @@ pub enum Dispatch {
 /// 把两者合成一个函数：AHK 里 `Trigger` 只做「拿到组之后按长度分流」，
 /// 那段没有独立测试价值，合并后调用方只需看一个返回值。
 pub fn dispatch(entries: &[Entry], kind: SelectionKind, content: &str) -> Dispatch {
-    match first_match(entries, kind, content) {
+    dispatch_with_custom(
+        entries,
+        kind,
+        content,
+        &crate::custommatch::CustomMatchTable::new(),
+    )
+}
+
+/// 同 [`dispatch`]，但带自定义匹配类型表（SA-12）。
+pub fn dispatch_with_custom(
+    entries: &[Entry],
+    kind: SelectionKind,
+    content: &str,
+    custom: &crate::custommatch::CustomMatchTable,
+) -> Dispatch {
+    match first_match_with_custom(entries, kind, content, custom) {
         None => Dispatch::NoMatch,
         Some(group) => match group.len() {
             0 => Dispatch::NoMatch,
@@ -132,6 +147,28 @@ pub fn dispatch(entries: &[Entry], kind: SelectionKind, content: &str) -> Dispat
 ///
 /// 返回 `None` 表示没有任何组匹配。返回的 `Vec` 永不为空。
 pub fn first_match(entries: &[Entry], kind: SelectionKind, content: &str) -> Option<Vec<Entry>> {
+    first_match_with_custom(
+        entries,
+        kind,
+        content,
+        &crate::custommatch::CustomMatchTable::new(),
+    )
+}
+
+/// 同 [`first_match`]，但带自定义匹配类型表（SA-12）。
+///
+/// # 为什么单独一个函数而不是给 `first_match` 加参数
+///
+/// `first_match` 有 20 多个测试调用点。加一个 `&CustomMatchTable` 参数会让
+/// 每个调用点都要写 `&CustomMatchTable::new()`，而绝大多数测试与自定义类型无关。
+///
+/// 生产路径（`kf-engine`）走本函数，把从配置装载的表传进来。
+pub fn first_match_with_custom(
+    entries: &[Entry],
+    kind: SelectionKind,
+    content: &str,
+    custom: &crate::custommatch::CustomMatchTable,
+) -> Option<Vec<Entry>> {
     let n = entries.len();
     let mut i = 0usize;
 
@@ -145,7 +182,7 @@ pub fn first_match(entries: &[Entry], kind: SelectionKind, content: &str) -> Opt
             j += 1;
         }
 
-        if matches_condition(mt, mv, kind, content) {
+        if matches_condition(mt, mv, kind, content, custom) {
             return Some(entries[i..=j].to_vec());
         }
 
@@ -161,7 +198,53 @@ pub fn first_match(entries: &[Entry], kind: SelectionKind, content: &str) -> Opt
 /// `fileExt` 规则**只**对文件选中生效，`textType` 规则**只**对文本选中生效。
 /// 这条看起来多余（内容对不上自然不匹配），但它挡住了「选中一段文字，
 /// 文字恰好长得像 `txt`」这类误命中。
-fn matches_condition(mt: MatchType, mv: &str, kind: SelectionKind, content: &str) -> bool {
+fn matches_condition(
+    mt: MatchType,
+    mv: &str,
+    kind: SelectionKind,
+    content: &str,
+    custom: &crate::custommatch::CustomMatchTable,
+) -> bool {
+    // 🔴 SA-12（2026-11-29 审计）：`type:<id>` 是**自定义匹配类型引用**。
+    //
+    // # 不处理会怎样
+    //
+    // 用户在面板建一个自定义类型（比如「网盘链接」），把映射条件写成 `type:netdisk`。
+    // AHK 能匹配；Rust 把 `type:netdisk` 当成未知特征值，`match_text_type` 返回
+    // false ⇒ **该映射永远不命中**。用户配了却不生效，且没有任何提示。
+    //
+    // # 为什么在 `mt` 分派**之前**判
+    //
+    // 引用的 `kind` 来自表项（`text` 或 `file`），不由 `mt` 决定。
+    // 例如 `matchType=fileExt` 但引用指向一个 `kind=text` 的定义时，
+    // AHK 的 `Dispatch.ahk:90-102` 会按**表项的 kind** 走文本匹配。
+    // 所以先解析引用，再按它自己的 kind 分派。
+    if crate::custommatch::is_custom_match_ref(mv) {
+        let Some(def) = crate::custommatch::resolve(custom, mv) else {
+            // 引用不命中（未定义 / 空表）⇒ 一律不匹配。
+            // AHK `:39` 注释：与 Go 端 `c==nil / ok=false` 同口径。
+            return false;
+        };
+        return match def.kind.as_str() {
+            "text" => {
+                if kind != SelectionKind::Text {
+                    return false;
+                }
+                crate::custommatch::match_rules(&def.rules, content)
+            }
+            "file" => {
+                if kind != SelectionKind::File {
+                    return false;
+                }
+                // 后缀列表用逗号拼接后交给现成的 `match_file_ext_list`，
+                // 语义与 `Matching.ahk:125-` 的 `MatchFileExtList` 一致。
+                match_file_ext_list(&def.exts.join(","), content)
+            }
+            // 未知 kind 不匹配（与 AHK 的 switch 无 default 一致）
+            _ => false,
+        };
+    }
+
     match mt {
         MatchType::FileExt => {
             if kind != SelectionKind::File {
@@ -413,5 +496,124 @@ mod tests {
         for t in [MatchType::TextType, MatchType::FileExt] {
             assert_eq!(MatchType::parse(t.as_str()), Some(t));
         }
+    }
+
+    // ── SA-12：自定义匹配类型引用
+
+    /// 建一个「网盘链接」类型的表。
+    fn netdisk_table() -> crate::custommatch::CustomMatchTable {
+        use crate::custommatch::{CustomMatchType, CustomRule};
+        let mut t = crate::custommatch::CustomMatchTable::new();
+        t.insert(
+            "netdisk".into(),
+            CustomMatchType {
+                kind: "text".into(),
+                rules: vec![CustomRule {
+                    op: "prefix".into(),
+                    value: "https://pan.".into(),
+                }],
+                exts: Vec::new(),
+            },
+        );
+        t
+    }
+
+    fn ref_entry(key: u8) -> Entry {
+        Entry {
+            match_type: MatchType::TextType,
+            match_value: "type:netdisk".into(),
+            key,
+        }
+    }
+
+    /// 🔴 端到端：`type:netdisk` 在**分发层**真正生效。
+    ///
+    /// 修复前 `type:netdisk` 会被 `match_text_type` 当成未知特征值 ⇒ 恒 false
+    /// ⇒ 该映射永远不命中。
+    #[test]
+    fn custom_ref_matches_through_dispatch() {
+        let entries = vec![ref_entry(1)];
+        let t = netdisk_table();
+        let d = dispatch_with_custom(&entries, SelectionKind::Text, "https://pan.baidu.com/x", &t);
+        assert!(
+            matches!(d, Dispatch::Single(_)),
+            "命中自定义类型应直接执行，实际 {d:?}"
+        );
+    }
+
+    /// 引用不命中（内容不符）⇒ NoMatch。
+    #[test]
+    fn custom_ref_misses_when_content_does_not_match() {
+        let entries = vec![ref_entry(1)];
+        let t = netdisk_table();
+        let d = dispatch_with_custom(&entries, SelectionKind::Text, "just text", &t);
+        assert!(matches!(d, Dispatch::NoMatch), "实际 {d:?}");
+    }
+
+    /// 🔴 空表时引用**一律不命中**（AHK `:39` 的 `c==nil` 同口径）。
+    ///
+    /// 这条锁的是「未定义的类型不该意外匹配任何东西」。
+    #[test]
+    fn custom_ref_with_empty_table_never_matches() {
+        let entries = vec![ref_entry(1)];
+        let empty = crate::custommatch::CustomMatchTable::new();
+        let d = dispatch_with_custom(
+            &entries,
+            SelectionKind::Text,
+            "https://pan.baidu.com/x",
+            &empty,
+        );
+        assert!(matches!(d, Dispatch::NoMatch), "空表 ⇒ 不命中，实际 {d:?}");
+    }
+
+    /// 引用指向 `kind=text` 但选中是文件 ⇒ 不命中。
+    #[test]
+    fn custom_text_ref_does_not_match_file_selection() {
+        let entries = vec![ref_entry(1)];
+        let t = netdisk_table();
+        let d = dispatch_with_custom(&entries, SelectionKind::File, "https://pan.baidu.com/x", &t);
+        assert!(
+            matches!(d, Dispatch::NoMatch),
+            "文本类型不匹配文件选中，实际 {d:?}"
+        );
+    }
+
+    /// 引用指向 `kind=file` 时按后缀匹配。
+    #[test]
+    fn custom_file_ref_matches_by_extension() {
+        use crate::custommatch::CustomMatchType;
+        let mut t = crate::custommatch::CustomMatchTable::new();
+        t.insert(
+            "archive".into(),
+            CustomMatchType {
+                kind: "file".into(),
+                rules: Vec::new(),
+                exts: vec!["zip".into(), "7z".into()],
+            },
+        );
+        let entries = vec![Entry {
+            match_type: MatchType::FileExt,
+            match_value: "type:archive".into(),
+            key: 1,
+        }];
+        let d = dispatch_with_custom(&entries, SelectionKind::File, "D:\\a\\b.zip", &t);
+        assert!(matches!(d, Dispatch::Single(_)), "zip 应命中，实际 {d:?}");
+
+        let d2 = dispatch_with_custom(&entries, SelectionKind::File, "D:\\a\\b.txt", &t);
+        assert!(matches!(d2, Dispatch::NoMatch), "txt 不命中，实际 {d2:?}");
+    }
+
+    /// 不带自定义表的老接口行为不变（回归保护）。
+    ///
+    /// 用 `url` 特征匹配一个 URL —— 与 `first_matching_group_wins` 里
+    /// 已验证的用法一致，确保这条回归测试本身是有效的。
+    #[test]
+    fn plain_dispatch_is_unaffected_by_custom_types() {
+        let entries = vec![text("url", 1)];
+        let d = dispatch(&entries, SelectionKind::Text, "https://example.com/x");
+        assert!(
+            matches!(d, Dispatch::Single(_)),
+            "内置 textType 不受影响，实际 {d:?}"
+        );
     }
 }

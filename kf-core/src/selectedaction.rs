@@ -182,8 +182,30 @@ pub enum Decision {
 /// 后者返回 `Dispatch`（带 `Entry`），本函数把它映射回 `Rule`。
 /// 多一层转换是为了让调用方拿到完整规则而不是裸 `Entry` —— 执行需要 `action`。
 pub fn decide(rules: &[Rule], kind: SelectionKind, content: &str) -> Decision {
+    decide_with_custom(
+        rules,
+        kind,
+        content,
+        &crate::custommatch::CustomMatchTable::new(),
+    )
+}
+
+/// 同 [`decide`]，但带自定义匹配类型表（SA-12）。
+///
+/// # 为什么单独一个函数而不是给 `decide` 加参数
+///
+/// `decide` 有既有调用点与测试。加参数会让它们都要写空表，
+/// 而绝大多数与自定义类型无关。
+///
+/// 生产路径（`kf-engine`）走本函数，把从配置装载的表传进来。
+pub fn decide_with_custom(
+    rules: &[Rule],
+    kind: SelectionKind,
+    content: &str,
+    custom: &crate::custommatch::CustomMatchTable,
+) -> Decision {
     let entries: Vec<Entry> = rules.iter().map(|r| r.entry.clone()).collect();
-    match crate::sadispatch::dispatch(&entries, kind, content) {
+    match crate::sadispatch::dispatch_with_custom(&entries, kind, content, custom) {
         Dispatch::NoMatch => Decision::NoMatch,
         Dispatch::Single(e) => match find_rule(rules, &e) {
             Some(r) => Decision::Run(r.clone()),

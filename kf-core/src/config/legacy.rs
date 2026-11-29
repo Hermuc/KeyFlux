@@ -191,6 +191,48 @@ pub struct Options {
     /// 配置版本
     #[serde(default, rename = "keyfluxVersion")]
     pub version: String,
+    /// 自定义匹配类型表（SA-12）：`id` → 定义。
+    ///
+    /// # 🔴 这个字段曾经缺失（2026-11-29 审计 SA-12）
+    ///
+    /// 用户在设置面板建一个「自定义文本类型」（比如「网盘链接」），
+    /// 再把映射条件写成 `type:netdisk`。生成端会把它渲染进配置；
+    /// 但 Rust 引擎没有这个字段 ⇒ 表为空 ⇒ `type:netdisk` 解析不到
+    /// ⇒ **该映射永远不命中**。
+    ///
+    /// 表现是「配了却不生效」，用户无从判断是自己写错了还是程序不支持。
+    ///
+    /// 实测 `data/config.json` 当前没有这个键，所以是潜伏缺陷。
+    /// 用 `BTreeMap` 保持顺序稳定（日志与测试可复现）。
+    #[serde(default, rename = "customMatchTypes")]
+    pub custom_match_types: std::collections::BTreeMap<String, CustomMatchTypeDef>,
+}
+
+/// 自定义匹配类型定义（配置里的 `options.customMatchTypes.<id>`）。
+///
+/// 字段名与生成端 `model.rs` 对齐：`kind` / `rules` / `exts`。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CustomMatchTypeDef {
+    /// `"text"` 或 `"file"`。
+    #[serde(default)]
+    pub kind: String,
+    /// 文本规则（`kind == "text"` 时使用）。
+    #[serde(default)]
+    pub rules: Vec<CustomMatchRuleDef>,
+    /// 后缀列表（`kind == "file"` 时使用）。
+    #[serde(default)]
+    pub exts: Vec<String>,
+}
+
+/// 一条自定义匹配规则。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CustomMatchRuleDef {
+    /// 算子：`equals` / `prefix` / `suffix` / `contains`。
+    #[serde(default)]
+    pub op: String,
+    /// 比较值。
+    #[serde(default)]
+    pub value: String,
 }
 
 /// 窗口组定义。

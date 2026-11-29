@@ -73,6 +73,7 @@ pub mod clipboard;
 pub mod clipboard_win;
 pub mod commandresolver;
 pub mod config;
+pub mod custommatch;
 pub mod desktopwin;
 pub mod echo;
 pub mod enginehost;
