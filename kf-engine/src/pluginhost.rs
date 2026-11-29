@@ -291,6 +291,33 @@ pub fn read_bool_setting(settings: &std::path::Path, scope_id: &str, key: &str) 
     Some(v.trim() == "true")
 }
 
+/// 读一个「字符串列表」设置项（QS-02）。
+///
+/// # 存储形态
+///
+/// `plugin-settings.json` 里存的是**一个字符串**，多项以 `\n` 或 `,` 分隔
+/// （与 AHK 的 `excludedPrefixes` 一致 —— 它是个数组，但设置面板存成文本）。
+///
+/// 所以这里按两种分隔符都切：用户可能在面板里换行写，也可能逗号写。
+/// 空行与纯空白项被丢掉（否则空前缀会命中一切路径）。
+pub fn read_string_list_setting(
+    settings: &std::path::Path,
+    scope_id: &str,
+    key: &str,
+) -> Option<Vec<String>> {
+    use kf_core::pluginconfig::{FsStore, PluginConfig, PluginScope};
+
+    let scope = PluginScope::new(scope_id).ok()?;
+    let cfg = PluginConfig::new(FsStore::new(settings));
+    let raw = cfg.get(&scope, key).ok()??;
+    let items: Vec<String> = raw
+        .split(['\n', ','])
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    Some(items)
+}
+
 /// 供主循环复用：QuickSwitch 历史文件路径。
 ///
 /// 🔴 必须走同一个函数，不能在两处各拼一次路径 ——

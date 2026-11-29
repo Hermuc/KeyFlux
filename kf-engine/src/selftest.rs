@@ -222,7 +222,8 @@ pub(crate) fn run_qs_poll_test(config_path: &str) {
     println!("  历史文件: {}", hist.display());
     for i in 0..12 {
         let fg = crate::quickswitchpoll::sample_foreground();
-        let out = crate::quickswitchpoll::poll_once(&mut st, true, Some(hist.as_path()));
+        // 自检**不**自动跳转：它会真的发 Alt+D + SendText，打到用户当前窗口。
+        let out = crate::quickswitchpoll::poll_once(&mut st, true, Some(hist.as_path()), None);
         println!(
             "  [{:>2}] hwnd=0x{:x} dialog={} explorer={} -> {} ({})",
             i + 1,

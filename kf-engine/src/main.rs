@@ -54,6 +54,7 @@ mod collecttext;
 mod commandbox;
 mod dialoginspector;
 mod esearchcmd;
+mod folderdirs;
 mod hooklog;
 mod hosts;
 mod keychar;
@@ -2190,6 +2191,20 @@ fn main() {
     //    而配置缺失/写错是偶发的；不该因此让整个功能静默关闭。
     let qs_auto_show =
         pluginhost::read_bool_setting(&settings_path, "quick_switch", "autoShow").unwrap_or(true);
+    // 🔴 QS-03：自动跳转的两个开关，默认值与 `QuickSwitch.ahk:45-46` 一致。
+    //
+    // 打开型默认 **true**（打开对话框就落在上次的目录 —— 这是插件招牌行为）；
+    // 保存型默认 **false**（自动跳目录会让用户在没确认的情况下存到别处）。
+    let qs_auto_jump_open =
+        pluginhost::read_bool_setting(&settings_path, "quick_switch", "autoJumpOpen")
+            .unwrap_or(true);
+    let qs_auto_jump_save =
+        pluginhost::read_bool_setting(&settings_path, "quick_switch", "autoJumpSave")
+            .unwrap_or(false);
+    // QS-02：排除前缀（`excludedPrefixes`），自动跳转与候选过滤共用。
+    let qs_excluded =
+        pluginhost::read_string_list_setting(&settings_path, "quick_switch", "excludedPrefixes")
+            .unwrap_or_default();
 
     // 🔴 目录要交给宿主：插件动作要读写自己的数据文件（如 history.tsv），
     //    而 `run_entry` 只有 `ApiView`（权限信息），拿不到路径。
@@ -3290,7 +3305,12 @@ fn main() {
             &mut qs_poll,
             &mut qs_state,
             &qs_history,
-            qs_auto_show,
+            &QuickSwitchCfg {
+                auto_show: qs_auto_show,
+                auto_jump_open: qs_auto_jump_open,
+                auto_jump_save: qs_auto_jump_save,
+                excluded: &qs_excluded,
+            },
             &mut TipPair {
                 state: &mut tip,
                 renderer: &mut tip_renderer,
@@ -3763,6 +3783,24 @@ fn expand_if_needed(plan: ActionPlan) -> Result<ActionPlan, String> {
 /// 两个参数直接传会让 `pump_quickswitch` 涨到 8 个参数，
 /// 超过 clippy 的 `too_many_arguments` 阈值（7）。
 /// 打包成一个借用结构既解决计数，也表达「这两者必须成对使用」。
+/// QuickSwitch 的配置集合。
+///
+/// # 为什么打包
+///
+/// `pump_quickswitch` 原本已 7 个参数（clippy 上限），QS-02/QS-03 又要
+/// 加三个（两个开关 + 排除前缀）—— 直接加会到 10 个。
+/// 打成一个只读结构既解决计数，也表达「这些是同一份配置的几项」。
+struct QuickSwitchCfg<'a> {
+    /// `autoShow`：对话框出现时自动显示浮层。
+    auto_show: bool,
+    /// `autoJumpOpen`：打开型对话框自动跳到上次目录。
+    auto_jump_open: bool,
+    /// `autoJumpSave`：保存型对话框自动跳（默认关）。
+    auto_jump_save: bool,
+    /// `excludedPrefixes`：自动跳转与候选过滤共用的排除前缀。
+    excluded: &'a [String],
+}
+
 struct TipPair<'a> {
     state: &'a mut kf_core::inputtip::TipState,
     renderer: &'a mut tipwin::WinTipRenderer,
@@ -3785,7 +3823,7 @@ fn pump_quickswitch(
     qs_poll: &mut quickswitchpoll::PollScheduler,
     qs_state: &mut quickswitchui::PollState,
     qs_history: &std::path::Path,
-    qs_auto_show: bool,
+    qs_cfg: &QuickSwitchCfg<'_>,
     tip: &mut TipPair<'_>,
     log: &mut LogSink,
 ) {
@@ -3826,10 +3864,34 @@ fn pump_quickswitch(
     // 🔴 这里只做「到点了吗」的判断（每轮 5ms 一次，很便宜）；
     //    真正的采样与采集按 800ms 节拍跑。
     if qs_poll.should_poll(Instant::now()) {
-        // `autoShow` 在启动时读一次（见上方 `qs_auto_show`）。
+        // `autoShow` 在启动时读一次（见上方 `qs_cfg.auto_show`）。
         // 🔴 不在这里每 800ms 读配置文件：那是周期性磁盘 IO，
         //    而设置改动本来就要重载引擎才生效（与其他设置一致）。
-        let outcome = quickswitchpoll::poll_once(qs_state, qs_auto_show, Some(qs_history));
+        // 🔴 QS-03：自动跳转配置（`plugin.json` 的两个设置项）。
+        //
+        // 默认值与 `QuickSwitch.ahk:45-46` 一致：打开型 true、保存型 false。
+        // 保存型默认关是**刻意**的 —— 保存对话框自动跳目录会让用户
+        // 在没确认的情况下把文件存到别处。
+        let aj_cfg = quickswitchpoll::AutoJumpConfig {
+            open: qs_cfg.auto_jump_open,
+            save: qs_cfg.auto_jump_save,
+        };
+        // 目标 = 最后一次前台的资源管理器目录（AHK 的 `HistLastForegroundExplorerDir`）。
+        // 本层拿不到 Shell COM 枚举，退化为「历史里最近的一条」—— 见下方说明。
+        let aj_target = qs_state.last_explorer_dir();
+        let aj_ctx = quickswitchpoll::AutoJumpCtx {
+            cfg: aj_cfg,
+            target: aj_target.as_deref(),
+            excluded: qs_cfg.excluded,
+            collect_enabled: true,
+            already_jumped: qs_state.auto_jumped(),
+        };
+        let outcome =
+            quickswitchpoll::poll_once(qs_state, qs_cfg.auto_show, Some(qs_history), Some(aj_ctx));
+        // 跳成功 = 这个对话框实例不再跳（AHK 的 `QSSTATE.autoJumped := true`）。
+        if matches!(&outcome.auto_jump, Some((_, true))) {
+            qs_state.mark_auto_jumped();
+        }
         // ── 落副作用：显示/隐藏浮层
         //
         // 🔴 这里才真正建窗。`poll_once` 只判断「该做什么」，

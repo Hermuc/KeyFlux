@@ -21,6 +21,9 @@ windows = { version = "=0.62.2", features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Variant",
+    # QS-02：Shell.Application 枚举要 VARIANT / DISPPARAMS / IDispatch::Invoke。
+    # 这几个类型在 windows crate 里被 Win32_System_Ole 门控（见 Variant/mod.rs:742）。
+    "Win32_System_Ole",
     "Win32_Security",
     "Win32_System_Console",
     "Win32_System_DataExchange",

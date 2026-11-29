@@ -307,6 +307,13 @@ pub struct PollState {
     dialog_hwnd: isize,
     last_explorer_fg: isize,
     overlay_visible: bool,
+    /// 🔴 QS-03：本对话框实例是否已自动跳转过。
+    ///
+    /// 对应 AHK `QSSTATE.autoJumped`（`QuickSwitch.ahk:177` 在新对话框出现时
+    /// 重置为 `false`，`:257` 跳过后置 `true`）。
+    ///
+    /// 没有它，每次轮询都会尝试跳转 —— 用户手动换目录后又被拽回去。
+    auto_jumped: bool,
 }
 
 impl PollState {
@@ -325,6 +332,25 @@ impl PollState {
 
     pub fn dialog_hwnd(&self) -> isize {
         self.dialog_hwnd
+    }
+
+    /// 本对话框实例是否已自动跳转过（QS-03）。
+    pub fn auto_jumped(&self) -> bool {
+        self.auto_jumped
+    }
+
+    /// 标记「本对话框实例已自动跳过」。
+    pub fn mark_auto_jumped(&mut self) {
+        self.auto_jumped = true;
+    }
+
+    /// 自动跳转的目标：最后一次前台的资源管理器目录（QS-02 提供）。
+    ///
+    /// 返回 `None` 时 `decide_auto_jump` 会判「没有目标目录」并跳过。
+    /// 这里查 [`crate::folderdirs::last_foreground_dir`] 而不是缓存进字段：
+    /// 那个状态由定时器更新，本结构不需要再存一份。
+    pub fn last_explorer_dir(&self) -> Option<String> {
+        crate::folderdirs::last_foreground_dir()
     }
 
     /// 推进一个 tick，返回该做的事。
@@ -351,6 +377,11 @@ impl PollState {
         if self.dialog_hwnd != fg.hwnd {
             self.dialog_hwnd = fg.hwnd;
             self.overlay_visible = false;
+            // 🔴 QS-03：新对话框实例 —— 重置「已自动跳过」标记。
+            //
+            // 对应 AHK `QuickSwitch.ahk:177` 的 `QSSTATE.autoJumped := false`。
+            // 不清零的话，用户关掉一个对话框再开另一个，第二个就不会自动跳了。
+            self.auto_jumped = false;
             return PollAction::Collect;
         }
 

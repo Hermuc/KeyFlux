@@ -159,6 +159,10 @@ pub struct PollOutcome {
     ///
     /// 空 = 历史为空，或本层没有历史文件路径。
     pub candidates: Vec<kf_core::quickswitch::rank::Candidate>,
+    /// 🔴 QS-03：自动跳转结果 `(目标目录, 是否成功)`。
+    ///
+    /// `None` = 本次没尝试跳转（不是 `Collect`、或自检路径没开）。
+    pub auto_jump: Option<(String, bool)>,
 }
 
 impl PollOutcome {
@@ -182,14 +186,126 @@ impl PollOutcome {
     }
 }
 
+/// 自动跳转的判定结果。
+///
+/// 拆成纯函数是为了**可测**：真正的 `jump_to` 会发 Alt+D + SendText + Enter，
+/// 在测试里跑会打到用户正在输入的东西上。判定逻辑（该不该跳、跳到哪）
+/// 与执行（怎么跳）分开，前者能单测，后者只有一行调用。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AutoJump {
+    /// 该跳，目标是这个目录。
+    Go(String),
+    /// 不跳，原因是这个。
+    Skip(&'static str),
+}
+
+/// 自动跳转的配置（对应 `plugin.json` 的两个设置项）。
+#[derive(Debug, Clone, Copy)]
+pub struct AutoJumpConfig {
+    /// 打开型对话框（FileOpen / FolderPicker）是否自动跳。
+    pub open: bool,
+    /// 保存型对话框（FileSave）是否自动跳。
+    pub save: bool,
+}
+
+/// 自动跳转的运行时上下文。
+///
+/// 与 [`AutoJumpConfig`] 分开：那个是**用户配置**（开关），
+/// 这个是**此刻的状态**（目标目录、排除前缀、是否已跳过）。
+pub struct AutoJumpCtx<'a> {
+    /// 用户配置的两个开关。
+    pub cfg: AutoJumpConfig,
+    /// 目标目录（AHK 的 `HistLastForegroundExplorerDir()`）。
+    pub target: Option<&'a str>,
+    /// 排除前缀（`excludedPrefixes`）。
+    pub excluded: &'a [String],
+    /// 采集是否启用（`collectEnabled`）。
+    pub collect_enabled: bool,
+    /// 本对话框实例是否已经自动跳过。
+    pub already_jumped: bool,
+}
+
+/// 决定要不要自动跳转（对应 AHK `_QuickSwitchTryAutoJump`，`QuickSwitch.ahk:233-262`）。
+///
+/// # AHK 的完整判定顺序（逐条照抄，顺序有意义）
+///
+/// ```text
+/// 1. 已经跳过（autoJumped）或采集关闭  → 不跳
+/// 2. 不是文件对话框                    → 不跳
+/// 3. 打开型 且 autoJumpOpen=false      → 不跳
+/// 4. 保存型 且 autoJumpSave=false      → 不跳
+/// 5. 目标为空 或 目标 == 当前目录       → 不跳
+/// 6. 目标命中排除前缀                   → 不跳
+/// 7. 目标目录不存在                     → 不跳
+/// 否则跳。
+/// ```
+///
+/// # 第 5 条为什么有「目标 == 当前目录」
+///
+/// 对话框已经在那个目录时再跳一次是**纯抖动**：会闪一下、可能清掉用户
+/// 已经输入的过滤词。AHK 原文：`if (target = "" || target = QSSTATE.dialogDir)`。
+pub fn decide_auto_jump(
+    kind: dialoginspector::DialogKind,
+    dialog_dir: Option<&str>,
+    target: Option<&str>,
+    excluded: &[String],
+    cfg: AutoJumpConfig,
+    already_jumped: bool,
+    collect_enabled: bool,
+) -> AutoJump {
+    if already_jumped {
+        return AutoJump::Skip("同一对话框已自动跳过");
+    }
+    if !collect_enabled {
+        return AutoJump::Skip("采集已关闭");
+    }
+    let is_open = matches!(
+        kind,
+        dialoginspector::DialogKind::FileOpen | dialoginspector::DialogKind::FolderPicker
+    );
+    let is_save = kind == dialoginspector::DialogKind::FileSave;
+    if !is_open && !is_save {
+        return AutoJump::Skip("不是文件对话框");
+    }
+    if is_open && !cfg.open {
+        return AutoJump::Skip("autoJumpOpen 关闭");
+    }
+    if is_save && !cfg.save {
+        return AutoJump::Skip("autoJumpSave 关闭");
+    }
+
+    let Some(t) = target else {
+        return AutoJump::Skip("没有目标目录");
+    };
+    if t.is_empty() {
+        return AutoJump::Skip("没有目标目录");
+    }
+    if dialog_dir == Some(t) {
+        return AutoJump::Skip("对话框已在该目录");
+    }
+    if kf_core::quickswitch::history::is_excluded(t, excluded) {
+        return AutoJump::Skip("目标命中排除前缀");
+    }
+    if !std::path::Path::new(t).is_dir() {
+        return AutoJump::Skip("目标目录不存在");
+    }
+    AutoJump::Go(t.to_string())
+}
 /// 跑一次轮询：采样 → 状态机 → 落副作用。
 ///
 /// `history_file` 为 `None` 时只做状态推进，不读历史
 /// （用于 `--qs-poll-test` 这类不需要真实数据的自检）。
+/// # 自动跳转（QS-03）
+///
+/// `auto_jump` 为 `None` 时完全不跳（自检路径用）。
+/// 给 `Some` 时在 `Collect` 分支执行一次 —— 对应 AHK 的
+/// `_QuickSwitchCollect(h)` 之后紧跟 `_QuickSwitchTryAutoJump(h)`
+/// （`QuickSwitch.ahk:185-186`）。
 pub fn poll_once(
     state: &mut PollState,
     auto_show: bool,
     history_file: Option<&std::path::Path>,
+    auto_jump: Option<AutoJumpCtx<'_>>,
 ) -> PollOutcome {
     let fg = sample_foreground();
     let action = state.tick(fg, auto_show);
@@ -204,20 +320,75 @@ pub fn poll_once(
             //    不是「浮层该显示哪几条、按什么顺序」。浮层要渲染的是后者。
             //    两者在历史很长时完全不同（浮层只显示前 N 条）。
             let cands = history_file.map(build_candidates).unwrap_or_default();
+
+            // 🔴 QS-03：自动跳转。AHK 在 `_QuickSwitchCollect` 之后立刻调
+            // `_QuickSwitchTryAutoJump`（`QuickSwitch.ahk:185-186`）。
+            //
+            // 只在新对话框出现时（`Collect`）判定 —— 那是 `autoJumped`
+            // 被重置的同一时刻，与 AHK 的 `:177` 一致。
+            if let Some(ctx) = auto_jump {
+                let kind = dialoginspector::classify_window(hwnd);
+                match decide_auto_jump(
+                    kind,
+                    rd.path.as_deref(),
+                    ctx.target,
+                    ctx.excluded,
+                    ctx.cfg,
+                    ctx.already_jumped,
+                    ctx.collect_enabled,
+                ) {
+                    AutoJump::Go(target) => {
+                        // 失败不致命：目录可能在判定与执行之间被删。
+                        // 记在 outcome 里由调用方写日志。
+                        let ok = dialoginspector::jump_to(hwnd, &target).is_ok();
+                        let mut out = PollOutcome {
+                            action,
+                            dialog_dir: rd.path,
+                            candidate_count: cands.len(),
+                            candidates: cands,
+                            auto_jump: Some((target, ok)),
+                        };
+                        // 跳成功后目录变了 —— 报告新目录，避免下一跳又判「已在该目录」。
+                        if ok {
+                            out.dialog_dir =
+                                Some(dialoginspector::read_dir(hwnd).path.unwrap_or_default());
+                        }
+                        return out;
+                    }
+                    AutoJump::Skip(why) => {
+                        // 不跳也要留痕：用户报「没自动跳」时这是唯一线索。
+                        eprintln!("  [qs] 自动跳转跳过: {why}");
+                    }
+                }
+            }
+
             PollOutcome {
                 action,
                 dialog_dir: rd.path,
                 candidate_count: cands.len(),
                 candidates: cands,
+                auto_jump: None,
             }
         }
-        PollAction::NoteExplorer => PollOutcome {
-            action,
-            dialog_dir: None,
-            // 资源管理器目录要靠 Shell COM 枚举，本层不做 —— 见模块文档。
-            candidate_count: 0,
-            candidates: Vec::new(),
-        },
+        PollAction::NoteExplorer => {
+            // 🔴 QS-02：记录「当前前台资源管理器目录」。
+            //
+            // 这是**唯一**的写入点，对应 AHK `HistNoteForegroundExplorer`
+            // （`FolderHistory.ahk:40-60`）。两个消费方都靠它：
+            //   · 候选排序把「当前打开的文件夹」以「刚访问」身份排第一
+            //   · QS-03 自动跳转的目标目录
+            //
+            // 放在这里而不是主循环别处：`NoteExplorer` 恰好就是「前台换成
+            // 另一个资源管理器窗口」这个事件，与 AHK 的调用时机一致。
+            crate::folderdirs::note_foreground_explorer();
+            PollOutcome {
+                action,
+                dialog_dir: None,
+                candidate_count: 0,
+                candidates: Vec::new(),
+                auto_jump: None,
+            }
+        }
         // 🔴 浮层要显示时**必须把候选带过去**。
         //
         //    早先这里返回空 `candidates`（当时渲染层还没接，只表达「该显示了」）。
@@ -236,6 +407,7 @@ pub fn poll_once(
                 dialog_dir: dir,
                 candidate_count: cands.len(),
                 candidates: cands,
+                auto_jump: None,
             }
         }
         PollAction::HideOverlay | PollAction::None => PollOutcome {
@@ -243,6 +415,7 @@ pub fn poll_once(
             dialog_dir: None,
             candidate_count: 0,
             candidates: Vec::new(),
+            auto_jump: None,
         },
     }
 }
@@ -250,8 +423,11 @@ pub fn poll_once(
 /// 读历史并排出候选（推荐序）。
 ///
 /// 对应 AHK 的 `_QuickSwitchCollect`（`QuickSwitch.ahk:200-229`）里
-/// 「载历史 → 排序」那一段。**不含**资源管理器目录注入
-/// （那需要 Shell COM 枚举，见模块文档的已知缺口）。
+/// 「载历史 → 排序」那一段。
+///
+/// 🔴 QS-02：**包含**资源管理器目录注入。`rank_recent` 的 `explorer_dir`
+/// 参数原先传 `None`，所以「当前打开的文件夹」拿不到「刚访问」加成 ——
+/// 用户在资源管理器里刚看的那个目录不会排在候选第一位。
 ///
 /// # 为什么读失败返回空而不是报错
 ///
@@ -271,9 +447,11 @@ fn build_candidates(hist: &std::path::Path) -> Vec<kf_core::quickswitch::rank::C
     }
     // 时间文案：`MM-dd` 的最后一级。
     // 🔴 与 `pluginhost` 用同一个 `month_day`，避免两处各算一套日期。
+    // 当前前台资源管理器目录：有则加成，无则退化（不加成，不报错）。
+    let explorer = crate::folderdirs::last_foreground_dir();
     rank::rank_recent(
         &store,
-        None,
+        explorer.as_deref(),
         crate::pluginhost::now_unix(),
         &rank::ZhText,
         crate::pluginhost::month_day,
@@ -349,6 +527,194 @@ mod tests {
         assert_eq!(PollScheduler::new(800).interval_ms(), 800);
     }
 
+    // ── QS-03：自动跳转判定
+
+    fn cfg(open: bool, save: bool) -> AutoJumpConfig {
+        AutoJumpConfig { open, save }
+    }
+
+    /// 正常路径：打开型对话框 + 开关开 + 目标合法 → 跳。
+    #[test]
+    fn auto_jump_goes_for_open_dialog_when_enabled() {
+        let dir = std::env::temp_dir();
+        let t = dir.to_string_lossy().to_string();
+        let r = decide_auto_jump(
+            dialoginspector::DialogKind::FileOpen,
+            Some(r"D:\other"),
+            Some(&t),
+            &[],
+            cfg(true, false),
+            false,
+            true,
+        );
+        assert_eq!(r, AutoJump::Go(t));
+    }
+
+    /// 🔴 `autoJumpOpen = false` 时打开型不跳（用户关掉了这个行为）。
+    #[test]
+    fn auto_jump_respects_open_switch() {
+        let dir = std::env::temp_dir();
+        let t = dir.to_string_lossy().to_string();
+        let r = decide_auto_jump(
+            dialoginspector::DialogKind::FileOpen,
+            None,
+            Some(&t),
+            &[],
+            cfg(false, true),
+            false,
+            true,
+        );
+        assert_eq!(r, AutoJump::Skip("autoJumpOpen 关闭"));
+    }
+
+    /// 🔴 保存型默认关（`autoJumpSave=false`）—— 不能让用户
+    /// 在没确认的情况下把文件存到别处。
+    #[test]
+    fn auto_jump_respects_save_switch_default_off() {
+        let dir = std::env::temp_dir();
+        let t = dir.to_string_lossy().to_string();
+        let r = decide_auto_jump(
+            dialoginspector::DialogKind::FileSave,
+            None,
+            Some(&t),
+            &[],
+            cfg(true, false),
+            false,
+            true,
+        );
+        assert_eq!(r, AutoJump::Skip("autoJumpSave 关闭"));
+    }
+
+    /// 同一实例只跳一次 —— 否则用户手动换目录后又被拽回去。
+    #[test]
+    fn auto_jump_happens_once_per_dialog() {
+        let dir = std::env::temp_dir();
+        let t = dir.to_string_lossy().to_string();
+        let r = decide_auto_jump(
+            dialoginspector::DialogKind::FileOpen,
+            None,
+            Some(&t),
+            &[],
+            cfg(true, true),
+            true, // already_jumped
+            true,
+        );
+        assert_eq!(r, AutoJump::Skip("同一对话框已自动跳过"));
+    }
+
+    /// 对话框已在该目录时不跳 —— 再跳是纯抖动，会清掉用户输入的过滤词。
+    #[test]
+    fn auto_jump_skips_when_already_in_that_dir() {
+        let dir = std::env::temp_dir();
+        let t = dir.to_string_lossy().to_string();
+        let r = decide_auto_jump(
+            dialoginspector::DialogKind::FileOpen,
+            Some(&t),
+            Some(&t),
+            &[],
+            cfg(true, true),
+            false,
+            true,
+        );
+        assert_eq!(r, AutoJump::Skip("对话框已在该目录"));
+    }
+
+    /// 排除前缀命中时不跳。
+    #[test]
+    fn auto_jump_respects_excluded_prefixes() {
+        let dir = std::env::temp_dir();
+        let t = dir.to_string_lossy().to_string();
+        let pre = vec![t.clone()];
+        let r = decide_auto_jump(
+            dialoginspector::DialogKind::FileOpen,
+            None,
+            Some(&t),
+            &pre,
+            cfg(true, true),
+            false,
+            true,
+        );
+        assert_eq!(r, AutoJump::Skip("目标命中排除前缀"));
+    }
+
+    /// 目标目录不存在时不跳（历史里可能留着已删的目录）。
+    #[test]
+    fn auto_jump_skips_missing_directory() {
+        let r = decide_auto_jump(
+            dialoginspector::DialogKind::FileOpen,
+            None,
+            Some(r"Z:\definitely\not\here\__nope__"),
+            &[],
+            cfg(true, true),
+            false,
+            true,
+        );
+        assert_eq!(r, AutoJump::Skip("目标目录不存在"));
+    }
+
+    /// 非文件对话框（消息框等）不跳。
+    #[test]
+    fn auto_jump_ignores_non_file_dialogs() {
+        let dir = std::env::temp_dir();
+        let t = dir.to_string_lossy().to_string();
+        for kind in [
+            dialoginspector::DialogKind::MsgBox,
+            dialoginspector::DialogKind::None,
+            dialoginspector::DialogKind::Other,
+        ] {
+            let r = decide_auto_jump(kind, None, Some(&t), &[], cfg(true, true), false, true);
+            assert_eq!(r, AutoJump::Skip("不是文件对话框"), "{kind:?} 不该跳");
+        }
+    }
+
+    /// 采集关闭时完全不跳。
+    #[test]
+    fn auto_jump_respects_collect_enabled() {
+        let dir = std::env::temp_dir();
+        let t = dir.to_string_lossy().to_string();
+        let r = decide_auto_jump(
+            dialoginspector::DialogKind::FileOpen,
+            None,
+            Some(&t),
+            &[],
+            cfg(true, true),
+            false,
+            false, // collect_enabled
+        );
+        assert_eq!(r, AutoJump::Skip("采集已关闭"));
+    }
+
+    /// 没有目标目录时跳过。
+    #[test]
+    fn auto_jump_skips_without_target() {
+        let r = decide_auto_jump(
+            dialoginspector::DialogKind::FileOpen,
+            None,
+            None,
+            &[],
+            cfg(true, true),
+            false,
+            true,
+        );
+        assert_eq!(r, AutoJump::Skip("没有目标目录"));
+    }
+
+    /// FolderPicker 也算打开型（与 AHK `:240` 一致）。
+    #[test]
+    fn folder_picker_counts_as_open_kind() {
+        let dir = std::env::temp_dir();
+        let t = dir.to_string_lossy().to_string();
+        let r = decide_auto_jump(
+            dialoginspector::DialogKind::FolderPicker,
+            None,
+            Some(&t),
+            &[],
+            cfg(true, false),
+            false,
+            true,
+        );
+        assert_eq!(r, AutoJump::Go(t));
+    }
     /// `None` 动作不该产生日志噪音。
     #[test]
     fn none_action_is_not_notable() {
@@ -357,6 +723,7 @@ mod tests {
             dialog_dir: None,
             candidate_count: 0,
             candidates: Vec::new(),
+            auto_jump: None,
         };
         assert!(!o.is_notable());
     }
@@ -442,6 +809,7 @@ mod tests {
             dialog_dir: Some(r"D:\x".to_string()),
             candidate_count: 7,
             candidates: Vec::new(),
+            auto_jump: None,
         };
         let s = o.summary();
         assert!(s.contains(r"D:\x"), "摘要要带目录: {s}");
@@ -456,6 +824,7 @@ mod tests {
             dialog_dir: None,
             candidate_count: 0,
             candidates: Vec::new(),
+            auto_jump: None,
         };
         assert!(
             o.summary().contains("读不到"),
