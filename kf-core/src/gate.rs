@@ -243,6 +243,19 @@ impl Gate {
         };
 
         // 1. 先走模式状态机（引导键的进出）
+        // 🔴 引导键修饰符过滤：无 `*` 的引导键在「有修饰符」时必须放行。
+        //
+        //    F 模式 `hotkey='f'`（裸 f），但 `leader_bindings` 只按 `vk` 索引，
+        //    Shift+F / Ctrl+F 等也命中。用户实测：浏览器里按 Shift+F（查找）被拦截。
+        //
+        //    AHK 的 `Hotkey("f", ...)` 只匹配无修饰符的 f。
+        //    这里在进状态机之前先过滤，对齐 AHK。
+        if let KeyEvent::Down { vk, .. } = ev {
+            if self.leader.is_leader(vk) && mods.has_any() {
+                return Decision::Pass;
+            }
+        }
+        
         let outcome = self.leader.on_event(ev);
 
         // 2. 状态机有明确结论时优先
@@ -944,5 +957,33 @@ mod tests {
         g.note_down(0x1FF, 1000);
         assert_eq!(g.note_up(0x1FF, 2000), None);
         assert!(!g.is_key_down(0x1FF));
+    }
+
+    /// 🔴 引导键必须区分修饰符：Shift+F 不应触发 F 模式。
+    ///
+    /// F 模式 `hotkey='f'`（裸 f，无 `*`），但 `leader_bindings` 只按 `vk` 索引，
+    /// 任何修饰符+f 都命中。用户实测：浏览器里按 Shift+F（查找）会触发 F 模式。
+    ///
+    /// AHK 的 `Hotkey("f", ...)` 只匹配无修饰符的 f。
+    /// 所以「无 `*` 的引导键」在「有修饰符」时必须放行。
+    #[test]
+    fn leader_key_without_wildcard_ignores_modified_presses() {
+        let mut g = Gate::new();
+        g.registry.enter(1);
+        g.leader.bind_leader(0x46, 1); // F 模式，无 wildcard
+
+        // 无修饰符的 f → 进入挂起
+        let d = g.decide(KeyEvent::Down { vk: 0x46, at_ms: 1000 }, Mods::default());
+        assert!(d.blocks(), "裸 f 应被吞（进入挂起）");
+
+        // Shift+F → 必须放行（不进入挂起）
+        let mut g2 = Gate::new();
+        g2.registry.enter(1);
+        g2.leader.bind_leader(0x46, 1);
+        let d2 = g2.decide(
+            KeyEvent::Down { vk: 0x46, at_ms: 1000 },
+            Mods { shift: true, ..Default::default() },
+        );
+        assert_eq!(d2, Decision::Pass, "Shift+F 应放行，不触发 F 模式");
     }
 }

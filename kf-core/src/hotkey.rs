@@ -203,6 +203,13 @@ pub struct Mods {
     pub win: bool,
 }
 
+impl Mods {
+    /// 是否按住了任何修饰键。
+    pub fn has_any(&self) -> bool {
+        self.ctrl || self.alt || self.shift || self.win
+    }
+}
+
 /// 模式注册表：持有所有模式表，切换只改 current 索引 —— O(1)。
 pub struct ModeRegistry {
     tables: Vec<ModeTable>,
@@ -472,6 +479,11 @@ impl LeaderMachine {
             leader_bindings: HashMap::new(),
             cancelled_leader: None,
         }
+    }
+
+    /// 该虚拟键码是否是引导键。
+    pub fn is_leader(&self, vk: u16) -> bool {
+        self.leader_bindings.contains_key(&vk)
     }
 
     pub fn bind_leader(&mut self, vk: u16, mode: usize) {
