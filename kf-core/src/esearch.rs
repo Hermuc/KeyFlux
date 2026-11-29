@@ -160,7 +160,11 @@ pub fn normalize_query(q: &str) -> String {
 ///
 /// 🔴 **必须带 `-n` 上限**：不带的话英文短词会导出数万条（实测 `"ge"` = 72,870 条 / 9.4 MB），
 /// 逐行处理会拖死引擎线程（`main.ahk:44-47` 的实测记录）。
-pub fn query_es(es: &Path, query: &str, max: u32) -> Result<Vec<(String, String, bool)>, String> {
+pub fn query_es(
+    es: &Path,
+    query: &str,
+    max: u32,
+) -> Result<Vec<(String, String, bool)>, crate::esmessages::EsError> {
     use std::process::{Command, Stdio};
 
     // Windows 上隐藏控制台窗口 —— 不加的话每查一次闪一个黑框。
@@ -197,11 +201,19 @@ pub fn query_es(es: &Path, query: &str, max: u32) -> Result<Vec<(String, String,
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let out = cmd.output().map_err(|e| format!("启动 es.exe 失败: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr);
-        // es.exe 用 Error N: 前缀报错。
-        return Err(format!("es.exe 失败: {}", err.trim()));
+    // 🔴 ESE-08（2026-11-29 审计）：按退出码分类，而不是统一一句「失败」。
+    //
+    // 旧实现只判 `status.success()`，把「Everything 没运行」和「导出文件写不进去」
+    // 压成同一句错误 —— 而用户要做的事完全不同：前者去启动 Everything，
+    // 后者查磁盘权限。分类见 `esmessages::EsError::from_exit_code`。
+    //
+    // 启动异常（找不到 exe）单独归为 `NotFound`：`Command::output` 失败
+    // 说明进程根本没起来，与「起来了但退出码非 0」是两种故障。
+    let out = cmd
+        .output()
+        .map_err(|_| crate::esmessages::EsError::NotFound)?;
+    if let Some(err) = crate::esmessages::EsError::from_exit_code(out.status.code().unwrap_or(-1)) {
+        return Err(err);
     }
 
     let text = String::from_utf8_lossy(&out.stdout);

@@ -347,8 +347,58 @@ pub(crate) fn esearch_run_query(box_hwnd: HWND, query: &str) -> Vec<crate::searc
                 })
                 .collect()
         }
+        // 🔴 ESE-08 + ESE-18（2026-11-29 审计）：失败要**让用户看见**。
+        //
+        // 旧实现只 `esearch_debug`，而那是 `println!` —— 引擎是 GUI 子系统，
+        // 没有控制台，输出不落任何文件。用户看到的是「搜索框里什么都没有」，
+        // 无从判断是没匹配到、还是 Everything 没装、还是根本没跑。
+        //
+        // 现在按 `EsError` 取对应文案，作为一条结果行推给命令框
+        // （AHK `EverythingResults.ahk:70-72` 的 `ShowHint`：单行、副标题空）。
         Err(e) => {
-            esearch_debug(&format!("es.exe 查询失败: {e}"));
+            esearch_debug(&format!("es.exe 查询失败: {e:?} (code={})", e.code()));
+            esearch_push_hint(kf_core::esmessages::text(
+                e.message_key(),
+                ui_language_is_chinese(),
+            ));
+
+            /// 界面语言是否为中文（简体/繁体都算）。
+            ///
+            /// # 为什么不用 `kf_core::translation::Translation`
+            ///
+            /// 那个类型需要调用方传入 lang_id 字符串，而**引擎目前没有任何地方
+            /// 取过系统语言**（`grep Translation` 在 `kf-engine/src` 零命中）。
+            /// 为一个提示文案去建整套 Translation 单例不划算。
+            ///
+            /// # 判定规则
+            ///
+            /// 取 `GetUserDefaultUILanguage` 的低 10 位（`PRIMARYLANGID`），
+            /// 等于 `LANG_CHINESE`（0x04）即为中文 —— 简繁都是 0x04，只差 Sublang。
+            ///
+            /// 与 AHK 插件侧的 `EverythingHost.IsChinese()` 语义一致（它最终也走
+            /// 系统 UI 语言），所以两个版本在同一台机器上会选同一种语言。
+            ///
+            /// # 失败时返回 `false`
+            ///
+            /// 取不到语言就按英文处理。AHK `EverythingMessages._Init` 在判定失败时
+            /// 也是 `this.En := false`（回落中文），但那是插件侧的取舍；引擎侧
+            /// 的提示是给开发者看的错误信息，英文更通用。
+            #[cfg(windows)]
+            fn ui_language_is_chinese() -> bool {
+                use windows::Win32::Globalization::GetUserDefaultUILanguage;
+                /// `LANG_CHINESE`（`winnt.h` 的宏，`windows` crate 未导出常量）。
+                const LANG_CHINESE_ID: u16 = 0x04;
+                /// `PRIMARYLANGID` 掩码（`winnt.h`）。
+                const PRIMARY_MASK: u16 = 0x3FF;
+                // SAFETY: 无参。返回值低 10 位是 PRIMARYLANGID。
+                let lang = unsafe { GetUserDefaultUILanguage() };
+                (lang & PRIMARY_MASK) == LANG_CHINESE_ID
+            }
+
+            #[cfg(not(windows))]
+            fn ui_language_is_chinese() -> bool {
+                false
+            }
             Vec::new()
         }
     }
@@ -374,6 +424,35 @@ pub(crate) fn esearch_push_results() {
     let payload = crate::searchbridge::hits_to_payload(&hits, sel);
     if let Err(e) = crate::commandbox::post_results(&payload) {
         println!("  ✗ 推送搜索结果失败: {e}");
+    }
+}
+
+/// 把一条提示推给命令框（ESE-18）。
+///
+/// 对应 AHK `EverythingResults.ahk:70-72` 的 `ShowHint`：
+///
+/// ```ahk
+/// ShowHint(text) {
+///   this.Update([Map("title", text, "subtitle", "")])
+/// }
+/// ```
+///
+/// 也就是**一条普通结果行**，标题是文案、副标题空。不是弹窗、不是状态栏 ——
+/// 用户在结果列表里直接看到「Everything 未运行」这类说明。
+///
+/// # 为什么不复用 `esearch_push_results`
+///
+/// 那个函数从 `ESEARCH_HITS` 读命中列表。提示不是命中，塞进那个全局
+/// 会让后续的「打开选中项」误以为有一条真结果可选。
+pub(crate) fn esearch_push_hint(text: &str) {
+    let hit = crate::searchbridge::Hit {
+        name: text.to_string(),
+        path: String::new(),
+        is_folder: false,
+    };
+    let payload = crate::searchbridge::hits_to_payload(std::slice::from_ref(&hit), 0);
+    if let Err(e) = crate::commandbox::post_results(&payload) {
+        println!("  ✗ 推送提示失败: {e}");
     }
 }
 
