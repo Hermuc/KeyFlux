@@ -166,6 +166,18 @@ static LAST_HOLD_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 static ABBR_NEEDS_FOCUS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+/// 🔴 会话期间「字符靠投递显示」还是「物理键直显」。
+///
+/// `true` = `EchoMode::Deliver`（历史形态，AHK `CommandImeGuard` 非搜索会话的形态）：
+/// 物理键必须由钩子**吞掉**，字符由引擎投递 `WM_CHAR` 进命令框。
+///   → 不吞键的后果：物理键进了用户原来的输入框，引擎又往命令框投一份 ⇒ **两个都在输入**
+///     （用户实测 2026-11-29 复发）。
+///
+/// `false` = `EchoMode::PassThrough`（透传形态）：物理键放行，命令框靠消息循环自己产生 WM_CHAR，
+/// 引擎不投递（否则双显）。代价是需要真正夺到键盘焦点（见 `ABBR_NEEDS_FOCUS`）。
+static ABBR_ECHO_DELIVER: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(true);
+
 /// 焦点夺回的重试计数（每次开框归零）。
 static ABBR_FOCUS_TRIES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
@@ -543,6 +555,23 @@ mod win_impl {
                                 //    这里若继续往下走，`*s`/`*q`/`*x` 这些子热键会在用户打字时
                                 //    执行窗口动作 —— 正是用户实测的「输入 s 浏览器窗口变小」。
                                 if abbr_box {
+                                    // 🔴 `Deliver` 形态：字符键必须**吞掉**。
+                                    //
+                                    //    AHK `CommandImeGuard` 在非搜索会话把 `SuppressKeycap` 置 false，
+                                    //    即「历史形态 = 吞键 + 投递」：InputHook("") 吞掉文本键，
+                                    //    显示完全由引擎 `EchoChar` 投递 `WM_CHAR` 承担。
+                                    //
+                                    //    这里若照旧放行，物理键会打进用户**原来的输入框**，
+                                    //    而引擎同时又往命令框投一份 ⇒ 两个窗口同时在输入。
+                                    //
+                                    //    注意 `raw` 事件在上面已经 `tx.send` 过了 —— 吞键不影响主循环收到它，
+                                    //    所以投递链路照常工作。
+                                    if ABBR_ECHO_DELIVER.load(std::sync::atomic::Ordering::SeqCst)
+                                        && keychar::vk_to_char(vk).is_some()
+                                    {
+                                        return LRESULT(1);
+                                    }
+                                
                                     // 🔴 CapsLock 再按 = 关闭命令框（AHK 的 `{CapsLock}` EndKey 语义）。
                                     //
                                     //    ⚠️ 必须放在下面的「全放行」**之前**：放行是把键还给前台，
@@ -2149,6 +2178,11 @@ fn main() {
                     // 不是命令框进程的状态 —— 没有消息可发，它是本进程的变量。
                     echo_mode =
                         kf_core::echo::EchoMode::from_suppress_keycap(guard_effect.suppress_keycap);
+                    // 🔴 把形态同步给钩子：`Deliver` 时钩子要吞字符键（见 ABBR_ECHO_DELIVER 的说明）。
+                    ABBR_ECHO_DELIVER.store(
+                        echo_mode == kf_core::echo::EchoMode::Deliver,
+                        std::sync::atomic::Ordering::SeqCst,
+                    );
                     println!("  · IME: 会话开始，EchoMode={:?}", echo_mode);
                     if let Err(e) = commandbox::show() {
                         println!("  ✗ 打开命令框失败: {e}");
