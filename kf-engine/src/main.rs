@@ -127,6 +127,16 @@ static ABBR_CLOSE_REQUESTED: std::sync::atomic::AtomicBool =
 ///   - 用户再次按同一个引导键时，主循环看到它为 true → 关闭并清回 false
 static ABBR_BOX_VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// 🔴 用户主动取消命令框（CapsLock 再按 / Esc）——走 `cancel()`（0x403）**有音效**。
+///
+/// 与 `ABBR_CLOSE_REQUESTED` 的区别（对齐 AHK `type9_keyflux.ahk:77-96`）：
+///   - 用户取消（EndKey）→ `CANCEL_COMMAND_INPUT` → cancel 音效
+///   - 普通收尾（命中执行完）→ `HIDE_COMMAND_INPUT` → 无音效
+///
+/// 之前两者都走 `hide()`，用户实测「关闭命令框没有音效」。
+static ABBR_CANCEL_REQUESTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// 最近一次按键**抬起时的按下时长**（毫秒）。
 ///
 /// # 为什么用原子量而不是队列
@@ -376,7 +386,19 @@ mod win_impl {
                             //    只放行**字符键**：↑↓/回车/Esc 由搜索会话自己处理
                             //    （`esearchcmd::handle_esearch_key`），它们不能落到命令框里，
                             //    否则命令框会把它当输入。
-                            if esearchcmd::ESEARCH_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
+                            // 🔴 命令框会话期间必须独占输入（AHK 的 InputHook 效果）。
+                            //
+                            //    AHK 的 `EnterCapslockAbbr` 在 `InputHook.Wait()` 里阻塞，
+                            //    会话期间所有按键都由 InputHook 接走，绝不会触发模式子热键。
+                            //
+                            //    Rust 版只在 `ESEARCH_ACTIVE` 时放行字符 —— 普通 CapsLock
+                            //    缩写会话没有这层保护，按 `s` 会漏到 `gate.decide`，命中
+                            //    CapsLock 模式的 `*s` 子热键（`CenterAndResizeWindow`），
+                            //    浏览器窗口当场被缩小（用户实测 2026-11-29）。
+                            let abbr_box = ABBR_BOX_VISIBLE.load(std::sync::atomic::Ordering::SeqCst);
+                            if esearchcmd::ESEARCH_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+                                || abbr_box
+                            {
                                 // 🔴 抢前台必须在**放行之前**做，且必须在钩子回调里。
                                 //
                                 //    两个理由叠在一起：
@@ -435,6 +457,26 @@ mod win_impl {
                                 if keychar::vk_to_char(vk).is_some() {
                                     return CallNextHookEx(None, ncode, wparam, lparam);
                                 }
+
+                                // 🔴 Esc 关闭命令框（AHK 的 `{Esc}` EndKey 语义）。
+                                //
+                                //    Esc 不产生字符（`vk_to_char` 返回 None），走不到上面的放行，
+                                //    必须单独处理；否则它会落到 `gate.decide` 被当成普通键吞掉，
+                                //    命令框永远关不上（用户实测 2026-11-29「按 esc 无法关闭」）。
+                                if abbr_box && down && vk == 0x1B {
+                                    ABBR_BOX_VISIBLE.store(false, std::sync::atomic::Ordering::SeqCst);
+                                    ABBR_CANCEL_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+                                    return LRESULT(1);
+                                }
+
+                                // 🔴 会话期间其余按键一律放行，**绝不进 `gate.decide`**。
+                                //
+                                //    AHK 的 InputHook 独占输入，模式子热键在会话期间根本不可达。
+                                //    这里若继续往下走，`*s`/`*q`/`*x` 这些子热键会在用户打字时
+                                //    执行窗口动作 —— 正是用户实测的「输入 s 浏览器窗口变小」。
+                                if abbr_box {
+                                    return CallNextHookEx(None, ncode, wparam, lparam);
+                                }
                             }
 
                             // 🔴 推进 delay 窗口：引导键配了 `delay` 时按下那一刻不进模式，
@@ -459,7 +501,7 @@ mod win_impl {
                                 && ABBR_BOX_VISIBLE.load(std::sync::atomic::Ordering::SeqCst)
                             {
                                 ABBR_BOX_VISIBLE.store(false, std::sync::atomic::Ordering::SeqCst);
-                                ABBR_CLOSE_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+                                ABBR_CANCEL_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
                 return LRESULT(1); // 吞掉，别让 CapsLock 切到大写状态
                             }
                             
@@ -2053,6 +2095,13 @@ fn main() {
                 }
                 None => println!("  ! 取不到前台窗口，缩写会话未开始"),
             }
+        }
+        // 🔴 用户主动取消：走 `cancel()`（0x403）—— 有 cancel 音效。
+        if ABBR_CANCEL_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            let _ = commandbox::cancel();
+            abbr_session.end();
+            esearchcmd::esearch_end();
+            end_ime_session(&mut ime_host, &mut ime_guard);
         }
         if ABBR_CLOSE_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
             let _ = commandbox::hide();
