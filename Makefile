@@ -131,7 +131,10 @@ ahk:
 # 换机器/换 clone 位置即失效。需要临时换落点时用 make OUT_DIR=<路径> 覆盖。
 # 说明: bin/ 只是「暂存区」(check 回归、build 打 7z 包都要读它, 不能取消),
 #       真正对外生效的产物由 sync-out 从这里同步到 OUT_DIR, 不会留在项目目录里。
-OUT_DIR ?= ../KeyFlux-compiled
+# 本机部署树固定在 D:\PortableApps\KeyFlux-compiled —— 仓库已迁到 D:\Repos\KeyFlux-source,
+# 旧的"与仓库同级"相对默认值 (../KeyFlux-compiled) 会指向不存在的 D:\Repos\KeyFlux-compiled。
+# 换机器/换部署位置时用 make OUT_DIR=<路径> 覆盖 (命令行优先级最高)。
+OUT_DIR ?= D:/PortableApps/KeyFlux-compiled
 
 # 输出目录不存在时自动创建 (order-only 前置目标: 目录已存在则直接跳过, 不会误触发重建)
 $(OUT_DIR):
@@ -303,7 +306,22 @@ check: sync-templates check-freshness lint lint-ahk-style check-texttypes check-
 	MSYS_NO_PATHCONV=1 bin/settings.exe GenerateAHK "$(CHECK_CONFIG)" ./templates/keyflux.tmpl "$(DEPLOY_DIR)/bin/KeyFlux.ahk"
 	cp "$(DEPLOY_DIR)/bin/KeyFlux.ahk" ./bin/KeyFlux.ahk
 	MSYS_NO_PATHCONV=1 bin/AutoHotkey64.exe /ErrorStdOut /Validate "$(DEPLOY_DIR)/bin/KeyFlux.ahk"
-	pwsh -NoProfile -ExecutionPolicy Bypass -File tools/oracle.ps1 -Config "$(CHECK_CONFIG)"
+	# 缩写注册表对账（替代 tools/oracle.ps1 的核心验证）。
+	#
+	# 原来的 oracle 用 AutoHotkey64.exe 跑生成的脚本、导出 AHK 运行时注册表，
+	# 再与 DumpPlan 比对 —— 验证「AHK 解释 register 行的结果」与投影一致。
+	#
+	# AHK 引擎退场后，kf-engine 从 config.json 直接建 CommandResolver、不读任何 .ahk，
+	# 所以「AHK 如何解释」已无运行时意义。但它保护的问题仍然真实：
+	# **引擎注册的缩写集合，与 config 声明的集合是否一致？**
+	# 不一致的后果是用户加了缩写、面板显示成功、按键却没反应。
+	#
+	# abbr_reconcile 走与引擎完全相同的代码路径（command_mode_hotkeys +
+	# CommandTable::register），与 DumpPlan 的 abbr.capslock 比对，不需要 AHK。
+	bin/settings.exe DumpPlan "$(CHECK_CONFIG)" "$(DEPLOY_DIR)/data/_abbr_plan.json"
+	cargo run --quiet --offline --manifest-path kf-core/Cargo.toml --bin abbr_reconcile -- \
+		"$(CHECK_CONFIG)" "$(DEPLOY_DIR)/data/_abbr_plan.json"
+	@rm -f "$(DEPLOY_DIR)/data/_abbr_plan.json"
 
 # parity: 生成端差分对账闸门 (P0, 见 docs/plan-rust-migration.md)。
 #   用当前 bin/settings.exe 复现 tools/parity/reference 的逐字节基线 —— 守护「基准不漂移」；

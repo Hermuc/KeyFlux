@@ -232,3 +232,82 @@ Makefile 的 `parity` 目标写明这些基线是「Go vs Rust 的等价性闸�
 
 两条约束由 `scripts.rs` 的测试锁定，并做过负向对照（把 `false` 改成 `true`，
 `runtime_path_does_not_include_ahk` 精确变红）。
+
+### `bin\lib\**\*.ahk` 为什么还在（46 个文件）
+
+它们是最后一个真正的 AHK 依赖，但**不是**死文件。
+
+依赖链：`make check`（Makefile:304-309）→ `tools/oracle.ps1` →
+`Get-KfIncludeList` 从 `templates/keyflux.tmpl` 推导 include 列表 → 生成
+`tmp_oracle_harness.ahk` → `bin\AutoHotkey64.exe` 跑它 → 导出
+`resolver_dump.json` → 与 `DumpPlan` 的 `plan.json` 比对。
+
+`oracle.ps1` 验证的是：**AHK 解释 `CommandResolver.Register` 行的结果，与
+`DumpPlan` 的投影一致**。
+
+### 这道门禁现在还有意义吗
+
+需要分开看两件事：
+
+| 它保护的 | 现状 |
+|---|---|
+| 生成器仍能产出**合法的 AHK** | 已被 `make parity` 覆盖（12 份逐字节基线） |
+| AHK **解释**这些行的结果与 DumpPlan 一致 | AHK 已不在运行链路里 |
+
+关键事实：**Rust 引擎不读任何 `.ahk` 文件**。它从 `config.json` 直接构建
+`CommandResolver`（`kf-core/src/commandresolver.rs`）。所以「AHK 如何解释
+register 行」已经不影响产品行为。
+
+### 结论：可以退，但要先补等价保障
+
+删 `bin\lib\**\*.ahk` 的前提是把 `oracle.ps1` 从 `make check` 里摘掉。
+摘之前必须先回答：**摘掉之后，什么东西能发现「resolver 注册表与 config 不一致」？**
+
+现在没有替代品。`parity` 只对账生成器产物字节，不对账「注册表内容是否等于
+config 声明的缩写集合」。
+
+所以退场路径是三步，**不能跳步**：
+
+1. 先写一个 Rust 侧的对账（读 `config.json` 建 resolver，与 `DumpPlan`
+   的 `abbr` 段比对），替代 `oracle.ps1` 的第 3-4 步；
+2. 用它在 `make check` 里替换 `oracle.ps1`，确认能红能绿；
+3. 再删 `bin\lib\**\*.ahk`、`bin\AutoHotkey64.exe` 的 oracle 用途、
+   `tmp_oracle_harness.ahk` 相关代码。
+
+**注意 `bin\AutoHotkey64.exe` 即便走完这三步也不能删** ——
+`误报病毒时执行这个.bat` 的自救用途与门禁无关，见上一节。
+
+### 第 1 步已落地：`kf-core/src/abbrreconcile.rs`
+
+它用**与引擎完全相同的代码路径**（`LegacyConfig::command_mode_hotkeys` →
+`CommandTable::register`）建注册表，与 `DumpPlan` 的 `abbr.capslock` 比对命令集合。
+
+🔴 不另写一份「读 config 取 hotkeys」的逻辑：那会引入第二份真相，
+两边都用同一份错误逻辑时永远绿，对账就失去意义。
+
+`Makefile` 的 `check` 已把 `tools/oracle.ps1` 换成它：
+
+```make
+bin/settings.exe DumpPlan "$(CHECK_CONFIG)" "$(DEPLOY_DIR)/data/_abbr_plan.json"
+cargo run --quiet --offline --manifest-path kf-core/Cargo.toml --bin abbr_reconcile -- \
+	"$(CHECK_CONFIG)" "$(DEPLOY_DIR)/data/_abbr_plan.json"
+```
+
+实测（真实部署配置）：引擎侧 42 条 = 声明侧 42 条，PASS。
+负向对照：从 plan 里删掉一条后，精确报出「引擎注册了但没声明：`cw`」，退出码 1。
+
+**与 oracle 的差别（诚实记录）**：oracle 还能发现「生成器写出的 AHK 有语法错误」
+和「AHK 解释器与 DumpPlan 的语义差异」。`abbr_reconcile` **不能** —— 它不涉及 AHK。
+前者已被 `make parity` 覆盖（产物不同即红）；后者在 AHK 退场后不再影响产品。
+
+### 还差什么才能删 `bin\lib\**\*.ahk`
+
+`make check` 第 308 行仍有 `bin/AutoHotkey64.exe /ErrorStdOut /Validate`，
+它校验生成出来的 `KeyFlux.ahk` 语法。这一步也依赖 `bin\lib`（`#Include` 链）。
+
+要彻底摘掉，得先接受「不再校验生成产物的 AHK 语法」。这在 AHK 引擎退场后是合理的
+—— 但 `make parity` 只对账字节，不对账语法有效性，所以摘掉后**生成器可能产出
+语法非法的 AHK 而不自知**。
+
+判断：这件事的收益（删 46 个文件）与代价（失去语法校验）不成比例。
+`bin\lib` 保留，等将来真要清理发布包体积时再处理。
