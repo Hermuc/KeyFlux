@@ -2630,43 +2630,14 @@ fn apply_step(exec: &mut winexec::WinExecutor, step: kf_core::mouserepeat::MoveS
 /// 依据 `KeymapManager.ahk:501-543`：只有 `_moveMouse` 和 `_scrollWheel`
 /// 有「首次 → delay1 → 重复 → delay2」的加速结构，点击类都是单次。
 fn hold_kind_of(action_id: &str, cfg: &LegacyConfig) -> Option<kf_core::mouserepeat::HoldKind> {
-    use kf_core::mouse::MouseAction;
-    use kf_core::mouserepeat::{Direction, HoldKind, ScrollDir};
     let host = RealHost::new();
     let amount = cfg.options.scroll.once_line_count_value();
     for (km, key, act) in cfg.all_actions() {
         if format!("{}:{}", km.name, key) == action_id {
             let plan = ActionPlan::from_legacy(act, &host).ok()?;
             if let ActionPlan::MouseAction { action } = plan {
-                return match action {
-                    MouseAction::MoveUp => Some(HoldKind::Move { dir: Direction::UP }),
-                    MouseAction::MoveDown => Some(HoldKind::Move {
-                        dir: Direction::DOWN,
-                    }),
-                    MouseAction::MoveLeft => Some(HoldKind::Move {
-                        dir: Direction::LEFT,
-                    }),
-                    MouseAction::MoveRight => Some(HoldKind::Move {
-                        dir: Direction::RIGHT,
-                    }),
-                    MouseAction::ScrollUp => Some(HoldKind::Scroll {
-                        dir: ScrollDir::Up,
-                        amount,
-                    }),
-                    MouseAction::ScrollDown => Some(HoldKind::Scroll {
-                        dir: ScrollDir::Down,
-                        amount,
-                    }),
-                    MouseAction::ScrollLeft => Some(HoldKind::Scroll {
-                        dir: ScrollDir::Left,
-                        amount,
-                    }),
-                    MouseAction::ScrollRight => Some(HoldKind::Scroll {
-                        dir: ScrollDir::Right,
-                        amount,
-                    }),
-                    _ => None,
-                };
+                // 映射本身在 core（纯逻辑，可测）；这里只负责「按 id 找到动作」。
+                return kf_core::mouserepeat::hold_kind_for(action, amount);
             }
             return None;
         }

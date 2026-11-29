@@ -48,6 +48,46 @@ pub enum HoldKind {
     Scroll { dir: ScrollDir, amount: i32 },
 }
 
+/// 把鼠标动作映射成「长按要做什么」。
+///
+/// # 为什么在 core 而不在入口层
+///
+/// 这是纯映射：只看动作类型与 `onceLineCount`，不碰 Win32、不读配置。
+/// 原先住在 `kf-engine/src/main.rs` 的 `hold_kind_of` 里，与
+/// `RealHost::new()` 的构造、`cfg.all_actions()` 的遍历混在一起 ——
+/// 入口层无法单测，这段纯逻辑也跟着没有覆盖。
+///
+/// # `None` 的含义
+///
+/// 该动作不支持长按（单击、双击、移到光标）。调用方据此走普通点击路径，
+/// 而不是"长按没反应"。
+pub fn hold_kind_for(action: crate::mouse::MouseAction, scroll_amount: i32) -> Option<HoldKind> {
+    use crate::mouse::MouseAction;
+    Some(match action {
+        MouseAction::MoveUp => HoldKind::Move { dir: Direction::UP },
+        MouseAction::MoveDown => HoldKind::Move { dir: Direction::DOWN },
+        MouseAction::MoveLeft => HoldKind::Move { dir: Direction::LEFT },
+        MouseAction::MoveRight => HoldKind::Move { dir: Direction::RIGHT },
+        MouseAction::ScrollUp => HoldKind::Scroll {
+            dir: ScrollDir::Up,
+            amount: scroll_amount,
+        },
+        MouseAction::ScrollDown => HoldKind::Scroll {
+            dir: ScrollDir::Down,
+            amount: scroll_amount,
+        },
+        MouseAction::ScrollLeft => HoldKind::Scroll {
+            dir: ScrollDir::Left,
+            amount: scroll_amount,
+        },
+        MouseAction::ScrollRight => HoldKind::Scroll {
+            dir: ScrollDir::Right,
+            amount: scroll_amount,
+        },
+        _ => return None,
+    })
+}
+
 /// 滚动方向（对应 AHK `_scrollWheel` 的 direction 1-4）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollDir {
@@ -479,4 +519,66 @@ mod tests {
         );
         assert_eq!(t.tick(130), None, "滚动不该在 130ms 就重复");
     }
+
+    // ---- hold_kind_for：纯映射（从 kf-engine/main.rs 下沉）----
+
+    /// 四个移动方向都映射到对应的 `HoldKind::Move`。
+    #[test]
+    fn hold_kind_maps_all_four_move_directions() {
+        use crate::mouse::MouseAction;
+        let cases = [
+            (MouseAction::MoveUp, Direction::UP),
+            (MouseAction::MoveDown, Direction::DOWN),
+            (MouseAction::MoveLeft, Direction::LEFT),
+            (MouseAction::MoveRight, Direction::RIGHT),
+        ];
+        for (action, dir) in cases {
+            assert_eq!(
+                hold_kind_for(action, 3),
+                Some(HoldKind::Move { dir }),
+                "{action:?} 应映射为 Move"
+            );
+        }
+    }
+
+    /// 四个滚动方向都映射到 `HoldKind::Scroll`，且 `amount` 原样透传。
+    ///
+    /// 🔴 `amount` 来自配置 `onceLineCount`，不是常量 —— 漏传会让
+    ///    「滚一次多少行」回落到某个默认值，用户改设置不生效。
+    #[test]
+    fn hold_kind_passes_scroll_amount_through() {
+        use crate::mouse::MouseAction;
+        let cases = [
+            (MouseAction::ScrollUp, ScrollDir::Up),
+            (MouseAction::ScrollDown, ScrollDir::Down),
+            (MouseAction::ScrollLeft, ScrollDir::Left),
+            (MouseAction::ScrollRight, ScrollDir::Right),
+        ];
+        for (action, dir) in cases {
+            assert_eq!(
+                hold_kind_for(action, 7),
+                Some(HoldKind::Scroll { dir, amount: 7 }),
+                "{action:?} 应映射为 Scroll 且带上 amount"
+            );
+        }
+    }
+
+    /// 不支持长按的动作返回 `None`（而不是某个默认方向）。
+    ///
+    /// 返回 `Some` 会让调用方误以为「长按这个键会移动鼠标」，
+    /// 而用户实际按的是单击。
+    #[test]
+    fn hold_kind_returns_none_for_non_hold_actions() {
+        use crate::mouse::MouseAction;
+        for action in [
+            MouseAction::LeftClick,
+            MouseAction::RightClick,
+            MouseAction::MiddleClick,
+            MouseAction::LeftButtonDown,
+            MouseAction::MoveToCaret,
+        ] {
+            assert_eq!(hold_kind_for(action, 3), None, "{action:?} 不支持长按");
+        }
+    }
+
 }
