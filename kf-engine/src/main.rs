@@ -1658,6 +1658,7 @@ fn main() {
         //    **安装它的那条线程**派发，没有消息泵回调就永远不触发。
         while win_impl::running() {
             // 消息泵已交给钩子线程（见上方 spawn）—— 这里再泵会与钩子线程争抢消息队列。
+            win_impl::pump_once();
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     });
