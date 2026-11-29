@@ -710,21 +710,16 @@ mod win_impl {
 /// 当前本地时间的 `HH:MM:SS` 形式（日志前缀用）。
 ///
 /// 不引入 chrono：这里只需要「哪次启动」，完整日期由文件系统时间戳提供。
+/// 当前时间戳（`HH:MM:SS`，东八区）。
+///
+/// 只负责取时间；格式化与溢出处理在 `kf_core::timefmt`（纯逻辑，可测）。
 fn now_stamp() -> String {
     use std::time::{SystemTime, UNIX_EPOCH};
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    // 东八区：UTC+8。硬编码时区偏移是**有意的简化** —— 日志时间只用于
-    // 对齐「哪次启动」，精确到秒足够，不值得为此引入时区库。
-    let local = (secs + 8 * 3600) % 86400;
-    format!(
-        "{:02}:{:02}:{:02}",
-        local / 3600,
-        (local % 3600) / 60,
-        local % 60
-    )
+    kf_core::timefmt::hms_utc8(secs)
 }
 
 /// `--brightness` 子命令。返回进程退出码。
