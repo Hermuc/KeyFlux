@@ -27,6 +27,20 @@
 //! - 不实现窗口条件（`winTitle` / `windowGroupID`）——判定只看 vk + 修饰符
 //! - 不执行动作，只报告「会命中哪个动作」
 
+// 🔴 双击启动不能弹黑窗：release 用 windows 子系统（无控制台）。
+//
+// # 为什么带 `not(debug_assertions)`
+//
+// debug 构建保留控制台 —— 开发时要看 `println!` 输出，
+// 且 `cargo test` 的 harness 需要 stdout。与 `command-input`、
+// `config-ui-reactor` 的做法一致。
+//
+// # 与 `println!` 的关系
+//
+// 无控制台时 stdout 无效，`println!` 的写入失败会被宏内部忽略（不 panic），
+// 所以 224 处 `println!` 不会因此崩溃 —— 它们只是不再有地方可去。
+// 真正的日志走 `--log` 的文件 sink（`LogSink`），不依赖控制台。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::OnceLock;
