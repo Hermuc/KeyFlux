@@ -165,6 +165,25 @@ pub fn query_es(
     query: &str,
     max: u32,
 ) -> Result<Vec<(String, String, bool)>, crate::esmessages::EsError> {
+    query_es_sorted(es, query, max, None)
+}
+
+/// 同 [`query_es`]，但带排序参数（ESE-05）。
+///
+/// # 为什么单独一个函数而不是给 `query_es` 加参数
+///
+/// `query_es` 已被 `esearchcmd` 与若干测试调用。加一个 `Option` 参数会让
+/// 每个调用点都要写 `None`，而那些调用点**本来就该带排序** ——
+/// 真正的默认是「从 ini 读排序」，不是「不排序」。
+///
+/// 所以保留 `query_es` 作为「不带排序」的显式形式（测试用），
+/// 生产路径走本函数。
+pub fn query_es_sorted(
+    es: &Path,
+    query: &str,
+    max: u32,
+    sort: Option<crate::essort::EsSortArgs>,
+) -> Result<Vec<(String, String, bool)>, crate::esmessages::EsError> {
     use std::process::{Command, Stdio};
 
     // Windows 上隐藏控制台窗口 —— 不加的话每查一次闪一个黑框。
@@ -182,15 +201,35 @@ pub fn query_es(
         return Ok(Vec::new());
     }
 
-    let mut cmd = Command::new(es);
-    cmd.arg("-n")
-        .arg(max.to_string())
+    // 🔴 ESE-05（2026-11-29 审计）：把 GUI 的排序设置传给 es.exe。
+    //
+    // 不传时 es 默认名称升序，而 Everything GUI 默认「最近修改降序」。
+    // 配合 `-n` 截断，两组前 N 条完全不同 —— 这正是 2026-09-25 的报障：
+    // 「命令框结果与 Everything GUI 不一致」。
+    //
+    // # 参数顺序
+    //
+    // `-sort` 必须在**检索词之前**：`normalize_query` 可能给检索词前置 `--`，
+    // 而 es.exe 把 `--` 之后的一切都当位置参数 —— 排在后面的 `-sort` 会
+    // 变成检索词的一部分，被当成要搜索的文字。
+    //
+    // 所以先攒参数再一次性 `args()`，而不是边算边 `arg()`。
+    let mut argv: Vec<String> = vec![
+        "-n".to_string(),
+        max.to_string(),
         // 只输出完整路径（一行一条），避免解析多列。
-        .arg("-full-path-and-name")
-        // `--` 已在 `normalize_query` 里按需前置，这里作为**单个参数**传入。
-        // es.exe 把 `-- -setup` 视为一个位置参数（含空格），
-        // 与 AHK 拼命令行 `-- "-setup"` 等价。
-        .arg(&normalized)
+        "-full-path-and-name".to_string(),
+    ];
+    if let Some(s) = sort {
+        argv.extend(s.to_args());
+    }
+    // `--` 已在 `normalize_query` 里按需前置，这里作为**单个参数**传入。
+    // es.exe 把 `-- -setup` 视为一个位置参数（含空格），
+    // 与 AHK 拼命令行 `-- "-setup"` 等价。
+    argv.push(normalized);
+
+    let mut cmd = Command::new(es);
+    cmd.args(&argv)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

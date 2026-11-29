@@ -311,9 +311,43 @@ pub(crate) fn esearch_run_query(box_hwnd: HWND, query: &str) -> Vec<crate::searc
         return Vec::new();
     }
 
+    // 🔴 ESE-05 / ESE-06（2026-11-29 审计）：两条通道都要带上 GUI 的排序设置。
+    //
+    // 不带时两条通道都按「名称升序」返回，而 Everything GUI 默认
+    // 「最近修改降序」。配合条数截断，两组前 N 条完全不同 ——
+    // 这正是 2026-09-25 的报障：「命令框结果与 Everything GUI 不一致」。
+    //
+    // 排序只在**进程启动时**读一次 ini（108KB，实测 1.44ms/次）。
+    // 用户中途在 GUI 里改排序不会立即生效，重启引擎后生效 ——
+    // 这比「每击键读一次 108KB」划算得多，也与 AHK 的缓存口径一致
+    // （AHK 按 `路径|mtime|size` 失效，等价于「文件变了才重读」）。
+    let sort_cfg = crate::pluginhost::esearch_channel().map(|ch| {
+        // `everything_exe` 是 `Option<PathBuf>`；转成字符串是因为
+        // `find_everything_ini` 要的是「exe 路径」这个语义，而不是 Path。
+        let exe_str = ch
+            .everything_exe
+            .as_ref()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let ini = kf_core::essort::find_everything_ini(&exe_str);
+        let text = ini
+            .as_ref()
+            .and_then(|p| std::fs::read_to_string(p).ok())
+            .unwrap_or_default();
+        (
+            kf_core::essort::es_sort_from_ini(&text),
+            kf_core::essort::ipc_sort_from_ini(&text).unwrap_or_default(),
+        )
+    });
+    let (es_sort, ipc_sort) = sort_cfg.unwrap_or((None, Default::default()));
+
     // 通道 1：0x40C 桥（~12ms，命令框内嵌 Everything 客户端）
-    let payload =
-        crate::searchbridge::encode_query(query, kf_core::esession::MAX_RESULTS, 0, false);
+    let payload = crate::searchbridge::encode_query(
+        query,
+        kf_core::esession::MAX_RESULTS,
+        ipc_sort.property,
+        ipc_sort.descending,
+    );
     // 🔴 桥失败要**记下原因**再回落 —— 它是首选通道，静默吞掉会让
     //    「搜索没结果」完全无从排查（SND_NODEFAULT 那类静默失败我们已经踩过）。
     let bridge_err = match crate::searchbridge::query(box_hwnd, 0, &payload) {
@@ -336,7 +370,7 @@ pub(crate) fn esearch_run_query(box_hwnd: HWND, query: &str) -> Vec<crate::searc
         ));
         return Vec::new();
     };
-    match kf_core::esearch::query_es(es, query, kf_core::esession::MAX_RESULTS) {
+    match kf_core::esearch::query_es_sorted(es, query, kf_core::esession::MAX_RESULTS, es_sort) {
         Ok(rows) => {
             esearch_debug(&format!("es.exe {} 条", rows.len()));
             rows.into_iter()

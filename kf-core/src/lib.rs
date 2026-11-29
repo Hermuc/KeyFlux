@@ -79,6 +79,7 @@ pub mod enginehost;
 pub mod esearch;
 pub mod esession;
 pub mod esmessages;
+pub mod essort;
 pub mod eventbus;
 pub mod excludegroup;
 pub mod execctx;
