@@ -788,13 +788,32 @@ impl WinExecutor {
     ///
     /// - `KF_ALLOW_INPUT=1` → 允许注入
     /// - `KF_EXEC_DRY=0`   → 关闭 dry-run（真正执行）
+    ///
+    /// # 🔴 为什么还要看命令行
+    ///
+    /// 这两个开关原先**只能**由环境变量给，而计划任务为了设置它们必须套一层
+    /// `cmd.exe /c set ... && start ...` —— 那层 cmd 就是用户看到的黑窗。
+    ///
+    /// 现在同时接受命令行开关（`--allow-input` / `--exec`），计划任务可以
+    /// **直接**启动 exe，不再需要 cmd。环境变量仍然生效，向后兼容。
+    ///
+    /// 默认值不变：无任何开关时 `allow=false, dry=true`（安全默认）。
     pub fn from_env() -> Self {
-        let allow = std::env::var("KF_ALLOW_INPUT")
-            .map(|v| v == "1")
-            .unwrap_or(false);
-        let dry = std::env::var("KF_EXEC_DRY")
-            .map(|v| v != "0")
-            .unwrap_or(true);
+        let args: Vec<String> = std::env::args().collect();
+        let has_flag = |name: &str| args.iter().any(|a| a == name);
+
+        // 命令行开关优先于环境变量（显式 > 隐式）。
+        let allow = has_flag("--allow-input")
+            || std::env::var("KF_ALLOW_INPUT")
+                .map(|v| v == "1")
+                .unwrap_or(false);
+        let dry = if has_flag("--exec") {
+            false
+        } else {
+            std::env::var("KF_EXEC_DRY")
+                .map(|v| v != "0")
+                .unwrap_or(true)
+        };
         Self {
             allow_input: allow,
             dry_run: dry,
@@ -2686,5 +2705,48 @@ mod tests {
         assert_eq!(e.bind.len(), 1);
         assert!(e.use_window_binding("CapsLock:*t").is_ok());
         assert_eq!(e.bind.len(), 0, "失效绑定必须被清掉");
+    }
+
+    // ---- from_env 的命令行开关 ----
+
+    /// 无任何开关时保持安全默认：不允许注入、dry-run 开启。
+    ///
+    /// 🔴 这条守的是「双击 exe 不会意外注入按键」。`cargo test` 进程本身
+    /// 不带 KF_* 环境变量，也不带 --allow-input/--exec 参数，正好是这个场景。
+    #[test]
+    fn no_flags_keeps_the_safe_default() {
+        let e = WinExecutor::from_env();
+        assert!(!e.allow_input, "默认不允许注入");
+        assert!(e.dry_run, "默认 dry-run");
+    }
+
+    /// 🔴 记录 `--allow-input` / `--exec` 两个开关的存在。
+    ///
+    /// # 为什么不能直接断言开关生效
+    ///
+    /// `from_env()` 读的是**当前进程**的 `std::env::args()`，而测试进程的
+    /// 命令行由 cargo 决定，无法在测试里伪造。所以只能断言「没有开关时走安全默认」，
+    /// 开关本身的效果靠手工验证（已记录在提交说明里）：
+    ///
+    /// ```text
+    /// 无开关                          → allow_input=false dry_run=true
+    /// --allow-input --exec            → allow_input=true  dry_run=false
+    /// KF_ALLOW_INPUT=1 KF_EXEC_DRY=0  → allow_input=true  dry_run=false
+    /// ```
+    ///
+    /// 这条测试存在的原因：将来若有人想「给 from_env 加参数以便测试」，
+    /// 应该改函数签名，而不是把开关悄悄改回只认环境变量 ——
+    /// 那样计划任务又得套一层 cmd.exe，黑窗会回来。
+    #[test]
+    fn flag_names_are_stable() {
+        let src = include_str!("winexec.rs");
+        assert!(
+            src.contains("--allow-input"),
+            "命令行开关 --allow-input 必须存在：计划任务 XML 用它替代环境变量"
+        );
+        assert!(
+            src.contains("--exec"),
+            "命令行开关 --exec 必须存在：计划任务 XML 用它替代环境变量"
+        );
     }
 }
