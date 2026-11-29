@@ -24,6 +24,22 @@ use crate::chord::{is_pseudo_hotkey, parse_ahk_hotkey, Device, ParsedHotkey, GLO
 use crate::config::legacy::LegacyConfig;
 use crate::hotkey::ModeRegistry;
 
+/// 构造热键动作标识：`<模式名>:<键名>`。
+///
+/// # 为什么要单独一个函数
+///
+/// 这个格式原先在仓库里出现 **7 次**（本文件 2 处构造、`kf-engine/src/main.rs`
+/// 5 处构造或反查）。散着写的问题是格式一旦要变（分隔符、转义规则），得同时
+/// 改 7 个地方，漏一个就变成「某些热键查不到自己的动作」—— 只在运行时暴露。
+///
+/// # 这是用户可见的契约
+///
+/// `--exec-test` 的参数就是它（例：`Abbreviation:dq`）。所以格式**不能随意改**；
+/// 加这个函数是为了把「将来要改」的成本降到一处，不是为了现在改。
+pub fn make_action_id(mode_name: &str, key: &str) -> String {
+    format!("{mode_name}:{key}")
+}
+
 /// 一条可注册的绑定。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LoadedBinding {
@@ -119,7 +135,7 @@ impl BindingPlan {
                         Ok(p) => bindings.push(LoadedBinding {
                             key: key.clone(),
                             parsed: p,
-                            action_id: format!("{}:{}", km.name, key),
+                            action_id: make_action_id(&km.name, key),
                         }),
                         Err(e) => plan.skipped.push(Skipped {
                             mode: km.name.clone(),
@@ -175,7 +191,7 @@ impl BindingPlan {
                     Ok(p) => bindings.push(LoadedBinding {
                         key: key.clone(),
                         parsed: p,
-                        action_id: format!("{}:{}", km.name, key),
+                        action_id: make_action_id(&km.name, key),
                     }),
                     Err(e) => plan.skipped.push(Skipped {
                         mode: km.name.clone(),
@@ -405,4 +421,35 @@ mod tests {
         assert!(hit.is_some(), "进入模式后应能查到 *a");
         assert_eq!(hit.unwrap().action_id, "CapsLock:*a");
     }
+
+    // ---- make_action_id：跨 crate 的 id 格式唯一实现 ----
+
+    /// 基本格式：模式名 + 冒号 + 键名。
+    #[test]
+    fn action_id_joins_mode_and_key_with_a_colon() {
+        assert_eq!(make_action_id("Abbreviation", "dq"), "Abbreviation:dq");
+    }
+
+    /// 与既有断言一致：`CapsLock:*a` 这类 id 必须由本函数产出。
+    ///
+    /// 锁住的是「格式没漂」—— `--exec-test` 的参数就是这个字符串，
+    /// 改了会让用户手上的验证命令全部失效。
+    #[test]
+    fn action_id_matches_the_shape_used_by_existing_tests() {
+        assert_eq!(make_action_id("CapsLock", "*a"), "CapsLock:*a");
+    }
+
+    /// 🔴 边界：键名自身含冒号时，结果会有多个冒号。
+    ///
+    /// 例：`make_action_id("M", "a:b")` → `"M:a:b"`。反解时无法区分
+    /// 是「模式 M + 键 a:b」还是「模式 M:a + 键 b」。
+    ///
+    /// 当前没有这种键名（AHK 键名不含冒号），所以**不引入转义**；
+    /// 本测试的作用是记录这个假设 —— 哪天真的出现带冒号的键名，
+    /// 这条会提醒需要转义方案。
+    #[test]
+    fn action_id_does_not_escape_colons_in_the_key() {
+        assert_eq!(make_action_id("M", "a:b"), "M:a:b");
+    }
+
 }

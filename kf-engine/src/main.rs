@@ -2473,7 +2473,7 @@ fn register_suspend_immune(cfg: &LegacyConfig) {
     for (km, key, act) in cfg.all_actions() {
         if let Ok(ActionPlan::Keyflux { action }) = ActionPlan::from_legacy(act, &host) {
             if action.immune_to_suspend() {
-                set.insert(format!("{}:{}", km.name, key));
+                set.insert(kf_core::binding::make_action_id(&km.name, key));
             }
         }
     }
@@ -2510,7 +2510,7 @@ fn register_lock_immune(cfg: &LegacyConfig) {
     for (km, key, act) in cfg.all_actions() {
         if let Ok(ActionPlan::Keyflux { action }) = ActionPlan::from_legacy(act, &host) {
             if action.immune_to_lock() {
-                set.insert(format!("{}:{}", km.name, key));
+                set.insert(kf_core::binding::make_action_id(&km.name, key));
             }
         }
     }
@@ -2633,7 +2633,7 @@ fn hold_kind_of(action_id: &str, cfg: &LegacyConfig) -> Option<kf_core::mouserep
     let host = RealHost::new();
     let amount = cfg.options.scroll.once_line_count_value();
     for (km, key, act) in cfg.all_actions() {
-        if format!("{}:{}", km.name, key) == action_id {
+        if kf_core::binding::make_action_id(&km.name, key) == action_id {
             let plan = ActionPlan::from_legacy(act, &host).ok()?;
             if let ActionPlan::MouseAction { action } = plan {
                 // 映射本身在 core（纯逻辑，可测）；这里只负责「按 id 找到动作」。
@@ -2809,7 +2809,7 @@ fn run_action_by_id(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
     ex.scroll_lines = cfg.options.scroll.once_line_count_value();
     let host = RealHost::new();
     for (km, key, act) in cfg.all_actions() {
-        if format!("{}:{}", km.name, key) == action_id {
+        if kf_core::binding::make_action_id(&km.name, key) == action_id {
             let plan = ActionPlan::from_legacy(act, &host).map_err(|e| e.to_string())?;
             let plan = expand_if_needed(plan)?;
             // 🔴 执行前告诉执行器「这是哪个热键触发的」。
@@ -3422,7 +3422,7 @@ fn run_exec_test(action_id: &str, cfg: &LegacyConfig, config_path: &str) -> Resu
     }
     let host = RealHost::new();
     for (km, key, act) in cfg.all_actions() {
-        if format!("{}:{}", km.name, key) == action_id {
+        if kf_core::binding::make_action_id(&km.name, key) == action_id {
             let plan = ActionPlan::from_legacy(act, &host).map_err(|e| e.to_string())?;
             println!("  plan = {plan:?}");
             // 🔴 与 run_action_by_id 保持一致：exec-test 是用户验证动作的入口，
