@@ -11,7 +11,9 @@
 use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
-use windows::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT};
+use windows::Win32::Media::Audio::{
+    PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT, SND_NOSTOP,
+};
 
 use crate::sound::{SoundBackend, SoundKey};
 use crate::win::resources;
@@ -58,7 +60,20 @@ impl SoundBackend for WinmmSound {
             PlaySoundW(
                 windows::core::PCWSTR::from_raw(path.as_ptr()),
                 None,
-                SND_FILENAME | SND_ASYNC | SND_NODEFAULT,
+                // 🔴 `SND_NOSTOP`：当前音效还在播时不打断它。
+                //
+                //    不要删。`PlaySoundW` 在**同一进程里只有一条通道** —— 新的调用
+                //    会立刻停掉正在播的那一个。
+                //
+                //    实测（2026-11-29）：`show.wav` 只有 68ms、`cancel.wav` 22ms。
+                //    用户快速连按 CapsLock 时，每次开框都发 0x401 ⇒ 每次 PlaySound
+                //    ⇒ 前一个刚播 30ms 就被掐掉重来，反复停在音效前段，
+                //    听感就是「大概率没有音效」。
+                //
+                //    AHK 侧没有这个问题：它的 `EnterCapslockAbbr` 是**阻塞**的
+                //    （`ih.Wait()` 等用户输入），两次开框之间天然隔着用户输入时长，
+                //    不会有两次 PlaySound 挤在一起。
+                SND_FILENAME | SND_ASYNC | SND_NODEFAULT | SND_NOSTOP,
             )
         };
         // 🔴 诊断开关（Round 89g）：`KF_DEBUG_SOUND=1` 时把结果写日志。

@@ -185,7 +185,22 @@ impl InputSession {
                 // 建议层接管：保持 Active，继续累积
                 CharEffect::ShowCandidates(candidates)
             }
-            AbbrOutcome::FuzzyHint { .. } | AbbrOutcome::Nothing => CharEffect::Continue,
+            // 🔴 无匹配 ⇒ **必须清空候选列表**。
+            //
+            //    对照 `AbbrSuggest.ahk:113-140`：
+            //      ```ahk
+            //      items := this.Match(scope, input)
+            //      if (items.Length = 0) { this.Hide(); return false }
+            //      ```
+            //    用户实测：输入 `s` 出候选，再打两个 `s` 变成 `sss`（无匹配），
+            //    列表却**还显示 s 开头的那批** —— 因为这里返回 `Continue`，
+            //    主循环不发新载荷，命令框就一直挂着旧结果。
+            //
+            //    空 `ShowCandidates` 会让主循环发一个 0 条的 KFR3 载荷，命令框据此清空。
+            AbbrOutcome::Nothing => CharEffect::ShowCandidates(Vec::new()),
+            // 容错层多候选：AHK 用 `InputTipWindow` 提示（`FuzzyStrategy.ShowHints`），
+            // 不走命令框内联列表。这里保持 Continue（提示窗机制尚未接线）。
+            AbbrOutcome::FuzzyHint { .. } => CharEffect::Continue,
         }
     }
 
@@ -281,9 +296,17 @@ mod tests {
         let (t, r) = setup(&["zzz"]);
         let mut s = InputSession::new("capslock");
         s.begin(0);
-        assert_eq!(s.push_char('k', &t, &r), CharEffect::Continue);
+        // 无匹配 ⇒ ShowCandidates(空)：主循环会发 0 条载荷清空列表
+        // （`AbbrSuggest.ahk:113-140` 的 items.Length = 0 → Hide）。
+        assert_eq!(
+            s.push_char('k', &t, &r),
+            CharEffect::ShowCandidates(Vec::new())
+        );
         assert_eq!(s.buffer(), Some("k"));
-        assert_eq!(s.push_char('z', &t, &r), CharEffect::Continue);
+        assert_eq!(
+            s.push_char('z', &t, &r),
+            CharEffect::ShowCandidates(Vec::new())
+        );
         assert_eq!(s.buffer(), Some("kz"));
     }
 
