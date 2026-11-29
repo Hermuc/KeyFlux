@@ -460,7 +460,7 @@ pub const SINGLE_PRESS_MS: u64 = 450;
 pub struct LeaderMachine {
     pub state: SessionState,
     /// 引导键 → 模式表下标
-    leader_bindings: HashMap<u16, (usize, u64)>,
+    leader_bindings: HashMap<u16, (usize, u64, bool)>,
     /// 🔴 最近被 delay 窗口取消的引导键（vk, 取消时刻）。
     ///
     /// AHK 的 `_handleDelay` 取消后，后续重复事件直接放行（`KeyWait` 只等物理松开）。
@@ -486,18 +486,34 @@ impl LeaderMachine {
         self.leader_bindings.contains_key(&vk)
     }
 
+    /// 绑定引导键，无延迟。`wildcard = true` 表示任意修饰符都命中（AHK 的 `*f`）。
     pub fn bind_leader(&mut self, vk: u16, mode: usize) {
-        self.leader_bindings.insert(vk, (mode, 0));
+        self.bind_leader_with_wildcard(vk, mode, 0, true);
+    }
+
+    /// 绑定引导键，指定延迟。`wildcard` 见 [`bind_leader`]。
+    pub fn bind_leader_with_delay(&mut self, vk: u16, mode: usize, delay_ms: u64) {
+        self.bind_leader_with_wildcard(vk, mode, delay_ms, true);
+    }
+
+    /// 绑定引导键，指定延迟与是否通配修饰符。
+    ///
+    /// `wildcard = true`：任意修饰符都命中（AHK 的 `*f`）。
+    /// `wildcard = false`：只匹配无修饰符（AHK 的裸 `f`）。
+    pub fn bind_leader_with_wildcard(
+        &mut self,
+        vk: u16,
+        mode: usize,
+        delay_ms: u64,
+        wildcard: bool,
+    ) {
+        self.leader_bindings.insert(vk, (mode, delay_ms, wildcard));
     }
 
     /// 绑定引导键，并指定进入模式的延迟（毫秒）。
     ///
     /// `delay = 0` 与 [`bind_leader`] 完全等价。
     /// `delay > 0` 时按下先挂起，见 [`SessionState::AwaitRelease::pending_until`]。
-    pub fn bind_leader_with_delay(&mut self, vk: u16, mode: usize, delay_ms: u64) {
-        self.leader_bindings.insert(vk, (mode, delay_ms));
-    }
-
     /// 处理一个按键事件。**绝不阻塞**。
     ///
     /// # delay 语义（对齐 AHK `KeymapManager.ahk:46-67` 的 `_handleDelay`）
@@ -542,7 +558,7 @@ impl LeaderMachine {
                     }
                 }
                 match self.leader_bindings.get(&vk).copied() {
-                    Some((mode, delay_ms)) => {
+                    Some((mode, delay_ms, _wildcard)) => {
                         if delay_ms == 0 {
                             self.state = SessionState::AwaitRelease {
                                 leader_vk: vk,

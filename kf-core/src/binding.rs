@@ -65,6 +65,11 @@ pub struct LoadedMode {
     /// 对应 AHK `KeymapManager.ahk:46-67` 的 `_handleDelay`。
     /// 生产配置里 `F 模式`（引导键 = 裸 `f`）配的是 100ms。
     pub delay_ms: u64,
+    /// 🔴 引导键是否通配修饰符：`hotkey` 带 `*` 前缀 = true，否则 = false。
+    ///
+    /// F 模式 `hotkey='f'` → false → Shift+F 不触发（AHK 行为）。
+    /// CapsLock `hotkey='*CapsLock'` → true → 任意修饰符都命中。
+    pub leader_wildcard: bool,
 }
 
 /// 跳过一项的原因（可审计）。
@@ -212,6 +217,7 @@ impl BindingPlan {
                 bindings,
                 // 配置 `delay` 是 Option<i64>；缺失/负数按 0。
                 delay_ms: km.delay.unwrap_or(0).max(0) as u64,
+            leader_wildcard: km.hotkey.starts_with('*'),
             });
         }
 
