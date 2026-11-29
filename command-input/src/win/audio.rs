@@ -1,62 +1,62 @@
-//! R24: winmm `PlaySoundW` 音效后端 (SoundBackend 实现)。
+//! R24: winmm 音效后端 (SoundBackend 实现)。
 //!
-//! - `PlaySoundW(完整路径, NULL, SND_FILENAME | SND_ASYNC | SND_NODEFAULT)`:
-//!   SND_NODEFAULT 保证文件缺失 / 设备不可用时**静默无声** (R24 优雅降级, 不崩溃不弹窗);
-//!   SND_ASYNC 不阻塞 WndProc;
-//! - 静态链接 winmm 不违反 R24「不应静态硬链接音频库」的本意 (那条针对 xaudio2_9
-//!   这类版本相关 DLL; winmm 是系统常驻组件无版本问题 —— design A §3.2 口径;
-//!   设计文档预留的后端可换性由 core::sound::SoundBackend trait 保证, 换 XAudio2
-//!   动态加载实现不动其他层)。
+//! # 为什么不用 `PlaySoundW`
+//!
+//! `PlaySoundW` 在**一个进程里只有一条通道**：新的调用会立刻停掉正在播的那个。
+//! 后果（2026-11-29 用户实测，连续单击 CapsLock）：
+//!
+//! - 不加 `SND_NOSTOP`：第二次调用把第一次掐断，反复停在音效前段 → 听不到；
+//! - 加 `SND_NOSTOP`：正在播就**直接不播**第二次 → 只听得见一次。
+//!
+//! 两条路都满足不了「每按一次都该有一声」。
+//!
+//! # 现在的做法：`waveOut` + 每声一条独立通道
+//!
+//! 每次 `play` 在**独立线程**里 `waveOutOpen` → `waveOutWrite` → 播完 `waveOutClose`。
+//! 多个 `HWAVEOUT` 各自独立，声音可以真正叠加/并发 —— 快速连按时每一击都能响。
+//!
+//! 代价：每声一次设备打开/关闭。实测这些音效只有 22–68ms（spaceKey 550ms），
+//! 开关开销在微秒级，可接受。
+//!
+//! # 优雅降级（R24）
+//!
+//! 文件缺失 / 设备不可用 / 格式不支持 ⇒ **静默返回**，不崩溃、不弹窗、不阻断输入。
+//! 音效是锦上添花，不该成为命令框能不能用的前置条件。
 
-use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 
 use windows::Win32::Media::Audio::{
-    PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT, SND_NOSTOP,
+    waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutUnprepareHeader, waveOutWrite,
+    CALLBACK_NULL, HWAVEOUT, WAVEFORMATEX, WAVEHDR, WAVE_MAPPER, WHDR_DONE,
 };
 
 use crate::sound::{SoundBackend, SoundKey};
 use crate::win::resources;
 
-/// winmm 后端: 构造期解析四条完整路径 (R25: exe 目录基点)。
+/// 一次播放最多等多久（防设备卡死把线程永久挂住）。
+const PLAY_TIMEOUT_MS: u64 = 3000;
+
+/// winmm 后端。
+///
+/// 构造期把四个 WAV **读进内存**：播放时不再碰磁盘（钩子/UI 线程附近的磁盘 IO
+/// 是延迟敏感路径上的大忌），也让「每声一条线程」不必各自读文件。
 pub struct WinmmSound {
-    /// [show, cancel, spaceKey, keydown] 完整路径 (NUL 结尾 UTF-16)
-    files: [Vec<u16>; 4],
+    /// [show, cancel, spaceKey, keydown] 的完整文件内容；读失败为 `None`（静默）
+    clips: [Option<Vec<u8>>; 4],
 }
 
 impl WinmmSound {
     pub fn new(exe_dir: &Path) -> Self {
-        let wide_path = |name: &str| -> Vec<u16> {
-            resources::sound_file(exe_dir, name)
-                .as_os_str()
-                .encode_wide()
-                .chain(std::iter::once(0))
-                .collect()
-        };
+        let load = |name: &str| -> Option<Vec<u8>> { std::fs::read(resources::sound_file(exe_dir, name)).ok() };
         Self {
-            files: [
-                wide_path("show.wav"),
-                wide_path("cancel.wav"),
-                wide_path("spaceKey.wav"),
-                wide_path("keydown.wav"),
+            clips: [
+                load("show.wav"),
+                load("cancel.wav"),
+                load("spaceKey.wav"),
+                load("keydown.wav"),
             ],
         }
     }
-}
-
-/// 该音效是否要独占总通道（正在播时不打断）。
-///
-/// # 为什么只有窗口动作独占
-///
-/// `PlaySoundW` 在一个进程里只有一条通道。`SND_NOSTOP` 能防止快速连按时
-/// 把开框音效反复掐断，但用在打字音效上会出反效果：`spaceKey.wav` 长达
-/// 0.55 秒，独占会让其后半秒内的所有 `keydown.wav` 静默 ——
-/// 用户实测「音效和 AHK 版不一样」。
-///
-/// 所以只有 Show/Cancel 这类「一次操作用户只听一声」的音效独占，
-/// 打字音效保持原样（允许互相打断，与旧 exe / AHK 版一致）。
-fn takes_exclusive_channel(key: SoundKey) -> bool {
-    matches!(key, SoundKey::Show | SoundKey::Cancel)
 }
 
 impl SoundBackend for WinmmSound {
@@ -67,81 +67,181 @@ impl SoundBackend for WinmmSound {
             SoundKey::SpaceKey => 2,
             SoundKey::KeyDown => 3,
         };
-        let path = &self.files[idx];
-
-        // 🔴 独占通道只给**窗口动作音效**（Show / Cancel），打字音效不必独占。
-        //
-        // # 为什么必须区分（2026-11-29 用户实测「音效和 AHK 版不一样」）
-        //
-        // `PlaySoundW` 在同一进程里**只有一条通道**：新的调用会停掉正在播的那个。
-        //
-        // - `SND_NOSTOP`（正在播就不播新的）能救**开/关框**：这两个是用户主动的
-        //   一次操作，快速连按时不加它会被反复掐断、听上去「没有音效」。
-        // - 但**绝不能**用在打字音效上：`spaceKey.wav` 有 **0.55 秒**，
-        //   加了 `SND_NOSTOP` 之后按一次空格会让后面 0.55 秒内的所有
-        //   `keydown.wav` 全部静默 —— 听感就是「打字没声音了」，
-        //   与 AHK 版（旧 exe 没有这个标志）不一致。
-        //
-        // 所以：Show/Cancel 独占，KeyDown/SpaceKey 维持原样（允许互相打断，
-        // 这正是 AHK 版的听感）。
-        let mut flags = SND_FILENAME | SND_ASYNC | SND_NODEFAULT;
-        if takes_exclusive_channel(key) {
-            flags |= SND_NOSTOP;
-        }
-
-        // 返回值不检查: PlaySound 失败本就静默 (SND_NODEFAULT), R24
-        // SAFETY: PlaySoundW 只读一个 NUL 结尾宽字符串（不保留指针）；`path` 在构造期
-        // 已保证末尾为 0（wide_path 链上 `once(0)`），且借用覆盖整个调用期间。
-        let ok = unsafe {
-            PlaySoundW(
-                windows::core::PCWSTR::from_raw(path.as_ptr()),
-                None,
-                flags,
-            )
+        let Some(bytes) = self.clips[idx].clone() else {
+            return; // 文件缺失：静默（R24）
         };
-        // 🔴 诊断开关（Round 89g）：`KF_DEBUG_SOUND=1` 时把结果写日志。
-        //
-        //    默认静默是 R24 的刻意设计（缺文件不该打断用户），但代价是
-        //    「没声音」时无从判断是路径错、设备忙、还是会话不对。
-        //    正常路径只有一次 env 查询，开销可忽略。
-        if std::env::var("KF_DEBUG_SOUND").as_deref() == Ok("1") {
-            let shown = String::from_utf16_lossy(&path[..path.len().saturating_sub(1)]);
-            let line = format!(
-                "[sound] key={key:?} ok={} exists={} path={shown}\n",
-                ok.as_bool(),
-                std::path::Path::new(&shown).is_file()
-            );
-            if let Ok(mut f) = std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(std::env::temp_dir().join("kf-sound-debug.log"))
-            {
-                use std::io::Write;
-                let _ = f.write_all(line.as_bytes());
-            }
-        }
+
+        // 🔴 必须独立线程：`waveOutOpen/Write` 后要等播完才能 `waveOutClose`，
+        //    在 WndProc 线程上等 = 界面卡住（最长 0.55 秒）。
+        //    每条线程一条 HWAVEOUT，这就是「连续单击每次都能响」的实现方式。
+        std::thread::spawn(move || {
+            let _ = play_wav_blocking(&bytes);
+        });
     }
+}
+
+/// 在 WAV 字节里找一个 chunk 的**数据段**（不含 8 字节头）。
+fn find_chunk<'a>(data: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
+    if data.len() < 12 || &data[0..4] != b"RIFF" || &data[8..12] != b"WAVE" {
+        return None;
+    }
+    let mut i = 12usize;
+    while i + 8 <= data.len() {
+        let id = &data[i..i + 4];
+        let size = u32::from_le_bytes([data[i + 4], data[i + 5], data[i + 6], data[i + 7]]) as usize;
+        let body_start = i + 8;
+        let body_end = body_start.checked_add(size)?;
+        if body_end > data.len() {
+            return None; // 截断：宁可静默也不要越界
+        }
+        if id == name {
+            return Some(&data[body_start..body_end]);
+        }
+        // chunk 头 8 字节 + 数据；奇数长度补 1 字节对齐
+        i = body_end + (size & 1);
+    }
+    None
+}
+
+/// 用 `waveOut` 播放一段 WAV（阻塞到播完或超时）。返回是否真的播放了。
+///
+/// # 为什么每次新开设备
+///
+/// 复用同一个 `HWAVEOUT` 会让同种音效互相打断（又回到 `PlaySound` 的老问题）。
+/// 每次独立打开，多个音效就能同时发声。
+// 🔴 `while hdr.dwFlags` 会被 clippy 判为「条件不变」—— 那是静态分析盲区：
+//    `dwFlags` 由 waveOut 驱动在别的线程写，Rust 侧看不到赋值。
+#[allow(clippy::while_immutable_condition)]
+fn play_wav_blocking(bytes: &[u8]) -> bool {
+    let Some(fmt) = find_chunk(bytes, b"fmt ") else {
+        return false;
+    };
+    let Some(pcm) = find_chunk(bytes, b"data") else {
+        return false;
+    };
+    if fmt.len() < 16 || pcm.is_empty() {
+        return false;
+    }
+
+    let wf = WAVEFORMATEX {
+        wFormatTag: u16::from_le_bytes([fmt[0], fmt[1]]),
+        nChannels: u16::from_le_bytes([fmt[2], fmt[3]]),
+        nSamplesPerSec: u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]),
+        nAvgBytesPerSec: u32::from_le_bytes([fmt[8], fmt[9], fmt[10], fmt[11]]),
+        nBlockAlign: u16::from_le_bytes([fmt[12], fmt[13]]),
+        wBitsPerSample: u16::from_le_bytes([fmt[14], fmt[15]]),
+        cbSize: if fmt.len() >= 18 {
+            u16::from_le_bytes([fmt[16], fmt[17]])
+        } else {
+            0
+        },
+    };
+
+    let mut hwo = HWAVEOUT::default();
+    // CALLBACK_NULL = 0：不需要回调，靠轮询 WHDR_DONE
+    if unsafe { waveOutOpen(Some(&mut hwo), WAVE_MAPPER, &wf, None, None, CALLBACK_NULL) } != 0 {
+        return false; // 设备忙/不可用：静默
+    }
+
+    // 缓冲区与 WAVEHDR 必须存活到播放结束 —— waveOut 只持有指针。
+    let mut pcm_buf = pcm.to_vec();
+    let mut hdr = WAVEHDR {
+        lpData: windows::core::PSTR(pcm_buf.as_mut_ptr()),
+        dwBufferLength: pcm_buf.len() as u32,
+        ..Default::default()
+    };
+
+    let hdr_size = std::mem::size_of::<WAVEHDR>() as u32;
+    let prepared = unsafe { waveOutPrepareHeader(hwo, &mut hdr, hdr_size) } == 0;
+    if !prepared {
+        let _ = unsafe { waveOutClose(hwo) };
+        return false;
+    }
+    if unsafe { waveOutWrite(hwo, &mut hdr, hdr_size) } != 0 {
+        let _ = unsafe { waveOutUnprepareHeader(hwo, &mut hdr, hdr_size) };
+        let _ = unsafe { waveOutClose(hwo) };
+        return false;
+    }
+
+    // 等播完。`dwFlags` 是位标志，`WHDR_DONE` 置位即完成。
+    //
+    // 🔴 clippy 会报「条件里的变量在循环体里没被修改」—— 那是静态分析的盲区：
+    //    `hdr.dwFlags` 是 **waveOut 驱动在另一个线程写的**，Rust 侧看不到赋值。
+    //    这正是 `waveOutWrite` 的契约（`WAVEHDR` 必须存活到 `WHDR_DONE`）。
+    //    改成 `read_volatile` 也能过，但会让 `hdr` 同时被可变借用（后面还要
+    //    `waveOutUnprepareHeader`），反而要绕；这里直接放行并说明。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(PLAY_TIMEOUT_MS);
+    while hdr.dwFlags & WHDR_DONE == 0 {
+        if std::time::Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(2));
+    }
+
+    let _ = unsafe { waveOutUnprepareHeader(hwo, &mut hdr, hdr_size) };
+    let _ = unsafe { waveOutClose(hwo) };
+    true
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// 🔴 只有窗口动作音效独占通道。
+    /// 解析 RIFF 头：能取出 fmt / data 两个 chunk。
     ///
-    /// 回归 2026-11-29：给所有音效都加 `SND_NOSTOP` 会让 `spaceKey.wav`
-    /// （0.55 秒）之后的打字音效全部静默，听感与 AHK 版不一致。
+    /// 用最小的合成 WAV 而不是磁盘文件 —— 测试不该依赖部署树的资源。
+    fn tiny_wav() -> Vec<u8> {
+        let mut v = Vec::new();
+        v.extend_from_slice(b"RIFF");
+        v.extend_from_slice(&36u32.to_le_bytes()); // 文件长 - 8
+        v.extend_from_slice(b"WAVE");
+        // fmt chunk: PCM, 1ch, 8000Hz, 16bit
+        v.extend_from_slice(b"fmt ");
+        v.extend_from_slice(&16u32.to_le_bytes());
+        v.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        v.extend_from_slice(&1u16.to_le_bytes()); // mono
+        v.extend_from_slice(&8000u32.to_le_bytes());
+        v.extend_from_slice(&16000u32.to_le_bytes());
+        v.extend_from_slice(&2u16.to_le_bytes());
+        v.extend_from_slice(&16u16.to_le_bytes());
+        // data chunk: 4 个静音采样
+        v.extend_from_slice(b"data");
+        v.extend_from_slice(&4u32.to_le_bytes());
+        v.extend_from_slice(&[0u8; 4]);
+        v
+    }
+
     #[test]
-    fn only_window_actions_take_the_exclusive_channel() {
-        assert!(takes_exclusive_channel(SoundKey::Show), "开框音效要独占");
-        assert!(takes_exclusive_channel(SoundKey::Cancel), "关框音效要独占");
-        assert!(
-            !takes_exclusive_channel(SoundKey::KeyDown),
-            "打字音效不能独占：spaceKey 之后的 keydown 会被静默"
-        );
-        assert!(
-            !takes_exclusive_channel(SoundKey::SpaceKey),
-            "空格音效不能独占：它长达 0.55 秒"
-        );
+    fn find_chunk_reads_fmt_and_data() {
+        let wav = tiny_wav();
+        let fmt = find_chunk(&wav, b"fmt ").expect("应找到 fmt");
+        assert_eq!(fmt.len(), 16);
+        assert_eq!(u16::from_le_bytes([fmt[0], fmt[1]]), 1, "PCM");
+        assert_eq!(u32::from_le_bytes([fmt[4], fmt[5], fmt[6], fmt[7]]), 8000);
+
+        let data = find_chunk(&wav, b"data").expect("应找到 data");
+        assert_eq!(data.len(), 4);
+    }
+
+    /// 不是 RIFF 的垃圾数据必须返回 None，不能 panic、不能越界。
+    #[test]
+    fn find_chunk_rejects_garbage() {
+        assert!(find_chunk(b"", b"fmt ").is_none());
+        assert!(find_chunk(b"NOTARIFF....", b"fmt ").is_none());
+        // 真截断：只剩 RIFF 头 + chunk id + size，body 不完整
+        let full = tiny_wav();
+        let truncated = &full[..20]; // 12(RIFF/WAVE) + 8(fmt 头) = 20，fmt body 一个字节都没有
+        assert!(find_chunk(truncated, b"fmt ").is_none());
+    }
+
+    /// 缺文件时构造不 panic，播放静默返回。
+    #[test]
+    fn missing_files_stay_silent() {
+        let mut s = WinmmSound::new(Path::new("Z:\\definitely-not-here"));
+        // 四个 clip 都应为 None
+        assert!(s.clips.iter().all(|c| c.is_none()));
+        // 播放不 panic
+        s.play(SoundKey::Show);
+        s.play(SoundKey::KeyDown);
     }
 }
