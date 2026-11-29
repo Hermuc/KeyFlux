@@ -1132,6 +1132,66 @@ fn show_tip(
     }
 }
 
+/// 命令框收不下候选时的**纯文本兜底**（HK-05 第二条，2026-11-29 审计）。
+///
+/// # 对应 AHK
+///
+/// `AbbrSuggest.ahk:131-137`：
+///
+/// ```ahk
+/// if (!ResultList.Show(this._ViewOf(items), 1, ResultList.STYLE_INLINE)) {
+///   ; 命令框收不进去 (旧版 exe 只认 KFR2 / 窗口不在) ⇒ 退回纯文本提示,
+///   ; 行为不比改动前差; 仍算"接管", 免得容错层又冒一个 Tip 出来打架。
+///   this.Active := false
+///   this._FallbackTip(items)
+/// }
+/// ```
+///
+/// 格式（`AbbrSuggest.ahk:262-271`）：一行一条，`UPPER(缩写)` + 四个空格 + 备注。
+///
+/// # 🔴 为什么用 `show_tip` 而不担心「天蓝色列表」的旧投诉
+///
+/// `main.rs:2812-2814` 记录过用户抱怨「天蓝色列表什么鬼，AHK 版根本没有」——
+/// 那是**每输入一个字母**都弹一个跟随鼠标的窗口，与这里完全不同：
+///
+/// | | 旧的问题 | 这里的兜底 |
+/// |---|---|---|
+/// | 触发频率 | 每个字符 | 只在命令框**收不下**时 |
+/// | 前提 | 命令框正常 | 命令框不可用，本来就没有列表 |
+/// | 时限 | 不收 | `show_tip` 的 `addition=false` 会替换上一次 |
+///
+/// 换句话说：命令框能显示时这里根本不会执行；执行时用户**没有别的列表可看**。
+fn fallback_tip(
+    state: &mut kf_core::inputtip::TipState,
+    renderer: &mut tipwin::WinTipRenderer,
+    cands: &[kf_core::abbrsuggest::Candidate],
+    err: &str,
+) {
+    // 命令框失败本身要留痕：GUI 子系统下 `println!` 不落文件。
+    crate::hooklog::push(format!("  ✗ 显示候选失败: {err}（改用纯文本提示）"));
+
+    // 一行一条：UPPER(缩写) + 四个空格 + 备注（无备注则只显示缩写）。
+    // 与 `_FallbackTip` 逐字对齐。
+    let text = cands
+        .iter()
+        .map(|c| {
+            let upper = c.command.to_uppercase();
+            if c.note.is_empty() {
+                upper
+            } else {
+                format!("{upper}    {}", c.note)
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    // 空候选不弹空窗。
+    if text.is_empty() {
+        return;
+    }
+    // `addition = false`：替换上一次的内容，不叠加。
+    show_tip(state, renderer, &text, false);
+}
 /// 收起提示窗（幂等）。
 fn hide_tip(state: &mut kf_core::inputtip::TipState, renderer: &mut tipwin::WinTipRenderer) {
     let action = state.hide();
@@ -2376,7 +2436,43 @@ fn main() {
                             .mark_visible(echo_mode == kf_core::echo::EchoMode::PassThrough);
                     }
                 }
-                None => println!("  ! 取不到前台窗口，缩写会话未开始"),
+                None => {
+                    // 🔴 HK-24 第二条（2026-11-29 审计）：命令框不在时**必须**让用户知道。
+                    //
+                    // AHK `AbbrInput.ahk:64-68`：
+                    //
+                    // ```ahk
+                    // if WinExist(...)
+                    //   PostMessage(...)
+                    // else
+                    //   Tip("无法找到命令框, 可能需要重启 KeyFlux", -3000)
+                    // ```
+                    //
+                    // 旧行为只 `println!` —— 但引擎是 GUI 子系统，`println!` **不落文件**，
+                    // 用户按 CapsLock 看到的是「什么都没有发生」：无框、无提示、无日志。
+                    //
+                    // # 先试着把命令框拉起来
+                    //
+                    // 命令框崩了/被杀是最常见的原因，重启它比让用户重启整个 KeyFlux 轻得多。
+                    // `ensure_running` 已经实现（`commandbox.rs:266`），只是这里没用。
+                    crate::hooklog::push("  ! 命令框不在，尝试重新启动".to_string());
+                    match commandbox::ensure_running() {
+                        Ok(()) => {
+                            // 启动是异步的，窗口不一定立刻可查。这一轮先不开始会话，
+                            // 让用户再按一次 CapsLock —— 比在这里忙等更稳（忙等会卡主循环）。
+                            crate::hooklog::push(
+                                "  ✓ 命令框已重新启动，请再按一次热键".to_string(),
+                            );
+                        }
+                        Err(e) => {
+                            // 连重启都失败：这是真的坏了，必须留痕。
+                            // 走 `hooklog` 而不是 `println!` —— 前者落文件。
+                            crate::hooklog::push(format!(
+                                "  ✗ 命令框未运行且重启失败: {e}（可能需要重启 KeyFlux）"
+                            ));
+                        }
+                    }
+                }
             }
         }
 
@@ -2754,7 +2850,7 @@ fn main() {
                 {
                     let payload = kf_core::resultpayload::candidates_to_payload(&cands, -1);
                     if let Err(e) = commandbox::post_results(&payload) {
-                        println!("  ✗ 退格后刷新候选失败: {e}");
+                        fallback_tip(&mut tip, &mut tip_renderer, &cands, &e);
                     }
                 }
             }
