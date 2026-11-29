@@ -185,3 +185,50 @@ CollectText 的实现要点（`kf-engine/src/collecttext.rs`）：
    主循环本来有泵，所以只有自检中招。
 2. **颜色常量按 RGB 写，Windows 要 COLORREF**（`0x00BBGGRR`）。
    自检拿 RGB 比 BGR 像素，永远「背景色未命中」，而绘制一直是对的。
+
+---
+
+## 六、AHK 退场决策（2026-11-29）
+
+### 做了什么
+
+| 步骤 | 动作 | 依据 |
+|---|---|---|
+| 1 | 运行时不再生成 `KeyFlux.ahk` / `abbr-hints.gen.txt` | 两者已无运行时消费者 |
+| 2 | `CommandInputSkin.txt` 仍照常生成 | 命令框 `resources.rs:23` 运行时读 |
+| 3 | `bin\AutoHotkey64.exe` 保留 | 见下方「为什么不能删」 |
+
+### 为什么不能删 `bin\AutoHotkey64.exe`
+
+部署树根有 `误报病毒时执行这个.bat`，内容是 `settings.exe UseOriginalAHK`。
+该命令把 `bin\AutoHotkey64.exe` 复制成 `KeyFlux.exe`、`bin\Launcher.ahk` 复制成
+`KeyFlux.ahk`，用途是**杀软误报时的应急恢复**。
+
+它是发行版的一个自救入口，与「引擎是否调用 AHK」无关。删掉 `AutoHotkey64.exe`
+会让这个 `.bat` 报 `file does not exist`，用户遇到误报时无路可走。
+
+**结论：`AutoHotkey64.exe` 作为引擎依赖可以删，作为自救资源必须留。**
+两者是同名文件，所以只能保留。这条是我第一次删它时没查全依赖造成的教训 ——
+删之前先问「还有谁会读它」，而不是只问「引擎还调不调它」。
+
+### 为什么保留 `render_keyflux_ahk` 那 900 行
+
+`template.rs`（533 行生产代码）+ `actions.rs`（约 180 行）+ `plugins.rs`（约 200 行）
+合起来生成 `KeyFlux.ahk`。AHK 引擎退场后它没有运行时消费者，看起来是纯死代码。
+
+但它守护着 `tools/parity/reference/` 的 12 份逐字节基线（`factory.keyflux.ahk` 22413 B 等）。
+Makefile 的 `parity` 目标写明这些基线是「Go vs Rust 的等价性闸门、迁移的切换许可证」。
+
+删掉渲染代码 ⇒ 基线再也无法重新生成 ⇒ 「Rust 生成的 AHK 与 Go 一致」这个能力
+永久消失。将来若有人要修 `keyflux.tmpl` 的渲染规则，就没有任何东西能告诉他改对了没有。
+
+另外 `tools/parity/oracle.ps1:15` 直接读 `bin\KeyFlux.ahk`。
+
+**结论：代码保留，但职责重新标注** —— 它是**等价性基线生成器**，不是产品代码。
+`scripts.rs` 的 `generate_scripts` 因此增加 `include_ahk` 参数：
+
+* `false`（运行时）：只写 `CommandInputSkin.txt`，生产树不再产生无消费者的文件；
+* `true`（parity / 调试）：三份都写，保持与 Go 逐字节可比。
+
+两条约束由 `scripts.rs` 的测试锁定，并做过负向对照（把 `false` 改成 `true`，
+`runtime_path_does_not_include_ahk` 精确变红）。

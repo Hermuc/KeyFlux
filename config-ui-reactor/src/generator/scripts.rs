@@ -20,30 +20,66 @@ use crate::generator::config::{CONFIG_REL_PATH, parse_config, preprocess, save_c
 use crate::generator::model::Config;
 use crate::generator::template::{render_command_input_skin, render_keyflux_ahk};
 
-/// Go `script.GenerateScripts`：渲染两份产物到部署树 `bin/`（**写文件**）。
-pub fn generate_scripts(config: &mut Config, exe_dir: &Path) -> io::Result<()> {
-    // Go: generators.BehaviorCatalog = LoadBehaviorCatalog("../data/config.json")
+/// `GenerateScripts`：渲染产物到部署树 `bin/`（**写文件**）。
+///
+/// # 🔴 产物分两类，只有一类是产品必需的
+///
+/// | 产物 | 消费者 | 类别 |
+/// |---|---|---|
+/// | `CommandInputSkin.txt` | 命令框 `resources.rs:23` 运行时读 | **产品必需** |
+/// | `KeyFlux.ahk` | 无（AHK 引擎已由 kf-engine 取代） | 等价性基线 |
+/// | `abbr-hints.gen.txt` | 无（原 AHK 引擎的候选备注源） | 等价性基线 |
+///
+/// AHK 引擎退场后，后两份不再有运行时消费者。但**不能删掉它们的生成逻辑**：
+///
+/// * `tools/parity/reference/` 的 12 份逐字节基线（`*.keyflux.ahk`）是
+///   Go ↔ Rust 等价性的**切换许可证**。渲染代码是那些基线的生成器，
+///   删了它就再也没法验证「Rust 生成的 AHK 与 Go 一致」。
+/// * `tools/parity/oracle.ps1:15` 直接读 `bin\KeyFlux.ahk`。
+///
+/// 所以这里按 `include_ahk` 分开：
+///
+/// * `false`（运行时路径）：只写命令框要的皮肤。部署树里不再产生
+///   `KeyFlux.ahk` / `abbr-hints.gen.txt` —— 没有消费者的文件不该出现在生产树。
+/// * `true`（parity / 调试）：三份都写，保持与 Go 逐字节可比。
+pub fn generate_scripts(
+    config: &mut Config,
+    exe_dir: &Path,
+    include_ahk: bool,
+) -> io::Result<()> {
     let config_path = Path::new(CONFIG_REL_PATH);
     let catalog = behaviors::load_catalog_for_config(config_path, exe_dir);
-    // Go: generators.SetPluginsDir("../data/plugins") ⇒ 由 render_keyflux_ahk 内部消费
     preprocess(config);
 
     // Go: `_ = InstallCommandFont(config.Options.CommandFont, "")` —— 调用方忽略错误（静默跳过）。
     let _ = crate::generator::font::install_command_font(&config.options.command_font, "");
 
-    let keyflux = render_keyflux_ahk(config, Some(&catalog), Path::new("../data/plugins"));
-    std::fs::write(Path::new("../bin/KeyFlux.ahk"), keyflux)?;
-    // 伴生产物: 缩写备注侧车 (引擎候选列表的说明文字; 见 generator/hints.rs)
-    crate::generator::hints::write(config, Path::new("../bin"))?;
+    // 🔴 产品必需：命令框的皮肤。无论 AHK 在不在都要写。
     let skin = render_command_input_skin(config);
     std::fs::write(Path::new("../bin/CommandInputSkin.txt"), skin)?;
+
+    // 等价性基线：AHK 引擎退场后无运行时消费者，仅 parity/调试需要。
+    if include_ahk {
+        let keyflux = render_keyflux_ahk(config, Some(&catalog), Path::new("../data/plugins"));
+        std::fs::write(Path::new("../bin/KeyFlux.ahk"), keyflux)?;
+        crate::generator::hints::write(config, Path::new("../bin"))?;
+    }
+
     Ok(())
 }
 
-/// Go `command.GenerateScripts`（无参数，配置恒取 `../data/config.json`）。
+/// `GenerateScripts`（无参数，配置恒取 `../data/config.json`）。
+///
+/// 运行时路径 ⇒ `include_ahk = false`：只写命令框需要的皮肤。
+/// 需要 `KeyFlux.ahk` 的场合（parity / 调试）走 [`generate_scripts_from_cwd_with_ahk`]。
 pub fn generate_scripts_from_cwd(exe_dir: &Path) -> io::Result<()> {
+    generate_scripts_from_cwd_with_ahk(exe_dir, false)
+}
+
+/// 同 [`generate_scripts_from_cwd`]，但可指定是否连 AHK 基线一起写。
+pub fn generate_scripts_from_cwd_with_ahk(exe_dir: &Path, include_ahk: bool) -> io::Result<()> {
     let mut config = parse_config(Path::new(CONFIG_REL_PATH), "")?;
-    generate_scripts(&mut config, exe_dir)
+    generate_scripts(&mut config, exe_dir, include_ahk)
 }
 
 /// Go `command.ChangeVersion`：写版本号 + **重置语言** + 落盘 + 重新生成。
@@ -54,7 +90,8 @@ pub fn change_version(version: &str, exe_dir: &Path) -> io::Result<()> {
     config.options.keyflux_version = version.to_string();
     config.options.language = String::new(); // Go: 重置语言
     save_config_file(&config, Path::new(CONFIG_REL_PATH))?;
-    generate_scripts(&mut config, exe_dir)
+    // 版本变更后重生成：与运行时路径一致，只写命令框皮肤。
+    generate_scripts(&mut config, exe_dir, false)
 }
 
 /// Go `command.UseOriginalAHK`：误报病毒时的恢复手段 —— 把发行版自带的
@@ -104,6 +141,40 @@ pub fn empty_config() -> Config {
 
 #[cfg(test)]
 mod tests {
+    /// 🔴 运行时路径**不得**产出 `KeyFlux.ahk`。
+    ///
+    /// AHK 引擎退场后它没有消费者。留在生产树里会让下一个人以为它还在用，
+    /// 进而花时间搞清「为什么改了配置它却不变」。
+    ///
+    /// 用源码断言而不是真跑：`generate_scripts` 写的是 `../bin/`，
+    /// 测试里真跑会污染部署树。
+    #[test]
+    fn runtime_path_does_not_include_ahk() {
+        let src = include_str!("scripts.rs");
+        let marker = concat!("generate_scripts_from_cwd_with_ahk(exe_dir, ", "false)");
+        assert!(
+            src.contains(marker),
+            "运行时入口必须传 include_ahk=false，否则 KeyFlux.ahk 会重新出现在生产树"
+        );
+    }
+
+    /// 皮肤是产品必需的：`include_ahk` 为 false 时也必须写。
+    ///
+    /// 命令框运行时读它（`command-input/src/resources.rs:23`），
+    /// 跟着 AHK 一起不写会让命令框失去皮肤。
+    #[test]
+    fn skin_is_written_regardless_of_include_ahk() {
+        let src = include_str!("scripts.rs");
+        let skin_write = "std::fs::write(Path::new(\"../bin/CommandInputSkin.txt\")";
+        let ahk_guard = "if include_ahk {";
+        let skin_at = src.find(skin_write).expect("必须写皮肤");
+        let guard_at = src.find(ahk_guard).expect("必须有 include_ahk 分支");
+        assert!(
+            skin_at < guard_at,
+            "皮肤必须在 include_ahk 分支之前写，否则关掉 AHK 会连皮肤一起关掉"
+        );
+    }
+
     use super::*;
 
     /// `change_version` 会**写回** `../data/config.json`（cwd 相对），单测里不能真跑；
