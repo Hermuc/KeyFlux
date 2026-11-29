@@ -65,6 +65,7 @@ mod quickswitchoverlay;
 mod quickswitchpoll;
 mod quickswitchui;
 mod regkey;
+mod sampleplay;
 mod searchbridge;
 mod selftest;
 
@@ -1935,6 +1936,23 @@ fn main() {
     // 太稀疏会让用户切到游戏后仍能按出热键。250ms 内用户已经切完窗口、
     // 而且下一次按键前必然经过了至少一次采集。
     let mut exclude_last_poll = Instant::now();
+    // 🔴 SA-08：示例播放请求的轮询节流（同 250ms 口径）。
+    let mut sampleplay_last_poll = Instant::now();
+    // 🔴 SA-12 / SA-08：自定义匹配类型表，启动时从配置建一次。
+    //
+    // 示例播放要用它判断 `type:<id>` 该用文本还是文件样例；
+    // 选中动作分发（`decide_with_custom`）也要它来解析 `type:` 引用。
+    let custom_table = kf_core::custommatch::table_from_config(&cfg.options.custom_match_types);
+    if !custom_table.is_empty() {
+        println!("  自定义匹配类型: {} 个", custom_table.len());
+    }
+    // 🔴 SA-08：示例播放要按条件值在规则里找组，所以提前展开一次。
+    //
+    // 与 `run_selected_action_with` 里的展开是**同一份配置**、同一套函数，
+    // 结果必然一致。这里多展开一次是为了让轮询不必每次重新解析配置。
+    let rules_for_sample = kf_core::selectedaction::expand_rules(
+        &kf_core::selectedaction::parse_mappings(&cfg.selected_action),
+    );
     // 🔴 HK-07：窗口信息走 `hosts::CURRENT_WINDOW` 静态量，不用局部变量 ——
     //    判定发生在**钩子回调**（另一个线程），局部变量它拿不到。
     let exclude_group =
@@ -2337,6 +2355,23 @@ fn main() {
             } else {
                 // 没有前台窗口（例如桌面切换瞬间）⇒ 不排除。
                 hosts::EXCLUDED.store(false, Ordering::SeqCst);
+            }
+        }
+
+        // ── SA-08：设置面板「▶ 示例播放」的请求轮询
+        //
+        // 对应 AHK `Sample.ahk:94-123`（`WatchPlayRequest`）。面板点 ▶ 后
+        // 后端把 `{typeId, seq}` 写进 `%TEMP%\kf_play_request.json`，这里读它。
+        //
+        // 🔴 250ms 节流，与排除组采集同款：常规态只是 `File::exists` 一次，
+        //    开销可以忽略；但每轮循环都做会白白增加 syscall。
+        if sampleplay_last_poll.elapsed().as_millis() >= 250 {
+            sampleplay_last_poll = Instant::now();
+            if let Some(req) = sampleplay::take_request() {
+                // 自己建 host：主循环不持有它（`WinActionHost` 只在
+                // `run_selected_action_with` 内部按需创建，见 L3264）。
+                let mut host = actionhost::WinActionHost::new();
+                sampleplay::play(&req, &rules_for_sample, &custom_table, &mut host);
             }
         }
 
@@ -3797,7 +3832,44 @@ fn run_selected_action_menu(
     println!("  · 选中动作菜单（{} 项）", layout.len());
     clear_menu_keys();
 
-    match actionhost::run_menu(&layout) {
+    // 🔴 SA-04（2026-11-29 审计）：菜单期间**挂起**热键处理。
+    //
+    // AHK `Menu.ahk:34-41`：
+    //
+    // ```ahk
+    // waitKey := ExtractWaitKey(hotkeyName)
+    // ; 菜单期间停用主热键 (结束后恢复), 让重复主键走 InputHook 通知路径
+    // KeymapManager.GlobalKeymap.DisableHotkey(waitKey)
+    //
+    // wasSuspended := A_IsSuspended
+    // if not (wasSuspended) {
+    //   Suspend(true)
+    // }
+    // ```
+    //
+    // # 为什么必须挂起
+    //
+    // 菜单开着时用户按 1-9 选条目。不挂起的话那些键仍会走正常热键路径 ——
+    // 例如用户按 `1`，如果 `1` 恰好也绑了某个动作，菜单选择与动作执行会同时发生。
+    //
+    // # 🔴 必须尊重进入前的挂起状态（AHK 的 `wasSuspended`）
+    //
+    // 用户可能先用「暂停 KeyFlux」把引擎挂起了。此时弹菜单**不该**把它恢复成
+    // 未挂起 —— 那等于悄悄取消了用户的暂停。所以只在自己挂起的情况下才恢复。
+    let was_suspended = hosts::is_suspended();
+    if !was_suspended {
+        hosts::SUSPENDED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    // 🔴 AHK 原文注释（`Menu.ahk:43-46`）说明了为什么必须保证还原：
+    // 窗口创建/InputHook 等语句容易抛异常，任何异常路径都要还原全局状态，
+    // 否则会「泄漏热键停用 + 全局挂起」，拖垮后续所有按键响应。
+    //
+    // Rust 侧没有异常，`run_menu` 与 `execute` 都返回 `Result` 或普通值，
+    // 没有可 panic 的路径 —— 所以下面直接顺序执行，再统一还原。
+    // （不用「立即调用的闭包」模拟 finally：clippy 的 `redundant_closure_call`
+    //   会报错，而且这里本来就没有提前返回的路径。）
+    let result = match actionhost::run_menu(&layout) {
         Some(idx) => {
             let rule = &group[idx];
             println!("  · 菜单选中 [{}] {}", rule.entry.key, rule.name);
@@ -3813,7 +3885,14 @@ fn run_selected_action_menu(
             println!("  · 菜单取消");
             Ok(())
         }
+    };
+
+    // 还原：只在**本函数挂起**的情况下恢复，避免覆盖用户原有的暂停。
+    if !was_suspended {
+        hosts::SUSPENDED.store(false, std::sync::atomic::Ordering::SeqCst);
     }
+
+    result
 }
 
 // ═══════════════════════════════════════════════════════════════

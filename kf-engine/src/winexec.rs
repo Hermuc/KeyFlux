@@ -855,6 +855,33 @@ fn pids_by_name(name: &str) -> Option<Vec<u32>> {
 /// 超时后系统**卸载钩子**。
 ///
 /// 正确用法：主循环定时调用，把结果写进 `hosts::EXCLUDED`。
+/// 桌面目录的绝对路径。
+///
+/// 对应 AHK 的 `A_Desktop`。`sampleplay` 的 `path` 样例需要一个**真实存在**的目录
+/// （否则 `open_path` 会失败），文件样例也用它当选中项。
+///
+/// 取不到时返回空串 —— 调用方（示例播放）会把它当「打开失败」处理，
+/// 而不是 panic。
+///
+/// # 为什么用 `SHGetKnownFolderPath` 而不是读注册表或 `%USERPROFILE%\Desktop`
+///
+/// 它尊重重定向：用户把桌面挪到 OneDrive 或别的盘时，环境变量拼接会拿到
+/// 一个不存在的路径，而 known folder API 返回系统认为的真实位置。
+pub fn desktop_path() -> String {
+    use windows::Win32::UI::Shell::{FOLDERID_Desktop, SHGetKnownFolderPath, KF_FLAG_DEFAULT};
+    // SAFETY: 返回的 PWSTR 由 CoTaskMemAlloc 分配，下面用 CoTaskMemFree 释放。
+    unsafe {
+        let p = match SHGetKnownFolderPath(&FOLDERID_Desktop, KF_FLAG_DEFAULT, None) {
+            Ok(p) => p,
+            Err(_) => return String::new(),
+        };
+        let s = p.to_string().unwrap_or_default();
+        // 🔴 必须用 CoTaskMemFree，不能用 free/delete —— 分配器不同。
+        windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
+        s
+    }
+}
+
 pub(crate) fn foreground_window_info() -> Option<kf_core::WindowInfo> {
     use windows::Win32::UI::WindowsAndMessaging::{
         GetClassNameW, GetForegroundWindow, GetWindowTextW,

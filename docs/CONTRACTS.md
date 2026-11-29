@@ -1085,6 +1085,32 @@ v4.1 焦点降级语义 + 延后收尾状态 + 终止字符强制投递语义) +
   > 因此 T21 审计的 PLG-01(「`pluginhost.rs` 增加 `fn run_late`」)不采纳。
   > 若将来重做插件入口形态, 从本条继续。
 
+- 🔴 **亮度切显示器用循环, AHK 是到头就停 (2026-11-29 登记, T21 审计 HK-23)**:
+
+  AHK `bin/ChangeBrightness.ahk:89-95` 的 `Next()`:
+
+  ```ahk
+  if (this.currentIndex < this.monCount) {
+    oldIndex := this.currentIndex
+    this.currentIndex += 1
+    this.changeSelectedMonitor(oldIndex)
+  }
+  ```
+
+  `Prev()`(`:77-86`) 同理用 `if (this.currentIndex > 1)`。
+  两处都是**到头就停**: 在最后一个显示器上按 W 什么也不发生。
+
+  Rust 的 `kf_core::brightness::next_monitor` / `prev_monitor` 改为**取模循环**。
+  两条理由:
+
+  1. 面板只有 WR 两个键, 停住会让用户以为按键坏了。
+  2. **AHK 的条件是错的**: `currentIndex` 从 1 开始, `monCount` 是**数量**;
+     当 `currentIndex == monCount` 时条件仍成立, `currentIndex` 变成
+     `monCount + 1` —— 越界读取一个不存在的显示器元素。
+
+  所以「严格照抄」在这里等于**连越界一起抄**。取模同时解决两件事:
+  索引恒在 `[0, count)` 内, 且两个键能遍历全部显示器。
+
 - 🔴 **清单校验分两层, 不合并 (2026-11-29 登记, T21 审计 PLG-02)**:
 
   | 层 | 位置 | 做什么 |

@@ -47,12 +47,33 @@ pub fn dec(current: i32, step: i32) -> i32 {
 
 /// 切换到下一个显示器（循环）。
 ///
-/// 对应 `ChangeBrightness.ahk:89-95`（`Next`）—— 但 AHK 是**不循环**的：
-/// `if (this.currentIndex < this.monCount)`，到头就停。
+/// # 🔴 有意偏离 AHK —— 且 AHK 原版有越界 bug
 ///
-/// 🔴 这里改为**循环**，是有意的行为差异：面板上只有 WR 两个键，
-/// 到头停住会让用户以为按键坏了。循环更符合「切换」的直觉。
-/// 该差异记录在此，避免被当成 bug 改回去。
+/// `ChangeBrightness.ahk:89-95` 的 `Next()`：
+///
+/// ```ahk
+/// Next() {
+///   if (this.currentIndex < this.monCount) {
+///     oldIndex := this.currentIndex
+///     this.currentIndex += 1
+///     this.changeSelectedMonitor(oldIndex)
+///   }
+/// }
+/// ```
+///
+/// 两处值得记下来：
+///
+/// 1. **到头就停**。在最后一个显示器上再按 W 什么也不发生。
+///    这里改成循环（取模）：面板只有 WR 两个键，停住会让用户以为按键坏了。
+/// 2. **AHK 的条件是错的**。`currentIndex` 从 1 开始，`monCount` 是**数量**；
+///    当 `currentIndex == monCount`（已在最后一个）时条件**仍然成立**，
+///    于是 `currentIndex` 变成 `monCount + 1` —— 越界。
+///    真实后果取决于 `changeSelectedMonitor` 的容错，但它读的是一个不存在的元素。
+///
+/// 所以「严格照抄」在这里意味着**连越界一起抄**。取模同时解决了这两件事：
+/// 索引恒在 `[0, count)` 内，且两个键能遍历全部显示器。
+///
+/// 契约见 `docs/CONTRACTS.md`（HK-23 条目）。
 pub fn next_monitor(current: usize, count: usize) -> usize {
     if count == 0 {
         return 0;
@@ -61,6 +82,10 @@ pub fn next_monitor(current: usize, count: usize) -> usize {
 }
 
 /// 切换到上一个显示器（循环）。
+///
+/// 与 [`next_monitor`] 对称。AHK 的 `Prev()`（`ChangeBrightness.ahk:77-86`）
+/// 用 `if (this.currentIndex > 1)`，所以第一个显示器上再按 R 什么也不发生；
+/// 这里同样改为循环，理由见 [`next_monitor`] 的文档。
 pub fn prev_monitor(current: usize, count: usize) -> usize {
     if count == 0 {
         return 0;
