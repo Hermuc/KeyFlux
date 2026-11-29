@@ -59,6 +59,7 @@ mod hosts;
 mod keychar;
 mod menusurface;
 mod mousetip;
+mod msgwin;
 mod paniclog;
 mod pluginhost;
 mod quickswitchoverlay;
@@ -1986,6 +1987,14 @@ fn main() {
         Err(e) => eprintln!("  ✗ 托盘图标创建失败: {e}（不影响热键）"),
     }
 
+    // 🔴 ESE-12（2026-11-29 审计）：消息窗口，接收命令框的 0x409 回推。
+    //
+    // 命令框在鼠标点选/悬停时往「0x406 的 wParam 窗口」发 0x409。
+    // 引擎没有常驻窗口（AHK 有隐式主窗口），所以专门建一个隐藏的。
+    //
+    // 窗口晚几毫秒就绪没关系：那时还没有搜索结果可点。
+    msgwin::spawn();
+
     // 4. 日志文件（缓冲写：每秒 flush 一次，避免每键一次系统调用拖慢消费）
     //
     // 🔴 追加而不是覆盖：崩溃后重启时，上次的记录正是排查依据。
@@ -2832,6 +2841,14 @@ fn main() {
         if esearchcmd::esearch_is_active() {
             if let Some(box_hwnd) = commandbox::find_command_box() {
                 esearchcmd::esearch_poll(box_hwnd);
+            }
+            // 🔴 ESE-12：处理命令框的鼠标点选/悬停回推（0x409）。
+            //
+            // 必须在 `esearch_poll` **之后**：poll 可能刚换了检索词、
+            // 重置了 `selected`，此时再按回推行号对齐才对得上。
+            // 反过来做会让「刚打完字就点一下」命中错行。
+            if let Some((row, kind)) = msgwin::take_notify() {
+                esearchcmd::esearch_handle_notify(row, kind);
             }
         }
 

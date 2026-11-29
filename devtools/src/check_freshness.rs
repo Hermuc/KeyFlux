@@ -5,8 +5,11 @@
 //! mtime-vs-HEAD 把这种静默过期变成红灯。
 //!
 //! 检查：每个暂存产物的 LastWriteTime(UTC) 必须**晚于** HEAD committer 时间。
-//! 默认集 = 那两个 mtime 确实等于构建时间的 gitignore 产物：
-//!   `bin/settings.exe`、`bin/ui/KeyFlux.Settings.exe`。
+//! 默认集 = 那些 mtime 确实等于构建时间的 gitignore 产物：
+//!   `bin/settings.exe`、`bin/ui/KeyFlux.Settings.exe`、`bin/kf-engine.exe`。
+//!
+//! 🔴 BD-05（2026-11-29 审计）补的第三个：引擎产物原先不在检查范围，
+//! 实测出现过「`kf-engine.exe` 比命令框旧 6 分钟、两者不同批」而门禁照绿。
 //! 刻意**不含** `bin/KeyFlux-CommandInput.exe`（入库 ⇒ checkout 会盖 mtime）与
 //! `bin/AutoHotkey64.exe`（vendored，故意很旧）。缺失文件默认 skip；`-Strict` 则视为失败。
 //!
@@ -157,6 +160,16 @@ pub fn run(args: &[String]) -> i32 {
         paths = vec![
             "bin/settings.exe".to_string(),
             "bin/ui/KeyFlux.Settings.exe".to_string(),
+            // 🔴 BD-05（2026-11-29 审计）：引擎产物也必须查。
+            //
+            // 审计实测：部署树 `kf-engine.exe`（11/29 16:27）比
+            // `KeyFlux-CommandInput.exe`（16:33）旧 6 分钟，两者不同批，
+            // 而门禁照绿 —— 正是这个闸门该拦的那种「静默过期」。
+            //
+            // 加进默认集是安全的：`bin/kf-engine.exe` 是 gitignore 的构建产物
+            // （`Makefile` 的 `kf-engine:` 目标从 `target/release/` 拷过来），
+            // 与上面两个同性质，不存在「checkout 会盖 mtime」的问题。
+            "bin/kf-engine.exe".to_string(),
         ];
     }
 

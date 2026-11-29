@@ -210,11 +210,19 @@ pub fn post_results(payload: &[u8]) -> Result<(), String> {
     // SAFETY: hwnd 有效；cds 与 payload 在本调用期间存活。
     //    用 SendMessage 而非 Post：WM_COPYDATA 必须同步投递，
     //    系统会在接收方返回前保持 lpData 有效。
+    // 🔴 ESE-12（2026-11-29 审计）：wParam 必须是**引擎自己的窗口句柄**。
+    //
+    // 命令框把它存成 `notify_target`（`wndproc.rs:435-438`），鼠标点选/悬停时
+    // 往那个窗口发 `0x409` 回推。原先这里传 `WPARAM(0)`，命令框判定
+    // 「没有回推目标」直接 return —— 结果行点了没反应、悬停不高亮。
+    //
+    // 传 0 时行为与旧版一致（命令框静默丢弃），所以窗口没就绪也不会坏。
+    let target = crate::msgwin::hwnd().unwrap_or(0);
     let _ = unsafe {
         SendMessageW(
             hwnd,
             WM_COPYDATA,
-            Some(WPARAM(0)),
+            Some(WPARAM(target as usize)),
             Some(LPARAM(&cds as *const _ as isize)),
         )
     };

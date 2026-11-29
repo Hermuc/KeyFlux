@@ -179,6 +179,73 @@ pub(crate) fn handle_esearch_char(ch: char) -> Option<()> {
     }
 }
 
+/// 处理命令框的 `0x409` 回推（ESE-12）。
+///
+/// # 协议
+///
+/// ```text
+/// wParam = 1 基行号，lParam = 1 点选 / 2 高亮变化
+/// ```
+///
+/// # 对应 AHK
+///
+/// `EverythingSession.ahk:432-442` 的 `OnBoxNotify`：
+///
+/// - `kind == 1`（点选）→ `OpenSelected` 并 `Close`
+/// - `kind == 2`（悬停/滚轮）→ **只对齐 index**，不打开
+///
+/// # 为什么高亮也要同步
+///
+/// 用户用鼠标滚轮滚列表时，命令框自己重绘高亮，但引擎的 `selected`
+/// 还停在旧值 —— 此时按回车会打开**另一行**。同步 index 让回车与视觉一致。
+pub(crate) fn esearch_handle_notify(row: usize, kind: i32) {
+    // 行号是 1 基，引擎内部 0 基。
+    let Some(idx) = row.checked_sub(1) else {
+        return;
+    };
+    // 会话不活跃时丢弃：回推可能晚于会话结束（命令框异步发）。
+    if !ESEARCH_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
+        return;
+    }
+
+    let Ok(mut g) = ESEARCH_SESSION.lock() else {
+        return;
+    };
+    let Some(s) = g.as_mut() else {
+        return;
+    };
+    if !s.is_active() {
+        return;
+    }
+
+    // 越界保护：命令框可能持有旧列表，用户已在引擎侧改过检索词。
+    if idx >= s.result_count() {
+        return;
+    }
+
+    // 🔴 `EsSession` 只提供 `move_selection(delta)`，没有 `select(idx)`。
+    //
+    // 那是刻意的设计：绝对定位要求调用方知道当前值，容易与命令框的高亮
+    // 各算各的。用相对位移，两侧只要起点一致就永远一致。
+    let cur = s.selected();
+    let delta = idx as i32 - cur as i32;
+    if delta != 0 {
+        s.move_selection(delta);
+    }
+
+    match kind {
+        // 点选 → 打开。与键盘回车走**完全相同**的路径（`OpenSelected`），
+        // 不另写一份「打开第 N 行」的逻辑 —— 两套必然漂移。
+        1 => {
+            drop(g);
+            esearch_open_selected();
+        }
+        // 高亮变化 → 只对齐 index，不打开。
+        2 => {}
+        // 未知类型：忽略（协议未来可能扩展）。
+        _ => {}
+    }
+}
 /// 轮询命令框文本，检索词变了就重查。
 ///
 /// 对应 AHK 的 `_SyncQuery`（`EverythingSession.ahk:460`，40ms 一次）。

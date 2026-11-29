@@ -51,8 +51,24 @@ pub fn generate_scripts(
     let catalog = behaviors::load_catalog_for_config(config_path, exe_dir);
     preprocess(config);
 
-    // Go: `_ = InstallCommandFont(config.Options.CommandFont, "")` —— 调用方忽略错误（静默跳过）。
-    let _ = crate::generator::font::install_command_font(&config.options.command_font, "");
+    // 🔴 ST-04（2026-11-29 审计）：字体安装失败**不能静默丢弃**。
+    //
+    // 原样照抄了 Go 的 `_ = InstallCommandFont(...)`，后果是：
+    // 用户填了一个不存在的字体路径 ⇒ 这里返回 `Err` 被丢掉 ⇒
+    // **设置页显示保存成功、字体没换、命令框仍用旧字体**。
+    // 用户以为改了，实际没改，也没有任何线索指向字体路径。
+    //
+    // CHANGELOG 记过一次真实事故：部署树 `commandFont.sourcePath` 指向
+    // `D:/UserData/Downloads/SarasaGothicSC-Reg.w700.ttf` —— 那个文件已被删除。
+    //
+    // 处理方式：记一行 `eprintln!` 并继续。**不**把错误往上抛 ——
+    // 字体是可选项，装不上不该让整个 GenerateScripts 失败
+    // （那样连皮肤和 AHK 都生成不了，问题被放大）。
+    // 但必须留痕，否则等于没报。
+    if let Err(e) = crate::generator::font::install_command_font(&config.options.command_font, "") {
+        eprintln!("⚠ 命令字体安装失败（命令框将沿用旧字体）: {e}");
+        eprintln!("  检查配置项 commandFont.sourcePath: {}", config.options.command_font.source_path);
+    }
 
     // 🔴 产品必需：命令框的皮肤。无论 AHK 在不在都要写。
     let skin = render_command_input_skin(config);
