@@ -2355,61 +2355,31 @@ unsafe extern "system" fn enum_title_proc(
     }
     windows::core::BOOL(1)
 }
-
-
-    /// 🔴 补发一次完整的按键（Down + Up）。
+    /// 补发一次按键（Down + Up 成对）。
     ///
-    /// # 用途
+    /// # 🔴 用 `keybd_event` 而不是 `SendInput`（对齐 AHK 的 `SendMode "Event"`）
     ///
-    /// 引导键配了 `delay` 时，它的 Down 会被吞掉（等 `delay` 毫秒看用户
-    /// 是不是在打字）。若窗口内取消进模式，那个 Down 必须还给前台 ——
-    /// 这就是 AHK `_handleDelay` 里的 `Send("{blind}{" WaitKey "}")`。
+    /// `KeyFlux.ahk:39`：
+    /// ```text
+    /// SendMode "Event"  ; 执行 SendInput 的期间会短暂卸载 Hook，这时候松开引导键
+    ///                    ; 会丢失 up 事件，所以 Event 模式更适合 KeyFlux
+    /// ```
     ///
-    /// 不补发的后果：用户打 `f` 什么也得不到（键被吞了）。
+    /// `SendInput` 把整批 INPUT 交给系统并**等待**输入队列处理完；
+    /// `keybd_event` 只把一条事件异步入队、立即返回。补发走的是「按了就该立刻出字」
+    /// 的路径，任何多余等待都会变成用户可感知的打字延迟。
     ///
-    /// # 为什么必须带 InjectGuard
-    ///
-    /// `SendInput` 不会卸载我们自己的 `WH_KEYBOARD_LL`，注入的键会再次
-    /// 进钩子回调。没有 guard 就会「补发 → 判定 → 再补发」无限循环。
-    ///
-    /// # 为什么 Down 和 Up 一起发
-    ///
-    /// 只发 Down 会让前台认为键一直按着（用户实测「像自动按了 Ctrl」）。
+    /// 调用方仍必须在**非钩子线程**上调它 —— 见 `main.rs` 的 `REPLAY` 队列。
     pub(crate) fn tap_vk(vk: u16) -> Result<(), ExecError> {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
-            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-            KEYEVENTF_KEYUP, VIRTUAL_KEY,
+            keybd_event, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
         };
 
-        fn key(vk: u16, up: bool) -> INPUT {
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(vk),
-                        wScan: 0,
-                        dwFlags: if up {
-                            KEYEVENTF_KEYUP
-                        } else {
-                            KEYBD_EVENT_FLAGS(0)
-                        },
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            }
-        }
-
-        // Down 与 Up 必须成对：只发 Down 会让前台认为键卡住。
-        let inputs = [key(vk, false), key(vk, true)];
         let _guard = InjectGuard::enter();
-        // SAFETY: inputs 是本地数组，长度正确。
-        let sent = unsafe { SendInput(&inputs, std::mem::size_of::<INPUT>() as i32) };
-        if sent as usize != inputs.len() {
-            return Err(ExecError::Platform(format!(
-                "SendInput(tap_vk 0x{vk:02X}) 只发送 {sent}/{}",
-                inputs.len()
-            )));
+        // SAFETY: keybd_event 无指针参数；vk 来自配置/热键表，是合法虚拟键码。
+        unsafe {
+            keybd_event(vk as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
+            keybd_event(vk as u8, 0, KEYEVENTF_KEYUP, 0);
         }
         Ok(())
     }

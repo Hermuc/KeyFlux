@@ -203,6 +203,24 @@ mod win_impl {
     /// 而低级钩子回调阻塞会被系统直接卸载钩子（LowLevelHooksTimeout）。
     static ACTIONS: OnceLock<Sender<String>> = OnceLock::new();
 
+/// 🔴 引导键补发队列：**钩子回调只投递，绝不自己注入**。
+///
+/// # 为什么不能在钩子里 `tap_vk`
+///
+/// `SendInput` 会等输入队列处理完，而输入队列的处理又要**钩子回调先返回**
+/// —— 在回调里调它 = 互等。实测：打一个 `f`，钩子线程被卡住数百毫秒，
+/// 期间所有按键（含鼠标）都排队，用户看到的就是「打 f 有特别长的延时」。
+///
+/// # AHK 为什么没这个问题
+///
+/// AHK 的 `Send` **从不在 LL hook 回调里跑** —— 它在热键 handler（AHK 的
+/// 伪线程）里执行；而且 `SendMode "Event"` 走的是 `keybd_event`，
+/// 异步入队、不等待队列排空（`KeyFlux.ahk:39` 的注释写明了这个选择）。
+///
+/// 这里两件事都对齐：钩子只 `send`（无锁 channel，微秒级），
+/// 真正的注入跑在**独立线程**里。
+pub(crate) static REPLAY: OnceLock<Sender<u16>> = OnceLock::new();
+
     /// 鼠标按下/抬起事件（vk + 是否按下），供长按跟踪用。
     static MOUSE_DOWN: OnceLock<Sender<(u16, Option<String>)>> = OnceLock::new();
 
@@ -580,7 +598,10 @@ mod win_impl {
                             //    （见 `_hook_thread` 的 spawn），与主循环天然分离。
                             //    此前注入与钩子同线程，`SendInput` 与钩子回调互等，实测卡 844ms。
                             if let Some(replay) = d.replay_vk() {
-                                let _ = winexec::tap_vk(replay);
+                                // 只投递，不注入 —— 注入会阻塞钩子回调（见 REPLAY 的说明）。
+                                if let Some(q) = REPLAY.get() {
+                                    let _ = q.send(replay);
+                                }
                             }
                             
                             if d.blocks() {
@@ -1640,6 +1661,15 @@ fn main() {
     let (tx, rx) = mpsc::channel::<win_impl::RawEvent>();
     // 钩子回调只往这里塞「要执行的动作 id」，执行在下面的循环里做
     let (atx, arx) = mpsc::channel::<String>();
+    // 🔴 补发必须走独立线程：钩子回调只投递，注入在这里做。
+    //    与钩子线程分离是硬要求（SendInput 会等输入队列，队列要钩子先返回）。
+    let (rptx, rprx) = mpsc::channel::<u16>();
+    let _ = win_impl::REPLAY.set(rptx);
+    std::thread::spawn(move || {
+        while let Ok(vk) = rprx.recv() {
+            let _ = winexec::tap_vk(vk);
+        }
+    });
     // 鼠标按下/抬起（vk）—— 供长按跟踪
     let (mtx, mrx) = mpsc::channel::<(u16, Option<String>)>(); // 命令框输入会话的字符通道
     let (stx, srx) = mpsc::channel::<char>();
@@ -3633,4 +3663,87 @@ mod tests {
             "钩子的 spawn 必须在主循环之前：否则主循环跑在钩子线程上，仍然同线程。"
         );
     }
+
+
+    /// 🔴 钩子回调里绝不能直接注入输入。
+    ///
+    /// # 为什么这条必须有
+    ///
+    /// `SendInput` 会等输入队列处理完，而输入队列的处理又要**钩子回调先返回** ——
+    /// 在回调里调它 = 互等。实测：打一个 `f`，钩子线程卡住数百毫秒，
+    /// 期间所有按键排队，用户看到的就是「打 f 有特别长的延时」。
+    ///
+    /// # AHK 为什么没这个问题
+    ///
+    /// AHK 的 `Send` **从不在 LL hook 回调里跑** —— 它在热键 handler 里；
+    /// 而且 `SendMode "Event"` 走 `keybd_event`（异步入队、不等待）。
+    ///
+    /// # 🔴 检测串必须用 `concat!` 拆开
+    ///
+    /// `include_str!("main.rs")` 会读到**本测试自身**的源码。若直接写
+    /// `"tap_vk"` 字面量，`src.find` 会先撞上测试里的那个字符串，
+    /// 于是 `body_of` 取错区间、断言恒真 —— 这正是 2026-11-29 那版测试
+    /// 「明明钩子里有 tap_vk 却报绿」的原因。
+    #[test]
+    fn hook_and_main_loop_never_inject_input_inline() {
+        let src = include_str!("main.rs");
+
+        let hook_fn = concat!("fn kb", "_proc");
+        let tap = concat!("tap", "_vk");
+        let send_input = concat!("Send", "Input");
+        let kbd_event = concat!("keybd", "_event");
+
+        /// 按大括号配对取出一个函数的函数体。
+        fn body_of<'a>(src: &'a str, needle: &str) -> &'a str {
+            let start = src.find(needle).unwrap_or_else(|| panic!("找不到 {needle}"));
+            let mut depth = 0i32;
+            let mut body_start = None;
+            let mut body_end = None;
+            for (i, b) in src.bytes().enumerate().skip(start) {
+                match b {
+                    b'{' => {
+                        depth += 1;
+                        if depth == 1 && body_start.is_none() {
+                            body_start = Some(i);
+                        }
+                    }
+                    b'}' => {
+                        depth -= 1;
+                        if depth == 0 {
+                            body_end = Some(i);
+                            break;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            &src[body_start.expect("函数体起始")..body_end.expect("函数体结束")]
+        }
+
+        /// 只看代码行，跳过注释（注释里提这些名字是合法的）。
+        fn code_only(body: &str) -> String {
+            body.lines()
+                .filter(|l| !l.trim_start().starts_with("//"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        }
+
+        let hook = code_only(body_of(src, hook_fn));
+        for (name, needle) in [("tap_vk", tap), ("SendInput", send_input), ("keybd_event", kbd_event)] {
+            assert!(
+                !hook.contains(needle),
+                "钩子回调里出现了 {name}：它会与输入队列互等，整个输入链卡住。",
+            );
+        }
+
+        // 主循环同样不行：主循环与钩子**同线程**，一样会互等。
+        let main_loop = code_only(body_of(src, "while win_impl::running()"));
+        for (name, needle) in [("tap_vk", tap), ("SendInput", send_input), ("keybd_event", kbd_event)] {
+            assert!(
+                !main_loop.contains(needle),
+                "主循环里出现了 {name}：主循环与钩子同线程，同样会互等。",
+            );
+        }
+    }
+
 }
