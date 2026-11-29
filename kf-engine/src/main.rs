@@ -2478,21 +2478,25 @@ fn main() {
                 None => false,
             };
             if due_now {
-                if let Some((_scope, cmd, _)) = pending_abbr.take() {
-                    println!("  ▶ 执行缩写 [{cmd}]");
-                    // 复用 run_action_by_id —— 它已支持全部 TypeID，
-                    // 不必在这里重新解释动作（那会变成第二套实现，必然漂移）。
-                    let action_id = abbr_actions
-                        .iter()
-                        .find(|(c, _)| *c == cmd)
-                        .map(|(_, id)| id.clone());
-                    match action_id {
-                        Some(id) => {
-                            if let Err(e) = run_action_by_id(&id, &cfg) {
-                                println!("  ✗ 缩写执行失败: {e}");
+                if let Some((scope, cmd, _)) = pending_abbr.take() {
+                    // 🔴 键是 `{scope}:{cmd}:{idx}`，**不是**裸命令。
+                    //
+                    //    旧写法 `find(|(c, _)| *c == cmd)` 拿 `cw` 比 `capslock:cw:0`，
+                    //    永远查不到 ⇒ 只走到 `hide()`，用户看到「输了命令只关框、不执行」
+                    //    （2026-11-29 实测）。
+                    //
+                    //    另外 AHK 的 `CommandResolver.Register` 收的是**动作数组**，
+                    //    `Resolve` 按序跑完全部 step —— 所以这里也要按 idx 顺序全跑。
+                    let ids = kf_core::commandresolver::action_ids_for(&abbr_actions, &scope, &cmd);
+                    crate::hooklog::push(format!("  ▶ 执行缩写 [{scope}:{cmd}]（{} 个动作）", ids.len()));
+                    if ids.is_empty() {
+                        crate::hooklog::push(format!("  ✗ 找不到缩写动作: {scope}:{cmd}"));
+                    } else {
+                        for id in &ids {
+                            if let Err(e) = run_action_by_id(id, &cfg) {
+                                crate::hooklog::push(format!("  ✗ 缩写执行失败 [{id}]: {e}"));
                             }
                         }
-                        None => println!("  ✗ 找不到缩写动作: {cmd}"),
                     }
                     let _ = commandbox::hide();
                     abbr_session.end();

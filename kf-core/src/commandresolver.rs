@@ -248,6 +248,33 @@ impl CommandTable {
     }
 }
 
+
+/// 按 `(scope, command)` 取出**全部**动作 id，按动作序号升序。
+///
+/// # 为什么需要这个函数
+///
+/// `build_abbr_tables` 把每个动作存成 `("{scope}:{cmd}:{idx}", "Command:{scope}:{cmd}:{idx}")`，
+/// 键**带着 scope 和序号**。执行侧如果拿裸命令（`"cw"`）去查，永远查不到 ——
+/// 用户实测「输入命令后只关闭命令框、不执行」（2026-11-29）。
+///
+/// # 为什么要取多个
+///
+/// AHK 的 `CommandResolver.Register("capslock", "cw", [...])` 收的是**数组**，
+/// `Resolve` 会按顺序跑完全部 step。只取第一个 = 丢掉配置里的后续动作。
+pub fn action_ids_for(actions: &[(String, String)], scope: &str, command: &str) -> Vec<String> {
+    let prefix = format!("{scope}:{command}:");
+    let mut found: Vec<(usize, String)> = actions
+        .iter()
+        .filter_map(|(key, id)| {
+            let rest = key.strip_prefix(&prefix)?;
+            // 序号必须是纯数字：`capslock:cw2:0` 不能匹配 `capslock:cw`。
+            let idx: usize = rest.parse().ok()?;
+            Some((idx, id.clone()))
+        })
+        .collect();
+    found.sort_by_key(|(idx, _)| *idx);
+    found.into_iter().map(|(_, id)| id).collect()
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -411,5 +438,35 @@ mod tests {
             ],
             "守卫命中即终止，后面的步骤不再执行"
         );
+    }
+
+    /// 🔴 按 scope + command 取动作 id，且返回**全部**（按序号）。
+    ///
+    /// 回归 2026-11-29 的缺陷：执行侧拿裸命令去比 `scope:cmd:idx` 形式的键，
+    /// 永远查不到 ⇒ 输入命令后只关命令框、不执行。
+    #[test]
+    fn action_ids_for_matches_scope_and_command_and_keeps_order() {
+        let actions = vec![
+            ("capslock:cw:0".to_string(), "Command:capslock:cw:0".to_string()),
+            ("capslock:cw:1".to_string(), "Command:capslock:cw:1".to_string()),
+            ("capslock:dl:0".to_string(), "Command:capslock:dl:0".to_string()),
+            ("semicolon:cw:0".to_string(), "Command:semicolon:cw:0".to_string()),
+        ];
+
+        assert_eq!(
+            action_ids_for(&actions, "capslock", "cw"),
+            vec![
+                "Command:capslock:cw:0".to_string(),
+                "Command:capslock:cw:1".to_string(),
+            ]
+        );
+        assert_eq!(
+            action_ids_for(&actions, "capslock", "dl"),
+            vec!["Command:capslock:dl:0".to_string()]
+        );
+        // 前缀相同的更短命令不能误命中（cw vs cw2）。
+        let with_cw2 = vec![("capslock:cw2:0".to_string(), "X".to_string())];
+        assert!(action_ids_for(&with_cw2, "capslock", "cw").is_empty());
+        assert!(action_ids_for(&actions, "capslock", "zzz").is_empty());
     }
 }
