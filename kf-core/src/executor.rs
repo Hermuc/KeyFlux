@@ -321,9 +321,22 @@ impl ActionPlan {
                 crate::builtincode::BuiltinCode::AlignComment => ex.align_comment(),
                 // `CollectText()` —— 启动独立的收集器进程。
                 crate::builtincode::BuiltinCode::CollectText => ex.collect_text(),
-                crate::builtincode::BuiltinCode::Unrecognized(src) => Err(ExecError::Platform(
-                    format!("unrecognized builtin code: {src}"),
-                )),
+                // 🔴 HK-24（2026-11-29 审计）：点明「未移植」而不是只说「不认识」。
+                //
+                // `SetWindowPositionAndSize` 这类 AHK 内建函数 Rust 侧没有实现。
+                // 用户看到 `unrecognized builtin code` 会以为是配置写错了，
+                // 实际是这个函数还没移植 —— 两件事该说清楚，否则他会去改配置、
+                // 改完还是不行，然后来报「配置无效」。
+                //
+                // 当前只识别 `CenterAndResize` / `ProcessExistSendKeyOrRun` /
+                // `AlignComment` / `CollectText` 四种（见 `builtincode.rs`）。
+                // 生产配置没有用到其余函数的动作，所以这是提前把话说清楚。
+                crate::builtincode::BuiltinCode::Unrecognized(src) => {
+                    Err(ExecError::Platform(format!(
+                        "该 ahkCode 未移植到 Rust 引擎: {src}\n\
+                         （这不是配置错误。AHK 版支持它，Rust 版还没实现。）"
+                    )))
+                }
             },
         }
     }
@@ -901,6 +914,40 @@ mod tests {
             false,
         );
         assert!(matches!(r1, Err(ExecError::Platform(_))), "{r1:?}");
+    }
+
+    /// 🔴 HK-24（2026-11-29 审计）：未移植的 `ahkCode` 要**说清是未移植**，
+    /// 不能只说「不认识」。
+    ///
+    /// `SetWindowPositionAndSize` 这类 AHK 内建函数 Rust 侧没有实现。用户看到
+    /// `unrecognized builtin code` 会以为是配置写错了，于是去改配置、改完还是
+    /// 不行，最后来报「配置无效」。错误信息必须区分这两件事。
+    #[test]
+    fn unrecognized_builtin_says_not_ported_not_config_error() {
+        let (_, r) = run_plan(
+            &ActionPlan::BuiltinCode {
+                code: crate::builtincode::BuiltinCode::Unrecognized(
+                    "SetWindowPositionAndSize(1, 2, \"default\", \"default\")".into(),
+                ),
+            },
+            false,
+        );
+        let msg = match r {
+            Err(ExecError::Platform(m)) => m,
+            other => panic!("应为 Platform 错误，实际 {other:?}"),
+        };
+        assert!(
+            msg.contains("未移植"),
+            "错误信息应点明「未移植」，实际: {msg}"
+        );
+        assert!(
+            msg.contains("不是配置错误"),
+            "错误信息应排除「配置写错」这个误判，实际: {msg}"
+        );
+        assert!(
+            msg.contains("SetWindowPositionAndSize"),
+            "错误信息应回显原始 ahkCode，实际: {msg}"
+        );
     }
 
     #[test]
