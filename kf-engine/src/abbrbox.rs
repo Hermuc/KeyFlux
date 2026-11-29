@@ -151,14 +151,27 @@ impl AbbrBox {
         self.visible.load(Ordering::SeqCst)
     }
 
-    /// 标记命令框已显示，并**自动**登记「需要夺焦点」。
+    /// 标记命令框已显示。`needs_keyboard_focus` 决定是否登记「需要夺焦点」。
     ///
-    /// 两个动作绑在一起是刻意的：每次显示都必须夺一次焦点，
-    /// 分开写就会出现「显示了但忘了夺焦点」——那正是 2026-11-29 的回归。
-    pub fn mark_visible(&self) {
+    /// # 为什么需要这个参数（对齐 AHK 的两种形态）
+    ///
+    /// `CommandDisplay.ActivateCommandWindow` 只在**透传形态**下调用 ——
+    /// `CommandDisplay.ahk:74-78`：`if (SuppressKeycap && !ActivateCommandWindow()) ...`。
+    ///
+    /// - **透传形态**（`PassThrough`）：物理键要进命令框，必须先真正拿到键盘焦点；
+    /// - **历史形态**（`Deliver`）：字符由引擎投递、物理键被吞掉，命令框只是镜像显示，
+    ///   **不需要也不该**夺焦点 —— 夺了反而把用户的光标从原来的位置挪走。
+    ///
+    /// 两个动作（显示 + 视情况夺焦点）绑在同一次调用里是刻意的：分开写就会出现
+    /// 「显示了但忘了夺焦点」——那正是 2026-11-29 的回归。
+    pub fn mark_visible(&self, needs_keyboard_focus: bool) {
         self.visible.store(true, Ordering::SeqCst);
-        self.needs_focus.store(true, Ordering::SeqCst);
-        self.focus_tries.store(0, Ordering::SeqCst);
+        if needs_keyboard_focus {
+            self.needs_focus.store(true, Ordering::SeqCst);
+            self.focus_tries.store(0, Ordering::SeqCst);
+        } else {
+            self.needs_focus.store(false, Ordering::SeqCst);
+        }
     }
 
     /// 标记命令框已隐藏，并**自动**清掉「需要夺焦点」。
@@ -237,9 +250,15 @@ mod tests {
         assert!(!b.is_visible());
         assert!(!b.needs_focus());
 
-        b.mark_visible();
+        b.mark_visible(true);
         assert!(b.is_visible());
-        assert!(b.needs_focus(), "显示后必须自动登记夺焦点");
+        assert!(b.needs_focus(), "透传形态显示后必须自动登记夺焦点");
+
+        // 历史形态：显示但不夺焦点（AHK 的 ActivateCommandWindow 只在透传时调）。
+        b.mark_hidden();
+        b.mark_visible(false);
+        assert!(b.is_visible());
+        assert!(!b.needs_focus(), "历史形态不该夺焦点");
 
         b.mark_hidden();
         assert!(!b.is_visible());
@@ -252,7 +271,7 @@ mod tests {
         let b = AbbrBox::new();
         assert_eq!(b.next_focus_try(), 1);
         assert_eq!(b.next_focus_try(), 2);
-        b.mark_visible();
+        b.mark_visible(true);
         assert_eq!(b.next_focus_try(), 1, "每次显示都要重新计数");
     }
 

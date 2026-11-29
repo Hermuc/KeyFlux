@@ -454,7 +454,17 @@ mod win_impl {
                                 //      · CapsLock —— 再次按下 = 关闭命令框（ABBR_BOX_VISIBLE 分支）
                                 //      · Esc / 回车 / ↑↓ / 退格 —— 搜索会话自己处理（esearchcmd::handle_esearch_key）
                                 //      · 修饰键 / F 键 / 其它 —— 引擎原有语义
-                                if keychar::vk_to_char(vk).is_some() {
+                                // 🔴 **只有搜索模式**放行字符键。
+                                //
+                                //    搜索需要物理键真正进命令框（IME 原生组合、中文上屏），所以放行。
+                                //    缩写会话相反：`Deliver` 形态下必须**吞掉**字符键、靠引擎投递 DOM_CHAR 显示，
+                                //    否则物理键会打进用户原来的输入框（2026-11-29 实测：两个窗口同时输入）。
+                                //
+                                //    ⚠️ 这个 `return` 必须在 `if abbr_box` 分支**外面**且**限定搜索模式** ——
+                                //    写成无条件放行就会让上面的吞键逻辑永远执行不到。
+                                if esearchcmd::ESEARCH_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+                                    && keychar::vk_to_char(vk).is_some()
+                                {
                                     return CallNextHookEx(None, ncode, wparam, lparam);
                                 }
 
@@ -2024,7 +2034,8 @@ fn main() {
                     if let Err(e) = commandbox::show() {
                         println!("  ✗ 打开命令框失败: {e}");
                     } else {
-                        abbrbox::ABBR.mark_visible();
+                        abbrbox::ABBR
+                            .mark_visible(echo_mode == kf_core::echo::EchoMode::PassThrough);
                     }
                 }
                 None => println!("  ! 取不到前台窗口，缩写会话未开始"),
