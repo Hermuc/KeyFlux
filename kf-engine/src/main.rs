@@ -436,6 +436,9 @@ mod win_impl {
 
                             // 🔴 推进 delay 窗口：引导键配了 `delay` 时按下那一刻不进模式，
                             //    要靠超时补。每来一个按键事件就顺带检查一次。
+                            
+                            // 🔴 推进 delay 窗口：引导键配了 `delay` 时按下那一刻不进模式，
+                            //    要靠超时补。每来一个按键事件就顺带检查一次。
                             let _ = gate.on_tick(win_impl::now_ms());
                             
                             let d = gate.decide(ev, current_mods());
