@@ -154,6 +154,18 @@ static ABBR_CANCEL_REQUESTED: std::sync::atomic::AtomicBool =
 /// 就会读到 0.1s 而被当成短按，把已有绑定覆盖掉。
 static LAST_HOLD_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
 
+/// 🔴 命令框弹出后需要把键盘焦点夺过来（AHK `CommandDisplay.ActivateCommandWindow`）。
+///
+/// 不夺焦点的后果：用户按 CapsLock 前正在某个输入框里，弹框后打字，
+/// **命令框和原输入框同时收到字符**（用户实测 2026-11-29）。
+///
+/// 为什么用「待办标志 + 主循环重试」而不是当场做一次：
+/// `commandbox::show()` 是 `PostMessage`（异步），返回时窗口可能还没显示，
+/// `SetForegroundWindow` 对不可见窗口无效。AHK 用 `WinWait(..., 0.5)` 等，
+/// 这里用主循环每轮重试（5ms 一轮）等价的等待，且不阻塞。
+static ABBR_NEEDS_FOCUS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 mod win_impl {
     use super::*;
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
@@ -465,6 +477,7 @@ mod win_impl {
                                 //    命令框永远关不上（用户实测 2026-11-29「按 esc 无法关闭」）。
                                 if abbr_box && down && vk == 0x1B {
                                     ABBR_BOX_VISIBLE.store(false, std::sync::atomic::Ordering::SeqCst);
+                                    ABBR_NEEDS_FOCUS.store(false, std::sync::atomic::Ordering::SeqCst);
                                     ABBR_CANCEL_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
                                     return LRESULT(1);
                                 }
@@ -475,6 +488,20 @@ mod win_impl {
                                 //    这里若继续往下走，`*s`/`*q`/`*x` 这些子热键会在用户打字时
                                 //    执行窗口动作 —— 正是用户实测的「输入 s 浏览器窗口变小」。
                                 if abbr_box {
+                                    // 🔴 CapsLock 再按 = 关闭命令框（AHK 的 `{CapsLock}` EndKey 语义）。
+                                    //
+                                    //    ⚠️ 必须放在下面的「全放行」**之前**：放行是把键还给前台，
+                                    //    永远走不到后面的判定。上一版把特判写在 `gate.decide` 前面、
+                                    //    却在全放行之后 —— CapsLock 被直接放行，用户实测「关不掉」。
+                                    //
+                                    //    吞掉这个键：CapsLock 若透传会切换大写状态，用户下次打字全是大写。
+                                    if down && vk == 0x14 {
+                                        ABBR_BOX_VISIBLE.store(false, std::sync::atomic::Ordering::SeqCst);
+                                        ABBR_NEEDS_FOCUS.store(false, std::sync::atomic::Ordering::SeqCst);
+                                        ABBR_CANCEL_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+                                        return LRESULT(1);
+                                    }
+                                
                                     return CallNextHookEx(None, ncode, wparam, lparam);
                                 }
                             }
@@ -485,25 +512,6 @@ mod win_impl {
                             // 🔴 推进 delay 窗口：引导键配了 `delay` 时按下那一刻不进模式，
                             //    要靠超时补。每来一个按键事件就顺带检查一次。
                             let _ = gate.on_tick(win_impl::now_ms());
-                            
-                            // 🔴 命令框可见时，再按 CapsLock = 关闭命令框（对齐 AHK）。
-                            //
-                            //    AHK 的 `EnterCapslockAbbr()` 在 `KeymapManager.Wait()` 里**阻塞**执行，
-                            //    所以模式栈在整个命令框会话期间保持（`Stack` 没弹）。再按 CapsLock 时
-                            //    InputHook 的 EndKey 捕获它 → 会话结束 → 才 `Stack.Pop()`。
-                            //
-                            //    Rust 的动作非阻塞：CapsLock 一抬起就 `ExitMode` 弹栈，命令框打开时
-                            //    模式已退到全局表。再按 CapsLock 会被判成「第一次进入模式」→ 关不掉
-                            //    （用户实测）。这里直接按「命令框可见」判定，绕开已失效的模式栈。
-                            const VK_CAPITAL: u16 = 0x14;
-                            if down
-                                && vk == VK_CAPITAL
-                                && ABBR_BOX_VISIBLE.load(std::sync::atomic::Ordering::SeqCst)
-                            {
-                                ABBR_BOX_VISIBLE.store(false, std::sync::atomic::Ordering::SeqCst);
-                                ABBR_CANCEL_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
-                return LRESULT(1); // 吞掉，别让 CapsLock 切到大写状态
-                            }
                             
                             let d = gate.decide(ev, current_mods());
                             // 诊断开关：`KF_DEBUG_DECIDE=1` 时打印每次判定的结果。
@@ -2091,11 +2099,31 @@ fn main() {
                         println!("  ✗ 打开命令框失败: {e}");
                     } else {
                         ABBR_BOX_VISIBLE.store(true, std::sync::atomic::Ordering::SeqCst);
+                        // 🔴 记下「需要夺焦点」，由主循环在窗口真正可见后执行。
+                        ABBR_NEEDS_FOCUS.store(true, std::sync::atomic::Ordering::SeqCst);
                     }
                 }
                 None => println!("  ! 取不到前台窗口，缩写会话未开始"),
             }
         }
+        // 🔴 命令框弹出后夺焦点（AHK `CommandDisplay.ActivateCommandWindow` 等价）。
+        //
+        //    `show()` 是 PostMessage，返回时窗口可能还没显示 —— 这里每轮重试，
+        //    窗口一可见就 `bring_to_foreground`（SetForegroundWindow + AttachThreadInput
+        //    兜底），成功后清除标志。
+        //
+        //    不做的后果：焦点留在用户原来的输入框，命令框和它**同时**收到字符。
+        if ABBR_NEEDS_FOCUS.load(std::sync::atomic::Ordering::SeqCst)
+            && ABBR_BOX_VISIBLE.load(std::sync::atomic::Ordering::SeqCst)
+        {
+            if let Some(hwnd) = commandbox::find_command_box() {
+                if commandbox::bring_to_foreground(hwnd) {
+                    ABBR_NEEDS_FOCUS.store(false, std::sync::atomic::Ordering::SeqCst);
+                    println!("  · 命令框已获得键盘焦点");
+                }
+            }
+        }
+        
         // 🔴 用户主动取消：走 `cancel()`（0x403）—— 有 cancel 音效。
         if ABBR_CANCEL_REQUESTED.swap(false, std::sync::atomic::Ordering::SeqCst) {
             let _ = commandbox::cancel();
@@ -2186,6 +2214,7 @@ fn main() {
             // 命令框关掉后用户已经看到结果，那两个是锦上添花。
             ABBR_CLOSE_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
             ABBR_BOX_VISIBLE.store(false, std::sync::atomic::Ordering::SeqCst);
+            ABBR_NEEDS_FOCUS.store(false, std::sync::atomic::Ordering::SeqCst);
             println!("  -> 关闭命令框（再次按引导键）");
         }
 
@@ -2321,12 +2350,18 @@ fn main() {
                         // 跟随鼠标的多行候选提示（FuzzyStrategy.ahk:305-327 同款）。
                         // 与命令框的结果表是**两个不同的显示面**：命令框显示匹配到的
                         // 命令，提示窗显示候选缩写本身。
-                        let text = cands
-                            .iter()
-                            .map(|c| c.command.as_str())
-                            .collect::<Vec<_>>()
-                            .join("\n");
-                        show_tip(&mut tip, &mut tip_renderer, &text, false);
+                        // 🔴 不显示跟随鼠标的提示窗。
+                        //
+                        //    对照 `AbbrSuggest.ahk:113-140`：前缀匹配的结果走
+                        //    `ResultList.Show(items, 1, STYLE_INLINE)` —— 渲染在**命令框内部**，
+                        //    没有任何跟随鼠标的窗口。
+                        //
+                        //    `InputTipWindow` 只在 `FuzzyStrategy.ShowHints`（模糊匹配）里用，
+                        //    且带 `SetTimer(..., -HintShowMs)` 自动隐藏。
+                        //
+                        //    这里原先无条件调 `show_tip`，于是每输入一个字母就多一个
+                        //    跟随鼠标的窗口挂在屏幕上、也没人收 —— 用户实测
+                        //    「天蓝色列表什么鬼，AHK 版根本没有」。
                     }
                     kf_core::session::CharEffect::Pending { scope, command } => {
                         pending_abbr = Some((
