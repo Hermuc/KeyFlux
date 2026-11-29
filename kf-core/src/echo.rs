@@ -127,6 +127,27 @@ pub fn should_echo(mode: EchoMode, _ch: char) -> bool {
     mode == EchoMode::Deliver
 }
 
+/// 字符的**末位 UTF-16 码元**。
+///
+/// # 为什么不是完整码点
+///
+/// AHK 的 `Ord(SubStr(char, -1))` 按 **UTF-16 码元**取末位：
+///
+/// | 输入 | UTF-16 编码 | `Ord(SubStr(,-1))` |
+/// |---|---|---|
+/// | `A` | `0041` | `0x0041` |
+/// | `中` | `4E2D` | `0x4E2D` |
+/// | `😀` (U+1F600) | `D83D DE00` | `0xDE00` ← **低代理** |
+///
+/// 命令框只取 `wParam & 0xFFFF`（`command-input/src/wndproc.rs:596`）。
+/// 若投完整码点 `0x1F600`，低位被截成 `0xF600` —— 私用区字符，字形完全错误。
+/// 取末位码元后与 AHK 逐值一致。
+fn last_utf16_unit(ch: char) -> u32 {
+    let mut buf = [0u16; 2];
+    let units = ch.encode_utf16(&mut buf);
+    u32::from(*units.last().unwrap_or(&0))
+}
+
 /// 普通字符回显（`CommandDisplay.ahk:103-108` 的 `EchoChar`）。
 ///
 /// 返回 `None` 表示**不该投递**（透传形态），调用方应跳过。
@@ -139,7 +160,7 @@ pub fn echo_char(mode: EchoMode, ch: char) -> Option<Echo> {
     if !should_echo(mode, ch) {
         return None;
     }
-    Some(Echo::Char(ch as u32))
+    Some(Echo::Char(last_utf16_unit(ch)))
 }
 
 /// 强制投递终止字符（`CommandDisplay.ahk:122-127` 的 `EchoTerminalChar`）。
@@ -154,7 +175,7 @@ pub fn echo_char(mode: EchoMode, ch: char) -> Option<Echo> {
 /// `echo_char` 在透传形态下返回 `None`；本函数**永远投递**（除非字符无效）。
 pub fn echo_terminal_char(ch: char) -> Option<Echo> {
     // AHK 的 `StrLen(c) < 1` 守卫：空串不投
-    Some(Echo::Char(ch as u32))
+    Some(Echo::Char(last_utf16_unit(ch)))
 }
 
 /// 退格投递（`CommandDisplay.ahk:155-157` 的 `EchoBackspace`）。
@@ -243,4 +264,37 @@ mod tests {
             assert!(should_echo(EchoMode::Deliver, ch), "{ch} 该投");
         }
     }
+
+    /// 🔴 回归：非 BMP 字符必须投递**末位 UTF-16 码元**，而不是完整码点。
+    ///
+    /// 命令框只取 `wParam & 0xFFFF`（`command-input/src/wndproc.rs:596`）。
+    /// 传完整码点 `0x1F600` 会被截成 `0xF600` —— 一个私用区字符，
+    /// 字形完全错误。
+    ///
+    /// AHK 的 `Ord(SubStr(char, -1))` 对同一字符得到 `0xDE00`（低代理）。
+    /// 本测试钉住「与 AHK 一致」这条线。
+    #[test]
+    fn non_bmp_char_is_sent_as_its_last_utf16_unit() {
+        // 😀 = U+1F600 = 代理对 D83D DE00
+        assert_eq!(
+            echo_char(EchoMode::Deliver, '😀'),
+            Some(Echo::Char(0xDE00)),
+            "非 BMP 字符应投末位码元 0xDE00；投 0x1F600 会被命令框截成 0xF600"
+        );
+    }
+
+    /// 同一修复不得影响 BMP 字符（中文 / ASCII 编码为 1 个码元，值不变）。
+    #[test]
+    fn bmp_chars_are_unchanged_by_the_utf16_fix() {
+        assert_eq!(echo_char(EchoMode::Deliver, '中'), Some(Echo::Char(0x4E2D)));
+        assert_eq!(echo_char(EchoMode::Deliver, 'A'), Some(Echo::Char(0x41)));
+    }
+
+    /// 终止字符通道同样要按末位码元投递。
+    #[test]
+    fn terminal_char_uses_last_utf16_unit_too() {
+        assert_eq!(echo_terminal_char('😀'), Some(Echo::Char(0xDE00)));
+        assert_eq!(echo_terminal_char('g'), Some(Echo::Char(0x67)));
+    }
+
 }
