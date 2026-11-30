@@ -62,9 +62,21 @@ const TARGETS: &[Target] = &[
         key: "tree:config-ui-reactor/vendor/windows-reactor",
         kind: Kind::Tree,
         path: "config-ui-reactor/vendor/windows-reactor",
-        // PATCHES.md 是我们的补丁记录、.cargo-ok 是 cargo vendoring 标记；均非上游内容，
-        // 不能扰动树哈希。
-        exclude: &["PATCHES.md", ".cargo-ok"],
+        // 三个都**不是上游内容**，不能扰动树哈希：
+        //
+        // | 文件 | 是什么 |
+        // |---|---|
+        // | `PATCHES.md` | 我们的补丁记录 |
+        // | `.cargo-ok` | cargo vendoring 标记 |
+        // | `.vendor-patch-manifest.txt` | **补丁文件的 hash 基线**（`tools/check-vendor-patch.ps1` 用它） |
+        //
+        // 🔴 最后一个必须排除（2026-11-30）：它本身就是一份「每个补丁文件的 SHA256」清单。
+        // 把它算进树哈希 = 让同一份数据被记两次，且其中一份的更新必然引起另一份漂移 ——
+        // 而它的内容变化从来不代表上游内容变化。
+        //
+        // 实证：`1875902` 新增这个文件后没有重录树哈希，CI 报
+        // `DRIFTED (recorded=D6FF2914 now=68529AD7)`，而 8 个补丁文件本身一个字节都没变。
+        exclude: &["PATCHES.md", ".cargo-ok", ".vendor-patch-manifest.txt"],
     },
 ];
 

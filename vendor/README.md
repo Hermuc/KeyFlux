@@ -24,7 +24,7 @@
 | `bin/AutoHotkey64.exe` | AutoHotkey **v2.0.19** 运行时 | autohotkey.com | GPL-2.0 | 引擎运行时；版本单一真源 = `Makefile` 的 `ahkVersion` |
 | `bin/SoundControl.exe` | 音量 / 静音控制 CLI | ⚠️ **来源未记录（待补）** | 未知 | 被 `bin/lib/actions/builtins/type2_system.ahk` 的 `SoundControl()` 调用 |
 | `tools/Rexplorer_x64.exe` | 重启资源管理器 v1.7 | [sordum.org/9192](https://www.sordum.org/9192/restart-explorer-v1-7/) | 免费软件 | 见 [`tools/工具来源.txt`](../tools/工具来源.txt) |
-| `config-ui-reactor/vendor/windows-reactor` | `windows-reactor` **0.100.0** 的本地 fork（P1–P8 补丁） | crates.io / microsoft/windows-rs | MIT OR Apache-2.0 | 补丁面见其 [`PATCHES.md`](../config-ui-reactor/vendor/windows-reactor/PATCHES.md)；上游新版由 `.github/workflows/deps-watch.yml` 监控 |
+| `config-ui-reactor/vendor/windows-reactor` | `windows-reactor` **0.100.0** 的本地 fork（P1–P9 补丁） | crates.io / microsoft/windows-rs | MIT OR Apache-2.0 | 补丁面见其 [`PATCHES.md`](../config-ui-reactor/vendor/windows-reactor/PATCHES.md)；上游新版由 `.github/workflows/deps-watch.yml` 监控。**P9**（`AcceleratorKey::S`，2026-11-09 `cb4254b`）当时未重录树哈希，2026-11-30 补录 |
 
 > `bin/KeyFlux-CommandInput.exe` **不在此列**：它是自研 Rust 产物（源码 `command-input/`），
 > 不是第三方。它的"是否当前源码构建"由部署链保证，不属于本清单范畴。
@@ -56,4 +56,8 @@
 2. 在本次提交里说明**为什么**改（上游升版 / 批准过的清理 / 新增第三方文件）；
 3. 新增第三方文件时，先在 `devtools/src/check_vendor_hashes.rs` 的 `TARGETS` 里登记（含 kind / path /
    exclude），再 `-Write`；
+
+   🔴 **改动 vendored 源码后必须同时重录树哈希**。`cb4254b`（P9 补丁）改了 `src/element.rs` 与
+   `src/native/winui/mod.rs`，却只更新了 `PATCHES.md` 与 `.vendor-patch-manifest.txt`，漏了
+   `tools/vendor-manifest.json` —— 本地 `make check-vendor` 直到 2026-11-30 才发现，期间 CI 一直是红的。
 4. 门禁：CI 的 `analyzers.yml` → `vendor-hashes` job（`make check-vendor`）。本地同款：`make check-vendor`。
