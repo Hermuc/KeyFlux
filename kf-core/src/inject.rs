@@ -19,6 +19,7 @@
 //! 引用它 —— 两份计数会各算各的，防护就失效了。
 
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Mutex;
 
 static INJECTING: AtomicUsize = AtomicUsize::new(0);
 
@@ -49,6 +50,73 @@ impl Drop for InjectGuard {
     }
 }
 
+/// 最近注入的键（vk, 时刻 ms）。
+///
+/// # 为什么需要它（2026-11-30 实测）
+///
+/// `InjectGuard` 的 RAII 语义是「`keybd_event` 返回即结束」。但 `keybd_event`
+/// 是**异步入队**：它把事件塞进输入队列就返回，真正的钩子回调要等钩子线程
+/// 处理完当前回调、回到消息泵之后才发生。
+///
+/// 于是：`tap_vk` 里 guard 已 Drop、计数归零，而注入的键**还没到钩子**。
+/// `is_injecting()` 届时返回 false ⇒ 自己的钩子把补发的 `f` 当成真实按键 ⇒
+/// 再走一遍 delay 逻辑 ⇒ 补发 ⇒ 再被捕获。
+///
+/// 用户感知：「单独点一下 f 有时卡有时不卡」—— 取决于钩子线程当时忙不忙，
+/// 即 `keybd_event` 返回与钩子派发之间的时间差。
+///
+/// # 判据
+///
+/// 记录最近注入的 `(vk, 时刻)`。钩子收到同 `vk` 且时刻在 `INJECT_WINDOW_MS`
+/// 内的按键，就认定是自己注入的，直接放行。
+///
+/// 窗口取 50ms：`keybd_event` 到钩子派发实测在 1ms 量级，50ms 留足余量；
+/// 又远小于人手连击间隔（最快约 80ms），不会误伤真实按键。
+const INJECT_WINDOW_MS: u64 = 50;
+
+static LAST_INJECT: Mutex<Option<(u16, u64)>> = Mutex::new(None);
+
+/// 单调毫秒时刻（相对进程启动）。
+///
+/// 只用于「两次调用之间隔了多久」这类相对比较，不需要与系统时钟对齐。
+/// 用 `Instant` 而非 `GetTickCount64` 是为了让 `kf-core` 不依赖 windows crate ——
+/// 本模块只做状态记录，不需要任何 Win32 调用。
+fn mono_ms() -> u64 {
+    use std::sync::OnceLock;
+    use std::time::Instant;
+    static ORIGIN: OnceLock<Instant> = OnceLock::new();
+    let o = ORIGIN.get_or_init(Instant::now);
+    o.elapsed().as_millis() as u64
+}
+
+/// 记下「刚注入了这个键」。
+///
+/// 由发键方在 `keybd_event` **之后**调用 —— 必须在之后，否则注入与记录之间
+/// 若有钩子回调插入，会被误判。
+pub fn note_injected(vk: u16) {
+    let now = mono_ms();
+    if let Ok(mut g) = LAST_INJECT.lock() {
+        *g = Some((vk, now));
+    }
+}
+
+/// 这个按键是否是我们刚刚注入的。
+///
+/// 命中一次就消费掉记录，避免同键的后续真实按键被误吞。
+pub fn take_if_injected(vk: u16) -> bool {
+    let now = mono_ms();
+    let mut g = match LAST_INJECT.lock() {
+        Ok(g) => g,
+        Err(_) => return false,
+    };
+    match *g {
+        Some((v, t)) if v == vk && now.saturating_sub(t) <= INJECT_WINDOW_MS => {
+            *g = None;
+            true
+        }
+        _ => false,
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

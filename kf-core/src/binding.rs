@@ -21,7 +21,7 @@
 //! | `singlePress` | 字面量 | 不是按键，是「单击动作」语义 |
 
 use crate::chord::{is_pseudo_hotkey, parse_ahk_hotkey, Device, ParsedHotkey, GLOBAL_HOTKEY_MODE};
-use crate::config::legacy::{LegacyConfig, LegacyKeymap};
+use crate::config::legacy::{LegacyAction, LegacyConfig, LegacyKeymap};
 use crate::hotkey::ModeRegistry;
 
 /// 构造热键动作标识：`<模式名>:<键名>`。
@@ -79,6 +79,21 @@ pub struct LoadedMode {
     /// F 模式 `hotkey='f'` → false → Shift+F 不触发（AHK 行为）。
     /// CapsLock `hotkey='*CapsLock'` → true → 任意修饰符都命中。
     pub leader_wildcard: bool,
+    /// 单击引导键时要补发的虚拟键码（singlePress 的目标键）。
+    ///
+    /// 原本 singlePress 只拼一个动作 id，交给动作系统执行 keysToSend。
+    /// 那条链路要过 ACTIONS 队列 -> 主循环轮询（每轮 sleep 5ms）-> SendInput，
+    /// 实测入队到执行间隔 16ms，主循环忙时能到 437ms。
+    /// 用户感知就是「单独点 f 卡一下」。
+    ///
+    /// 而打字时走 SwallowAndReplay -> tap_vk（keybd_event），几乎无延迟。
+    /// 同一个「按 f」两种手感，差别全在这条绕路。
+    ///
+    /// 把目标键提前解析出来，gate 就能直接返回补发请求，跳过动作系统。
+    ///
+    /// None = 该模式的 singlePress 不是「单个按键」（比如发组合键或文本），
+    /// 这种情况仍走原来的动作系统 —— 那里能处理任意 keysToSend。
+    pub single_press_key: Option<u16>,
 }
 
 /// 跳过一项的原因（可审计）。
@@ -129,6 +144,78 @@ pub struct BindingPlan {
 /// 不是「所有条件都满足」。Rust 侧一条 `LoadedBinding` 对应一个动作，
 /// 多动作由 `ModeTable` 的同 vk 多绑定承载 —— 所以这里只取第一个，
 /// 与 AHK 的遍历顺序一致。
+/// 从 `singlePress` 的动作里取出「要发的单个按键」。
+///
+/// # 只处理最简单的形态
+///
+/// 生产配置里 `F 模式:singlePress` 是 `{blind}{f}` —— 意图就是「把 f 还回去」。
+/// 这种能直接映射成一个 vk，交给 `gate` 用快速补发路径（`tap_vk`），
+/// 省掉「ACTIONS 队列 → 主循环轮询 → SendInput」那条 16ms 起步的绕路。
+///
+/// 其它形态一律返回 `None`，仍走原来的动作系统：
+///
+/// - 组合键（`^c`、`{LAlt}{Tab}`）
+/// - 文本（`hello`）
+/// - AHK 表达式（`ahk-expression: ...`）
+/// - 一次发多个键（`{blind}{f}{g}`）
+///
+/// 宁可慢一点也不要猜错：猜错会发出用户没要的键。
+fn single_key_of_action(a: &LegacyAction) -> Option<u16> {
+    let keys = a.keys_to_send.as_deref()?;
+    let inner = keys.trim();
+    // 去掉 `{blind}` / `{Blind}` 前缀（不区分大小写）
+    let inner = inner
+        .strip_prefix("{blind}")
+        .or_else(|| inner.strip_prefix("{Blind}"))
+        .unwrap_or(inner)
+        .trim();
+    // 必须是单个 `{X}` 或单个裸字符
+    let name = if let Some(rest) = inner.strip_prefix('{') {
+        rest.strip_suffix('}')?
+    } else {
+        // 裸字符：只接受单个 ASCII 可见字符（避免把 `^c`、`hello` 当按键）
+        if inner.chars().count() != 1 {
+            return None;
+        }
+        inner
+    };
+    vk_of_key_name(name)
+}
+
+/// 把 AHK 的键名映射成虚拟键码。只覆盖 `singlePress` 会用的单键形态。
+fn vk_of_key_name(name: &str) -> Option<u16> {
+    let n = name.trim();
+    if n.chars().count() == 1 {
+        let c = n.chars().next()?;
+        if c.is_ascii_alphabetic() {
+            return Some(c.to_ascii_uppercase() as u16);
+        }
+        if c.is_ascii_digit() {
+            return Some(c as u16);
+        }
+    }
+    let lower = n.to_ascii_lowercase();
+    Some(match lower.as_str() {
+        "space" => 0x20,
+        "tab" => 0x09,
+        "enter" => 0x0D,
+        "esc" | "escape" => 0x1B,
+        "backspace" => 0x08,
+        ";" => 0xBA,
+        "," => 0xBC,
+        "." => 0xBE,
+        "/" => 0xBF,
+        "`" => 0xC0,
+        "[" => 0xDB,
+        "]" => 0xDD,
+        "\\" => 0xDC,
+        "'" => 0xDE,
+        "-" => 0xBD,
+        "=" => 0xBB,
+        _ => return None,
+    })
+}
+
 fn guard_of(km: &LegacyKeymap, key: &str) -> crate::hotkeyguard::HotkeyGuard {
     km.hotkeys
         .get(key)
@@ -250,6 +337,11 @@ impl BindingPlan {
                 // 配置 `delay` 是 Option<i64>；缺失/负数按 0。
                 delay_ms: km.delay.unwrap_or(0).max(0) as u64,
                 leader_wildcard: km.hotkey.starts_with('*'),
+                single_press_key: km
+                    .hotkeys
+                    .get("singlePress")
+                    .and_then(|acts| acts.first())
+                    .and_then(single_key_of_action),
             });
         }
 
@@ -286,6 +378,10 @@ impl BindingPlan {
                 registry
                     .table_mut(idx)
                     .insert(b.parsed.vk, b.parsed.to_binding(b.action_id.clone()));
+            }
+            // 登记单击目标键：`gate` 用它走快速补发，跳过动作队列。
+            if let Some(vk) = m.single_press_key {
+                registry.set_single_press(idx, vk);
             }
             out.push((m.name.clone(), idx));
         }

@@ -160,6 +160,17 @@ mod win_impl {
     /// 主线程只读 `GATE_ACTIVE` 这个原子量。
     static mut GATE: Option<Gate> = None;
 
+    /// 每个虚拟键码当前是否按着（256 个 vk / 64 = 4 个 u64）。
+    ///
+    /// 由钩子回调维护（见 `set_key_down`），供 `is_key_down` 查询。
+    /// 用原子位图而非 `GetAsyncKeyState`，理由见 `is_key_down` 的文档。
+    static KEY_DOWN_BITS: [AtomicU64; 4] = [
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+        AtomicU64::new(0),
+    ];
+
     /// 安装钩子的线程 ID。
     ///
     /// # 为什么需要它
@@ -304,11 +315,24 @@ mod win_impl {
                     return CallNextHookEx(None, ncode, wparam, lparam);
                 }
                 let data = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
+                // 🔴 第二道回环防护：`keybd_event` 异步入队，`InjectGuard` 早在本
+                //    函数之前就 Drop 了。补发的键到这里时 `is_injecting()` 已是 false，
+                //    单靠上面那道拦不住 ⇒ 补发的 f 被当成真实按键 ⇒ 再走 delay
+                //    ⇒ 再补发 ⇒ 用户看到「有时卡有时不卡」。
+                //
+                //    判据是「同 vk + 50ms 窗口」，见 `note_injected` 的文档。
+                if super::winexec::take_if_injected(data.vkCode as u16) {
+                    return CallNextHookEx(None, ncode, wparam, lparam);
+                }
                 let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
                 let is_up = matches!(wparam.0 as u32, WM_KEYUP | WM_SYSKEYUP);
                 if down || is_up {
                     let vk = data.vkCode as u16;
                     let at = data.time as u64;
+                    // 🔴 维护按键状态位图：这是 `is_key_down` 的唯一数据源。
+                    //    钩子回调一定收到每个键的 Down/Up，比系统查询可靠 ——
+                    //    见 `is_key_down` 的文档（`GetAsyncKeyState` 实测恒为 false）。
+                    set_key_down(vk, down);
 
                     // ── 看门狗：Esc 按住超过阈值 → 直接退出进程（系统自动卸载钩子）
                     //
@@ -341,7 +365,9 @@ mod win_impl {
 
                     // ── 拦截判定（仅 --intercept 时）
                     if INTERCEPT.load(Ordering::Relaxed) {
-                        if let Some(gate) = (&raw mut GATE).as_mut().and_then(|g| g.as_mut()) {
+                        if let Some(gate) =
+                            (&raw mut win_impl::GATE).as_mut().and_then(|g| g.as_mut())
+                        {
                             let ev = if down {
                                 kf_core::hotkey::KeyEvent::Down { vk, at_ms: at }
                             } else {
@@ -567,13 +593,6 @@ mod win_impl {
                                 }
                             }
 
-                            // 🔴 推进 delay 窗口：引导键配了 `delay` 时按下那一刻不进模式，
-                            //    要靠超时补。每来一个按键事件就顺带检查一次。
-
-                            // 🔴 推进 delay 窗口：引导键配了 `delay` 时按下那一刻不进模式，
-                            //    要靠超时补。每来一个按键事件就顺带检查一次。
-                            let _ = gate.on_tick(win_impl::now_ms());
-
                             // 🔴 HK-07：带窗口守卫判定。
                             //
                             // 窗口信息由主循环每 250ms 采集一次写进 `hosts::CURRENT_WINDOW`，
@@ -584,6 +603,26 @@ mod win_impl {
                             // 当前**根本不会执行**（`HotkeyGuard::allows` 在无守卫时直接返回）。
                             let win = hosts::current_window();
                             let d = gate.decide_with_window(ev, current_mods(), win.as_ref());
+
+                            // ── 推进 delay 窗口（**必须在 decide 之后**）
+                            //
+                            // # 为什么顺序不能反（2026-11-30 用户实测「误进 f 模式」）
+                            //
+                            // 这个键刚被 `decide` 处理完：若它是引导键且配了 delay，
+                            // `decide` 会把状态置成 `AwaitRelease{pending_until: now+100}`
+                            // 并吞掉这个键（不进模式）。
+                            //
+                            // 此时再调 `on_tick`：`now < pending_until`，什么也不做 —— 正确。
+                            //
+                            // 🔴 若反过来（先 tick 后 decide），后果是：
+                            //    `on_tick` 看到的是**上一个键**留下的 pending，
+                            //    一旦它已到期就 `EnterMode`；紧接着 `decide` 处理当前键时
+                            //    状态已是「在模式里」，于是这个普通字符被当成模式内按键。
+                            //    用户看到「正常打字时误进 f 模式」。
+                            //
+                            // 钩子侧推进的**唯一价值**是「按键密集时及时进模式」；
+                            // 用户松手不动的那种情况由钩子线程的 1ms 循环兜底（见下方 spawn）。
+                            let _ = gate.on_tick(win_impl::now_ms());
                             // 🔴 音效/缩写会话排查用的判定诊断（`KF_DEBUG_DECIDE=1` 才生效）。
                             //
                             // 为什么需要：CapsLock 单击要产出 `CapsLock:singlePress` 才会
@@ -936,6 +975,89 @@ mod win_impl {
         }
     }
 
+    /// 推进 delay 窗口（`Gate::on_tick`）。
+    ///
+    /// # 为什么需要这个包装
+    ///
+    /// `GATE` 是模块私有的 `static mut`，模块外无法直接访问。
+    /// 而 delay 超时**必须由钩子线程每轮驱动** —— 详见调用处的长注释。
+    ///
+    /// 对外只暴露「推进一次」这个动作，不暴露 `GATE` 本身：
+    /// 外部拿到 `&mut Gate` 就能绕过 `set_gate` 的线程约定。
+    /// 某个键**当前是否按着**。
+    ///
+    /// # 🔴 不用 `GetAsyncKeyState`（2026-11-30 实测证伪）
+    ///
+    /// AHK 用 `GetKeyState(vk, "P")` 判断，Rust 侧直觉上应该用
+    /// `GetAsyncKeyState`。实测**不行**：
+    ///
+    /// ```text
+    /// tick vk=0x46 keydown=false deadline=…   ← 用户明明按着 f
+    /// ```
+    ///
+    /// 原因：`GetAsyncKeyState` 的返回值与**调用线程**的输入队列状态有关。
+    /// 本函数在钩子线程上调用，而钩子线程不接收键盘输入（它只处理钩子回调），
+    /// 所以读出来恒为「松开」。
+    ///
+    /// 后果：delay 窗口一建立就被判定为已松开 ⇒ 立刻取消 ⇒
+    /// 用户按 f 什么都得不到。
+    ///
+    /// # 改法：钩子自己维护状态
+    ///
+    /// 钩子回调**一定**会收到每个键的 Down/Up，那是唯一权威的来源。
+    /// 在回调里更新下面这张位图，查询时读它 —— 不依赖任何系统调用。
+    pub fn is_key_down(vk: u16) -> bool {
+        let w = (vk as usize) / 64;
+        let b = (vk as usize) % 64;
+        if w >= KEY_DOWN_BITS.len() {
+            return false;
+        }
+        (KEY_DOWN_BITS[w].load(Ordering::Relaxed) >> b) & 1 == 1
+    }
+
+    /// 钩子回调更新按键状态（`down=true` 置位，`false` 清位）。
+    pub fn set_key_down(vk: u16, down: bool) {
+        let w = (vk as usize) / 64;
+        let b = (vk as usize) % 64;
+        if w >= KEY_DOWN_BITS.len() {
+            return;
+        }
+        let mask = 1u64 << b;
+        if down {
+            KEY_DOWN_BITS[w].fetch_or(mask, Ordering::Relaxed);
+        } else {
+            KEY_DOWN_BITS[w].fetch_and(!mask, Ordering::Relaxed);
+        }
+    }
+
+    pub fn gate_on_tick() {
+        // SAFETY: 调用约定与 `GATE` 的定义一致 —— **只允许钩子线程**调用。
+        //         调用点只有一处（钩子线程的消息泵循环）。
+        let out = unsafe {
+            match (&raw mut GATE).as_mut().and_then(|g| g.as_mut()) {
+                Some(gate) => gate.on_tick(now_ms()),
+                None => return,
+            }
+        };
+        // 🔴 **必须处理返回值**（2026-11-30 用户实测「字母打不出来了」）。
+        //
+        // `on_tick` 用 `GetKeyState` 主动查询按键状态：发现引导键已松开但
+        // delay 窗口还没到期时，返回 `SwallowAndReplay { vk }` —— 语义是
+        // 「那一击的 Down 被我吞了，现在把它补发给前台」。
+        //
+        // 此前这里写的是 `let _ = gate.on_tick(...)`，返回值直接丢掉：
+        // 键被吞了、补发没做 ⇒ **用户打的 f 彻底消失**。
+        //
+        // 补发走 `REPLAY` 队列而不是在这里直接 `keybd_event`：
+        // 本函数在钩子线程上跑，钩子回调里注入会与输入队列互等（见
+        // `hook_and_main_loop_never_inject_input_inline` 守护的那条红线）。
+        if let Some(vk) = out.replay_vk() {
+            if let Some(q) = REPLAY.get() {
+                let _ = q.send(vk);
+            }
+        }
+    }
+
     /// 当前模式表的下标（供日志显示）。GATE 不存在时返回 `None`。
     pub fn gate_current_mode_index() -> Option<usize> {
         // SAFETY: 同上。
@@ -1276,6 +1398,12 @@ fn build_mode_tables(
     let plan = BindingPlan::from_config(cfg);
     let mut registry = ModeRegistry::new();
     let mut leader = LeaderMachine::new();
+    // 🔴 接入「按键是否按着」的真实查询（AHK 的 `GetKeyState(vk, "P")`）。
+    //
+    // delay 窗口靠它判断单击/长按：100ms 到了还按着 ⇒ 进模式；中途松开 ⇒ 补发。
+    // 不接的话只能用默认「总是松开」，delay 窗口会立刻被取消 ——
+    // 表现为「按住 f 也进不了模式」。
+    leader.set_key_down_probe(win_impl::is_key_down);
     let mut mode_names: std::collections::HashMap<usize, String> = std::collections::HashMap::new();
 
     let loaded = plan.load_into(&mut registry);
@@ -1945,6 +2073,22 @@ fn main() {
         println!("  拦截模式未启用（只记录不拦截）。加 --intercept 打开。");
     }
 
+    // 🔴 提高系统定时器精度到 1ms（2026-11-30 实测：sleep(1) 实际睡 15.6ms）
+    //
+    // Windows 默认定时器精度是 15.6ms（一个系统 tick）。`std::thread::sleep(1ms)`
+    // 在默认精度下会被向上取整到 15.6ms —— 这就是「卡顿」的残余来源：
+    // 用户松开 f 后，钩子线程最坏要等 15.6ms 才发现，补发就晚了。
+    //
+    // AHK 没这个问题：它的 `_handleDelay` 是**忙等**（`while true` 无 sleep），
+    // 松手瞬间就能检测到。Rust 不能忙等（会吃满一个核），
+    // 折中方案是把 tick 精度提到 1ms，让 sleep(1) 真的是 1ms。
+    //
+    // 对应 `timeEndPeriod(1)` 在进程退出时调用（见下方 `atexit` 等价物）。
+    // 不调结束也无害：进程退出时系统自动恢复。
+    unsafe {
+        let _ = windows::Win32::Media::timeBeginPeriod(1);
+    }
+
     // 3. 装钩子
     let (tx, rx) = mpsc::channel::<win_impl::RawEvent>();
     // 钩子回调只往这里塞「要执行的动作 id」，执行在下面的循环里做
@@ -2018,6 +2162,37 @@ fn main() {
         while win_impl::running() {
             // 消息泵已交给钩子线程（见上方 spawn）—— 这里再泵会与钩子线程争抢消息队列。
             win_impl::pump_once();
+
+            // ── 推进 delay 窗口：**必须**在钩子线程做，且必须每轮做
+            //
+            // # 为什么这里必须有（2026-11-30 用户实测「打字时误进 f 模式」）
+            //
+            // 引导键配了 `delay` 时，按下那一刻**不进模式**，要等超时补。
+            // 而超时期间**没有任何按键事件** —— 用户按完 f 就松手了。
+            //
+            // 原先只在钩子回调的 keydown 分支里调 `on_tick`，于是：
+            //
+            // | 用户操作 | 有按键事件？ | `on_tick` 跑了？ | 结果 |
+            // |---|---|---|---|
+            // | 按 f 后松手等 | ❌ | ❌ | **永远不进模式** |
+            // | 按 f 后继续打字 | ✅ | ✅ | 窗口被后续按键取消（这是对的）|
+            //
+            // AHK 没这个问题：`InputHook("T" keymap.delay)` 的 `T` 超时由
+            // 系统计时器驱动，不依赖按键事件（`KeymapManager.ahk:46-66`）。
+            // Rust 侧必须自己驱动 —— 这就是 `on_tick` 文档说的「调用方每轮调一次」。
+            //
+            // 🔴 **必须在钩子线程**，不能在主循环：
+            //    `GATE` 是 `static mut`，约定是「只被钩子回调线程访问」
+            //    （见 `GATE` 的定义处注释）。主循环是**另一条线程**，
+            //    跨线程碰它就是数据竞争。
+            //
+            // 🔴 本线程每轮 1ms，100ms 的 delay 在第 100 轮触发，误差 ≤1ms。
+            //
+            // 返回值故意忽略：`on_tick` 内部已完成状态迁移，返回的 `EnterMode`
+            // 是给「需要立刻执行动作」的调用方用的。模式进入后由 `gate.in_mode()`
+            // 反映，后续按键自然按新模式分发。在这里执行动作会响两次音效。
+            win_impl::gate_on_tick();
+
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
     });

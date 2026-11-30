@@ -40,6 +40,9 @@ const FAST_REPEAT: kf_core::mouserepeat::RepeatSpec = kf_core::mouserepeat::Repe
 pub use kf_core::inject::is_injecting;
 use kf_core::inject::InjectGuard;
 
+/// 转发 `kf_core::inject::take_if_injected`，供钩子回调调用。
+pub(crate) use kf_core::inject::take_if_injected;
+
 // ───────────────── HK-02：TaskSwitch 的任务视图跟随 ─────────────────
 
 // `*e` 的动作是「发 `^!{tab}` + 把模式锁定到 TaskSwitchKeymap」
@@ -1700,6 +1703,21 @@ impl WinExecutor {
             }
         }
 
+        // 🔴 记录本次注入的键，供钩子识别（**替代原来的 sleep(30ms)**）。
+        //
+        // `SendInput` 是异步入队：它返回时事件还没到我们自己的钩子。
+        // `InjectGuard` 在本函数返回时 Drop，届时 `is_injecting()` 为假 ——
+        // 钩子会把注入的 `f` 当成用户按键吞掉。
+        //
+        // 原来的解法是 `sleep(30ms)` 让 guard 多活一会儿，代价是**每次注入
+        // 都多等 30ms**（用户感知为「按 f 卡一下」）。
+        // 现在改用事件级判据：`note_injected(vk)` + 钩子的 `take_if_injected(vk)`。
+        for op in ops {
+            if let InputOp::KeyDown(vk) = op {
+                kf_core::inject::note_injected(*vk);
+            }
+        }
+
         // 🔴 `SendInput` 是**异步**的：它把事件放进系统输入队列就返回了。
         //
         // 注入的按键稍后才到达我们自己的 `WH_KEYBOARD_LL` 回调。如果 guard
@@ -1711,12 +1729,29 @@ impl WinExecutor {
         //
         // 用户现象：按 f 什么都不出来，日志却写「▶ 执行 [F 模式:singlePress] 完成」。
         //
-        // 让 guard 多活一小段，覆盖事件从系统队列回到我们回调的窗口。
+        // 🔴 **不再 sleep**（2026-11-30 实测：这 30ms 就是用户感知的「卡顿」）。
         //
-        // 🔴 为什么是 30ms 而不是 0：AHK 用 `SendMode "Event"` + 钩子自动卸载
-        //    解决同一问题（`KeyFlux.ahk:39`）。我们没法卸载钩子（那是整个引擎
-        //    的命脉），只能靠计数窗口。低级钩子投递延迟在毫秒级，30ms 有余量。
-        std::thread::sleep(std::time::Duration::from_millis(30));
+        // 历史：这里原本 `sleep(30ms)`，目的是让 `InjectGuard` 活到注入的事件
+        // 回到我们自己的钩子回调为止。否则钩子把补发的 `f` 当成用户按键吞掉。
+        //
+        // 代价：**每次 SendInput 都固定多等 30ms**。单击引导键走的是
+        // `singlePress` 动作 → `SendInput` → 这个 sleep，所以用户按 f 后要等
+        // 30ms 才看到字符。实测日志（`HOOK UP` → `REPLAY-RECV`）显示：
+        //
+        // | 路径 | 延迟 |
+        // |---|---|
+        // | `SwallowAndReplay`（`tap_vk`/`keybd_event`） | ~0ms |
+        // | `singlePress`（`SendInput` + 本 sleep） | **30ms** |
+        //
+        // 同一个「单击 f」两种路径手感完全不同 —— 这就是「有时卡有时不卡」。
+        //
+        // # 现在靠什么防回环
+        //
+        // `kf_core::inject::note_injected(vk)` + 钩子里的 `take_if_injected(vk)`：
+        // 按「同 vk + 50ms 窗口」识别自己注入的键。这是**事件级**判据，
+        // 不依赖 guard 存活多久，所以不需要阻塞。
+        //
+        // 见 `inject.rs` 的 `note_injected` 文档。
         Ok(())
     }
 
@@ -3352,6 +3387,10 @@ pub(crate) fn tap_vk(vk: u16) -> Result<(), ExecError> {
         keybd_event(vk as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
         keybd_event(vk as u8, 0, KEYEVENTF_KEYUP, 0);
     }
+    // 🔴 必须在 `keybd_event` **之后**记录：它异步入队就返回，钩子回调稍后才到。
+    //    而 `_guard` 在本函数返回时 Drop、计数归零 —— 那时注入的键可能还没到钩子。
+    //    单靠 `is_injecting()` 拦不住，见 `note_injected` 的文档。
+    kf_core::inject::note_injected(vk);
     Ok(())
 }
 

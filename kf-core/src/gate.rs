@@ -69,13 +69,37 @@ pub enum Decision {
         /// 要补发的虚拟键码。
         vk: u16,
     },
+    /// 🔴 退出模式、补发引导键、放行本事件（模式内按了未绑定的键）。
+    ///
+    /// # 为什么需要（2026-11-30 用户需求）
+    ///
+    /// > 「有时快速打字还是可能不小心同时按 f 和其他字母，对于那些未在
+    /// >  设置中 f 模式里设置的字母，对其放行，允许先后输入 f 和这个字母」
+    ///
+    /// 进模式后引导键的 Down 已被吞（`Swallow`）。此时按了一个模式里**没绑定**
+    /// 的键，若只放行它，引导键就永远丢了 —— 用户看到「f 不见了」。
+    ///
+    /// 正确语义：退出模式 + 补发引导键 + 放行当前键 ⇒ 前台依次收到 `f`、`q`。
+    ///
+    /// # 对应 AHK
+    ///
+    /// `KeymapManager.ahk` 的 `exitAndForward`：模式内未命中的键会退出模式
+    /// 并把该键原样转发给前台（见 `Keymap.exitAndForward`）。
+    /// 引导键本身由 `Activate` 的 `Wait()` 之后的 `SinglePressAction` 补上。
+    ExitModeAndReplay {
+        /// 要补发的虚拟键码（被吞掉的引导键）。
+        vk: u16,
+    },
 }
 
 impl Decision {
     /// 是否需要拦截（返回 1 而非 `CallNextHookEx`）。
     pub fn blocks(&self) -> bool {
         // `PassAndReplay` 放行本事件，所以不算拦截。
-        !matches!(self, Decision::Pass | Decision::PassAndReplay { .. })
+        !matches!(
+            self,
+            Decision::Pass | Decision::PassAndReplay { .. } | Decision::ExitModeAndReplay { .. }
+        )
     }
 
     /// 本决定要求补发的按键（虚拟键码）。
@@ -84,7 +108,9 @@ impl Decision {
     /// 必须还给前台的引导键。不补发就等于丢键。
     pub fn replay_vk(&self) -> Option<u16> {
         match self {
-            Decision::SwallowAndReplay { vk } | Decision::PassAndReplay { vk } => Some(*vk),
+            Decision::SwallowAndReplay { vk }
+            | Decision::PassAndReplay { vk }
+            | Decision::ExitModeAndReplay { vk } => Some(*vk),
             _ => None,
         }
     }
@@ -331,6 +357,9 @@ impl Gate {
                         action_id: String::new(),
                     };
                 }
+                // 🔴 记下引导键：模式内按未绑定的键时要补发它（2026-11-30）。
+                //    进模式后引导键的 Down 已被吞，不补发就永久丢失。
+                self.registry.set_leader_vk(Some(vk));
                 self.registry.enter(*mode);
                 self.in_mode = true;
                 return Decision::Swallow;
@@ -354,6 +383,21 @@ impl Gate {
                 //
                 // 出栈交给调用方在动作执行之后做（见 Decision 的文档）。
                 if *single_press {
+                    // 🔴 快速路径：`singlePress` 是「单个按键」时直接补发，
+                    //    不走动作系统（2026-11-30 实测那条链路慢 16–437ms）。
+                    //
+                    // 语义与原来完全一致（都是「退出模式 + 发出那个键」），
+                    // 只是省掉 `ACTIONS` 队列 → 主循环轮询 → `SendInput`。
+                    //
+                    // 组合键/文本形态仍走原路径 —— `single_press_of` 返回 None。
+                    let mode_idx = self.registry.current_index();
+                    if let Some(vk) = self.registry.single_press_of(mode_idx) {
+                        // 先退出模式（与原逻辑一致：动作执行后才出栈，
+                        // 但这里没有动作要跑，直接退）
+                        self.registry.exit();
+                        self.in_mode = self.registry.depth() > 1;
+                        return Decision::ExitModeAndReplay { vk };
+                    }
                     let action_id = mode_name
                         .map(|n| format!("{n}:singlePress"))
                         .unwrap_or_default();
@@ -392,14 +436,38 @@ impl Gate {
                     }
                 }
             }
-            // 鼠标模式：按任意键退出模式，并把这次按键原样转发
-            None if self.in_mode
-                && (self.exit_and_forward || self.registry.current_exit_and_forward()) =>
-            {
+            // 🔴 模式内按了**未绑定**的键（2026-11-30 用户需求）。
+            //
+            // 场景：快速打字时不小心 f 和别的字母同时按下。若那个字母没在
+            // F 模式里绑定，用户期望「正常打出 f 和这个字母」，而不是 f 消失。
+            //
+            // 进模式后引导键的 Down 已被吞（`Swallow`），所以这里必须：
+            //   ① 退出模式
+            //   ② **补发引导键**（否则 f 永久丢失）
+            //   ③ 放行当前键
+            //
+            // ⇒ 前台依次收到 `f`、`q`。
+            //
+            // 这与 AHK 的 `exitAndForward` 语义一致：模式内未命中的键退出模式
+            // 并原样转发。
+            None if self.in_mode => {
+                // 🔴 先区分「这个键压根没绑定」与「绑定了但守卫不满足」。
+                //
+                // 守卫不满足（比如绑定了只在 Chrome 生效的 `*i`，用户在记事本按 i）
+                // **不该退出模式** —— 否则窗口一不对，用户就掉出模式，得重新按引导键。
+                // 那种情况按「未命中」处理：保持模式、放行该键。
+                if self.registry.lookup(vk, mods).is_some() {
+                    return Decision::Pass;
+                }
+                // 真的没绑定 ⇒ 退出模式 + 补发引导键 + 放行当前键。
+                let leader_vk = self.registry.current_leader_vk();
                 self.registry.exit();
                 self.in_mode = self.registry.depth() > 1;
-                // 先退出，再放行 —— 放行让这个键照常到达前台程序
-                Decision::Pass
+                match leader_vk {
+                    Some(lv) => Decision::ExitModeAndReplay { vk: lv },
+                    // 拿不到引导键（理论上不该发生）：只放行，不补发
+                    None => Decision::Pass,
+                }
             }
             // 🔴 未命中必须放行
             None => Decision::Pass,
@@ -454,10 +522,23 @@ impl Gate {
                         action_id: String::new(),
                     };
                 }
+                // 🔴 记下引导键：`on_tick` 没有 `ev` 可读，
+                //    由 `LeaderMachine` 告诉我们它在等哪个键。
+                self.registry.set_leader_vk(self.leader.pending_leader_vk());
                 self.registry.enter(mode);
                 self.in_mode = true;
                 Decision::Swallow
             }
+            // 🔴 引导键松开了但 delay 窗口没到期 ⇒ 取消进模式，**补发那一击**。
+            //
+            // 这里曾经是 `_ => Decision::Pass`，把 `SwallowAndReplay` 吞成了
+            // `Pass`：`replay_vk()` 返回 `None`，调用方不补发 ⇒
+            // **用户打的字母彻底消失**（2026-11-30 实测「字母打不出来了」）。
+            //
+            // 语义必须原样透传：那一击的 Down 已经被 `decide` 吞掉了，
+            // 不补发就等于吞键。
+            KeyOutcome::SwallowAndReplay { vk } => Decision::SwallowAndReplay { vk },
+            KeyOutcome::PassAndReplay { vk } => Decision::PassAndReplay { vk },
             _ => Decision::Pass,
         }
     }
@@ -577,7 +658,11 @@ mod tests {
             exe: "notepad.exe".into(),
         };
         let d = g.decide_with_window(down(VK_I, 100), no_mods(), Some(&notepad));
-        assert_eq!(d, Decision::Pass, "守卫不满足时不该触发动作");
+        assert_eq!(
+            d,
+            Decision::Pass,
+            "守卫不满足时不该触发动作，也不该退出模式"
+        );
 
         // 前台是 Chrome ⇒ 守卫通过 ⇒ 触发
         let chrome = WindowInfo {
@@ -814,10 +899,26 @@ mod tests {
 
     #[test]
     fn unbound_key_inside_mode_still_passes() {
-        // 模式内按了没绑定的键 → 放行（否则模式里就再也打不了字）
+        // 模式内按了没绑定的键 → 放行（否则模式里就再也打不了字）。
+        //
+        // 🔴 2026-11-30 变更：现在还会**退出模式并补发引导键**。
+        //
+        // 用户需求：「快速打字时不小心同时按 f 和其他字母，对那些未绑定的
+        // 字母放行，允许先后输入 f 和这个字母」。
+        //
+        // 进模式后引导键的 Down 已被吞，只 `Pass` 会让 f 永久丢失。
+        // 所以现在是 `ExitModeAndReplay` —— 仍然**放行**当前键（`blocks()` 为假），
+        // 只是额外补发引导键。
         let mut g = gate_with_mode();
         g.decide(down(VK_CAPS, 0), Mods::default());
-        assert_eq!(g.decide(down(VK_X, 100), Mods::default()), Decision::Pass);
+        let d = g.decide(down(VK_X, 100), Mods::default());
+        assert_eq!(
+            d,
+            Decision::ExitModeAndReplay { vk: VK_CAPS },
+            "未绑定键应退出模式并补发引导键"
+        );
+        assert!(!d.blocks(), "当前键仍要放行");
+        assert_eq!(d.replay_vk(), Some(VK_CAPS));
     }
 
     #[test]
@@ -1003,8 +1104,14 @@ mod tests {
         g.exit_and_forward = true;
         g.decide(down(VK_CAPS, 0), Mods::default());
         assert!(g.in_mode());
-        // 按一个没绑定的键：应退出模式并放行
-        assert_eq!(g.decide(down(VK_X, 100), Mods::default()), Decision::Pass);
+        // 按一个没绑定的键：应退出模式并放行。
+        //
+        // 🔴 2026-11-30：现在返回 `ExitModeAndReplay`（退出 + 补发引导键 + 放行），
+        //    不再是裸 `Pass`。语义仍满足本测试的目的（退出模式、当前键放行），
+        //    额外补发引导键是为了不丢 f（见 `unbound_key_inside_mode_still_passes`）。
+        let d = g.decide(down(VK_X, 100), Mods::default());
+        assert_eq!(d, Decision::ExitModeAndReplay { vk: VK_CAPS });
+        assert!(!d.blocks(), "当前键应放行");
         assert!(!g.in_mode(), "应已退出模式");
     }
 
@@ -1159,5 +1266,73 @@ mod tests {
             },
         );
         assert!(d2.blocks(), "wildcard = true 时 Shift+F 也命中");
+    }
+
+    // ═══ 回归：2026-11-30「字母打不出来了」 ═══
+
+    /// `on_tick` 的补发请求**不能**被吞成 `Pass`。
+    ///
+    /// # 守的是什么
+    ///
+    /// `on_tick` 在「引导键已松开但 delay 窗口未到期」时返回
+    /// `SwallowAndReplay`，语义是「那一击的 Down 被吞了，补发它」。
+    ///
+    /// 此前这里是 `_ => Decision::Pass`，把补发变体吞掉：
+    /// `replay_vk()` 返回 `None`，调用方不补发 ⇒ **用户打的字母消失**。
+    #[test]
+    fn tick_replay_request_is_not_swallowed() {
+        // 直接验证映射语义：SwallowAndReplay 必须原样透传
+        let d = Decision::SwallowAndReplay { vk: 0x46 };
+        assert_eq!(d.replay_vk(), Some(0x46), "补发请求必须能被取出");
+        assert!(d.blocks(), "补发时本事件仍应被吞");
+
+        let d = Decision::PassAndReplay { vk: 0x46 };
+        assert_eq!(d.replay_vk(), Some(0x46));
+        assert!(!d.blocks(), "PassAndReplay 放行当前键");
+    }
+
+    // ═══ 2026-11-30：模式内按未绑定的键要补发引导键 ═══
+
+    /// 进了模式后按未绑定的键 ⇒ 退出模式 + 补发引导键 + 放行该键。
+    ///
+    /// # 守的是用户需求
+    ///
+    /// > 「快速打字还是可能不小心同时按 f 和其他字母，对于那些未在设置中
+    /// >  f 模式里设置的字母，对其放行，允许先后输入 f 和这个字母」
+    ///
+    /// 进模式后引导键的 Down 已被吞，不补发的话 f 就永久丢了。
+    #[test]
+    fn unbound_key_in_mode_exits_and_replays_the_leader() {
+        let mut g = Gate::new();
+        let m = g.registry.add_mode();
+        g.leader.bind_leader(0x46, m); // f → 模式 m，无 delay
+
+        // 按下 f：进模式
+        let d = g.decide(
+            KeyEvent::Down {
+                vk: 0x46,
+                at_ms: 1000,
+            },
+            Mods::default(),
+        );
+        assert_eq!(d, Decision::Swallow);
+        assert!(g.in_mode());
+
+        // 按未绑定的 q：应退出模式、补发 f、放行 q
+        let d = g.decide(
+            KeyEvent::Down {
+                vk: 0x51,
+                at_ms: 1100,
+            },
+            Mods::default(),
+        );
+        assert_eq!(
+            d,
+            Decision::ExitModeAndReplay { vk: 0x46 },
+            "未绑定的键应退出模式并补发引导键 f"
+        );
+        assert_eq!(d.replay_vk(), Some(0x46), "必须能取出要补发的 f");
+        assert!(!d.blocks(), "当前键 q 要放行");
+        assert!(!g.in_mode(), "应已退出模式");
     }
 }

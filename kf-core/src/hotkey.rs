@@ -253,6 +253,30 @@ pub struct ModeRegistry {
     current: usize,
     /// 模式栈（用于嵌套模式返回），存的是 tables 的下标
     stack: Vec<usize>,
+    /// 进入当前模式时用的引导键（虚拟键码）。
+    ///
+    /// # 为什么需要
+    ///
+    /// 模式内按了**未绑定**的键时要「退出模式 + 补发引导键 + 放行该键」
+    /// （2026-11-30 用户需求）。补发需要知道是哪个键把我们带进来的。
+    ///
+    /// `enter()` 不接收 vk（它只 push 模式下标），所以单独记一份。
+    leader_vk: Option<u16>,
+
+    /// 每个模式的 `singlePress` 目标键（模式下标 → vk）。
+    ///
+    /// # 为什么需要（2026-11-30 实测）
+    ///
+    /// 单击引导键原本走 `singlePress` 动作 → `ACTIONS` 队列 → 主循环轮询
+    /// → `SendInput`。实测**入队到执行间隔 16ms，主循环忙时 437ms**。
+    /// 而打字时走 `SwallowAndReplay` → `tap_vk`，几乎无延迟 ——
+    /// 同一个「按 f」两种手感，用户感知为「单独点 f 卡一下」。
+    ///
+    /// 这里存下目标键，`gate` 就能在单击时直接返回补发请求，跳过动作系统。
+    ///
+    /// 只收「单个按键」形态（见 `binding::single_key_of_action`）；
+    /// 组合键/文本仍走动作系统。
+    single_press: HashMap<usize, u16>,
 }
 
 impl ModeRegistry {
@@ -261,6 +285,8 @@ impl ModeRegistry {
             tables: vec![ModeTable::new()],
             current: 0,
             stack: vec![0],
+            leader_vk: None,
+            single_press: HashMap::new(),
         }
     }
 
@@ -370,6 +396,28 @@ impl ModeRegistry {
     /// 但如果 enter(2) 后 enter(3)，depth 是 3，current 是 3 —— 纯属巧合。
     ///
     /// 日志显示模式名要用**下标**（`mode_names` 按下标索引）。
+    /// 进入当前模式时用的引导键。
+    ///
+    /// 模式内按了未绑定的键时，`gate` 用它补发被吞掉的引导键。
+    pub fn current_leader_vk(&self) -> Option<u16> {
+        self.leader_vk
+    }
+
+    /// 登记某模式的 `singlePress` 目标键。
+    pub fn set_single_press(&mut self, mode: usize, vk: u16) {
+        self.single_press.insert(mode, vk);
+    }
+
+    /// 取某模式的 `singlePress` 目标键。
+    pub fn single_press_of(&self, mode: usize) -> Option<u16> {
+        self.single_press.get(&mode).copied()
+    }
+
+    /// 记录「哪个键把用户带进了模式」。
+    pub fn set_leader_vk(&mut self, vk: Option<u16>) {
+        self.leader_vk = vk;
+    }
+
     pub fn current_index(&self) -> usize {
         self.current
     }
@@ -512,15 +560,85 @@ pub struct LeaderMachine {
     pub state: SessionState,
     /// 引导键 → 模式表下标
     leader_bindings: HashMap<u16, (usize, u64, bool)>,
-    /// 🔴 最近被 delay 窗口取消的引导键（vk, 取消时刻）。
+    /// 已被取消进模式、正在等物理松开的引导键。
     ///
-    /// AHK 的 `_handleDelay` 取消后，后续重复事件直接放行（`KeyWait` 只等物理松开）。
-    /// 而 Rust 版若每次都重新挂起，会造成模式快速进出 + 重复注入 ——
-    /// 用户实测「电脑卡顿、磁盘占用高」。
+    /// # 语义是「等松手」，**不是**时间窗口
     ///
-    /// 用这个标记区分「取消后的重复」与「新的按下」：
-    /// 同一键在取消后短时间内再次按下，直接放行，不重新挂起。
+    /// AHK `_handleDelay` 取消后执行 `KeyWait(WaitKey)` —— **阻塞到物理松开**，
+    /// 期间该键的所有重复事件都不再触发任何逻辑（`KeymapManager.ahk:59-60`）。
+    ///
+    /// Rust 侧不能阻塞，所以用这个标记模拟：
+    ///
+    /// - 置位：取消进模式时记下 `vk`
+    /// - 该 `vk` 的 Down 到来且标记匹配 ⇒ 直接放行（这是系统重复，不是新按下）
+    /// - 该 `vk` 的 **Up** 到来 ⇒ 清标记（这才是「松手」）
+    ///
+    /// # ⚠️ 不要退回时间窗口（2026-11-30 用户实测）
+    ///
+    /// 曾用 200ms → 500ms 的时间窗口判断「还在按住」。两个方向都错：
+    ///
+    /// | 场景 | 时间窗口的行为 | 正确行为 |
+    /// |---|---|---|
+    /// | 打完 `f` 后 600ms 再打 `f` | 窗口已过 ⇒ 重新挂起 ⇒ **100ms 后误进模式** | 应当照常打字 |
+    /// | 想主动进 F 模式，但 500ms 内打过 f | 窗口内 ⇒ 直接放行 ⇒ **进不去** | 应当进模式 |
+    ///
+    /// 用户实测症状：「正常打字时按 f 总是误进 f 模式」+「打字卡顿」。
+    /// 时间窗口猜不准用户是否还按着；只有 Up 事件是确定的。
     cancelled_leader: Option<(u16, u64)>,
+
+    /// 当前处于按下状态的键（vk 集合）。
+    ///
+    /// # 用途：识别系统自动重复
+    ///
+    /// 按住一个键超过 `KeyboardDelay`（本机 250ms）后，Windows 开始每
+    /// `KeyboardSpeed`（本机 31ms）发一次 `Down` —— **中间没有 `Up`**。
+    ///
+    /// 判据：收到某键的 `Down` 时，若「该键上次 `Up` 的时刻」不存在或已过去很久，
+    /// 说明这个键**一直按着**，这次的 `Down` 是自动重复而不是新按下。
+    ///
+    /// # 为什么需要它（2026-11-30 实测日志）
+    ///
+    /// 用户按住 `f` 想进 F 模式，日志显示：
+    ///
+    /// ```text
+    /// 11826343 DOWN vk=0x46   ← 按下
+    /// 11826593 DOWN vk=0x46   ← 250ms 后自动重复开始
+    /// 11826625 DOWN vk=0x46   ← 之后每 31ms 一次，共 55 次
+    /// ...
+    /// 11828265 UP   vk=0x46   ← 才松开
+    /// ```
+    ///
+    /// 那 55 次重复被误判成「用户又按了一次引导键」⇒ 取消进模式 ⇒
+    /// **按住 f 再按 i 的组合键永远失效**，还伴随卡顿（每次重复都触发补发）。
+    ///
+    /// 🔴 AHK 没这个问题：`InputHook` 在输入层工作，自动重复已被系统标记，
+    ///    `KeyOpt("{All}", "E")` 只把**真实按键**当 EndKey。
+    held: std::collections::HashSet<u16>,
+
+    /// 查询某个键**当前是否物理按着**（AHK 的 `GetKeyState(vk, "P")`）。
+    ///
+    /// # 为什么必须是主动查询，而不是等 `Up` 事件（2026-11-30）
+    ///
+    /// AHK `_handleDelay` 的判据是：
+    ///
+    /// ```ahk
+    /// if !GetKeyState(keymap.WaitKey, "P") || ... {
+    ///   Send("{blind}{" WaitKey "}")   ; 松了 → 补发
+    ///   KeyWait(keymap.WaitKey)
+    ///   return true
+    /// }
+    /// ```
+    ///
+    /// 它**每轮忙等都问一次**「这个键还按着吗」，是个瞬时查询。
+    /// 所以判断「单击还是长按」完全不依赖事件到达的时序。
+    ///
+    /// Rust 版此前只靠 `Up` 事件，而事件到达有抖动：钩子线程忙时 Up 会晚到，
+    /// 于是同一个操作有时被当成单击、有时被当成还在按住 —— 用户实测
+    /// 「单独点一下 f 有时卡有时不卡」。
+    ///
+    /// 存成函数指针而不是直接调 Win32，是为了让 `kf-core` 不依赖 windows crate，
+    /// 测试里也能注入假的按键状态。
+    key_down: fn(u16) -> bool,
 }
 
 impl LeaderMachine {
@@ -529,6 +647,21 @@ impl LeaderMachine {
             state: SessionState::Idle,
             leader_bindings: HashMap::new(),
             cancelled_leader: None,
+            held: std::collections::HashSet::new(),
+            // 默认「总是按着」。
+            //
+            // # 为什么不是 false
+            //
+            // `on_tick` 用 probe 判断「单击还是长按」：
+            //   - 返回 false（松开）⇒ 立刻取消 delay 窗口 ⇒ 永远进不了模式
+            //   - 返回 true（按着）  ⇒ 到期才进模式，与旧行为一致
+            //
+            // 纯状态机测试不接真实键盘，用 true 才能测「到期进模式」这条主路径。
+            // 真实引擎在 `build_*` 里调 `set_key_down_probe(win_impl::is_key_down)` 覆盖它。
+            //
+            // 「松开会取消」这条路径由显式设 probe 的测试覆盖（见
+            // `release_before_deadline_cancels_and_replays`）。
+            key_down: |_| true,
         }
     }
 
@@ -580,32 +713,55 @@ impl LeaderMachine {
     /// 🔴 **Down 必须被吞**：放行会让用户先看到一个 f 再进模式。
     /// 🔴 **取消时必须补发**：引导键的 Down 已被吞，不补发就等于丢键。
     pub fn on_event(&mut self, ev: KeyEvent) -> KeyOutcome {
+        // ── 先更新「上次松开时刻」，并识别系统自动重复
+        //
+        // 自动重复的判据：这个键**从未松开过**（没有 Up 记录），说明它从上次
+        // 按下起一直按着 —— 本次 Down 是 Windows 在发重复。
+        //
+        // 🔴 不能只看时间间隔：本机重复间隔 31ms，但用户手速也能到 100ms。
+        //    「有没有 Up」是确定的，间隔不是。
+        //
+        // 处理方式与 AHK 对齐：自动重复**直接放行**，不进状态机。
+        // AHK 的 `InputHook` 在输入层就把重复标好了（`KeyOpt("{All}", "E")`
+        // 只把真实按键当 EndKey），Rust 侧必须自己判断。
+        // 🔴 自动重复只在**引导键等待期**才需要特殊处理。
+        //
+        // 曾经这里对任何键的重复都 `return PassThrough`，后果是：
+        // 进了 F 模式后按住 `i`，`i` 的重复事件被无条件放行给前台 ——
+        // 用户看到「打出一串 i」（2026-11-30 实测）。
+        //
+        // 正确语义分两段：
+        //
+        // | 阶段 | 重复事件该怎样 |
+        // |---|---|
+        // | 引导键 delay 窗口内 | 放行（那是用户按住引导键，不该被当成新按下）|
+        // | 已进模式 | 交给模式表处理（模式内绑定了就执行，没绑定就放行）|
+        //
+        // 所以这里只在「等待引导键释放」的状态下过滤重复。
+        let in_leader_wait = matches!(self.state, SessionState::AwaitRelease { .. });
+        match ev {
+            KeyEvent::Down { vk, .. } => {
+                if !self.held.insert(vk) && in_leader_wait {
+                    // 引导键等待期内的重复 ⇒ 放行，不进状态机。
+                    return KeyOutcome::PassThrough;
+                }
+            }
+            KeyEvent::Up { vk, .. } => {
+                self.held.remove(&vk);
+            }
+        }
+
         match (self.state.clone(), ev) {
             // 引导键按下
             (SessionState::Idle, KeyEvent::Down { vk, at_ms }) => {
-                // 🔴 若这是「刚被取消的引导键」的重复，直接放行（AHK 的 KeyWait 行为）。
+                // 🔴 取消后仍在等松手：这个键的重复事件一律放行。
                 //
-                //    AHK 取消进模式后只等物理松开，重复事件不再触发任何逻辑。
-                //    没有这段，每次重复都会重新挂起，造成模式快速进出 + 重复注入。
-                // 🔴 若这个键刚被取消（长按期间），直接放行，**不再重新挂起**。
-                //
-                //    AHK 的 `KeyWait` 在整个按住期间只等物理松开，重复事件不再触发任何逻辑。
-                //    所以标记必须持续到**物理松开**，而不是 200ms。
-                //
-                //    此前用 200ms 窗口：窗口一过标记清除，后续重复又挂起，tick 到期进模式 ——
-                //    用户实测「依旧可以长按 F」。
-                // 🔴 若这个键刚被取消，直接放行（AHK 的 KeyWait 行为）。
-                //
-                //    AHK 取消后只等物理松开，重复事件不再触发任何逻辑。
-                //    标记持续到「超时」而非「Up」，因为取消后的 Up 也会清除标记，
-                //    导致无法区分「取消后的重复」与「新的按下」。
-                //    窗口取 500ms：覆盖正常人按住一个键的时长（重复周期 33ms × 15）。
-                if let Some((cancelled_vk, cancelled_at)) = self.cancelled_leader {
-                    if cancelled_vk == vk && at_ms.saturating_sub(cancelled_at) < 500 {
+                //    判据是「标记匹配」，**不看时间** —— 见 `cancelled_leader`
+                //    的文档说明为什么时间窗口是错的。
+                //    标记由该键的 Up 事件清除（见下方 Up 分支）。
+                if let Some((cancelled_vk, _)) = self.cancelled_leader {
+                    if cancelled_vk == vk {
                         return KeyOutcome::PassThrough;
-                    }
-                    if at_ms.saturating_sub(cancelled_at) >= 500 {
-                        self.cancelled_leader = None;
                     }
                 }
                 match self.leader_bindings.get(&vk).copied() {
@@ -650,6 +806,11 @@ impl LeaderMachine {
                     //    取消进模式：放行当前键 + 补发引导键。
                     //    对应 AHK `Send("{blind}{" WaitKey "}{" EndKey "}")`。
                     self.state = SessionState::Idle;
+                    // 🔴 这里**要**设标记：引导键此刻可能还按着（我们处理的是
+                    //    **另一个键**的 Down）。若它的系统重复紧接着到来，没有标记
+                    //    就会被当成新按下 ⇒ 重新挂起 ⇒ 100ms 后误进模式。
+                    //    标记由引导键自己的 Up 清除。
+                    self.cancelled_leader = Some((leader_vk, ev.at_ms()));
                     return KeyOutcome::PassAndReplay { vk: leader_vk };
                 }
                 self.state = SessionState::AwaitRelease {
@@ -680,6 +841,17 @@ impl LeaderMachine {
                 self.cancelled_leader = Some((leader_vk, ev.at_ms())); // 0 = 占位，见下方说明
                 KeyOutcome::SwallowAndReplay { vk: leader_vk }
             }
+            // 🔴 引导键松开：**这是清除「等松手」标记的唯一时机**。
+            //
+            //    必须放在 `AwaitRelease` 分支**之前**：取消进模式后状态是
+            //    `Idle`，下面的 `AwaitRelease` 分支根本进不去，标记就永远清不掉。
+            //
+            //    对应 AHK `KeymapManager.ahk:60` 的 `KeyWait(keymap.WaitKey)` ——
+            //    它的语义正是「阻塞到这一刻」。
+            (_, KeyEvent::Up { vk, .. }) if self.cancelled_leader.map(|(v, _)| v) == Some(vk) => {
+                self.cancelled_leader = None;
+                KeyOutcome::PassThrough
+            }
             // 引导键释放
             (
                 SessionState::AwaitRelease {
@@ -697,9 +869,19 @@ impl LeaderMachine {
                     //    取消进模式，**补发这一击**（Down 已被吞）。
                     //    AHK 同款：`Send("{blind}{" WaitKey "}")`。
                     //
-                    //    🔴 上一版的缺陷正是这里：返回 EnterMode 让 Up 被吞，
+                    //    🔴 上一版的缺陷：返回 EnterMode 让 Up 被吞，
                     //    而 Down 被放行 ⇒ 前台见按下不见抬起 ⇒ 键卡住。
-                    self.cancelled_leader = Some((leader_vk, at_ms));
+                    //
+                    // 🔴🔴 **这里绝对不能设 `cancelled_leader`**。
+                    //
+                    //    那个标记的语义是「还在等物理松开」。而此刻**松开已经发生**
+                    //    （我们正在处理的就是它的 Up 事件）—— 设了之后不会再有
+                    //    第二个 Up 来清它，标记就**永久残留**。
+                    //
+                    //    残留的后果是「有时卡有时不卡」：
+                    //      ① 标记在 ⇒ 所有 f 的 Down 被直接放行 ⇒ 想进模式进不去
+                    //      ② 某次 f 的 Up 恰好到来 ⇒ 标记被清 ⇒ 又能进了
+                    //    用户实测：「单独打一个 f 后，打字遇到 f 有时卡有时不卡」。
                     return KeyOutcome::SwallowAndReplay { vk: leader_vk };
                 }
                 let is_single =
@@ -713,12 +895,46 @@ impl LeaderMachine {
         }
     }
 
+    /// 当前等待中的引导键（`on_tick` 进模式时用）。
+    ///
+    /// `on_tick` 没有 `KeyEvent` 可读，但它知道自己在等哪个键 ——
+    /// 从状态里取出来交给 `ModeRegistry`，供「模式内未绑定键」补发使用。
+    pub fn pending_leader_vk(&self) -> Option<u16> {
+        match self.state {
+            SessionState::AwaitRelease { leader_vk, .. } => Some(leader_vk),
+            SessionState::Idle => None,
+        }
+    }
+
+    /// 接入真实的「按键是否按着」查询（引擎启动时调用一次）。
+    ///
+    /// 传 `win_impl::is_key_down` 之类的函数即可。不调用时保持默认
+    /// 「总是松开」，此时 delay 窗口只能靠 `Up` 事件结束 —— 那是旧行为，
+    /// 会有时序抖动，生产环境必须设置。
+    pub fn set_key_down_probe(&mut self, f: fn(u16) -> bool) {
+        self.key_down = f;
+    }
+
     /// 超时驱动：delay 到期进模式；key-up 丢失时兜底退出。
     ///
     /// AHK 版靠 `InputHook` 的 `T` 超时与 `KeyWait` 的阻塞保证；
     /// Rust 版必须显式驱动 —— 调用方每轮调一次。
     pub fn on_tick(&mut self, now_ms: u64) -> KeyOutcome {
-        // 🔴 delay 到期 ⇒ 现在才真正进模式（AHK 的 Timeout 分支）。
+        // ── delay 窗口：主动查询按键物理状态（AHK 的 `GetKeyState(…, "P")`）
+        //
+        // 对应 AHK `KeymapManager.ahk:52-64` 的忙等循环：
+        //
+        // ```ahk
+        // while true {
+        //   if !ih.InProgress && ih.EndReason == "Timeout" { break }        ; ① 进模式
+        //   if !GetKeyState(WaitKey, "P") || ... {                        ; ② 松了
+        //     Send("{blind}{" WaitKey "}"); KeyWait(WaitKey); return true ;    → 补发
+        //   }
+        // }
+        // ```
+        //
+        // 🔴 判据是**瞬时查询**，不是等事件。这消除了「有时卡有时不卡」——
+        //    事件到达的时序有抖动，物理状态没有。
         if let SessionState::AwaitRelease {
             mode,
             leader_vk,
@@ -726,6 +942,15 @@ impl LeaderMachine {
             ..
         } = self.state
         {
+            // ② 松开了 ⇒ 这是单击（打字），取消进模式并补发一个普通字符。
+            //    比 AHK 多一层「窗口内」判断：窗口外松开走正常的 ExitMode 路径。
+            let kd = (self.key_down)(leader_vk);
+            if !kd {
+                self.state = SessionState::Idle;
+                self.cancelled_leader = Some((leader_vk, now_ms));
+                return KeyOutcome::SwallowAndReplay { vk: leader_vk };
+            }
+            // ① 还按着且到期 ⇒ 进模式（这样 `f+i` 之类的组合才可能触发）。
             if now_ms >= deadline {
                 self.state = SessionState::AwaitRelease {
                     leader_vk,
@@ -760,6 +985,7 @@ impl Default for LeaderMachine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     fn bind(action: &str) -> Binding {
         Binding {
@@ -1602,17 +1828,31 @@ mod tests {
         );
     }
 
-    /// 🔴 长按引导键的重复事件必须取消进模式（与 AHK 一致）。
+    /// 长按引导键：自动重复**不能**取消 delay 窗口，到期应进模式。
     ///
-    /// Windows 的按键重复：按住 F 时系统每 ~33ms 发一次 `Down`。
-    /// AHK 的 `InputHook` 把「任何键」都设为 EndKey（`KeymapManager.ahk:49`），
-    /// 重复事件一到就 `EndReason != Timeout` → 取消进模式 → 补发。
-    /// 所以 AHK 版**长按 F 不会进模式**（用户 2026-11-29 指出的正确行为）。
+    /// # 2026-11-30 用户纠正了这个测试的前提
     ///
-    /// 而当前实现：重复 `Down` 落在 `_ => PassThrough`，不取消等待，
-    /// 等 100ms 到期后 `on_tick` 进模式 —— 这是行为偏差。
+    /// 本测试原本断言「重复事件取消进模式」，注释理由是
+    /// 「AHK 把任何键设为 EndKey，所以长按 F 不进模式」。
+    ///
+    /// **那个理解是错的。** 用户明确说明期望行为：
+    /// > 「不应该是按下 f 键不松手，然后按其他的键实现组合功能吗？ahk 版就是这样的」
+    ///
+    /// 也就是说：**按住 f 必须进模式**，否则 `f+i`/`f+k` 这类组合永远无法触发。
+    ///
+    /// 旧断言与这个需求直接冲突，而且会导致更糟的后果：每次自动重复都
+    /// 「取消 + 补发」，按住 f 一秒就是 30 多次补发 —— 用户感知为「卡顿」。
+    ///
+    /// 现在的行为（与 AHK `InputHook` 一致）：
+    ///
+    /// | 事件 | 处理 |
+    /// |---|---|
+    /// | 真实按下 | 进 delay 窗口，吞键 |
+    /// | 系统自动重复（同键无 Up） | **放行**，不动状态 |
+    /// | delay 到期 | 进模式，可组合 |
+    /// | 窗口内松开 | 取消，补发一个普通字符 |
     #[test]
-    fn key_repeat_cancels_the_delay_like_ahk_does() {
+    fn key_repeat_does_not_cancel_the_delay() {
         let mut m = LeaderMachine::new();
         m.bind_leader_with_delay(0x46, 9, 100);
         // 1. f 按下 → 吞，挂起
@@ -1623,21 +1863,23 @@ mod tests {
             }),
             KeyOutcome::Swallow
         );
-        // 2. 33ms 后重复事件（还是 f，还是 Down）→ 必须取消进模式，补发
-        assert_eq!(
-            m.on_event(KeyEvent::Down {
-                vk: 0x46,
-                at_ms: 1033
-            }),
-            KeyOutcome::SwallowAndReplay { vk: 0x46 },
-            "重复事件应像 AHK 一样取消进模式并补发"
+        // 2. 250ms 后自动重复开始 → 必须放行，**不能**取消
+        for t in [1250u64, 1281, 1312, 1343] {
+            assert_eq!(
+                m.on_event(KeyEvent::Down { vk: 0x46, at_ms: t }),
+                KeyOutcome::PassThrough,
+                "自动重复应放行，不能取消进模式（t={t}）"
+            );
+        }
+        assert!(
+            matches!(m.state, SessionState::AwaitRelease { .. }),
+            "重复期间状态必须仍是等待进模式"
         );
-        assert_eq!(m.state, SessionState::Idle, "取消后必须回到 Idle");
-        // 3. 之后 tick 绝不能再进模式
+        // 3. 到期：进模式（这样才能按 i/k/j 组合）
         assert_eq!(
-            m.on_tick(1200),
-            KeyOutcome::PassThrough,
-            "取消后不得再进模式"
+            m.on_tick(1400),
+            KeyOutcome::EnterMode { mode: 9 },
+            "按住超过 delay 应进模式，否则组合键无法触发"
         );
     }
 
@@ -1663,13 +1905,17 @@ mod tests {
     /// 只 `Send` 一次。而我的实现每次重复都返回 `SwallowAndReplay`，
     /// 按住 1 秒 = 30 次注入 —— 这就是用户实测的「电脑卡顿、磁盘占用高」。
     ///
-    /// 正确行为：重复事件取消进模式后回到 Idle，后续重复只是普通按键，
-    /// 不再触发补发。
+    /// 自动重复不产生补发（旧实现每次重复都补发一次，这是卡顿来源）。
+    ///
+    /// 用户实测：按住 f 一秒，钩子收到约 30 次重复。旧实现每次都
+    /// 「取消 + 补发」⇒ 前台收到 30 个 f 字符，同时状态机反复进出。
+    ///
+    /// 现在重复一律 `PassThrough`，不补发任何东西。
     #[test]
-    fn key_repeat_replays_only_once_not_every_time() {
+    fn key_repeat_never_replays() {
         let mut m = LeaderMachine::new();
         m.bind_leader_with_delay(0x46, 9, 100);
-        // 1. f 按下 → 吞，挂起
+
         assert_eq!(
             m.on_event(KeyEvent::Down {
                 vk: 0x46,
@@ -1677,28 +1923,359 @@ mod tests {
             }),
             KeyOutcome::Swallow
         );
-        // 2. 第一次重复 → 取消进模式，补发（AHK 行为）
-        assert_eq!(
-            m.on_event(KeyEvent::Down {
+
+        // 连续 10 次自动重复：每次都必须只是 PassThrough，没有 Replay
+        for i in 1..=10u64 {
+            let out = m.on_event(KeyEvent::Down {
                 vk: 0x46,
-                at_ms: 1033
-            }),
-            KeyOutcome::SwallowAndReplay { vk: 0x46 },
-            "第一次重复应取消并补发"
+                at_ms: 1000 + i * 31,
+            });
+            assert_eq!(out, KeyOutcome::PassThrough, "第 {i} 次重复应放行且不补发");
+        }
+    }
+
+    /// 构造一台只绑了一个「带 delay 的引导键」的状态机。
+    fn machine_with_delay(vk: u16, mode: usize, delay_ms: u64) -> LeaderMachine {
+        let mut m = LeaderMachine::new();
+        m.bind_leader_with_delay(vk, mode, delay_ms);
+        m
+    }
+
+    // ═══ 回归：2026-11-30「打字时误进 f 模式」 ═══
+
+    /// 取消进模式后，标记必须持续到**物理松开**，不能按时间过期。
+    ///
+    /// # 守的是什么
+    ///
+    /// 曾用 200ms → 500ms 的时间窗口判断「还在按住」。用户实测：
+    ///
+    /// - 打完 `f` 后 600ms 再打 `f` ⇒ 窗口已过 ⇒ 重新挂起 ⇒ 100ms 后**误进模式**
+    /// - 想主动进 F 模式，但 500ms 内打过 f ⇒ 窗口内 ⇒ 直接放行 ⇒ **进不去**
+    ///
+    /// AHK 用 `KeyWait(WaitKey)` 阻塞到物理松开（`KeymapManager.ahk:60`），
+    /// 时间窗口猜不准「用户是否还按着」。
+    ///
+    /// 🔴 注意：这里用「按了别的键」触发取消，因为只有那种情况 f 才**可能还按着**。
+    ///    `Up` 触发的取消不能设标记（松手已经发生，标记永远清不掉）——
+    ///    那个场景由 `cancelling_on_release_leaves_no_stale_marker` 守着。
+    #[test]
+    fn cancelled_leader_waits_for_physical_release_not_a_time_window() {
+        let mut m = machine_with_delay(0x46, 9, 100); // f, 模式 9, delay 100ms
+
+        // 按下 f：进 delay 窗口，吞键
+        let out = m.on_event(KeyEvent::Down {
+            vk: 0x46,
+            at_ms: 1000,
+        });
+        assert_eq!(out, KeyOutcome::Swallow, "delay 窗口内应吞键");
+
+        // 窗口内按了别的键：取消进模式（f 此刻可能还按着）
+        let out = m.on_event(KeyEvent::Down {
+            vk: 0x41,
+            at_ms: 1020,
+        });
+        assert!(
+            matches!(out, KeyOutcome::PassAndReplay { vk: 0x46 }),
+            "按别的键应取消并补发引导键"
         );
-        assert_eq!(m.state, SessionState::Idle, "取消后回 Idle");
-        // 3. 🔴 第二次重复（短时间内同一键）→ 直接放行，**不再重新挂起**
-        //    AHK 的 KeyWait 只等物理松开，重复事件不再触发任何逻辑。
-        //    没有这段，每次重复都重新挂起 → 模式快速进出 + 重复注入。
+
+        // 🔴 关键：1 秒后（远超旧的 500ms 窗口）f 的重复到来，标记必须**仍在**
+        let out = m.on_event(KeyEvent::Down {
+            vk: 0x46,
+            at_ms: 2000,
+        });
+        assert_eq!(
+            out,
+            KeyOutcome::PassThrough,
+            "未松手前的重复必须放行，不能因时间过去就重新挂起"
+        );
+
+        // 真正的松手：清标记
+        let out = m.on_event(KeyEvent::Up {
+            vk: 0x46,
+            at_ms: 2010,
+        });
+        assert_eq!(out, KeyOutcome::PassThrough);
+
+        // 松手之后再按：这才是新的按下，应重新挂起
+        let out = m.on_event(KeyEvent::Down {
+            vk: 0x46,
+            at_ms: 3000,
+        });
+        assert_eq!(out, KeyOutcome::Swallow, "松手后的新按下应重新挂起");
+    }
+
+    /// 🔴 进了模式之后，按住模式内键不能打出一串字符。
+    ///
+    /// # 守的是 2026-11-30 用户实测「打出一串 i」
+    ///
+    /// 曾经对任何键的自动重复都 `PassThrough`：进了 F 模式后按住 `i`，
+    /// `i` 的 30 次重复事件全被放行给前台 ⇒ 屏幕上一串 `i`。
+    ///
+    /// 正确语义：只有**引导键等待期**内的重复才放行；已进模式时交给模式表。
+    #[test]
+    fn auto_repeat_is_not_passed_through_once_in_a_mode() {
+        let mut m = LeaderMachine::new();
+        m.bind_leader_with_delay(0x46, 9, 0); // delay=0 ⇒ 按下立刻进模式
+
+        // 按下 f：delay 0，直接进模式
         assert_eq!(
             m.on_event(KeyEvent::Down {
                 vk: 0x46,
-                at_ms: 1066
+                at_ms: 1000
+            }),
+            KeyOutcome::EnterMode { mode: 9 }
+        );
+
+        // 按住 i：第一次是真实按下
+        let first = m.on_event(KeyEvent::Down {
+            vk: 0x49,
+            at_ms: 1100,
+        });
+        // 后续是自动重复
+        for t in [1131u64, 1162, 1193] {
+            let rep = m.on_event(KeyEvent::Down { vk: 0x49, at_ms: t });
+            assert_eq!(
+                rep, first,
+                "模式内重复应与首次按下同样处理，不能无条件放行（t={t}）"
+            );
+        }
+    }
+
+    /// 引导键等待期的重复仍要放行（不回归）。
+    #[test]
+    fn auto_repeat_during_leader_wait_is_passed_through() {
+        let mut m = LeaderMachine::new();
+        m.bind_leader_with_delay(0x46, 9, 100);
+
+        m.on_event(KeyEvent::Down {
+            vk: 0x46,
+            at_ms: 1000,
+        });
+        // 按住 f 产生的重复：必须放行，否则会被当成「又按了一次」
+        assert_eq!(
+            m.on_event(KeyEvent::Down {
+                vk: 0x46,
+                at_ms: 1250
             }),
             KeyOutcome::PassThrough,
-            "取消后的重复应直接放行，不再重新挂起"
+            "引导键等待期的重复应放行"
         );
-        // 4. 之后 tick 绝不能再进模式（已回 Idle 且标记未清除）
-        assert_eq!(m.on_tick(1166), KeyOutcome::PassThrough);
+    }
+
+    /// 🔴 窗口内松开 ⇒ 取消进模式并补发（AHK 的 `GetKeyState` 分支）。
+    ///
+    /// # 守的是 2026-11-30 的最终方案
+    ///
+    /// AHK `_handleDelay` 的判据是**主动查询**按键物理状态：
+    ///
+    /// ```ahk
+    /// if !GetKeyState(WaitKey, "P") {
+    ///   Send("{blind}{" WaitKey "}")   ; 松了 → 补发一个普通字符
+    ///   KeyWait(WaitKey); return true
+    /// }
+    /// ```
+    ///
+    /// 关键是它**不等 `Up` 事件**。事件到达有抖动（钩子线程忙时 Up 会晚到），
+    /// 而物理状态查询没有 —— 这正是「有时卡有时不卡」的根因。
+    #[test]
+    fn release_before_deadline_cancels_and_replays() {
+        static KEY_UP: AtomicBool = AtomicBool::new(false);
+        fn probe(_vk: u16) -> bool {
+            !KEY_UP.load(Ordering::SeqCst)
+        }
+
+        let mut m = LeaderMachine::new();
+        m.bind_leader_with_delay(0x46, 9, 100);
+        m.set_key_down_probe(probe);
+
+        KEY_UP.store(false, Ordering::SeqCst);
+        // 按下 f：进 delay 窗口
+        assert_eq!(
+            m.on_event(KeyEvent::Down {
+                vk: 0x46,
+                at_ms: 1000
+            }),
+            KeyOutcome::Swallow
+        );
+
+        // 用户松手了（probe 报松开），但**没有 Up 事件**（模拟事件晚到/丢失）
+        KEY_UP.store(true, Ordering::SeqCst);
+        assert_eq!(
+            m.on_tick(1050),
+            KeyOutcome::SwallowAndReplay { vk: 0x46 },
+            "probe 报松开时应立刻补发，不等 Up 事件"
+        );
+        assert_eq!(m.state, SessionState::Idle, "取消后必须回到 Idle");
+
+        // 恢复
+        KEY_UP.store(false, Ordering::SeqCst);
+    }
+
+    /// 🔴 系统自动重复必须被过滤，不能当成「用户又按了一次」。
+    ///
+    /// # 守的是 2026-11-30 的实测日志
+    ///
+    /// 用户按住 `f` 想进 F 模式，钩子收到：
+    ///
+    /// ```text
+    /// 11826343 DOWN   ← 真实按下
+    /// 11826593 DOWN   ← 250ms 后自动重复开始
+    /// 11826625 DOWN   ← 每 31ms 一次，共 55 次
+    /// ...
+    /// 11828265 UP
+    /// ```
+    ///
+    /// 那 55 次重复被误判成「又按了一次引导键」⇒ 取消进模式 ⇒
+    /// **按住 f 再按 i 的组合键永远失效**，还伴随卡顿。
+    ///
+    /// AHK 的 `InputHook` 在输入层就过滤掉了，Rust 必须自己判断：
+    /// 「这个 vk 已经在按下集合里」⇒ 是重复。
+    #[test]
+    fn auto_repeat_is_not_a_new_press() {
+        let mut m = machine_with_delay(0x46, 9, 100);
+
+        // 真实按下
+        let out = m.on_event(KeyEvent::Down {
+            vk: 0x46,
+            at_ms: 1000,
+        });
+        assert_eq!(out, KeyOutcome::Swallow, "首次按下应进 delay 窗口");
+
+        // 自动重复（同一键，中间没有 Up）—— 应被过滤
+        for t in [1250, 1281, 1312, 1343] {
+            let out = m.on_event(KeyEvent::Down { vk: 0x46, at_ms: t });
+            assert_eq!(
+                out,
+                KeyOutcome::PassThrough,
+                "自动重复必须放行，不能取消进模式（t={t}）"
+            );
+        }
+
+        // 🔴 关键：重复期间状态必须**还在** delay 窗口里
+        //    按住 f 再按 i 时，i 应能触发组合（这里用 on_tick 确认窗口未被取消）
+        assert_eq!(
+            m.on_tick(1400),
+            KeyOutcome::EnterMode { mode: 9 },
+            "按住期间 delay 到期应进模式，重复不该取消它"
+        );
+    }
+
+    /// 松手后再按，才是真的新按下。
+    #[test]
+    fn press_after_release_is_a_new_press() {
+        let mut m = machine_with_delay(0x46, 9, 100);
+
+        m.on_event(KeyEvent::Down {
+            vk: 0x46,
+            at_ms: 1000,
+        });
+        m.on_event(KeyEvent::Down {
+            vk: 0x46,
+            at_ms: 1250,
+        }); // 重复
+        m.on_event(KeyEvent::Up {
+            vk: 0x46,
+            at_ms: 1300,
+        });
+
+        // 松手后的新按下：应重新挂起
+        let out = m.on_event(KeyEvent::Down {
+            vk: 0x46,
+            at_ms: 1500,
+        });
+        assert_eq!(out, KeyOutcome::Swallow, "松手后的新按下应重新挂起");
+    }
+
+    /// 🔴 Up 时取消进模式**不能**留下「等松手」标记。
+    ///
+    /// # 守的是 2026-11-30 的第二轮反馈
+    ///
+    /// 用户实测：「单独打一个字母 f 后，打字遇到 f 有时会卡顿，有时又不会」。
+    ///
+    /// 根因：`Up` 分支里也设了 `cancelled_leader`。但那时**松开已经发生**，
+    /// 不会再有第二个 `Up` 来清它 ⇒ 标记永久残留 ⇒ 所有 f 的 Down 被放行。
+    /// 直到某次 f 的 Up 碰巧到来才恢复 —— 于是「有时卡有时不卡」。
+    #[test]
+    fn cancelling_on_release_leaves_no_stale_marker() {
+        let mut m = machine_with_delay(0x46, 9, 100);
+
+        // 打一个 f：按下 → 松开（窗口内），取消进模式
+        m.on_event(KeyEvent::Down {
+            vk: 0x46,
+            at_ms: 1000,
+        });
+        m.on_event(KeyEvent::Up {
+            vk: 0x46,
+            at_ms: 1050,
+        });
+
+        // 🔴 紧接着再打一个 f：必须能正常挂起（吞键），
+        //    而不是被残留标记放行。
+        let out = m.on_event(KeyEvent::Down {
+            vk: 0x46,
+            at_ms: 1200,
+        });
+        assert_eq!(
+            out,
+            KeyOutcome::Swallow,
+            "Up 取消后不该留下标记，否则后续 f 永远进不了模式"
+        );
+    }
+
+    /// 取消后仍按住的情况（按了别的键），标记要等到真正的 Up 才清。
+    #[test]
+    fn marker_from_other_key_is_cleared_by_release() {
+        let mut m = machine_with_delay(0x46, 9, 100);
+
+        // f 按下（进 delay 窗口）
+        m.on_event(KeyEvent::Down {
+            vk: 0x46,
+            at_ms: 1000,
+        });
+        // 窗口内按了别的键 → 取消，f 可能还按着
+        m.on_event(KeyEvent::Down {
+            vk: 0x41,
+            at_ms: 1020,
+        });
+
+        // f 的系统重复到来：应放行（标记在）
+        let out = m.on_event(KeyEvent::Down {
+            vk: 0x46,
+            at_ms: 1050,
+        });
+        assert_eq!(out, KeyOutcome::PassThrough, "按住期间的重复应放行");
+
+        // f 真正松开：清标记
+        m.on_event(KeyEvent::Up {
+            vk: 0x46,
+            at_ms: 1100,
+        });
+
+        // 之后再按 f：应重新挂起
+        let out = m.on_event(KeyEvent::Down {
+            vk: 0x46,
+            at_ms: 1500,
+        });
+        assert_eq!(out, KeyOutcome::Swallow, "松手后的新按下应重新挂起");
+    }
+
+    /// delay 到期后必须真的进模式（钩子线程每轮驱动的语义）。
+    #[test]
+    fn delay_expiry_enters_the_mode() {
+        let mut m = machine_with_delay(0x46, 9, 100);
+
+        m.on_event(KeyEvent::Down {
+            vk: 0x46,
+            at_ms: 1000,
+        });
+        // 未到期：不动
+        assert_eq!(m.on_tick(1050), KeyOutcome::PassThrough, "未到期不该进模式");
+        // 到期：进模式
+        assert_eq!(
+            m.on_tick(1100),
+            KeyOutcome::EnterMode { mode: 9 },
+            "到期应进模式"
+        );
     }
 }
