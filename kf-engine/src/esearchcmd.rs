@@ -281,6 +281,19 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
         return;
     }
 
+    // 🔴 先把检索词交给 Lua 插件（kf.suggest.on_query），再走内置查询。
+    //
+    // 顺序理由：插件可能完全接管这条链（例如自己查别的数据源），
+    // 也可能只是旁听。让它先跑，内置查询仍然照常 —— 两者互不阻塞。
+    //
+    // 回调执行在主循环线程上（esearch_poll 由主循环调用），
+    // 不是键盘钩子回调里，所以同步执行是安全的。
+    // 但插件若在回调里同步查 es.exe（约 130ms），会拖慢这一轮主循环 ——
+    // 这一点已在 luahost 的 kf.suggest.on_query 文档里写明。
+    if let Some(err) = crate::luahost::fire_query_callback(&text) {
+        crate::hooklog::push(format!("    · [lua] on_query 失败: {err}"));
+    }
+
     let query = s.query().to_string();
     drop(g);
 

@@ -15,7 +15,16 @@
 
 use kf_core::pluginload::{parse_manifest, ParseError};
 
-const PLUGINS_DIR: &str = r"D:\PortableApps\KeyFlux-compiled\data\plugins";
+// 🔴 指向**仓库源码树**，不是生产树。
+//
+// 原来的路径是生产树（`D:\PortableApps\KeyFlux-compiled\data\plugins`），
+// 但生产树的 plugin.json 是**部署时会被改写**的运行配置 ——
+// 2026-11-30 把 everything_search 切成 lua 入口后，这条测试立刻红了，
+// 而源码树里的清单一个字节都没动。
+//
+// 测试要守的是「仓库里的真实清单能被解析」，不是「当前部署的是什么入口」。
+// 部署态由 kf-engine 的 lua_port_tests 覆盖。
+const PLUGINS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "\\..\\data\\plugins");
 
 fn read_plugin(id: &str) -> Option<(String, String)> {
     let dir = format!(r"{PLUGINS_DIR}\{id}");

@@ -67,7 +67,30 @@ pub fn resolve_es(configured: &str, everything_exe: &str) -> Option<PathBuf> {
             }
         }
     }
-    // 3. PATH
+    // 3. 插件自带的 bin/ 目录
+    //
+    // 🔴 这一步原来只在注释里写了，代码没实现（2026-11-30 实测发现）。
+    //    注释说「配置 → Everything 同目录 → 插件 `bin/` → PATH」，
+    //    但实现直接从「同目录」跳到了 PATH —— 而随包插件正是把 es.exe
+    //    放在自己的 bin/ 下（`data/plugins/everything_search/bin/es.exe`）。
+    //
+    //    后果：用户的 everything.exe 在 Scoop 目录（同目录没有 es.exe），
+    //    于是 es.exe 解析成 None，搜索通道建不起来 —— 按空格没反应。
+    //
+    //    传进来的 `everything_exe` 是**用户配置的 Everything 路径**，
+    //    它所在目录未必有 es.exe；真正的 es.exe 在插件目录。
+    if !everything_exe.is_empty() {
+        // 从 Everything 路径往上找，看有没有同级的 plugins/*/bin/es.exe
+        if let Some(dir) = Path::new(everything_exe).parent() {
+            for candidate in guess_plugin_es_paths(dir) {
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+
+    // 4. PATH
     if let Ok(path) = std::env::var("PATH") {
         for dir in std::env::split_paths(&path) {
             let p = dir.join("es.exe");
@@ -77,6 +100,37 @@ pub fn resolve_es(configured: &str, everything_exe: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// 猜插件自带的 `bin/es.exe` 位置。
+///
+/// 从给定目录往上找最多 4 层，看有没有 `<某处>/data/plugins/<id>/bin/es.exe`。
+///
+/// # 为什么用「往上找」而不是硬编码绝对路径
+///
+/// 生产树与源码树的目录布局不同，测试用的临时目录更是随机。
+/// 从 Everything 路径出发向上回溯，能覆盖这三种情况而不写死任何前缀。
+fn guess_plugin_es_paths(from: &Path) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    let mut cur = Some(from);
+    for _ in 0..4 {
+        let Some(d) = cur else { break };
+        out.push(
+            d.join("data")
+                .join("plugins")
+                .join("everything_search")
+                .join("bin")
+                .join("es.exe"),
+        );
+        out.push(
+            d.join("plugins")
+                .join("everything_search")
+                .join("bin")
+                .join("es.exe"),
+        );
+        cur = d.parent();
+    }
+    out
 }
 
 /// 把用户输入的检索词归一成 es.exe 能安全接受的形式。
@@ -472,5 +526,79 @@ mod tests {
     fn chinese_query_passes_through() {
         assert_eq!(normalize_query("项目 方案"), "项目 方案");
         assert_eq!(normalize_query(" 报告.pdf "), "报告.pdf");
+    }
+
+    /// 🔴 resolve_es 必须能找到插件自带的 bin/es.exe。
+    ///
+    /// 这条守护 2026-11-30 实测到的缺陷：注释写了「插件 bin/」这一步，
+    /// 实现却漏了，导致用户的 Everything 装在别处（Scoop）时
+    /// es.exe 解析成 None —— 搜索通道建不起来，按空格没反应。
+    #[test]
+    fn resolve_es_finds_plugin_bundled_copy() {
+        let root = std::env::temp_dir().join(format!(
+            "kf-es-{:?}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let bin = root
+            .join("data")
+            .join("plugins")
+            .join("everything_search")
+            .join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let es = bin.join("es.exe");
+        std::fs::write(&es, b"stub").unwrap();
+
+        // Everything 装在别处（同目录没有 es.exe）—— 模拟 Scoop 布局
+        let ev = root.join("tools").join("Everything").join("everything.exe");
+        std::fs::create_dir_all(ev.parent().unwrap()).unwrap();
+        std::fs::write(&ev, b"stub").unwrap();
+
+        let found = resolve_es("", ev.to_string_lossy().as_ref());
+        assert!(
+            found.is_some(),
+            "应从插件 bin/ 找到 es.exe，实际 None（root={})",
+            root.display()
+        );
+        assert_eq!(found.unwrap(), es);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 配置里明确写了的优先于插件 bin/。
+    #[test]
+    fn configured_es_wins_over_bundled() {
+        let root = std::env::temp_dir().join(format!(
+            "kf-es2-{:?}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let bin = root
+            .join("data")
+            .join("plugins")
+            .join("everything_search")
+            .join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::write(bin.join("es.exe"), b"stub").unwrap();
+
+        let custom = root.join("custom").join("es.exe");
+        std::fs::create_dir_all(custom.parent().unwrap()).unwrap();
+        std::fs::write(&custom, b"stub").unwrap();
+
+        let ev = root.join("Everything").join("everything.exe");
+        std::fs::create_dir_all(ev.parent().unwrap()).unwrap();
+        std::fs::write(&ev, b"stub").unwrap();
+
+        let found = resolve_es(
+            custom.to_string_lossy().as_ref(),
+            ev.to_string_lossy().as_ref(),
+        );
+        assert_eq!(found.unwrap(), custom, "配置的路径优先");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

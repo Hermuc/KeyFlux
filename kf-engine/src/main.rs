@@ -2455,6 +2455,15 @@ fn main() {
         .parent()
         .map(|p| p.join("plugin-settings.json"))
         .unwrap_or_else(|| std::path::PathBuf::from("plugin-settings.json"));
+    // ── Everything 搜索通道：**引擎自己**兜底
+    //
+    // 🔴 必须在插件加载**之前**做（见 `ensure_esearch_channel` 的文档）：
+    //    通道是搜索会话的前提，不能依赖某个可被替换成 Lua 的插件来设置。
+    //    实测症状（2026-11-30）：把 everything_search 切成 Lua 后，
+    //    命令框里按空格毫无反应 —— 因为 Rust 入口不再被调用，
+    //    `ESEARCH` 永远是 None，`esearch_begin` 第一行就 return。
+    pluginhost::ensure_esearch_channel(&settings_path);
+
     // ── QuickSwitch 轮询
     //
     // 🔴 周期 800ms，**不是**主循环的 5ms：

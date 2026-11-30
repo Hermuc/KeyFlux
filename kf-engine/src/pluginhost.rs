@@ -326,6 +326,93 @@ impl ChannelInfo {
     }
 }
 
+/// 由**引擎自己**初始化 Everything 搜索通道。
+///
+/// # 🔴 为什么必须由引擎做，而不是插件
+///
+/// 原来的唯一设置点是 `everything_search_main`（Rust 版插件入口，见
+/// 本文件 `ESEARCH.set(ch)`）。一旦该插件的入口切成 Lua
+/// （`plugin.json` 的 `entry.kind = "lua"`），Rust 入口就不再被调用，
+/// **通道永远是 None** ——
+///
+/// 后果：`esearchcmd::esearch_begin()` 第一行就 `return`，
+/// 会话建不起来，用户按空格进不了搜索模式。
+/// 实测症状（2026-11-30）：命令框里按空格毫无反应。
+///
+/// 这是把「插件的初始化副作用」当成「引擎的必备状态」的典型错误。
+/// 通道是**引擎运行搜索会话的前提**，不该由某个可被替换的插件决定。
+///
+/// # 与插件的关系
+///
+/// 插件仍可覆盖（它的设置更细，比如自定义 es.exe 路径）；
+/// 引擎先放一个可用的默认值，插件有配置时再覆盖。
+pub fn ensure_esearch_channel(settings_path: &std::path::Path) {
+    if ESEARCH.get().is_some() {
+        return; // 插件已经设过了，尊重它
+    }
+    // 从 everything_search 的设置里读路径；读不到就用空串走自动探测。
+    let (es_path, everything_path) = read_everything_paths(settings_path, "everything_search");
+
+    // 🔴 插件自带的 es.exe 位置**从 config 目录推**，不从 Everything 路径推。
+    //
+    // 实测（2026-11-30）：用户的 Everything 在
+    // `D:\PortableApps\Scoop\apps\tubatools\1.9.1\app\src\Tools\其他工具\Everything\` ——
+    // 从那儿往上回溯 4 层根本到不了 `<prod>/data/plugins`，
+    // 所以 `guess_plugin_es_paths` 全落空，es.exe 仍是 None。
+    //
+    // config 目录才是正确的基准：`settings_path` 是 `<config>/plugin-settings.json`，
+    // 上一级就是 `<config>`，而插件在 `<config>/plugins/<id>/bin/`。
+    let es = if es_path.is_empty() {
+        let bundled = settings_path
+            .parent()
+            .map(|cfg| cfg.join("plugins").join("everything_search").join("bin").join("es.exe"))
+            .filter(|p| p.is_file());
+        match bundled {
+            Some(p) => Some(p),
+            None => kf_core::esearch::resolve_es(&es_path, &everything_path),
+        }
+    } else {
+        kf_core::esearch::resolve_es(&es_path, &everything_path)
+    };
+    let everything = if !everything_path.is_empty() {
+        Some(std::path::PathBuf::from(&everything_path))
+    } else {
+        kf_core::esearch::guess_everything_paths()
+            .into_iter()
+            .find(|p| p.is_file())
+    };
+    let ch = ChannelInfo {
+        trigger: kf_core::esession::DEFAULT_TRIGGER,
+        es_exe: es,
+        everything_exe: everything,
+    };
+    // 🔴 走 hooklog 而不是 println!：计划任务没有重定向 stdout，
+    //    println! 的内容在线上彻底丢失（实测：部署后日志里看不到这行，
+    //    无法判断通道到底设成功没有）。
+    crate::hooklog::push(format!("    · [engine] {}", ch.summary()));
+    let _ = ESEARCH.set(ch);
+}
+
+/// 从插件设置里读 Everything 的两个路径（引擎侧版本）。
+///
+/// 与 `luahost::read_everything_paths` 逻辑相同，但那边是给 Lua 用的。
+/// 两份实现是**有意的**：引擎不该依赖 Lua 模块来读自己的启动配置。
+fn read_everything_paths(settings: &std::path::Path, plugin_id: &str) -> (String, String) {
+    let Ok(text) = std::fs::read_to_string(settings) else {
+        return (String::new(), String::new());
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return (String::new(), String::new());
+    };
+    let get = |k: &str| -> String {
+        v.get(format!("{plugin_id}:{k}"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    (get("esPath"), get("everythingPath"))
+}
+
 /// 全局通道信息（启动时由入口写入，会话层读取）。
 static ESEARCH: std::sync::OnceLock<ChannelInfo> = std::sync::OnceLock::new();
 

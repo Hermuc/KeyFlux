@@ -272,10 +272,22 @@ impl LuaHost {
         kf.set("action", action_fn)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.action 失败: {e}")))?;
 
+        // 🔴 kf.log 必须进宿主的日志文件，不能裸 println。
+        //
+        // 计划任务的 Action 是 `kf-engine.exe --log <文件>`，**没有重定向 stdout**
+        // （实测 Get-ScheduledTask 的 Actions 里只有 Execute/Args/WorkDir）。
+        // 裸 println 的内容在计划任务下彻底丢失 —— 插件加载信息、
+        // 权限拒绝、查询失败全都看不到，等于线上没有日志。
+        //
+        // 实测症状（2026-11-30）：部署 Lua 引擎后 kf-engine.log 里
+        // 找不到任何 [lua] 行，无法判断插件是否加载成功。
+        //
+        // 走 `hooklog` 的同一套机制：入队 → 主循环取走 → println + log.push。
+        // 那里已经保证了「每轮最多取一次、失败即丢弃、不阻塞」。
         let log_fn = self
             .lua
             .create_function(|_lua, msg: String| {
-                println!("    · [lua] {msg}");
+                crate::hooklog::push(format!("    · [lua] {msg}"));
                 Ok(())
             })
             .map_err(|e| LuaError::Sandbox(format!("创建 kf.log 失败: {e}")))?;
@@ -800,6 +812,41 @@ impl LuaHost {
             .set("clear", sg_clear)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.suggest.clear 失败: {e}")))?;
 
+        // ── kf.suggest.on_query：输入变化时回调插件 ────────────────────
+        //
+        // # 🔴 为什么需要这个
+        //
+        // 「输入任意字符就实时刷新候选」要求插件知道**当前检索词变了**。
+        // 命令框的文本变化由引擎轮询（`esearch_poll`，40ms 一次，
+        // 对应 AHK 的 `_SyncQuery`），但那条链目前只服务 Everything 会话。
+        //
+        // 这里给插件一个注册点：检索词变化时调用它的回调，参数是新检索词。
+        // 插件自己决定查什么、怎么显示。
+        //
+        // # 🔴 回调不能同步执行查询
+        //
+        // `esearch_poll` 跑在装键盘钩子的那个线程上。回调里同步查 es.exe
+        // （约 130ms）会让钩子停摆 —— 用户感受是「打字卡住」。
+        // 所以回调里只应做轻量工作；真正的查询由插件自己判断是否要异步。
+        //
+        // 当前实现：回调在**主循环**里执行（不是钩子回调里），
+        // 因为 `esearch_poll` 由主循环每轮调用一次。这个边界是安全的，
+        // 但 130ms 的查询仍会拖慢一轮主循环 —— 插件应自己控制频率。
+        let on_query = self
+            .lua
+            .create_function(|lua, f: mlua::Function| {
+                let reg: mlua::RegistryKey = lua.create_registry_value(f)?;
+                crate::luahost::set_query_callback(reg);
+                Ok(())
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.suggest.on_query 失败: {e}")))?;
+        // 🔴 必须在 kf.set("suggest", sg_tbl) **之前**挂到 sg_tbl 上：
+        //    挂完之后 sg_tbl 被移进 kf，再想取回 kf 就依赖 kf 已存在 ——
+        //    而这段代码正处在「构造 kf」的过程中，kf 还是 nil。
+        //    第一次实现就是这么错的（测试报「取回 kf 失败: nil」）。
+        sg_tbl
+            .set("on_query", on_query)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.suggest.on_query 失败: {e}")))?;
         kf.set("suggest", sg_tbl)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.suggest 失败: {e}")))?;
 
@@ -1530,5 +1577,114 @@ mod suggest_tests {
                 .is_nil(),
             "无 run 权限时 query 必须返回 nil"
         );
+    }
+}
+
+// ── 检索词变化回调（kf.suggest.on_query）────────────────────────────
+//
+// # 为什么用 thread_local 而不是全局静态
+//
+// 回调是 Lua 函数，绑在**某个 Lua 实例**上（RegistryKey 不跨实例有效）。
+// 单线程模型下 thread_local 正好表达「本线程的当前 Lua 实例的回调」。
+//
+// 用 RefCell<Option<RegistryKey>> 而不是直接存 Function：
+// RegistryKey 是 'static 的，Function 不是。
+thread_local! {
+    static QUERY_CALLBACK: std::cell::RefCell<Option<mlua::RegistryKey>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// 注册检索词变化回调（覆盖旧的）。
+pub(crate) fn set_query_callback(key: mlua::RegistryKey) {
+    QUERY_CALLBACK.with(|c| {
+        *c.borrow_mut() = Some(key);
+    });
+}
+
+/// 触发检索词变化回调。没有注册就什么也不做。
+///
+/// # Errors
+/// 回调执行失败时返回错误文本（不 panic —— 插件写错不该拖死引擎）。
+pub fn fire_query_callback(text: &str) -> Option<String> {
+    let host = current()?;
+    let host = host.borrow();
+    QUERY_CALLBACK.with(|c| {
+        let g = c.borrow();
+        let key = g.as_ref()?;
+        let f: mlua::Function = match host.lua.registry_value(key) {
+            Ok(f) => f,
+            Err(e) => return Some(format!("取回调失败: {e}")),
+        };
+        match f.call::<()>(text.to_string()) {
+            Ok(()) => None,
+            Err(e) => Some(format!("{e}")),
+        }
+    })
+}
+
+#[cfg(test)]
+mod on_query_tests {
+    //! kf.suggest.on_query 的注册与触发。
+
+    use super::*;
+
+    /// 注册后能被触发，参数是当前检索词。
+    #[test]
+    fn query_callback_receives_text() {
+        let p = super::tests::tmp_script(
+            "cb.lua",
+            r#"
+            _G.SEEN = {}
+            kf.suggest.on_query(function(text)
+                _G.SEEN[#_G.SEEN + 1] = text
+            end)
+            "#,
+        );
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let api = ApiView::new(&[], "cb");
+        host.borrow().run_script("cb", &p, &api).unwrap();
+
+        // 触发两次
+        assert!(fire_query_callback("abc").is_none());
+        assert!(fire_query_callback("abcd").is_none());
+
+        let g = host.borrow();
+        let seen: mlua::Table = g.lua_handle().globals().get("SEEN").unwrap();
+        assert_eq!(seen.raw_len(), 2, "应记录 2 次");
+        assert_eq!(seen.get::<String>(1).unwrap(), "abc");
+        assert_eq!(seen.get::<String>(2).unwrap(), "abcd");
+    }
+
+    /// 没注册时触发不 panic、返回 None。
+    #[test]
+    fn fire_without_callback_is_noop() {
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let p = super::tests::tmp_script("nocb.lua", r#"_G.OK = true"#);
+        let api = ApiView::new(&[], "nocb");
+        host.borrow().run_script("nocb", &p, &api).unwrap();
+        assert!(fire_query_callback("x").is_none());
+    }
+
+    /// 回调里报错不该 panic，而是返回错误文本。
+    #[test]
+    fn callback_error_is_reported_not_panicked() {
+        let p = super::tests::tmp_script(
+            "err.lua",
+            r#"
+            kf.suggest.on_query(function(text)
+                error("boom: " .. text)
+            end)
+            "#,
+        );
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let api = ApiView::new(&[], "err");
+        host.borrow().run_script("err", &p, &api).unwrap();
+
+        let err = fire_query_callback("q");
+        assert!(err.is_some(), "应返回错误文本");
+        assert!(err.unwrap().contains("boom"), "应含原始错误");
     }
 }
