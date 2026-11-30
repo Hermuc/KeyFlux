@@ -365,7 +365,12 @@ pub fn ensure_esearch_channel(settings_path: &std::path::Path) {
     let es = if es_path.is_empty() {
         let bundled = settings_path
             .parent()
-            .map(|cfg| cfg.join("plugins").join("everything_search").join("bin").join("es.exe"))
+            .map(|cfg| {
+                cfg.join("plugins")
+                    .join("everything_search")
+                    .join("bin")
+                    .join("es.exe")
+            })
             .filter(|p| p.is_file());
         match bundled {
             Some(p) => Some(p),
