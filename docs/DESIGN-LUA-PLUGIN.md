@@ -67,9 +67,10 @@
 
 **一句话**：插件框架完整，但加载器是死的。
 
-`plugin.json` 里的 `entry.file` 被完全忽略；`pluginhost.rs:90` 用硬编码 `match` 分派到两个 Rust 函数：
+`plugin.json` 里的 `entry.file` 被完全忽略；`pluginhost.rs:147` 用硬编码 `match` 分派到两个 Rust 函数：
 
 ```rust
+// kf-engine/src/pluginhost.rs:147（M1 前的签名）
 fn run_entry(&mut self, entry_func: &str, api: &ApiView) -> Result<Vec<PendingAction>, String> {
     match entry_func {
         "EverythingSearchMain" => everything_search_main(...),
@@ -470,7 +471,7 @@ for name in ["os", "io", "package"] {
 
 **三条纪律**：
 1. Lua API **只增不删**，删除走 `kf.deprecated` 加两个大版本周期。
-2. `PluginHost` trait 变更需同步 **2 个实现**（`EnginePluginHost`、测试内 `FakeHost`，已核实 `pluginhost.rs:662`）。
+2. `PluginHost` trait 变更需同步 **2 个实现**（`EnginePluginHost`、测试内 `FakeHost`，已核实 `pluginhost.rs:undefined`）。
 3. `kf-core` 不依赖 `mlua`（硬约束）。
 
 **测试四层**：
@@ -518,7 +519,7 @@ pub enum EntryKind {
 fn run_entry(&mut self, entry: &PluginEntry, api: &ApiView) -> Result<Vec<PendingAction>, String>;
 ```
 
-> **受影响实现（已核实 2 处）**：`pluginhost.rs:90`、`pluginmgr.rs:667`（`FakeHost`）。
+> **受影响实现（已核实 2 处）**：`kf-engine/src/pluginhost.rs:136`、`kf-core/src/pluginmgr.rs:739`（`FakeHost`）。
 > 注：全仓唯一 `entry: &Entry` 出现在**交接文档第 127 行**（建议片段），不在源码中。
 
 #### ③ `kf-lua` 公开面
@@ -666,7 +667,7 @@ end)
 | 5 个 Lua 示例语法 | `nvim --headless` 加 LuaJIT `loadstring` 编译 | **5/5 通过** |
 | `ApiView` 方法数 | 读 `apibridge.rs:154-228` | 7 个，全为权限查询 ✅ |
 | `run_entry` 签名 | `pluginmgr.rs:134` | 只收 `&str` ✅ |
-| `PluginHost` 实现数 | grep `impl PluginHost for` | **2 个**：`EnginePluginHost`、`FakeHost` |
+| `PluginHost` 实现数 | grep `impl PluginHost for` | **2 个**：`EnginePluginHost`（kf-engine/src/pluginhost.rs:136）、`FakeHost`（kf-core/src/pluginmgr.rs:739） |
 | `PluginEntry` 字面量构造 | grep `PluginEntry {` | **1 处**：`pluginload.rs:128` |
 | 测试基数 | grep `#[test]` | `pluginmgr` **29**、`pluginload` **8** |
 | `StdLib` 危险库标注 | docs.rs mlua 0.12.3 | 仅 `DEBUG` / `FFI` / `ALL` 标 unsafe ✅ |
@@ -880,7 +881,7 @@ Lua 动作（主循环内执行）
 | quick_switch 注册 goto + clear_history | 同上 | ✅ |
 | everything_search 注册 search + open_path | 同上 | ✅ |
 | require 拒绝路径穿越 | `require_rejects_path_traversal` | ✅ |
-| 纯逻辑模块（45 项断言） | nvim LuaJIT 跑单元测试 | ✅ 24 + 21 |
+| 纯逻辑模块（44 项断言） | nvim LuaJIT 跑单元测试 | ✅ 23 + 21 |
 | kf-engine 门禁 | `cargo-gates.ps1` | ✅ **228 passed / 0 failed / 1 ignored** |
 
 ### 9.5 仍缺的能力（下一步）
