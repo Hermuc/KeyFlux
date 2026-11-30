@@ -119,6 +119,11 @@ pub struct LuaHost {
     instructions: Rc<AtomicU64>,
     /// 待发送的按键序列（H-1：Lua 只入队，主循环之外才真正注入）。
     pending_sends: Rc<RefCell<Vec<String>>>,
+    /// 插件私有数据目录（`kf.fs` 的根）。
+    ///
+    /// 🔴 与 `plugin_root` 分开：代码目录是「插件装在哪」，
+    /// 数据目录是「插件能写哪」。混在一起会让插件升级覆盖用户数据。
+    data_dir: Rc<RefCell<std::path::PathBuf>>,
     /// 当前插件的根目录（`require` 的解析基准）。
     ///
     /// 🔴 每次 `run_script` 更新：单实例多插件，模块必须解析到
@@ -209,6 +214,7 @@ impl LuaHost {
             lua,
             instructions,
             pending_sends: Rc::new(RefCell::new(Vec::new())),
+            data_dir: Rc::new(RefCell::new(std::path::PathBuf::new())),
             plugin_root: Rc::new(RefCell::new(std::path::PathBuf::new())),
             settings_path,
         };
@@ -547,11 +553,123 @@ impl LuaHost {
         kf.set("window", win)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.window 失败: {e}")))?;
 
+        // ── kf.now()：当前 unix 秒 ──────────────────────────────────
+        //
+        // 沙箱移除了 `os`，插件拿不到时间。排序需要它。
+        // 不门控：读时钟不构成安全风险。
+        let now_fn = self
+            .lua
+            .create_function(|_lua, ()| {
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                Ok(secs as i64)
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.now 失败: {e}")))?;
+        kf.set("now", now_fn)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.now 失败: {e}")))?;
+
+        // ── kf.fs：插件私有文件读写 ─────────────────────────────────
+        //
+        // # 🔴 隔离边界：只能碰「本插件的数据目录」
+        //
+        // 沙箱移除了 `io`，但没有文件读写插件就存不了历史。
+        // 这里给一个**受限**的文件 API：
+        //   - 路径只接受相对名（不含分隔符、`..`、盘符）
+        //   - 落到 `<插件数据目录>/<name>`
+        //   - 拒绝任何绝对路径与穿越
+        //
+        // 这样插件之间、插件与系统文件之间都是隔离的。
+        let fs_tbl = self
+            .lua
+            .create_table()
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.fs 失败: {e}")))?;
+
+        // 数据目录：<插件目录>/../<plugin_id>_data/
+        // 🔴 放插件目录旁边而不是里面：插件目录是「代码」，
+        //    数据目录是「状态」，混在一起会让插件升级覆盖用户数据。
+        let data_dir = self.data_dir.clone();
+        let dir_for_read = Rc::clone(&data_dir);
+
+        let fs_read = self
+            .lua
+            .create_function(move |lua, name: String| {
+                let Some(path) = resolve_data_file(&dir_for_read.borrow(), &name) else {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "fs.read_text: 文件名 {name:?} 非法（只允许相对名，禁止路径穿越）"
+                    )));
+                };
+                match std::fs::read_to_string(&path) {
+                    Ok(s) => Ok(mlua::Value::String(lua.create_string(&s)?)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(mlua::Value::Nil),
+                    Err(e) => Err(mlua::Error::RuntimeError(format!(
+                        "fs.read_text({name}): {e}"
+                    ))),
+                }
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.fs.read_text 失败: {e}")))?;
+        fs_tbl
+            .set("read_text", fs_read)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.fs.read_text 失败: {e}")))?;
+
+        let dir_for_write = Rc::clone(&data_dir);
+        let fs_write = self
+            .lua
+            .create_function(move |_lua, (name, content): (String, String)| {
+                let Some(path) = resolve_data_file(&dir_for_write.borrow(), &name) else {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "fs.write_text: 文件名 {name:?} 非法（只允许相对名，禁止路径穿越）"
+                    )));
+                };
+                // 目录不存在就建（首次写历史时常见）。
+                if let Some(parent) = path.parent() {
+                    let _ = std::fs::create_dir_all(parent);
+                }
+                match std::fs::write(&path, content) {
+                    Ok(()) => Ok(true),
+                    Err(e) => Err(mlua::Error::RuntimeError(format!(
+                        "fs.write_text({name}): {e}"
+                    ))),
+                }
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.fs.write_text 失败: {e}")))?;
+        fs_tbl
+            .set("write_text", fs_write)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.fs.write_text 失败: {e}")))?;
+
+        // exists(name) —— 插件常用来判断「有没有历史」
+        let dir_for_exists = Rc::clone(&data_dir);
+        let fs_exists = self
+            .lua
+            .create_function(move |_lua, name: String| {
+                let Some(path) = resolve_data_file(&dir_for_exists.borrow(), &name) else {
+                    return Ok(false);
+                };
+                Ok(path.is_file())
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.fs.exists 失败: {e}")))?;
+        fs_tbl
+            .set("exists", fs_exists)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.fs.exists 失败: {e}")))?;
+
+        kf.set("fs", fs_tbl)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.fs 失败: {e}")))?;
+
         self.lua
             .globals()
             .set("kf", kf)
             .map_err(|e| LuaError::Sandbox(format!("注入 kf 全局失败: {e}")))?;
         Ok(())
+    }
+
+    /// 测试用：直接访问内部 Lua 实例读全局变量。
+    ///
+    /// 不放宽字段可见性：`lua` 是 `pub(crate)` 会让整个 crate 都能
+    /// 绕过沙箱直接操作 Lua，那是把安全边界拆了。
+    #[cfg(test)]
+    pub fn lua_handle(&self) -> &mlua::Lua {
+        &self.lua
     }
 
     /// 取走待发送的按键序列（主循环在钩子之外调用）。
@@ -598,6 +716,13 @@ impl LuaHost {
         //    plugin_root 是 `Cell`，因为 run_script 收的是 &self。
         if let Some(parent) = script_path.parent() {
             *self.plugin_root.borrow_mut() = parent.to_path_buf();
+            // 数据目录 = <插件根>/../<id>_data
+            // 与 history_path 的「从 plugins_dir 往上推」保持同一思路：
+            // 不依赖插件目录内部结构，插件怎么重组 lua/ 都不影响数据位置。
+            *self.data_dir.borrow_mut() = parent
+                .parent()
+                .map(|p| p.join(format!("{plugin_id}_data")))
+                .unwrap_or_else(|| std::path::PathBuf::from(format!("{plugin_id}_data")));
         }
         self.install_kf_api(api)?;
 
@@ -917,5 +1042,133 @@ mod tests {
             !host.borrow().lua.globals().get::<bool>("LO").unwrap(),
             "🔴 低权限插件不能继承上一个插件的权限（静默越权）"
         );
+    }
+}
+
+/// 把插件给的「文件名」解析成数据目录下的安全路径。
+///
+/// # 🔴 这是 `kf.fs` 的安全边界
+///
+/// 判断错了的后果不是崩溃，是**插件能读写任意文件** ——
+/// 沙箱移除 `io` 的全部意义就没了。
+///
+/// 只接受「单个相对文件名」：
+/// - 拒绝 `..`（穿越）
+/// - 拒绝 `/ \\`（子目录，避免插件建任意层级）
+/// - 拒绝 `:`（盘符）
+/// - 拒绝空名
+///
+/// 返回 `None` = 非法，调用方应报错而不是静默失败。
+fn resolve_data_file(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
+    if name.is_empty() || name == "." || name == ".." {
+        return None;
+    }
+    if name.contains("..")
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.contains('\0')
+    {
+        return None;
+    }
+    Some(dir.join(name))
+}
+
+#[cfg(test)]
+mod fs_and_time_tests {
+    //! kf.fs / kf.now 的隔离与基本行为。
+    //!
+    //! 与 `tests` 模块分开：这些测试需要 `resolve_data_file` 与
+    //! 真实的临时目录，关注点是**安全边界**而不是 Lua 运行时本身。
+
+    use super::*;
+
+    /// 🔴 kf.fs 的安全边界：只允许插件数据目录内的单个相对文件名。
+    ///
+    /// 这条守护的是「沙箱移除 io 的全部意义」——判断错了，
+    /// 插件就能读写任意文件。
+    #[test]
+    fn fs_rejects_path_traversal() {
+        let dir = std::env::temp_dir().join("kf-fs-guard");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 合法名
+        assert!(resolve_data_file(&dir, "history.tsv").is_some());
+        assert!(resolve_data_file(&dir, "a.txt").is_some());
+
+        // 非法：穿越、子目录、盘符、空
+        for bad in [
+            "../evil.txt",
+            "..\\evil.txt",
+            "sub/file.txt",
+            "sub\\file.txt",
+            "C:\\Windows\\x.txt",
+            "/etc/passwd",
+            "",
+            ".",
+            "..",
+        ] {
+            assert!(
+                resolve_data_file(&dir, bad).is_none(),
+                "必须拒绝非法名 {bad:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// kf.fs 读写往返 + 数据目录按插件隔离。
+    #[test]
+    fn fs_roundtrip_is_isolated_per_plugin() {
+        let root = std::env::temp_dir().join("kf-fs-iso");
+        let _ = std::fs::remove_dir_all(&root);
+
+        let mk = |id: &str| {
+            let dir = root.join(id);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("main.lua"),
+                format!(
+                    r#"
+                    kf.fs.write_text("data.txt", "from {id}")
+                    _G.READ = kf.fs.read_text("data.txt")
+                    _G.EXISTS = kf.fs.exists("data.txt")
+                    _G.NOW = kf.now()
+                    "#
+                ),
+            )
+            .unwrap();
+            dir.join("main.lua")
+        };
+
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+
+        // 插件 A 写
+        let pa = mk("alpha");
+        let api = ApiView::new(&[], "alpha");
+        host.borrow().run_script("alpha", &pa, &api).unwrap();
+        assert_eq!(
+            host.borrow().lua.globals().get::<String>("READ").unwrap(),
+            "from alpha"
+        );
+        assert!(host.borrow().lua.globals().get::<bool>("EXISTS").unwrap());
+        assert!(
+            host.borrow().lua.globals().get::<i64>("NOW").unwrap() > 1_600_000_000,
+            "kf.now 应返回真实的 unix 秒"
+        );
+
+        // 插件 B 读：必须读不到 A 的数据（目录隔离）
+        let pb = mk("beta");
+        let api_b = ApiView::new(&[], "beta");
+        host.borrow().run_script("beta", &pb, &api_b).unwrap();
+        assert_eq!(
+            host.borrow().lua.globals().get::<String>("READ").unwrap(),
+            "from beta",
+            "🔴 插件 B 不能读到 A 的数据"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

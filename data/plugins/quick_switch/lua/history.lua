@@ -4,13 +4,17 @@ quick_switch/lua/history.lua —— 历史记录的读写与裁剪
 # 职责
 只管 `history.tsv` 的**格式**：解析、序列化、裁剪。不含排序策略（见 rank.lua）。
 
-# 🔴 为什么不用 io/os 库
-沙箱已移除 `io` / `os`（luahost.rs 的 sandbox_removes_os_io_package）。
-文件读写必须走宿主能力，当前能力面还没有 `kf.fs` ——
-所以本模块的 I/O 部分是**接口占位**，等 M5 补 `kf.fs` 后接上。
+# 文件读写走 `kf.fs`（M5 已落地）
+沙箱移除了 `io` / `os`（luahost.rs 的 sandbox_removes_os_io_package），
+所以不能用标准库读写文件。宿主提供了受限的 `kf.fs`：
 
-这是**已知缺口，不是遗漏**：先把格式与裁剪逻辑写对并测通，
-等能力到位只改最底层两个函数。
+    kf.fs.read_text(name)   -> string|nil   读插件数据目录下的文件
+    kf.fs.write_text(name, s) -> boolean    写（目录不存在会自动建）
+    kf.fs.exists(name)      -> boolean
+
+`name` 只能是**单个相对文件名**（如 `"history.tsv"`），
+不能含 `..`、`/`、`\`、`:` —— 这是宿主的隔离边界，
+插件之间互相读不到数据。
 
 # 格式（与 Rust history.rs 一致）
 每行：`<unix秒>\t<访问次数>\t<路径>`

@@ -22,10 +22,9 @@ local rank = require("rank")
 local M = {}
 
 --- 取当前 unix 秒。
---- 🔴 沙箱没有 os.time，用宿主注入的 kf.now()。
---- 若能力缺失（M4 未提供），回落到 0 —— 排序会退化成「全按频率」，
---- 功能不崩但排序不准。这是**已知降级**，不是静默失败：
---- kf.log 会打一行警告。
+---
+--- 🔴 沙箱移除了 os 库，所以不能用 os.time()。宿主提供 kf.now()。
+--- 这是 M5 能力，已落地；保留回退是为了兼容尚未升级的引擎版本。
 local function now_sec()
   if kf.now then
     return kf.now()

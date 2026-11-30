@@ -89,6 +89,15 @@ impl EnginePluginHost {
         }
     }
 
+    /// 测试用：取已存在的 Lua 运行时（不新建）。
+    ///
+    /// 与 `lua()` 的区别：不懒建。测试要先 `load_all` 再取，
+    /// 拿到的必须是插件加载时用的那个实例（否则 kf 表是空的）。
+    #[cfg(test)]
+    pub fn lua_for_test(&self) -> Option<std::rc::Rc<std::cell::RefCell<crate::luahost::LuaHost>>> {
+        self.lua.clone()
+    }
+
     /// 取 Lua 运行时，没有就建一个。
     ///
     /// # Errors
@@ -1328,6 +1337,87 @@ mod lua_port_tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 🔴 M5 端到端：quick_switch 的 Lua 版能真正读写历史文件。
+    ///
+    /// 这条把「能加载」升级成「能用」——历史落盘走的是 kf.fs，
+    /// 排序走的是 kf.now，两者都得在真实引擎路径下工作。
+    #[test]
+    fn quick_switch_lua_can_persist_history() {
+        let src = repo_plugins_dir().join("quick_switch");
+        if !src.join("main.lua").exists() {
+            return;
+        }
+        let root = with_lua_entry(&src, "quick_switch", "main.lua");
+
+        // 预置历史：写进数据目录（<plugins>/../quick_switch_data/）
+        let data_dir = root.parent().unwrap().join("quick_switch_data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        std::fs::write(
+            data_dir.join("history.tsv"),
+            format!(
+                "{}\t5\tD:/work/project\n{}\t2\tD:/other\n",
+                now - 60,
+                now - 7200
+            ),
+        )
+        .unwrap();
+
+        let mut mgr = PluginManager::new();
+        let mut host = EnginePluginHost::new()
+            .with_plugins_dir(root.clone())
+            .with_settings_path(root.join("plugin-settings.json"));
+        let mut bus = EventBus::new();
+        let report = load_all(&root, &mut mgr, &mut host, &mut bus);
+        assert_eq!(report.failed.len(), 0, "不该失败: {report:?}");
+
+        // 直接跑一段 Lua 验证 kf.fs + kf.now + rank 组合
+        let lua = host.lua_for_test().expect("Lua 运行时应存在");
+        let api = kf_core::apibridge::ApiView::new(&[], "quick_switch");
+        let probe = std::env::temp_dir().join("kf-qs-probe").join("main.lua");
+        std::fs::create_dir_all(probe.parent().unwrap()).unwrap();
+        std::fs::write(
+            &probe,
+            r#"
+            local history = require("history")
+            local rank = require("rank")
+            local entries = history.load()
+            _G.N = #entries
+            _G.NOW = kf.now()
+            local ranked = rank.rank(entries, kf.now())
+            _G.TOP = ranked[1] and ranked[1].path or ""
+            _G.TOP_NAME = ranked[1] and ranked[1].name or ""
+            "#,
+        )
+        .unwrap();
+
+        // 复制 lua/ 模块过去
+        let lua_dst = probe.parent().unwrap().join("lua");
+        std::fs::create_dir_all(&lua_dst).unwrap();
+        for e in std::fs::read_dir(src.join("lua")).unwrap().flatten() {
+            std::fs::copy(e.path(), lua_dst.join(e.file_name())).unwrap();
+        }
+
+        lua.borrow()
+            .run_script("quick_switch", &probe, &api)
+            .expect("探针脚本应能执行");
+
+        let g = lua.borrow();
+        let gl = g.lua_handle().globals();
+        let n: i64 = gl.get("N").unwrap();
+        let top: String = gl.get("TOP").unwrap();
+        let top_name: String = gl.get("TOP_NAME").unwrap();
+        assert_eq!(n, 2, "应读到 2 条历史");
+        assert_eq!(top, "D:/work/project", "最近用的应排第一");
+        assert_eq!(top_name, "project", "应能提取目录名");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(probe.parent().unwrap());
     }
 
     /// require 必须被限制在插件自己的 lua/ 目录内。
