@@ -263,31 +263,35 @@ fn matches_condition(
 
 /// 后缀列表匹配：`"txt,md"` 表示命中任一后缀即可。
 ///
-/// # 语义（对应 `Matching.ahk` 的 `MatchFileExtList`）
+/// # 语义（逐字对应 `Matching.ahk:132-149` 的 `MatchFileExtList`）
 ///
-/// - 逗号分隔，逐项去空白
-/// - **大小写不敏感**（`.TXT` 与 `.txt` 同等）
-/// - 取**第一行**路径的后缀（多选时看第一个文件）
-/// - 后缀带不带前导点都接受
+/// - 逗号分隔，逐项去空白、去前导点
+/// - **大小写不敏感**（`.TXT` 与 `.txt` 同等）—— AHK 用 `AsciiLower`
+/// - **遍历每一行**，任一行命中即返回 true
 ///
-/// # 为什么只取第一行
+/// # 🔴 为什么必须遍历所有行（2026-11-30 修正）
 ///
-/// 多选文件时，AHK 的语义是「看第一个文件的后缀决定整组规则」
-/// （`Matching.ahk` 的实现即如此）。若改成「任一文件命中即算」，
-/// 用户同时选 `a.txt` 和 `b.exe` 会同时命中两条规则，行为不可预测。
+/// 此前本函数**只取第一行**，并在测试里把它固化成了契约，理由写的是
+/// 「否则同时选 a.txt + b.exe 会命中两条规则」。那个理由**不成立**：
+///
+/// `Dispatch.ahk:66-72` 的匹配是「按顺序逐条检查，**第一条命中就 return group**」，
+/// 永远不会命中两条。所以「只看第一行」既没有解决它声称的问题，
+/// 又引入了 AHK 没有的行为差异 ——
+///
+/// | 选中 | 规则 `exe` | AHK | 修正前的 Rust |
+/// |---|---|---|---|
+/// | `a.txt` + `b.exe` | `exe` | ✅ 命中（第二行是 exe） | ❌ 不命中（只看第一行） |
+///
+/// AHK 原文 `Matching.ahk:136`：`for line in StrSplit(content, "`n")` —— 逐行循环。
 pub fn match_file_ext_list(list: &str, content: &str) -> bool {
-    let first = content.lines().next().unwrap_or("").trim();
-    if first.is_empty() {
-        return false;
-    }
-    let Some(ext) = extension_of(first) else {
-        return false;
-    };
-
     list.split(',')
         .map(|s| s.trim().trim_start_matches('.'))
         .filter(|s| !s.is_empty())
-        .any(|candidate| candidate.eq_ignore_ascii_case(ext))
+        .any(|candidate| {
+            content.lines().any(|line| {
+                extension_of(line.trim()).is_some_and(|ext| candidate.eq_ignore_ascii_case(ext))
+            })
+        })
 }
 
 /// 取路径的后缀（不含点）。无后缀返回 `None`。
@@ -463,13 +467,24 @@ mod tests {
     }
 
     #[test]
-    fn file_ext_uses_first_line_only() {
-        // 🔴 多选时只看第一个文件：否则同时选 a.txt + b.exe 会命中两条规则
+    fn file_ext_scans_every_line_like_ahk() {
+        // 🔴 逐行扫描，任一行命中即 true（`Matching.ahk:136` 的 for 循环）。
+        //
+        // 此前这里断言「只看第一行」，理由是「否则会命中两条规则」——
+        // 但 `Dispatch.ahk:66-72` 第一条命中就 return，根本不会命中两条。
+        // 那个断言把 AHK 没有的行为差异固化成了契约，2026-11-30 修正。
         assert!(match_file_ext_list("txt", "D:\\a.txt\nD:\\b.exe"));
         assert!(
-            !match_file_ext_list("exe", "D:\\a.txt\nD:\\b.exe"),
-            "第二个文件的后缀不该参与判定"
+            match_file_ext_list("exe", "D:\\a.txt\nD:\\b.exe"),
+            "第二个文件是 exe，应当命中（AHK 逐行扫描）"
         );
+        // 两行都不命中才返回 false
+        assert!(!match_file_ext_list("md", "D:\\a.txt\nD:\\b.exe"));
+        // 中间行命中也要算
+        assert!(match_file_ext_list(
+            "png",
+            "D:\\a.txt\nD:\\b.png\nD:\\c.exe"
+        ));
     }
 
     #[test]
