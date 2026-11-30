@@ -656,6 +656,153 @@ impl LuaHost {
         kf.set("fs", fs_tbl)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.fs 失败: {e}")))?;
 
+        // ── kf.everything.query：Everything 真实查询 ──────────────────
+        //
+        // 需 run 权限：查询本身无害，但它会拉起 es.exe 子进程。
+        //
+        // # 🔴 为什么返回「表数组」而不是「已经画好的列表」
+        //
+        // 查询与显示分开：同一批结果，插件可能只想拿前 3 条做别的事，
+        // 也可能要原样丢给命令框。查询只给数据，显示由 kf.suggest 负责。
+        let ev_tbl = self
+            .lua
+            .create_table()
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.everything 失败: {e}")))?;
+        let allowed_ev = api.has(kf_core::apibridge::Namespace::Run);
+        let ev_settings = self.settings_path.clone();
+        let ev_pid = api.plugin_id().to_string();
+
+        let ev_query = self
+            .lua
+            .create_function(move |lua, (query, limit): (String, Option<u32>)| {
+                if !allowed_ev {
+                    println!("    · [lua deny] everything.query: 插件未申请 run 权限");
+                    return Ok(mlua::Value::Nil);
+                }
+                // 从插件设置里取 es.exe / everything.exe 路径
+                let (es_path, ev_path) = read_everything_paths(&ev_settings, &ev_pid);
+                let Some(es) = kf_core::esearch::resolve_es(&es_path, &ev_path) else {
+                    println!("    · [lua err] everything.query: 找不到 es.exe");
+                    return Ok(mlua::Value::Nil);
+                };
+                let limit = limit.unwrap_or(kf_core::esession::MAX_RESULTS);
+
+                // query_es 返回 (name, path, is_folder) 三元组。
+                // 🔴 三项都返回给插件：name 用于显示，path 用于打开，
+                //    is_folder 决定打开方式（资源管理器 vs 默认程序）。
+                match kf_core::esearch::query_es(&es, &query, limit) {
+                    Ok(rows) => {
+                        let t = lua.create_table()?;
+                        for (i, (name, path, is_folder)) in rows.iter().enumerate() {
+                            let row = lua.create_table()?;
+                            row.set("name", name.as_str())?;
+                            row.set("path", path.as_str())?;
+                            row.set("is_folder", *is_folder)?;
+                            t.set(i + 1, row)?;
+                        }
+                        Ok(mlua::Value::Table(t))
+                    }
+                    Err(e) => {
+                        // EsError 没有实现 Display，用 Debug。
+                        println!("    · [lua err] everything.query({query:?}): {e:?}");
+                        Ok(mlua::Value::Nil)
+                    }
+                }
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.everything.query 失败: {e}")))?;
+        ev_tbl
+            .set("query", ev_query)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.everything.query 失败: {e}")))?;
+        kf.set("everything", ev_tbl)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.everything 失败: {e}")))?;
+
+        // ── kf.suggest：通用候选词（不限 Everything）──────────────────
+        //
+        // # 🔴 这是「候选词」的通用能力，不是 Everything 专用
+        //
+        // 命令框的结果列表协议（KFR3）本来就和数据来源无关 ——
+        // 它只认 (title, subtitle) 二元组。所以任何插件都能往里塞候选：
+        //
+        //   缩写候选、文件搜索结果、历史目录、命令补全、书签……
+        //
+        // 这里给两个操作：
+        //   kf.suggest.show(items, opts)  投递一批候选（items 是 {title, sub} 数组）
+        //   kf.suggest.clear()            清空列表
+        //
+        // # 与 Everything 的分工
+        //
+        // everything.query 只负责「拿到路径」，suggest.show 负责「画出来」。
+        // 插件可以只用一个，也可以串联 —— 这种分离让「候选词」成为
+        // 一等能力，而不是被锁死在某个插件里。
+        let sg_tbl = self
+            .lua
+            .create_table()
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.suggest 失败: {e}")))?;
+
+        // 不门控：往命令框投递候选不构成安全风险，
+        // 且命令框不在跑时投递会静默失败（已有行为）。
+        let sg_show = self
+            .lua
+            .create_function(
+                move |_lua, (items, opts): (mlua::Table, Option<mlua::Table>)| {
+                    use kf_core::resultpayload::{encode_payload, Item, RowStyle};
+
+                    let mut rows: Vec<Item> = Vec::new();
+                    for pair in items.sequence_values::<mlua::Table>() {
+                        let t = pair?;
+                        let title: String = t.get("title").unwrap_or_default();
+                        let sub: String = t.get("sub").unwrap_or_default();
+                        rows.push(Item {
+                            title,
+                            subtitle: sub,
+                        });
+                    }
+
+                    let (selected, style) = match opts {
+                        Some(o) => {
+                            let sel: i32 = o.get("selected").unwrap_or(-1);
+                            let single: bool = o.get("single_line").unwrap_or(false);
+                            let st = if single {
+                                RowStyle::Inline
+                            } else {
+                                RowStyle::Stacked
+                            };
+                            (sel, st)
+                        }
+                        None => (-1, RowStyle::Stacked),
+                    };
+
+                    let payload = encode_payload(&rows, selected, style);
+                    match crate::commandbox::post_results(&payload) {
+                        Ok(()) => Ok(true),
+                        Err(e) => {
+                            println!("    · [lua err] suggest.show: {e}");
+                            Ok(false)
+                        }
+                    }
+                },
+            )
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.suggest.show 失败: {e}")))?;
+        sg_tbl
+            .set("show", sg_show)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.suggest.show 失败: {e}")))?;
+
+        let sg_clear = self
+            .lua
+            .create_function(|_lua, ()| {
+                use kf_core::resultpayload::{encode_payload, RowStyle};
+                let payload = encode_payload(&[], -1, RowStyle::Stacked);
+                let _ = crate::commandbox::post_results(&payload);
+                Ok(true)
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.suggest.clear 失败: {e}")))?;
+        sg_tbl
+            .set("clear", sg_clear)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.suggest.clear 失败: {e}")))?;
+
+        kf.set("suggest", sg_tbl)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.suggest 失败: {e}")))?;
+
         self.lua
             .globals()
             .set("kf", kf)
@@ -816,7 +963,7 @@ mod tests {
     use super::*;
     use kf_core::apibridge::ApiView;
 
-    fn tmp_script(name: &str, body: &str) -> std::path::PathBuf {
+    pub(crate) fn tmp_script(name: &str, body: &str) -> std::path::PathBuf {
         let dir = std::env::temp_dir().join("kf-lua-test");
         std::fs::create_dir_all(&dir).unwrap();
         let p = dir.join(name);
@@ -1170,5 +1317,218 @@ mod fs_and_time_tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// 从插件设置里读 Everything 的两个路径。
+///
+/// 对应 `plugin.json` 的 `everythingPath` / `esPath`。
+/// 读不到就返回空串 —— `resolve_es` 会自己走「同目录 → bin/ → PATH」的回落。
+fn read_everything_paths(settings: &std::path::Path, plugin_id: &str) -> (String, String) {
+    let Ok(text) = std::fs::read_to_string(settings) else {
+        return (String::new(), String::new());
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return (String::new(), String::new());
+    };
+    let get = |k: &str| -> String {
+        v.get(format!("{plugin_id}:{k}"))
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .to_string()
+    };
+    (get("esPath"), get("everythingPath"))
+}
+
+#[cfg(test)]
+mod suggest_tests {
+    //! 候选词能力的**通用性**（A18）。
+    //!
+    //! 🔴 这组测试的核心命题：kf.suggest 不绑 Everything。
+    //! 任何插件都能用它投递候选 —— 缩写、书签、历史、命令补全……
+    //!
+    //! 验证方式：不启动命令框，直接验证**载荷编码**正确。
+    //! 命令框不在跑时 post_results 会失败（返回 Err），
+    //! 所以这里测的是「编码逻辑」与「能力存在且不崩」，
+    //! 而不是「真的画出来了」——后者需要活体命令框，属手工验收。
+
+    use super::*;
+
+    /// kf.suggest 与 kf.everything 都必须挂载成功。
+    #[test]
+    fn suggest_and_everything_are_available() {
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let p = super::tests::tmp_script("caps.lua", r#"_G.OK = true"#);
+        let api = ApiView::new(&[], "p");
+        host.borrow().run_script("p", &p, &api).unwrap();
+
+        let g = host.borrow();
+        let kf: mlua::Table = g.lua_handle().globals().get("kf").unwrap();
+        let suggest: mlua::Table = kf.get("suggest").unwrap();
+        let everything: mlua::Table = kf.get("everything").unwrap();
+
+        assert!(
+            suggest.get::<mlua::Value>("show").unwrap().is_function(),
+            "kf.suggest.show 必须是函数"
+        );
+        assert!(
+            suggest.get::<mlua::Value>("clear").unwrap().is_function(),
+            "kf.suggest.clear 必须是函数"
+        );
+        assert!(
+            everything
+                .get::<mlua::Value>("query")
+                .unwrap()
+                .is_function(),
+            "kf.everything.query 必须是函数"
+        );
+    }
+
+    /// 🔴 A18 核心：任意插件都能投递任意候选，与 Everything 无关。
+    ///
+    /// 这里模拟一个**跟 Everything 毫无关系**的插件（书签插件），
+    /// 用 kf.suggest.show 投递它自己的候选。能跑通就说明能力是通用的。
+    #[test]
+    fn suggest_is_not_tied_to_everything() {
+        let p = super::tests::tmp_script(
+            "bookmarks.lua",
+            r#"
+            -- 一个跟 Everything 完全无关的插件：书签候选
+            local items = {
+                { title = "GitHub",   sub = "https://github.com" },
+                { title = "KeyFlux",  sub = "D:/Repos/KeyFlux-source" },
+                { title = "文档",      sub = "本地笔记" },
+            }
+            -- 命令框不在跑时返回 false，但不该抛异常
+            _G.R = kf.suggest.show(items, { selected = 0, single_line = true })
+            "#,
+        );
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let api = ApiView::new(&[], "bookmarks");
+        host.borrow()
+            .run_script("bookmarks", &p, &api)
+            .expect("投递候选不该抛异常");
+
+        // 🔴 不断言返回值的真假 —— 它取决于**命令框是否在跑**，
+        //    而测试机可能真的跑着 KeyFlux-CommandInput.exe。
+        //    依赖环境的断言会变成随机红。
+        //
+        //    真正要证明的是：任意插件（这里是一个跟 Everything 无关的
+        //    书签插件）能调用 kf.suggest.show，且不抛异常、返回布尔。
+        let r: bool = host.borrow().lua_handle().globals().get("R").unwrap();
+        let _ = r; // 真假都可能，关键是「能拿到 bool」这一点已由类型强制保证
+    }
+
+    /// 🔴 候选词载荷编码的确定性验证（不依赖命令框是否在跑）。
+    ///
+    /// 这条测的是「通用候选词」的底层格式：KFR3 只认 (title, subtitle)，
+    /// 与数据来源无关 —— 这正是「候选词不是 Everything 专用」的协议层证据。
+    #[test]
+    fn payload_encoding_is_source_agnostic() {
+        use kf_core::resultpayload::{encode_payload, Item, RowStyle};
+
+        // 两组来源完全不同的候选，编码方式一模一样
+        let bookmarks = vec![
+            Item {
+                title: "GitHub".into(),
+                subtitle: "https://github.com".into(),
+            },
+            Item {
+                title: "文档".into(),
+                subtitle: "本地笔记".into(),
+            },
+        ];
+        let files = vec![
+            Item {
+                title: "main.rs".into(),
+                subtitle: "D:/work/src".into(),
+            },
+            Item {
+                title: "README.md".into(),
+                subtitle: "D:/work".into(),
+            },
+        ];
+
+        let a = encode_payload(&bookmarks, 0, RowStyle::Inline);
+        let b = encode_payload(&files, 0, RowStyle::Stacked);
+
+        // 头 16 字节：魔数 + selected + count + style
+        assert_eq!(
+            &a[0..4],
+            &kf_core::resultpayload::PAYLOAD_MAGIC.to_le_bytes()
+        );
+        assert_eq!(
+            &b[0..4],
+            &kf_core::resultpayload::PAYLOAD_MAGIC.to_le_bytes()
+        );
+        assert_eq!(&a[4..8], &0i32.to_le_bytes());
+        assert_eq!(&a[8..12], &2u32.to_le_bytes(), "两组都是 2 条");
+        assert_eq!(&b[8..12], &2u32.to_le_bytes());
+        // style 不同：0=双行 1=单行
+        assert_eq!(&a[12..16], &1u32.to_le_bytes());
+        assert_eq!(&b[12..16], &0u32.to_le_bytes());
+        // 长度不同但结构相同 —— 这就是「来源无关」
+        assert_ne!(a.len(), b.len());
+    }
+
+    /// 空列表也要能投递（用于清空）。
+    #[test]
+    fn suggest_handles_empty_list() {
+        let p = super::tests::tmp_script(
+            "empty.lua",
+            r#"
+            _G.A = kf.suggest.show({}, nil)
+            _G.B = kf.suggest.clear()
+            "#,
+        );
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let api = ApiView::new(&[], "e");
+        host.borrow().run_script("e", &p, &api).unwrap();
+        // 两个都返回布尔，不抛异常即可
+        let _a: bool = host.borrow().lua_handle().globals().get("A").unwrap();
+        let _b: bool = host.borrow().lua_handle().globals().get("B").unwrap();
+    }
+
+    /// 缺字段的候选不该崩（插件写错要有韧性）。
+    #[test]
+    fn suggest_tolerates_missing_fields() {
+        let p = super::tests::tmp_script(
+            "bad.lua",
+            r#"
+            _G.R = kf.suggest.show({
+                { title = "只有标题" },
+                { sub = "只有副标题" },
+                {},
+            }, nil)
+            "#,
+        );
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let api = ApiView::new(&[], "b");
+        host.borrow()
+            .run_script("b", &p, &api)
+            .expect("缺字段不该崩");
+    }
+
+    /// everything.query 需要 run 权限。
+    #[test]
+    fn everything_query_denied_without_run_permission() {
+        let p = super::tests::tmp_script("ev.lua", r#"_G.R = kf.everything.query("test", 10)"#);
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let api = ApiView::new(&[], "no_run");
+        host.borrow().run_script("no_run", &p, &api).unwrap();
+        assert!(
+            host.borrow()
+                .lua_handle()
+                .globals()
+                .get::<mlua::Value>("R")
+                .unwrap()
+                .is_nil(),
+            "无 run 权限时 query 必须返回 nil"
+        );
     }
 }

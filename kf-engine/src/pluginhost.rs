@@ -1254,7 +1254,18 @@ mod lua_port_tests {
 
     /// 把某个插件的清单临时改成 lua 入口（不改仓库里的原文件）。
     fn with_lua_entry(src_dir: &std::path::Path, id: &str, script: &str) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!("kf-port-{id}"));
+        // 🔴 目录名必须**每个测试唯一**：两个测试都叫 kf-port-quick_switch 时，
+        //    并行跑会互相 remove_dir_all，表现为「随机一个 loaded=0」。
+        //    这是真实的测试污染，不是 flaky。
+        let unique = format!(
+            "kf-port-{id}-{:?}-{:?}",
+            std::thread::current().id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let root = std::env::temp_dir().join(unique);
         let _ = std::fs::remove_dir_all(&root);
         let dir = root.join(id);
         std::fs::create_dir_all(&dir).unwrap();
@@ -1330,11 +1341,16 @@ mod lua_port_tests {
         let report = load_all(&root, &mut mgr, &mut host, &mut bus);
         assert_eq!(report.loaded.len(), 1, "应加载 1 个插件: {report:?}");
         assert_eq!(report.failed.len(), 0, "不该失败: {report:?}");
+        // M5 起是 3 个：search / open_path / clear（候选词清空）
         assert_eq!(
             report.actions.len(),
-            2,
-            "应注册 search + open_path: {report:?}"
+            3,
+            "应注册 search + open_path + clear: {report:?}"
         );
+        let ids: Vec<&str> = report.actions.iter().map(|(_, a)| a.as_str()).collect();
+        assert!(ids.contains(&"search"), "缺 search: {ids:?}");
+        assert!(ids.contains(&"open_path"), "缺 open_path: {ids:?}");
+        assert!(ids.contains(&"clear"), "缺 clear: {ids:?}");
 
         let _ = std::fs::remove_dir_all(&root);
     }
