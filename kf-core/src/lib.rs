@@ -104,6 +104,7 @@ pub mod pluginconfig;
 pub mod pluginload;
 pub mod pluginlog;
 pub mod pluginmgr;
+pub mod programpath;
 pub mod quickswitch;
 pub mod resultpayload;
 pub mod runpolicy;

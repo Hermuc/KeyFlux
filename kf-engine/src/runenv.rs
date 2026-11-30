@@ -133,10 +133,45 @@ impl RunEnv for RealRunEnv {
             );
             return Ok(());
         }
+        // 🔴 路径补全（对应 AHK `Programs.CompleteProgramPath`，`Programs.ahk:45-75`）。
+        //
+        // # 为什么必须有
+        //
+        // 生产配置 45 个 type1 target 的形态分布（实测）：
+        //
+        // | 形态 | 数量 | 依赖哪一级 |
+        // |---|---|---|
+        // | 相对路径（`shortcuts\x.lnk`、`bin\x.exe`） | 26 | 工作目录 |
+        // | 绝对路径（`D:\...`） | 13 | 无需补全 |
+        // | 协议（`shell:` / `ms-settings:` / `steam://`） | 5 | 无需补全 |
+        // | 裸文件名（`wt.exe`） | 1 | **PATH 搜索** |
+        //
+        // 此前**没有**这一层，靠 `ShellExecuteW` 自己按调用进程 cwd 解析相对路径
+        // 侥幸工作 —— 计划任务的 `WorkDir` 恰好是部署根，`shortcuts\` 就在它下面。
+        // 那个巧合一旦破了（改 WorkDir、或从别处手动启动），26 个动作会一起坏掉，
+        // 报错只有「ShellExecute 失败 code 2」。
+        //
+        // 裸文件名那一类则从来没有工作过：`ShellExecuteW` 会搜 PATH，但
+        // `App Paths` 那一级完全缺失。
+        let resolved =
+            kf_core::programpath::resolve_with(target, &super::pathresolve::WinPathResolver::new());
+        if resolved.is_resolved() && resolved.path != target {
+            println!(
+                "    · 程序路径补全: {} -> {}（来源: {}）",
+                target,
+                resolved.path,
+                resolved.source.name()
+            );
+        } else if !resolved.is_resolved() {
+            // 四级都没命中：仍然交给 ShellExecute 试最后一次（协议、URL 等）。
+            // 留痕是为了「某个快捷方式打不开」时能立刻看出是补全失败。
+            println!("    · 程序路径未补全（四级均未命中），原样尝试: {target}");
+        }
+
         // `None` ⇒ 空串 ⇒ `shell_execute_full` 传 NULL，ShellExecute 用调用方 cwd
         // （AHK 的 `A_WorkingDir`）。
         super::winexec::shell_execute_full(
-            target,
+            &resolved.path,
             args,
             workdir.unwrap_or(""),
             run_as_admin,

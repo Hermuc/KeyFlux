@@ -62,6 +62,7 @@ mod menusurface;
 mod mousetip;
 mod msgwin;
 mod paniclog;
+mod pathresolve;
 mod pluginhost;
 mod quickswitchoverlay;
 mod quickswitchpoll;
