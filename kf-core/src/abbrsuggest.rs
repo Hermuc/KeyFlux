@@ -38,6 +38,19 @@ pub struct SuggestOptions {
     pub max_items: usize,
     /// 建议层生效的最短输入长度。AHK 取 1 —— 用户要的是「输入 m 就列」。
     pub min_len: usize,
+    /// 只列**以输入开头**的命令，不要「包含」匹配（tier 2）。
+    ///
+    /// # 为什么有这个开关（2026-11-30 用户要求）
+    ///
+    /// AHK 原版是两层：前缀（tier 1）+ 包含（tier 2）。输入 `m` 时
+    /// `DM`/`HM`/`TM` 也会进候选 —— 它们含 `m` 但不以 `m` 开头。
+    ///
+    /// 用户实测觉得这样列表太杂：「命令框下方的列表应该只匹配前缀才对」。
+    /// 这偏离 AHK 行为，所以做成显式开关而不是直接改默认值 ——
+    /// 想对齐原版就把这一项设回 `false`。
+    ///
+    /// 默认 `true`（2026-11-30 用户确认的期望行为）。
+    pub prefix_only: bool,
 }
 
 impl Default for SuggestOptions {
@@ -45,6 +58,7 @@ impl Default for SuggestOptions {
         Self {
             max_items: 6,
             min_len: 1,
+            prefix_only: true,
         }
     }
 }
@@ -107,7 +121,11 @@ pub fn suggest(
 
         let tier = if name.starts_with(input) {
             1
-        } else if name.contains(input) {
+        } else if !opts.prefix_only && name.contains(input) {
+            // tier 2 只在允许「包含」匹配时才有意义。
+            //
+            // `prefix_only` 为真时直接跳过，列表里就只剩以输入开头的命令
+            // （用户 2026-11-30 的明确要求：`m` 不该列出 `DM`/`HM`/`TM`）。
             2
         } else {
             continue;
@@ -148,10 +166,18 @@ mod tests {
         v.iter().map(|c| c.command.as_str()).collect()
     }
 
+    /// 前缀命中排在包含命中之前（AHK `AbbrSuggest.ahk:70-73` 的两层排序）。
+    ///
+    /// 🔴 必须显式关掉 `prefix_only`：默认只列前缀，`xcw` 根本不会出现，
+    ///    这条测试就退化成「只有一个元素」，测不到排序。
     #[test]
     fn prefix_beats_contains() {
         let r = vec![reg("capslock", "xcw"), reg("capslock", "cwx")];
-        let out = suggest(&r, "capslock", "cw", SuggestOptions::default());
+        let opts = SuggestOptions {
+            prefix_only: false,
+            ..SuggestOptions::default()
+        };
+        let out = suggest(&r, "capslock", "cw", opts);
         // cwx 是前缀命中(tier1)，xcw 是包含命中(tier2)
         assert_eq!(names(&out), vec!["cwx", "xcw"]);
     }
@@ -223,5 +249,41 @@ mod tests {
         }];
         let out = suggest(&r, "capslock", "cw", SuggestOptions::default());
         assert_eq!(out[0].note, "关闭窗口");
+    }
+
+    /// 默认只列前缀匹配：`m` 不该带出 `dm`/`hm`/`tm`。
+    ///
+    /// 2026-11-30 用户要求：「命令框下方的列表应该只匹配前缀才对」。
+    /// AHK 原版有 tier 2 包含匹配，这里是**有意的偏离**，由 `prefix_only` 控制。
+    #[test]
+    fn prefix_only_excludes_commands_that_merely_contain_the_input() {
+        let r = vec![
+            reg("capslock", "mb"),
+            reg("capslock", "me"),
+            reg("capslock", "mm"),
+            reg("capslock", "dm"),
+            reg("capslock", "hm"),
+            reg("capslock", "tm"),
+        ];
+        let out = suggest(&r, "capslock", "m", SuggestOptions::default());
+        let names: Vec<&str> = out.iter().map(|c| c.command.as_str()).collect();
+        assert_eq!(names, vec!["mb", "me", "mm"], "只应剩下以 m 开头的");
+    }
+
+    /// 关掉 `prefix_only` 就回到 AHK 原版的两层行为。
+    #[test]
+    fn contains_matching_returns_when_prefix_only_is_off() {
+        let r = vec![
+            reg("capslock", "mb"),
+            reg("capslock", "dm"),
+            reg("capslock", "tm"),
+        ];
+        let opts = SuggestOptions {
+            prefix_only: false,
+            ..SuggestOptions::default()
+        };
+        let out = suggest(&r, "capslock", "m", opts);
+        let names: Vec<&str> = out.iter().map(|c| c.command.as_str()).collect();
+        assert_eq!(names, vec!["mb", "dm", "tm"], "前缀优先，包含的排后面");
     }
 }
