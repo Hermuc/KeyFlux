@@ -94,6 +94,7 @@ pub mod imeguard;
 pub mod imehost;
 pub mod inject;
 pub mod inputtip;
+pub mod keyrepeat;
 pub mod mouse;
 pub mod mousemove;
 pub mod mouserepeat;

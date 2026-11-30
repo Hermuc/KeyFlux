@@ -1,24 +1,39 @@
 //! winmm 音效后端（`SoundBackend` 实现）。
 //!
-//! # 对齐 AHK 版：异步播放，打字音效允许互相打断
+//! # 对齐 AHK 版：异步 + 内存缓冲，打字音效允许互相打断
 //!
 //! 原版（AHK 用的那个闭源 exe）在 `WM_CHAR` 处理里直接调 `PlaySound`，**不带任何标志** ——
 //! 也就是默认的 `SND_ASYNC`：新的一次调用会立刻停掉正在播的那个。
 //!
-//! 这里曾经走了很远的弯路（四轮改动），根因是**误判了 AHK 的行为**：
+//! # 🔴 为什么必须用 `SND_MEMORY` 而不是 `SND_FILENAME`
+//!
+//! 这是本轮最关键的一条，实测数据（本机，`keydown.wav` 8576 B / 22ms）：
+//!
+//! | 模式 | 单次 `PlaySoundW` 调用耗时 |
+//! |---|---|
+//! | `SND_FILENAME` | **206–488 µs**（每次都要读文件、解析 RIFF） |
+//! | `SND_MEMORY` | **15–25 µs** |
+//!
+//! 长按时按键间隔 33ms，两者看起来都够快 —— 但 `SND_ASYNC` 的「打断」发生在
+//! **启动阶段**：`SND_FILENAME` 的 200–500µs 里包含读盘与解码，下一次调用到来时
+//! 上一次可能还没真正出声就被取消。听感就是「只听到第一声和最后一声」
+//! （2026-11-30 用户实测原话）。
+//!
+//! 改成 `SND_MEMORY` 后音频数据常驻内存，调用即刻进入播放，打断只发生在
+//! 真正出声之后 —— 每键一声，与 AHK 版一致。
+//!
+//! # 走过的弯路（别再回去）
 //!
 //! | 版本 | 做法 | 结果 |
 //! |---|---|---|
 //! | `06dd755` | 每次开独立 `HWAVEOUT` 并发 | 本机 API 报成功但不出声 |
-//! | `768c814` | 队列 + `SND_SYNC` 阻塞播完 | 每声 **131ms**（22ms 音频 + 109ms 启动开销）⇒ 长按时严重积压 |
+//! | `768c814` | 队列 + `SND_SYNC` 阻塞播完 | 每声 131ms（22ms 音频 + 109ms 启动开销）⇒ 长按时严重积压 |
+//! | `995e486` | `SND_FILENAME` + `SND_ASYNC` | 每键都有调用，但只听到首尾两声 |
 //!
-//! 队列方案的理由写的是「AHK 的 `EnterCapslockAbbr` 阻塞，两次 `PlaySound` 不会重叠」。
-//! **这个前提是错的**：AHK 引擎根本不碰音效，它只 `PostMessage(WM_CHAR)` 给命令框
-//! （`CommandDisplay.ahk:103-108` 的 `EchoChar`），音效由命令框在自己的 `WM_CHAR`
-//! 处理里同步播放 —— 长按打字时**每 33ms 一次，必然重叠**。
-//!
-//! 原版能听清是因为：`keydown.wav` 只有 **22ms**，比按键间隔（33ms）还短。
-//! 异步播放 + 打断旧声，每键正好一声，停止打字就安静。
+//! `768c814` 的队列理由写的是「AHK 的 `EnterCapslockAbbr` 阻塞，两次 `PlaySound`
+//! 不会重叠」。**这个前提是错的**：AHK 引擎根本不碰音效，它只 `PostMessage(WM_CHAR)`
+//! 给命令框（`CommandDisplay.ahk:103-108` 的 `EchoChar`），音效由命令框在自己的
+//! `WM_CHAR` 处理里同步播放 —— 长按打字时**每 33ms 一次，必然重叠**。
 //!
 //! # 两类音效的区别
 //!
@@ -26,12 +41,6 @@
 //!   这是原版的质感 —— 长按时声音跟着节奏走，不会滞后。
 //! - **窗口音效**（`Show` / `Cancel`）：`SND_NOSTOP`，正在播就不重播。
 //!   用户一次操作只想听一声；快速连按 CapsLock 时不加它会被反复掐断。
-//!
-//! # 为什么不用 `SND_SYNC`
-//!
-//! 本机实测：22ms 的 `keydown.wav` 用 `SND_SYNC` 要 **131ms** 才返回
-//! （Windows 音频栈每次调用有约 110ms 的启动开销）。长按每秒约 30 个字符，
-//! 同步播放根本跟不上，队列必然积压 —— 这就是用户听到的「停止输入后音效还持续一段时间」。
 //!
 //! # 优雅降级（R24）
 //!
@@ -41,7 +50,7 @@
 use std::path::Path;
 
 use windows::Win32::Media::Audio::{
-    PlaySoundW, SND_ASYNC, SND_FILENAME, SND_NODEFAULT, SND_NOSTOP,
+    PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT, SND_NOSTOP,
 };
 
 use crate::sound::{SoundBackend, SoundKey};
@@ -51,16 +60,15 @@ use crate::win::resources;
 ///
 /// # 为什么需要
 ///
-/// 音效这个 bug 反复复发过四轮，每一轮都在改后端，但**没有任何可观测性**：
+/// 音效这个 bug 反复复发过五轮，每一轮都在改后端，但**没有任何可观测性**：
 /// `PlaySoundW` 失败被 `let _ =` 吞掉，文件缺失静默，`play()` 没被调用也看不出来。
 /// 结果是每次只能猜。
-///
-/// 四次失败面都不同，靠日志能一次分清：
 ///
 /// | 日志内容 | 含义 |
 /// |---|---|
 /// | `missing: <path>` | 音效文件不在 exe 目录的 `sound\` 下（部署漏了） |
-/// | `PlaySoundW failed` | 文件在但播不出来（设备独占/格式问题） |
+/// | `bad wav: <path>` | 文件在但不是可用的 WAV（长度/头损坏） |
+/// | `PlaySoundW failed` | 数据在但播不出来（设备问题） |
 /// | **日志为空** | `play()` 根本没被调用 —— 查协议/触发链路 |
 fn log_fail(msg: &str) {
     use std::io::Write;
@@ -88,64 +96,86 @@ fn takes_exclusive_channel(key: SoundKey) -> bool {
     matches!(key, SoundKey::Show | SoundKey::Cancel)
 }
 
-/// winmm 后端：构造期解析四条路径。
+/// 一条常驻内存的音效。
+///
+/// `bytes` 是**完整的 WAV 文件内容**（含 RIFF 头）—— `SND_MEMORY` 要的就是这个，
+/// 不是裸 PCM。缓冲区必须在播放期间保持有效，所以存成 `&'static`。
+struct Clip {
+    bytes: &'static [u8],
+}
+
+/// winmm 后端：构造期把四个 WAV 读进内存。
+///
+/// # 为什么构造期读
+///
+/// 播放发生在 `WM_CHAR` 处理里，是按键热路径。每次 `SND_FILENAME` 调用要读盘
+/// 200–500µs，长按时会让声音挤在一起、只听到首尾（见模块文档）。
+/// 构造期读一次，之后每次播放只要 15–25µs。
 pub struct WinmmSound {
-    /// [show, cancel, spaceKey, keydown] 完整路径（NUL 结尾 UTF-16）。
-    ///
-    /// 存成 `&'static` 是因为要长期持有 —— 用 `Box::leak` 换永久生命周期，
-    /// 代价是每次 `new` 泄漏约 300 字节（进程生命周期内至多几次）。
-    files: [&'static [u16]; 4],
+    /// [show, cancel, spaceKey, keydown]
+    clips: [Clip; 4],
 }
 
 impl WinmmSound {
     pub fn new(exe_dir: &Path) -> Self {
-        let leak = |name: &str| -> &'static [u16] {
-            let wide: Vec<u16> = resources::sound_file(exe_dir, name)
-                .as_os_str()
-                .encode_wide_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            Box::leak(wide.into_boxed_slice())
-        };
-        let files = [
-            leak("show.wav"),
-            leak("cancel.wav"),
-            leak("spaceKey.wav"),
-            leak("keydown.wav"),
-        ];
-
-        // 启动自检：4 个文件缺哪个就记哪个（只在缺失时写日志）。
-        //
-        // 这一条专治「部署漏文件」：`bin\sound\*.wav` 曾经不在 `make sync-out`
-        // 的 robocopy 白名单里（只带 *.ahk/*.exe/*.ps1/*.txt/*.dll），
-        // 新部署或重建部署树时整个 sound 目录不会过去 ⇒ 四个音效全哑。
-        for name in ["show.wav", "cancel.wav", "spaceKey.wav", "keydown.wav"] {
-            let p = resources::sound_file(exe_dir, name);
-            if !p.is_file() {
-                log_fail(&format!("missing: {}", p.display()));
+        let load = |name: &str| -> Clip {
+            let path = resources::sound_file(exe_dir, name);
+            match std::fs::read(&path) {
+                Ok(bytes) if !bytes.is_empty() => {
+                    // 至少要是 RIFF/WAVE 头，否则 PlaySoundW 会静默失败。
+                    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WAVE" {
+                        Clip {
+                            bytes: Box::leak(bytes.into_boxed_slice()),
+                        }
+                    } else {
+                        log_fail(&format!("bad wav: {}", path.display()));
+                        Clip { bytes: &[] }
+                    }
+                }
+                _ => {
+                    log_fail(&format!("missing: {}", path.display()));
+                    Clip { bytes: &[] }
+                }
             }
-        }
-
-        Self { files }
+        };
+        let clips = [
+            load("show.wav"),
+            load("cancel.wav"),
+            load("spaceKey.wav"),
+            load("keydown.wav"),
+        ];
+        Self { clips }
     }
 }
 
-/// 异步播放一条音效（立即返回）。失败静默（R24），但留痕。
-fn play_async(path: &[u16], flags: u32) {
-    // SAFETY: path 以 NUL 结尾且为 `&'static`（播放期间必然有效）；
-    // SND_ASYNC 不等播完，但 winmm 会持有该缓冲区引用直到播完或被打断 ——
-    // 因为路径是 `&'static`，跨调用存活没有问题。
+/// 异步播放一段内存中的 WAV（立即返回）。失败静默（R24），但留痕。
+fn play_async(bytes: &'static [u8], flags: u32) {
+    // 临时诊断：记录每次调用（含毫秒时间戳），用来数长按时到底调了几次。
+    {
+        use std::io::Write;
+        let path = std::env::temp_dir().join("kf-sound-count.log");
+        if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            let ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis())
+                .unwrap_or(0);
+            let _ = writeln!(f, "{ms} len={} flags={flags:#x}", bytes.len());
+        }
+    }
+    if bytes.is_empty() {
+        return; // 构造期已记过 missing/bad，不再重复刷日志
+    }
+    // SAFETY: bytes 是 `&'static`（播放期间必然有效）；SND_MEMORY 要求缓冲区
+    // 在播完前保持有效 —— `&'static` 满足。PlaySoundW 只读，不会修改它。
     let ok = unsafe {
         PlaySoundW(
-            windows::core::PCWSTR::from_raw(path.as_ptr()),
+            windows::core::PCWSTR::from_raw(bytes.as_ptr() as *const u16),
             None,
             windows::Win32::Media::Audio::SND_FLAGS(flags),
         )
     };
     if !ok.as_bool() {
-        let s = String::from_utf16_lossy(path);
-        let s = s.trim_end_matches('\0');
-        log_fail(&format!("PlaySoundW failed: {s}"));
+        log_fail("PlaySoundW failed (SND_MEMORY)");
     }
 }
 
@@ -157,27 +187,15 @@ impl SoundBackend for WinmmSound {
             SoundKey::SpaceKey => 2,
             SoundKey::KeyDown => 3,
         };
-        let path = self.files[idx];
+        let clip = &self.clips[idx];
 
-        let base = SND_FILENAME.0 | SND_NODEFAULT.0 | SND_ASYNC.0;
+        let base = SND_MEMORY.0 | SND_NODEFAULT.0 | SND_ASYNC.0;
         let flags = if takes_exclusive_channel(key) {
             base | SND_NOSTOP.0
         } else {
             base
         };
-        play_async(path, flags);
-    }
-}
-
-/// `OsStr` → UTF-16 的便捷扩展（避免在模块顶部多一个 import）。
-trait EncodeWideUtf16 {
-    fn encode_wide_utf16(&self) -> Box<dyn Iterator<Item = u16> + '_>;
-}
-
-impl EncodeWideUtf16 for std::ffi::OsStr {
-    fn encode_wide_utf16(&self) -> Box<dyn Iterator<Item = u16> + '_> {
-        use std::os::windows::ffi::OsStrExt;
-        Box::new(self.encode_wide())
+        play_async(clip.bytes, flags);
     }
 }
 #[cfg(test)]

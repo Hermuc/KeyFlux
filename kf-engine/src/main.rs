@@ -2048,6 +2048,15 @@ fn main() {
     // 🔴 会话**不在启动时打开**（Round 32 的实现错误）：那样引擎一启动就
     //    弹出命令框。正确行为是按下 CapsLock 时由 EnterCapslockAbbr 动作触发。
     let mut abbr_session = kf_core::session::InputSession::new(abbrbox::SCOPE_CAPSLOCK);
+    // 🔴 长按字符重复。
+    //
+    // 会话期间钩子吞掉字符键（`echo_deliver` 分支 `return LRESULT(1)`），
+    // 系统因此不产生自动重复 —— 实测长按 A 1.5 秒只来 2 个事件。
+    // 这里自己产生，参数取自系统键盘设置（`HKCU\Control Panel\Keyboard`），
+    // 与 AHK 版（InputHook 在输入层吞键，重复照常）的手感对齐。
+    let mut key_repeat = kf_core::keyrepeat::RepeatTracker::new();
+    // 重复参数：系统设置变了也不必重启引擎，每轮重读太贵，故会话开始时读一次。
+    let (repeat_delay_ms, repeat_interval_ms) = read_key_repeat_timing();
     // 🔴 HK-03：当前缩写会话的作用域。`InputSession` 内部存了它但没暴露 getter，
     //    而「回车提交候选」要在执行时拿到同一个 scope（否则查错表）。
     //    与其给 core 加个只为这一处服务的 getter，不如在主循环里跟着记一份 ——
@@ -3097,6 +3106,29 @@ fn main() {
             }
         }
 
+        // ── 长按字符重复
+        //
+        // 会话活跃时钩子吞掉字符键，系统不再产生自动重复（见 `keyrepeat` 模块文档），
+        // 这里按系统键盘参数自己补。必须在 `MAX_BATCH` 事件循环**之后**：
+        // 同一轮里先处理完真实事件，再补重复，顺序才与「按住」一致。
+        if abbr_session.is_active() {
+            let now_ms = started.elapsed().as_millis() as u64;
+            let n = key_repeat.tick(now_ms);
+            if n > 0 {
+                if let Some(vk) = key_repeat.current_vk() {
+                    if let Some(ch) = keychar::vk_to_char(vk) {
+                        if let Some(tx) = SESSION_CHAR.get() {
+                            for _ in 0..n {
+                                let _ = tx.send(ch);
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            // 会话结束：清掉跟踪，避免下一会话带着旧键进来。
+            key_repeat.clear();
+        }
         // 🔴 每轮最多处理 MAX_BATCH 个事件：
         //    若写成 `while let Ok(..) = rx.try_recv()`，打字时事件不断，
         //    这个内层循环可以长时间不返回，饿死上面的消息泵，
@@ -3117,6 +3149,11 @@ fn main() {
             // 只在会话活跃时转 —— 会话外没有接收方，转了也没用。
             //
             // 只处理按下：抬起不产生字符。
+            // 抬起：结束该键的长按跟踪（在会话判定**之前**，会话刚结束也要收尾）。
+            if !raw.down {
+                key_repeat.release(raw.vk);
+            }
+
             if raw.down && abbr_session.is_active() {
                 // Everything 搜索模式下，↑↓/回车要先被搜索层拿走。
                 //
@@ -3179,6 +3216,9 @@ fn main() {
                         }
                         if let Some(ch) = keychar::vk_to_char(raw.vk) {
                             let _ = tx.send(ch);
+                            // 登记长按：首字符已发，后续重复由 tracker 产生。
+                            let now_ms = started.elapsed().as_millis() as u64;
+                            key_repeat.press(raw.vk, now_ms, repeat_delay_ms, repeat_interval_ms);
                         }
                     }
                 }
@@ -4091,6 +4131,78 @@ fn run_exec_test(action_id: &str, cfg: &LegacyConfig, config_path: &str) -> Resu
     Err(format!("找不动作: {action_id}"))
 }
 
+/// 读系统键盘重复参数：`(首延迟 ms, 重复间隔 ms)`。
+///
+/// # 为什么读注册表而不是写死
+///
+/// 用户可以在「控制面板 → 键盘」里调重复延迟与速率。写死会让长按手感与
+/// 系统其它输入框不一致 —— 用户在记事本里长按是 250ms 首延迟、33ms 间隔，
+/// 在命令框里却是别的节奏，会觉得很怪。
+///
+/// # 失败时的默认值
+///
+/// 读不到（注册表权限/键缺失）时用 Windows 的出厂默认：
+/// `KeyboardDelay=1`（500ms）、`KeyboardSpeed=31`（33ms）。
+/// 音效与输入都不该因为读不到系统设置而不可用。
+fn read_key_repeat_timing() -> (u64, u64) {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ,
+    };
+
+    /// 读一个 `HKCU\Control Panel\Keyboard` 下的字符串值并解析成整数。
+    fn read_dword(name: &str) -> Option<u32> {
+        let sub: Vec<u16> = "Control Panel\\Keyboard"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut key = HKEY::default();
+        // SAFETY: 子键名以 NUL 结尾且存活到调用结束；key 是有效出参。
+        let rc = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                windows::core::PCWSTR::from_raw(sub.as_ptr()),
+                Some(0),
+                KEY_READ,
+                &mut key,
+            )
+        };
+        if rc.is_err() {
+            return None;
+        }
+        let vname: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+        let mut buf = [0u16; 32];
+        let mut cb = (buf.len() * 2) as u32;
+        let mut ty = REG_SZ;
+        // SAFETY: buf/cb 描述同一块缓冲；ty 是有效出参。
+        let rc = unsafe {
+            RegQueryValueExW(
+                key,
+                windows::core::PCWSTR::from_raw(vname.as_ptr()),
+                None,
+                Some(&mut ty),
+                Some(buf.as_mut_ptr() as *mut u8),
+                Some(&mut cb),
+            )
+        };
+        // SAFETY: key 由 RegOpenKeyExW 成功打开，必须关闭。
+        unsafe {
+            let _ = RegCloseKey(key);
+        }
+        if rc.is_err() {
+            return None;
+        }
+        let len = (cb as usize / 2).min(buf.len());
+        let s: String = String::from_utf16_lossy(&buf[..len]);
+        s.trim().trim_end_matches('\0').parse::<u32>().ok()
+    }
+
+    let delay = read_dword("KeyboardDelay").unwrap_or(1);
+    let speed = read_dword("KeyboardSpeed").unwrap_or(31);
+    (
+        kf_core::keyrepeat::delay_from_registry(delay),
+        kf_core::keyrepeat::interval_from_registry(speed),
+    )
+}
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
     args.iter()
         .position(|a| a == flag)
