@@ -149,7 +149,7 @@ CHECK_CONFIG := $(DEPLOY_DIR)/data/config.json
 # check-deploy-tree: 「部署树已就绪」守卫。
 #   由来 (2026-09-30): check 直接读 $(CHECK_CONFIG) 生成 + /Validate, 但此前没有任何前置
 #   断言 —— 全新环境(make out 到临时 OUT_DIR、或 OUT_DIR 写错)会先跑完 sync-templates/lint/
-#   check-texttypes/check-hooks 才在 GenerateAHK 处报一句含糊的失败, 分不清是「部署树没
+#   check-texttypes 才在 GenerateAHK 处报一句含糊的失败, 分不清是「部署树没
 #   就绪」还是「生成器坏了」。本目标把「缺什么、怎么补」提前说清楚。
 #   必须声明为 order-only (|) 前置: 它只做存在性断言、不产出任何文件, 不能参与时间戳比较。
 # ⚠️ 本目标的 recipe(含后面 api-parity)刻意只输出 ASCII: 本机 make 是 Windows 原生版, 它把
@@ -271,47 +271,6 @@ deploy-panel:
 
 .PHONY: deploy-panel
 
-# check-hooks: CommandInputHooks 的 provider 分发契约回归探针 (AHK 运行时断言, 自带 0/1 退出码)。
-# 2026-09-19: _Call 曾以「取方法引用再 .Call()」的方式派发, 而 AHK v2 的 `obj.Method` **不绑定 this**
-#   (this 只是普通首参, 取值前无值) ⇒ 首个实参被顶成 this、末位实参缺失 ⇒ 每次回调抛
-#   `Missing a required parameter.`, 被分发的 try/catch 吞掉并视为「未消费」。
-#   症状: provider 从未执行 = 命令框按空格触发键完全无反应, 且与「插件没挂上」无法区分 ——
-#   /Validate 与 lint 都查不出 (纯运行时语义)。本目标即该缺陷的守门人。
-#   实测: 旧实现 4 项断言红, 修复后全绿。
-# (MSYS_NO_PATHCONV: 防止 Git Bash 把 /ErrorStdOut 误转换为路径)
-# ⚠ Windows: make 用 cmd 执行配方, `VAR=1 cmd` 的 POSIX 前缀语法会报
-#   "'MSYS_NO_PATHCONV' 不是内部或外部命令" ⇒ 本机跑本目标请用 Bash 直跑同款命令
-#   (CI 的 sh 环境不受影响)。2026-10-08 批 K 注: 曾因误判此失败为环境问题而跳过
-#   check-hooks, 漏检了一个真实回归 (批 M 改 _log 委派后 harness 缺桩挂住)。
-check-hooks:
-	MSYS_NO_PATHCONV=1 bin/AutoHotkey64.exe /ErrorStdOut tools/command_input_hooks_test.ahk
-
-# check-abbr: 候选建议层 (AbbrSuggest + ResultList + AbbrHints) 的离线契约探针。
-# 锁两件最容易两端漂移的事: ① 0x406 载荷**逐字节** (对端 = command-input/src/results.rs);
-# ② 候选排序口径 (前缀 > 包含, 同级按长度/字典序, 等值不入列, 截断 MaxItems)。
-# 纯离线: 不建窗口、不注入按键、不需要命令框/引擎在跑 ⇒ 可随时并入 check。
-# 证据落 %TEMP%\kf-abbr-suggest-probe.txt (AHK 的 stdout 在部分宿主下拿不到);
-# 未捕获异常另落 %TEMP%\kf-abbr-probe-error.txt (带 Stack, 退出码 3)。
-check-abbr:
-	MSYS_NO_PATHCONV=1 bin/AutoHotkey64.exe /ErrorStdOut tools/abbr_suggest_probe.ahk
-
-# check-ime: ImeInputHost 的存在理由回归闸门 —— 断言 InputHook **无 V 时**确实无法承载 IME 输入
-# (该事实正是 §3.12 动态可见性方案的理论基础: IME 开启的会话由 MakeCapsHook 建为 V 透传)。
-# ⚠ 本目标需要**按键注入**, 且 KeyFlux 必须已退出 (其 #UseHook 独占键盘钩子会让全部用例收 0 字符)。
-#   因此刻意**不并入 check**: check 是「随时可跑」的无副作用闸门, 而本目标会短暂占用键盘钩子
-#   并依赖系统已装中文输入法。改动 command-box 输入通道 (ImeInputHost / CommandDisplay /
-#   CommandInputHooks) 时手动跑一次; 若断言变红 (无 V 也收到了中文码点), 说明 AHK 默认形态
-#   已透传 IME, 应更新 §3.12 的断言前提, 而非退役模块 (2026-09-19 v3 起动态 V 方案已落地)。
-check-ime:
-	MSYS_NO_PATHCONV=1 bin/AutoHotkey64.exe /ErrorStdOut tools/ime_input_test.ahk
-
-# check-fuzzy: FuzzyStrategy 容错匹配回归 (60/60 断言)。
-#   2026-10-08 批 K: 此前该 harness **不在任何 make 目标里** (孤儿测试) —— 批 M 改 _log
-#   委派后它缺 EngineLogWarn 桩挂住, 却无人察觉, 靠人工才发现。入闸门防再犯。
-#   Windows 跑法同 check-hooks 的 ⚠ (cmd 版 make 不认 POSIX 前缀, 用 Bash 直跑)。
-check-fuzzy:
-	MSYS_NO_PATHCONV=1 bin/AutoHotkey64.exe /ErrorStdOut tools/fuzzy_strategy_test.ahk
-
 # check: 一键回归 = 标识符 lint + 文本特征一致性 + 命令框拦截点契约 + Go 单测 + 重新生成产物 + AHK 语法校验 + Oracle 运行时对账
 # (MSYS_NO_PATHCONV: 防止 Git Bash 把 /ErrorStdOut /Validate 等开关误转换为路径)
 # 2026-09-17 修「生成产物落点」缺陷 (原配方只要部署配置启用了插件就**必然**失败, 实测阻断 make deploy):
@@ -323,7 +282,7 @@ check-fuzzy:
 #         /Validate 校验这一份; 再复制一份回仓库 bin/ 供 oracle.ps1 用 (它硬编码读 $repo\bin\KeyFlux.ahk)。
 #   注: 生成幂等 (同一 config ⇒ 同一字节, 已用 SHA256 验证), 不改变运行时行为;
 #       唯一新增约束是校验期间实例不应正持锁写入同一文件 (deploy 流程本就要求先关窗)。
-check: sync-templates check-freshness lint lint-ahk-style check-texttypes check-hooks check-fuzzy check-plugins-mirror check-vendor check-vendor-patch check-command-input check-engine sync-plugins | check-deploy-tree $(OUT_DIR)
+check: sync-templates check-freshness lint lint-ahk-style check-texttypes check-plugins-mirror check-vendor check-vendor-patch check-command-input check-engine sync-plugins | check-deploy-tree $(OUT_DIR)
 	@mkdir -p "$(DEPLOY_DIR)/bin"
 	MSYS_NO_PATHCONV=1 bin/settings.exe GenerateAHK "$(CHECK_CONFIG)" ./templates/keyflux.tmpl "$(DEPLOY_DIR)/bin/KeyFlux.ahk"
 	cp "$(DEPLOY_DIR)/bin/KeyFlux.ahk" ./bin/KeyFlux.ahk
@@ -534,4 +493,4 @@ deploy: buildClientReactor kf-engine launcher check sync-out
 verify-deploy:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- verify-deploy'
 
-.PHONY: ahk lint-ahk-style sync-templates buildClientReactor copyFiles upload build check check-texttypes check-hooks check-ime check-fuzzy check-plugins-mirror check-vendor check-vendor-patch check-command-input check-engine sync-plugin-mirror analyzers lint sync-out sync-plugins patch-commandinput check-commandinput-patch command-input kf-engine launcher out deploy verify-deploy check-freshness check-upstream check-deps parity api-parity check-deploy-tree
+.PHONY: ahk lint-ahk-style sync-templates buildClientReactor copyFiles upload build check check-texttypes check-plugins-mirror check-vendor check-vendor-patch check-command-input check-engine sync-plugin-mirror analyzers lint sync-out sync-plugins patch-commandinput check-commandinput-patch command-input kf-engine launcher out deploy verify-deploy check-freshness check-upstream check-deps parity api-parity check-deploy-tree

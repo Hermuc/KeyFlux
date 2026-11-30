@@ -39,7 +39,21 @@ const TRACE_CALLS: &[&str] = &[
     "_recordError(",
     "QSLogWarn(",
 ];
-const MIN_EXPECTED_FILES: usize = 65;
+/// 扫描到的 .ahk 文件数下限 —— 低于它说明**扫描器本身**退化了
+/// （路径改错、glob 失效），此时报出的计数不可信，必须先修工具。
+///
+/// # 🔴 为什么从 65 降到 48（2026-11-30）
+///
+/// 这是**有意的减少**，不是扫描器坏掉：
+/// - 插件 AHK 源码 36 个已删（两个插件全面转 Lua）
+/// - `tools/*.ahk` 4 个探针已删（守护的行为由 Rust 测试接替）
+/// - 剩余 48 = `bin/lib/**` 47 个 + `bin/Launcher.ahk` 1 个
+///
+/// 已实测核对：`Get-ChildItem bin/lib -Recurse -Filter *.ahk` = 47，
+/// 加上根目录的 Launcher 正好 48，与工具报数一致 —— 所以这是真实值。
+///
+/// 后续再删 AHK 时**必须同步下调此值**，否则门禁会以「扫描器退化」为由拦住。
+const MIN_EXPECTED_FILES: usize = 48;
 
 /// 文档化豁免：(文件, 函数名) → 理由（按「文件 + 所在函数名」，抗行号漂移）。
 const EXEMPT_FUNCS: &[((&str, &str), &str)] = &[
