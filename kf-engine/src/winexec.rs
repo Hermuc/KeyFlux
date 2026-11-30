@@ -198,7 +198,20 @@ fn show_active_process_in_folder() -> Result<(), ExecError> {
     };
     // 用 ShellExecute 打开父目录更简单可靠；选中文件需要 ITEMIDLIST 构造，
     // 对「打开所在文件夹」这个需求而言 explorer /select 已足够。
-    shell_execute("explorer.exe", Some(&format!("/select,\"{exe}\""))).map_err(ExecError::Platform)
+    //
+    // 🔴 打开后必须**强制前台**：原实现只 shell_execute 就返回，
+    //    explorer 的窗口是否抢到前台完全看系统心情（实测「有时在后台打开」）。
+    //    匹配条件用 explorer 的窗口类 —— `/select` 会复用已有窗口或新建，
+    //    两种情况下 CabinetWClass 都是对的。
+    // 用配置同款 AHK 语法构造，避免另造一套参数。
+    let m = kf_core::WinMatch::parse("ahk_class CabinetWClass");
+    let _ = launch_then_foreground(
+        "explorer.exe",
+        Some(&format!("/select,\"{exe}\"")),
+        &m,
+        1500,
+    );
+    Ok(())
 }
 
 /// 剪贴板格式号：Unicode 文本。
@@ -945,6 +958,94 @@ pub fn try_activate_window_by_match(m: &kf_core::WinMatch, include_hidden: bool)
 
     // SAFETY: hwnd 有效。
     unsafe { SetForegroundWindow(hwnd).as_bool() }
+}
+
+/// 启动一个 shell 目标后，把它的窗口**强制**带到前台。
+///
+/// # 🔴 要解决的问题
+///
+/// `explorer.exe` 打开窗口时，是否抢到前台**取决于系统心情**：
+///
+/// - 用户刚在别的窗口里点过 → 前台锁不给豁免 → 新窗口在后台
+/// - 引擎从命令框里调 `ShellExecute` → 引擎不持有最近输入事件（命令框才是）
+///
+/// 实测症状（2026-11-30）：命令框输入 `fe` / `pd`，资源管理器**有时**在后台打开。
+///
+/// # 为什么不能只靠 `ShellExecuteW` 的 `nShowCmd`
+///
+/// `SW_SHOWNORMAL` 只决定**窗口自身的显示状态**，不决定 Z 序。
+/// 窗口按系统规则被放到后台时，它依然是「正常显示」的。
+///
+/// # 为什么不能用 `try_activate_window_by_match`
+///
+/// 那个函数要求窗口**已经存在**（`find_window` 立刻返回）。
+/// 刚启动的 explorer 进程要几十到几百毫秒才建出窗口，
+/// 立刻查必然查不到 —— 这也是原实现「有时」成功、有时失败的原因之一。
+///
+/// # 做法：轮询等窗口出现，再激活
+///
+/// 1. 按 `match` 轮询找窗口（最多 `wait_ms`）
+/// 2. 找到后 `ShowWindow(SW_SHOW)` + `SetForegroundWindow`
+/// 3. 用 `GetForegroundWindow` 回读确认，不假设成功
+///
+/// 返回是否**确认**拿到了前台。失败不报错 —— 窗口至少已经打开了。
+pub fn launch_then_foreground(
+    target: &str,
+    args: Option<&str>,
+    match_on: &kf_core::WinMatch,
+    wait_ms: u64,
+) -> Result<bool, String> {
+    shell_execute(target, args)?;
+    Ok(wait_and_foreground(match_on, wait_ms))
+}
+
+/// 等窗口出现并强制前台，**不启动任何东西**。
+///
+/// # 为什么要拆出来
+///
+/// `ActivateOrRun` 的策略层已经启动了程序（返回 `RunDecision::Ran`），
+/// 这时再调 `launch_then_foreground` 会**再启动一次** ——
+/// 用户会看到两个资源管理器窗口。
+///
+/// 拆开之后：启动路径用 `launch_then_foreground`（先启动再激活），
+/// 已启动路径用 `wait_and_foreground`（只激活）。
+pub fn wait_and_foreground(match_on: &kf_core::WinMatch, wait_ms: u64) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, SetForegroundWindow, ShowWindow, SW_SHOW,
+    };
+
+    // 🔴 轮询而不是 sleep 一个固定值：
+    //    explorer 建窗口的耗时波动很大（冷启动 vs 已有一个实例）。
+    //    固定等 300ms 在快的机器上白等，在慢的机器上不够。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+    let mut hwnd = None;
+    while std::time::Instant::now() < deadline {
+        if let Ok(Some(h)) = find_window(match_on, false) {
+            hwnd = Some(h);
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+
+    let Some(hwnd) = hwnd else {
+        // 窗口没出现（或被配置的匹配条件排除）—— 不算错，只是没得激活。
+        return false;
+    };
+
+    // SAFETY: hwnd 来自 EnumWindows，有效。
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        let _ = SetForegroundWindow(hwnd);
+    }
+
+    // 回读确认：SetForegroundWindow 会因前台锁静默失败。
+    for _ in 0..10 {
+        if unsafe { GetForegroundWindow() } == hwnd {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    false
 }
 
 /// 隐藏窗口是否够格被当作「要找的窗口」（AHK `FindHiddenWindows` 的谓词）。
@@ -2672,8 +2773,54 @@ impl Executor for WinExecutor {
         // 这里只是把 Executor 的调用转给策略层；真正的 5 层分支在
         // kf_core::runpolicy::activate_or_run，已由 16 条单测覆盖。
         let mut env = super::runenv::RealRunEnv::new(self.dry_run);
+
+        // 🔴 先留住匹配条件与后台标志 —— `a` 会被下面 consume。
+        let win_match = a.win_match.clone();
+        let run_in_background = a.run_in_background;
+
         // 参数已是打包好的结构体，原样下传。
-        kf_core::runpolicy::activate_or_run(&mut env, a).map_err(ExecError::Platform)
+        let decision =
+            kf_core::runpolicy::activate_or_run(&mut env, a).map_err(ExecError::Platform)?;
+
+        // ── 新启动的程序补一次「强制前台」
+        //
+        // # 🔴 为什么 runpolicy 覆盖不到
+        //
+        // 策略层的 `activate_by_match` 只在**窗口已存在**时才激活。
+        // 新启动的进程要几十到几百毫秒才建窗口，策略层拿到 `Ran`
+        // 就返回了 —— 之后的窗口出现在后台还是前台，全看系统心情。
+        //
+        // 实测症状（2026-11-30）：命令框输入 `fe`，资源管理器**有时**在后台打开。
+        //
+        // # 🔴 这段只对 `Ran` 生效 —— 不改变「先激活已有窗口」的设计
+        //
+        // `runpolicy::activate_or_run` 的分支顺序（runpolicy.rs:176-234）：
+        //
+        //   1. 有窗口条件 → `activate_by_match` → `ActivatedByTitle`（**先激活已有**）
+        //   1b. 隐藏窗口 → `ActivatedByTitle`
+        //   2. 进程还在 → 按进程/等待/托盘 → 各种 `Activated*`
+        //   3. 程序没在运行 → **`Ran`** ← 只有这里会走到下面
+        //
+        // 所以「已开着资源管理器时 `fe` 激活旧窗口」这条**故意设计**
+        // （AHK `ActivateOrRun` 第 2 层的语义）完全不受影响：
+        // 那种情况在第 1 层就返回了，根本到不了这里。
+        //
+        // 反过来，能到 `Ran` 就说明**当前没有任何匹配窗口**，
+        // 此时 `wait_and_foreground` 找到的第一个必然是新窗口，
+        // 不存在「激活错窗口」的可能。
+        //
+        // # 为什么跳过 run_in_background
+        //
+        // 配置明确要求「后台运行」时，抢前台是**违背用户意图**的
+        // （AHK 的 `runInBackground` 就是不让焦点、不显示窗口）。
+        if matches!(decision, kf_core::runpolicy::RunDecision::Ran)
+            && !run_in_background
+            && !win_match.is_empty()
+        {
+            // 只激活，不重复启动（程序已由策略层启动了）。
+            wait_and_foreground(&win_match, 1500);
+        }
+        Ok(decision)
     }
 
     fn window_action(&mut self, action: WindowActionId) -> Result<(), ExecError> {
