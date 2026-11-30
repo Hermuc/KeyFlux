@@ -232,6 +232,28 @@ check-plugins-mirror:
 check-vendor:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- check-vendor-hashes'
 
+# check-vendor-patch: 补丁文件「勿改」门禁 —— check-vendor 的补充，不是重复。
+#
+#   两者守护的对象不同：
+#
+#   | 门禁 | 守护什么 | 漂移时的信息量 |
+#   |---|---|---|
+#   | `check-vendor`       | 整棵 vendor 树 + 4 个单文件 | 只说「树变了」 |
+#   | `check-vendor-patch` | PATCHES.md 第三节的 8 个补丁文件 | 说「哪个补丁文件变了」 |
+#
+#   为什么需要后者：`PATCHES.md:8-10` 自述这些补丁「对编译器、测试、CI 全都是不可见的」
+#   （依赖 crate 被 `--cap-lints allow`，且没有任何闸门比对上游）。补丁丢了或被覆盖不会有
+#   任何提示 —— 而整树哈希只能告诉你「有东西变了」，分不清是上游内容还是我们的补丁。
+#
+#   2026-11-30 接入：此前这个脚本存在但**没有任何门禁调用它**，只能手动跑。
+#   实测它是有效的：P9 补丁（`cb4254b`）改了 2 个文件，`check-vendor` 只报「树漂移」，
+#   而这个脚本能精确指出是哪 8 个受保护文件之一。
+#
+#   有意变更补丁后：`pwsh -NoProfile -File tools/check-vendor-patch.ps1 -Update` 重录，
+#   并在提交里说明原因（与 `check-vendor` 的 `-Write` 同一纪律）。
+check-vendor-patch:
+	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/check-vendor-patch.ps1
+
 # sync-plugin-mirror: 把**唯一手改点** plugins/examples 单向同步到发布源 data/plugins。
 #   让「同步」从口头约定变成一条可执行、可自验的动作（跑完立即复验门禁）。
 #   /MIR 是有意的：官方插件目录就该是 examples 的精确镜像。
@@ -301,7 +323,7 @@ check-fuzzy:
 #         /Validate 校验这一份; 再复制一份回仓库 bin/ 供 oracle.ps1 用 (它硬编码读 $repo\bin\KeyFlux.ahk)。
 #   注: 生成幂等 (同一 config ⇒ 同一字节, 已用 SHA256 验证), 不改变运行时行为;
 #       唯一新增约束是校验期间实例不应正持锁写入同一文件 (deploy 流程本就要求先关窗)。
-check: sync-templates check-freshness lint lint-ahk-style check-texttypes check-hooks check-fuzzy check-plugins-mirror check-vendor check-command-input check-engine sync-plugins | check-deploy-tree $(OUT_DIR)
+check: sync-templates check-freshness lint lint-ahk-style check-texttypes check-hooks check-fuzzy check-plugins-mirror check-vendor check-vendor-patch check-command-input check-engine sync-plugins | check-deploy-tree $(OUT_DIR)
 	@mkdir -p "$(DEPLOY_DIR)/bin"
 	MSYS_NO_PATHCONV=1 bin/settings.exe GenerateAHK "$(CHECK_CONFIG)" ./templates/keyflux.tmpl "$(DEPLOY_DIR)/bin/KeyFlux.ahk"
 	cp "$(DEPLOY_DIR)/bin/KeyFlux.ahk" ./bin/KeyFlux.ahk
@@ -488,4 +510,4 @@ deploy: buildClientReactor kf-engine check sync-out
 verify-deploy:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- verify-deploy'
 
-.PHONY: ahk lint-ahk-style sync-templates buildClientReactor copyFiles upload build check check-texttypes check-hooks check-ime check-fuzzy check-plugins-mirror check-vendor check-command-input check-engine sync-plugin-mirror analyzers lint sync-out sync-plugins patch-commandinput check-commandinput-patch command-input kf-engine out deploy verify-deploy check-freshness check-upstream check-deps parity api-parity check-deploy-tree
+.PHONY: ahk lint-ahk-style sync-templates buildClientReactor copyFiles upload build check check-texttypes check-hooks check-ime check-fuzzy check-plugins-mirror check-vendor check-vendor-patch check-command-input check-engine sync-plugin-mirror analyzers lint sync-out sync-plugins patch-commandinput check-commandinput-patch command-input kf-engine out deploy verify-deploy check-freshness check-upstream check-deps parity api-parity check-deploy-tree

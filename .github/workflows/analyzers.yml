@@ -305,3 +305,9 @@ jobs:
 
       - name: 'make check-vendor (vendored third-party content unchanged)'
         run: make check-vendor
+
+      # check-vendor 只说「树变了」，这个说「哪个补丁文件变了」。
+      # PATCHES.md:8-10 自述补丁对编译器/测试/CI 全都不可见 ⇒ 丢了不会有任何信号。
+      # 2026-11-30 接入：此前该脚本存在但没有任何门禁调用它。
+      - name: 'make check-vendor-patch (the 8 patched files are intact)'
+        run: make check-vendor-patch
