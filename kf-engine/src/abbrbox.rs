@@ -116,10 +116,27 @@ impl AbbrBox {
     }
 
     /// 取走打开请求并返回作用域；无请求返回 `None`。
+    ///
+    /// # 🔴 同时清掉上一次会话遗留的收尾/取消标志
+    ///
+    /// `close` / `cancel` 是「一次性请求位」，但它们的消费点（主循环的
+    /// `take_close` / `take_cancel`）和设置点不总在同一轮里成对出现：
+    /// 上一轮会话收尾时置位、下一轮才轮到主循环消费，中间若又开了一次会话，
+    /// 新会话**刚弹出就被这条陈旧的 close 关掉**。
+    ///
+    /// 实测（2026-11-30）：输入完整命令 `fe` 的最后一个字母 `e` 时，
+    /// 引擎日志在同一毫秒出现 `DOWN vk=0x45` 与 `[close] take_close`，
+    /// 命令框在 30ms 的 `FINISH_DELAY_MS` 走完之前就被隐藏 ——
+    /// 用户看到「最后一个字母输入的瞬间命令框就关闭并执行了」。
+    ///
+    /// 每次开新会话都是一个干净的开始，旧请求不该跨会话存活。
     pub fn take_open(&self) -> Option<&'static str> {
         if !self.open.swap(false, Ordering::SeqCst) {
             return None;
         }
+        // 新会话：丢掉上一轮遗留的收尾请求。
+        self.close.store(false, Ordering::SeqCst);
+        self.cancel.store(false, Ordering::SeqCst);
         let scope = match self.scope.lock() {
             Ok(mut g) => {
                 let v = *g;

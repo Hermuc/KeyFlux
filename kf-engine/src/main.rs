@@ -48,6 +48,7 @@ use std::time::{Duration, Instant};
 
 mod actionhost;
 mod audio;
+mod boxlifecycle;
 mod brightness;
 mod brightnesspanel;
 mod collecttext;
@@ -2277,7 +2278,12 @@ fn main() {
         Err(e) => println!("  ! {e}（缩写会话将不可用）"),
     }
 
-    let mut pending_abbr: Option<(String, String, Instant)> = None;
+    // 🔴 命令框生命周期的**唯一状态机**。
+    //
+    // 关闭判定原先散落在四处（cancel / close / 再按引导键 / 执行后 hide），
+    // 彼此不知情，修一处就被另一处抢先 —— 这就是那个 bug 修了六轮的根因。
+    // 现在全部收进 `boxlifecycle::decide`，主循环只喂输入、执行动作。
+    let mut box_life = boxlifecycle::BoxLifecycle::new();
     // 动作线程请求开启缩写会话时置位（钩子回调不能直接动命令框）
     // 会话由 EnterCapslockAbbr 触发，见下方主循环。
     while win_impl::running() {
@@ -2664,19 +2670,13 @@ fn main() {
             crate::hooklog::push("  · IME 已切 PassThrough（停投递，物理键透传）".to_string());
         }
 
-        // 🔴 用户主动取消：走 `cancel()`（0x403）—— 有 cancel 音效。
-        if abbrbox::ABBR.take_cancel() {
-            let _ = commandbox::cancel();
-            abbr_session.end();
-            esearchcmd::esearch_end();
-            end_ime_session(&mut ime_host, &mut ime_guard, &mut echo_mode);
-        }
-        if abbrbox::ABBR.take_close() {
-            let _ = commandbox::hide();
-            abbr_session.end();
-            esearchcmd::esearch_end();
-            end_ime_session(&mut ime_host, &mut ime_guard, &mut echo_mode);
-        }
+        // 收尾请求先**只取标志**，不在这里执行 ——
+        // 真正的关闭决策统一交给本轮末尾的 `box_life.decide()`（见「命令框生命周期」段）。
+        //
+        // 原先这里是两段独立的 `if`，各自 `cancel()` / `hide()`；
+        // 与「再按引导键」那条判定互不知情，是本次 bug 的成因之一。
+        let close_req = abbrbox::ABBR.take_close();
+        let cancel_req = abbrbox::ABBR.take_cancel();
 
         // 🔴 待退出标记必须在 `ABBR_OPEN_REQUESTED` **之后**消费（Round 84）。
         //
@@ -2754,45 +2754,16 @@ fn main() {
             mouse_tip.hide(&mut mouse_tip_renderer);
         }
 
-        // 🔴 用户再次按同一个引导键 → 关闭命令框（Round 89e）。
+        // 🔴 关闭判定已收敛到 `box_life.decide()`（本轮末尾统一处理）。
         //
-        // gate 的「同键再按」分支返回 `SwallowExitAndRun { action_id: "" }`
-        // （空动作 id = 只退出不跑动作），模式栈已经弹回去了。
-        // 但命令框是我们自己开的，gate 不知道它的存在 —— 这里收尾。
+        // 这里原先是一整段「再按引导键 → cancel()」的独立判定，条件是
+        // `is_visible() && gate_depth() <= 1`。它与上面的 `take_close()`、
+        // 下面的「执行后 hide()」互不知情，三者会在同一轮里抢着关框 ——
+        // 这就是「输入完整命令后框立刻消失」的直接成因。
         //
-        // 判据用 `ABBR_BOX_VISIBLE` 而不是 `is_active()`：
-        //   `singlePress` 在抬起时执行，那一刻会话刚 `begin()` 还没结束，
-        //   `is_active()` 为 true，用它会把刚弹出的框立刻关掉（实测句柄恒 0）。
-        // 🔴 `!just_exited_mode`：出栈的那一轮不关框。
-        //
-        // 没有这个条件时，`CapsLock` 单击会「弹出即关闭」—— 框的存活时间
-        // 短于一次渲染，用户看不到框也听不到 show 音效。
-        if !just_exited_mode && abbrbox::ABBR.is_visible() && win_impl::gate_depth() <= 1 {
-            // 🔴 用 `cancel()`（0x403）而不是 `hide()`（0x402）。
-            //
-            //    用户反馈「关闭时没有音效，应该和弹出时的不同」。协议里这两条
-            //    消息本来就有区别（`command-input/src/protocol.rs:230-240`）：
-            //
-            //      0x402 HideFade   → 淡出隐藏，**无音效**
-            //      0x403 CancelHide → **cancel 音效** + 立即隐藏 + 收起列表
-            //
-            //    AHK 侧的分工（`type9_keyflux.ahk:77-96`）：
-            //      EndKey（Esc / 用户取消）→ CANCEL_COMMAND_INPUT，有音效
-            //      普通收尾（命中执行完）  → HIDE_COMMAND_INPUT，无音效
-            //
-            //    再按一次 CapsLock 的意图是「我不要了」—— 语义上等于取消，走 cancel。
-            //    AHK 里这个动作不存在（它阻塞在 `Wait()` 里，再按 CapsLock 进不来），
-            //    所以这条路径的语义由我们定义。
-            let _ = commandbox::cancel();
-            abbr_session.end();
-            // IME 与提示窗的收尾交给既有的 `ABBR_CLOSE_REQUESTED` 路径 ——
-            // 它们需要 `ImeInputHost` / `TipState` 的可变借用，这里拿不到。
-            // 命令框关掉后用户已经看到结果，那两个是锦上添花。
-            abbrbox::ABBR.request_close();
-            abbrbox::ABBR.mark_hidden();
-            abbrbox::ABBR.clear_focus();
-            println!("  -> 关闭命令框（再次按引导键）");
-        }
+        // 现在这里**什么都不做**：所有观察值（visible / gate_depth /
+        // just_exited_mode / 待收尾命令）都交给 `decide` 统一裁决。
+        let _ = &mut just_exited_mode;
 
         // ── 托盘菜单命令
         //
@@ -2999,14 +2970,9 @@ fn main() {
                         //    「天蓝色列表什么鬼，AHK 版根本没有」。
                     }
                     kf_core::session::CharEffect::Pending { scope, command } => {
-                        pending_abbr = Some((
-                            scope,
-                            command,
-                            Instant::now()
-                                + std::time::Duration::from_millis(
-                                    kf_core::session::FINISH_DELAY_MS,
-                                ),
-                        ));
+                        // 登记到唯一状态机：到期后由 `decide()` 返回 ExecutePending。
+                        let now_ms = started.elapsed().as_millis() as u64;
+                        box_life.schedule_execute(scope, command, now_ms);
                     }
                     kf_core::session::CharEffect::Continue => {}
                 }
@@ -3020,43 +2986,74 @@ fn main() {
             // scope 取当前会话的：候选本来就是在这个作用域里查出来的。
             if let Some(cmd) = abbrbox::ABBR.take_submit() {
                 crate::hooklog::push(format!("  ▶ 回车提交候选 [{abbr_scope}:{cmd}]"));
-                pending_abbr = Some((abbr_scope.to_string(), cmd, Instant::now()));
+                // 立即执行，不等 FINISH_DELAY_MS —— 用户已经用回车确认过了。
+                box_life.execute_now(abbr_scope.to_string(), cmd);
             }
 
-            // 到点则执行待收尾命令
-            let due_now = match &pending_abbr {
-                Some((_, _, due)) => Instant::now() >= *due,
-                None => false,
-            };
-            if due_now {
-                if let Some((scope, cmd, _)) = pending_abbr.take() {
-                    // 🔴 键是 `{scope}:{cmd}:{idx}`，**不是**裸命令。
-                    //
-                    //    旧写法 `find(|(c, _)| *c == cmd)` 拿 `cw` 比 `capslock:cw:0`，
-                    //    永远查不到 ⇒ 只走到 `hide()`，用户看到「输了命令只关框、不执行」
-                    //    （2026-11-29 实测）。
-                    //
-                    //    另外 AHK 的 `CommandResolver.Register` 收的是**动作数组**，
-                    //    `Resolve` 按序跑完全部 step —— 所以这里也要按 idx 顺序全跑。
-                    let ids = kf_core::commandresolver::action_ids_for(&abbr_actions, &scope, &cmd);
-                    crate::hooklog::push(format!(
-                        "  ▶ 执行缩写 [{scope}:{cmd}]（{} 个动作）",
-                        ids.len()
-                    ));
-                    if ids.is_empty() {
-                        crate::hooklog::push(format!("  ✗ 找不到缩写动作: {scope}:{cmd}"));
-                    } else {
-                        for id in &ids {
-                            if let Err(e) = run_action_by_id(id, &cfg) {
-                                crate::hooklog::push(format!("  ✗ 缩写执行失败 [{id}]: {e}"));
+            // ── 命令框生命周期：**唯一决策点**
+            //
+            // 关闭判定原先散落在四处（cancel / close / 再按引导键 / 执行后 hide），
+            // 彼此不知情，修一处就被另一处抢先 —— 那个 bug 修六轮的根因。
+            // 现在只在这里裁决，其余位置只提供观察值。
+            {
+                let now_ms = started.elapsed().as_millis() as u64;
+                let input = boxlifecycle::BoxInput {
+                    cancel_requested: cancel_req,
+                    close_requested: close_req,
+                    visible: abbrbox::ABBR.is_visible(),
+                    gate_depth: win_impl::gate_depth(),
+                    just_exited_mode,
+                    session_active: abbr_session.is_active(),
+                };
+                match box_life.decide(&input, now_ms) {
+                    boxlifecycle::BoxAction::None => {}
+                    boxlifecycle::BoxAction::Close(reason) => {
+                        crate::hooklog::push(format!("  [close] {reason:?}"));
+                        if reason.plays_cancel_sound() {
+                            let _ = commandbox::cancel();
+                        } else {
+                            let _ = commandbox::hide();
+                        }
+                        abbr_session.end();
+                        esearchcmd::esearch_end();
+                        end_ime_session(&mut ime_host, &mut ime_guard, &mut echo_mode);
+                        hide_tip(&mut tip, &mut tip_renderer);
+                    }
+                    boxlifecycle::BoxAction::ExecutePending { scope, command } => {
+                        // 从状态机取走，避免下一轮重复执行。
+                        let _ = box_life.take_pending();
+                        // 🔴 键是 `{scope}:{cmd}:{idx}`，**不是**裸命令。
+                        //
+                        //    旧写法 `find(|(c, _)| *c == cmd)` 拿 `cw` 比 `capslock:cw:0`，
+                        //    永远查不到 ⇒ 只走到 `hide()`，用户看到「输了命令只关框、不执行」。
+                        //
+                        //    另外 AHK 的 `CommandResolver.Register` 收的是**动作数组**，
+                        //    `Resolve` 按序跑完全部 step —— 所以这里也要按 idx 顺序全跑。
+                        let ids = kf_core::commandresolver::action_ids_for(
+                            &abbr_actions,
+                            &scope,
+                            &command,
+                        );
+                        crate::hooklog::push(format!(
+                            "  ▶ 执行缩写 [{scope}:{command}]（{} 个动作）",
+                            ids.len()
+                        ));
+                        if ids.is_empty() {
+                            crate::hooklog::push(format!("  ✗ 找不到缩写动作: {scope}:{command}"));
+                        } else {
+                            for id in &ids {
+                                if let Err(e) = run_action_by_id(id, &cfg) {
+                                    crate::hooklog::push(format!("  ✗ 缩写执行失败 [{id}]: {e}"));
+                                }
                             }
                         }
+                        // 执行完再关：`Finished` 走 0x402（无音效）。
+                        let _ = commandbox::hide();
+                        abbr_session.end();
+                        esearchcmd::esearch_end();
+                        end_ime_session(&mut ime_host, &mut ime_guard, &mut echo_mode);
+                        hide_tip(&mut tip, &mut tip_renderer);
                     }
-                    let _ = commandbox::hide();
-                    abbr_session.end();
-                    end_ime_session(&mut ime_host, &mut ime_guard, &mut echo_mode);
-                    // 提示窗与会话同生共死：留着会在下次会话里显示过期候选。
-                    hide_tip(&mut tip, &mut tip_renderer);
                 }
             }
         }
