@@ -7,9 +7,8 @@
   "description": "在命令框里按下前置键 (默认空格), 用 Everything 搜索当前选中的文字; 搜索结果在命令框正下方以下拉列表展示, 可用 ↑↓ 选择、回车打开。Everything 未运行时自动拉起。",
   "author": "KeyFlux",
   "entry": {
-    "kind": "script",
-    "file": "main.ahk",
-    "func": "EverythingSearchMain"
+    "kind": "lua",
+    "file": "main.lua"
   },
   "permissions": [
     "selection",

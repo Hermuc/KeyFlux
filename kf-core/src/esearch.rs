@@ -133,6 +133,43 @@ fn guess_plugin_es_paths(from: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// 构造 `es.exe` 的参数表（纯函数，可单测）。
+///
+/// # 🔴 为什么单独抽出来
+///
+/// `-n <max>` 是**必须**的：不带上限时英文短词会导出数万条
+/// （实测 `"ge"` = 72,870 条 / 9.4 MB），逐行处理会拖死引擎线程。
+///
+/// 这条约束原来由一个 AHK 探针守护（`max_results_probe.ahk`）。
+/// AHK 退场后探针被删 —— 若这里没有对应测试，就是**净损失**。
+/// 抽成纯函数后可以直接断言参数表，不需要真的启动 es.exe。
+///
+/// # 参数顺序不能变
+///
+/// `-sort` 必须在检索词**之前**：`normalize_query` 可能给检索词前置 `--`，
+/// es.exe 把 `--` 之后的一切当位置参数 —— 排在后面的 `-sort` 会被当成
+/// 要搜索的文字。顺序错了不会报错，只会**搜不到东西**。
+fn build_es_args(
+    max: u32,
+    sort: Option<&crate::essort::EsSortArgs>,
+    normalized: &str,
+) -> Vec<String> {
+    let mut argv: Vec<String> = vec![
+        "-n".to_string(),
+        max.to_string(),
+        // 只输出完整路径（一行一条），避免解析多列。
+        "-full-path-and-name".to_string(),
+    ];
+    if let Some(s) = sort {
+        argv.extend(s.to_args());
+    }
+    // `--` 已在 `normalize_query` 里按需前置，这里作为**单个参数**传入。
+    // es.exe 把 `-- -setup` 视为一个位置参数（含空格），
+    // 与 AHK 拼命令行 `-- "-setup"` 等价。
+    argv.push(normalized.to_string());
+    argv
+}
+
 /// 把用户输入的检索词归一成 es.exe 能安全接受的形式。
 ///
 /// 对应 `EverythingProviders.ahk:246-254` 的 `_QuerySuffix`：
@@ -268,19 +305,7 @@ pub fn query_es_sorted(
     // 变成检索词的一部分，被当成要搜索的文字。
     //
     // 所以先攒参数再一次性 `args()`，而不是边算边 `arg()`。
-    let mut argv: Vec<String> = vec![
-        "-n".to_string(),
-        max.to_string(),
-        // 只输出完整路径（一行一条），避免解析多列。
-        "-full-path-and-name".to_string(),
-    ];
-    if let Some(s) = sort {
-        argv.extend(s.to_args());
-    }
-    // `--` 已在 `normalize_query` 里按需前置，这里作为**单个参数**传入。
-    // es.exe 把 `-- -setup` 视为一个位置参数（含空格），
-    // 与 AHK 拼命令行 `-- "-setup"` 等价。
-    argv.push(normalized);
+    let argv = build_es_args(max, sort.as_ref(), &normalized);
 
     let mut cmd = Command::new(es);
     cmd.args(&argv)
@@ -600,5 +625,43 @@ mod tests {
         assert_eq!(found.unwrap(), custom, "配置的路径优先");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 🔴 `-n <max>` 必须出现在参数表里 —— 这是「英文短词导出数万条」
+    /// 那次事故的守门测试。
+    ///
+    /// 原来由 `data/plugins/everything_search/tests/max_results_probe.ahk` 守护。
+    /// AHK 退场、探针删除后，这条测试接替它。
+    #[test]
+    fn args_always_carry_result_limit() {
+        let a = build_es_args(1000, None, "ge");
+        assert_eq!(a[0], "-n", "第一个参数必须是 -n");
+        assert_eq!(a[1], "1000", "-n 后面跟条数");
+        assert!(a.contains(&"-full-path-and-name".to_string()));
+
+        // 不同上限都要正确带入
+        let b = build_es_args(3, None, "x");
+        assert_eq!(b[1], "3");
+        let c = build_es_args(kf_max(), None, "y");
+        assert_eq!(c[1], kf_max().to_string());
+    }
+
+    fn kf_max() -> u32 {
+        crate::esession::MAX_RESULTS
+    }
+
+    /// 🔴 检索词必须是**最后一个**参数。
+    ///
+    /// 顺序错了不会报错，只会搜不到东西：`normalize_query` 可能前置 `--`，
+    /// es.exe 把 `--` 之后的一切当位置参数 —— 排在检索词后面的开关
+    /// 会被当成要搜索的文字。
+    #[test]
+    fn query_is_always_the_last_argument() {
+        let a = build_es_args(100, None, "-- -setup");
+        assert_eq!(a.last().unwrap(), "-- -setup");
+        assert_eq!(a.len(), 4, "-n/100/-full-path-and-name/检索词");
+
+        let b = build_es_args(100, None, "普通词");
+        assert_eq!(b.last().unwrap(), "普通词");
     }
 }
