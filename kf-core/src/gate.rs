@@ -581,6 +581,27 @@ impl Gate {
             // 不补发就等于吞键。
             KeyOutcome::SwallowAndReplay { vk } => Decision::SwallowAndReplay { vk },
             KeyOutcome::PassAndReplay { vk } => Decision::PassAndReplay { vk },
+            // 🔴🔴 `ExitMode` 必须**真的退出模式**（2026-11-30 实测事故）。
+            //
+            // `LeaderMachine::on_tick` 在「引导键 Up 事件丢失、按住超过
+            // `SINGLE_PRESS_MS * 4`（约 1.8s）」时返回 `ExitMode` 作为兜底。
+            //
+            // 这里曾经是 `_ => Decision::Pass`，把 `ExitMode` 吞掉：
+            // `LeaderMachine` 的状态回 Idle 了，但 `ModeRegistry` 的模式栈和
+            // `self.in_mode` **没退** ⇒ 引擎认为「还在模式里」，
+            // 之后**每一个按键**都进模式判断。
+            //
+            // 用户症状：「浏览器输入框里无法输入文字，被命令框拦截，
+            //           但我没打开命令框」——模式栈卡在 Command 模式。
+            //
+            // 重启引擎能恢复（状态是内存里的），所以极易被误判为「偶发」。
+            KeyOutcome::ExitMode { mode, single_press } => {
+                self.registry.exit();
+                self.in_mode = self.registry.depth() > 1;
+                // 兜底退出不该触发 singlePress 动作（那是用户主动单击的语义）。
+                let _ = (mode, single_press);
+                Decision::Pass
+            }
             _ => Decision::Pass,
         }
     }
@@ -1376,5 +1397,38 @@ mod tests {
         assert_eq!(d.replay_vk(), Some(0x46), "必须能取出要补发的 f");
         assert!(!d.blocks(), "当前键 q 要放行");
         assert!(!g.in_mode(), "应已退出模式");
+    }
+
+    // ═══ 2026-11-30 事故：模式栈卡住导致全键盘被拦 ═══
+
+    /// `on_tick` 收到 `ExitMode` 时必须真的退出模式栈。
+    ///
+    /// # 守的是什么
+    ///
+    /// 用户实测：「浏览器输入框里无法输入文字，被命令框拦截，但我没打开命令框」。
+    /// 重启引擎后恢复，极易被误判为偶发。
+    ///
+    /// 根因：`LeaderMachine::on_tick` 在「Up 事件丢失、按住超过 1.8s」时
+    /// 返回 `ExitMode` 兜底，而 `gate.on_tick` 用 `_ => Decision::Pass`
+    /// 把它吞掉 —— `LeaderMachine` 回 Idle 了，但 `ModeRegistry` 的
+    /// 模式栈和 `in_mode` 没退 ⇒ 之后每个按键都进模式判断。
+    #[test]
+    fn tick_exit_mode_actually_leaves_the_mode() {
+        let mut g = Gate::new();
+        let m = g.registry.add_mode();
+        g.leader.bind_leader(VK_CAPS, m); // delay=0 ⇒ 按下立刻进模式
+
+        // 按下 CapsLock：进模式
+        g.decide(down(VK_CAPS, 0), Mods::default());
+        assert!(g.in_mode(), "按下引导键后应在模式内");
+
+        // 模拟「Up 事件丢失」：不送 Up，直接推进到兜底阈值之后
+        let far = crate::hotkey::SINGLE_PRESS_MS * 10;
+        g.on_tick(far);
+
+        assert!(
+            !g.in_mode(),
+            "兜底 ExitMode 必须真的退出模式栈，否则全键盘被拦"
+        );
     }
 }
