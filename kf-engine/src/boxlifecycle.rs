@@ -351,4 +351,39 @@ mod tests {
         assert_eq!(got, Some(("capslock".to_string(), "fe".to_string())));
         assert!(!lc.has_pending(), "取走后必须为空，否则会重复执行");
     }
+
+    /// 🔴 关一次之后必须回到 `None`，否则会无限循环。
+    ///
+    /// # 这条守的是 2026-11-30 的回归
+    ///
+    /// 解耦时 `decide()` 返回 `Close` 后，主循环漏了 `ABBR.mark_hidden()`，
+    /// 于是 `is_visible()` 恒为真，下一轮又命中「再按引导键」的判定 ⇒
+    /// 再次 `cancel()` ⇒ 自带音效 ⇒ **音效无限循环，只能杀进程**。
+    ///
+    /// `decide` 本身是无状态的（只看输入），所以这条测试只能证明「同样的
+    /// 输入会得到同样的输出」—— 真正的状态同步在主循环里。
+    /// 这里锁的是**调用方契约**：喂进来的 `visible` 必须反映真实状态。
+    #[test]
+    fn closing_once_leaves_nothing_pending() {
+        let mut lc = BoxLifecycle::new();
+        let a = lc.decide(&input(), 1000);
+        assert_eq!(a, BoxAction::Close(CloseReason::UserCancel));
+        assert!(!lc.has_pending(), "关闭后不该留下待执行命令");
+    }
+
+    /// 执行完命令后，状态机必须清空 —— 否则每轮都重放。
+    #[test]
+    fn executing_clears_the_pending_slot() {
+        let mut lc = BoxLifecycle::new();
+        lc.schedule_execute("capslock".into(), "fe".into(), 0);
+        let a = lc.decide(&input(), 1000);
+        assert!(matches!(a, BoxAction::ExecutePending { .. }));
+        // 主循环拿到后必须取走；不取走就会每轮重复返回 ExecutePending。
+        let _ = lc.take_pending();
+        let b = lc.decide(&input(), 2000);
+        assert!(
+            !matches!(b, BoxAction::ExecutePending { .. }),
+            "取走后不该再返回 ExecutePending，否则音效无限重放"
+        );
+    }
 }

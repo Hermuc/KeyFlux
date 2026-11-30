@@ -46,6 +46,7 @@ use std::sync::mpsc::{self, Sender};
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
+mod abbrhints;
 mod actionhost;
 mod audio;
 mod boxlifecycle;
@@ -1303,8 +1304,35 @@ fn build_mode_tables(
     (registry, leader, mode_names)
 }
 
+/// 引擎 exe 所在目录。
+///
+/// 备注侧车 `abbr-hints.gen.txt` 与引擎 exe 同目录（设置面板生成时也写在那里）。
+fn exe_dir() -> std::path::PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_default()
+}
+
+/// 备注该取中文列还是英文列。
+///
+/// 侧车里中英两列都写（生成时的界面语言不一定是用户以后用的语言）。
+/// 这里按**系统 UI 语言**挑，与 AHK 的 `SysLangIsChinese()` 同一判据：
+/// 主语言 ID 为中文（0x04）就取中文列。
+///
+/// 取不到就默认中文 —— 本项目的用户是中文环境，且英文列在多数条目里
+/// 是同一串（见侧车实际内容：`dm 打开「 KeyFlux 」文件夹` 两列相同）。
+fn prefer_chinese_note() -> bool {
+    use windows::Win32::Globalization::{GetSystemDefaultLangID, GetUserDefaultLangID};
+    // SAFETY: 两个函数都只读系统状态，无参数、无副作用。
+    let (sys, user) = unsafe { (GetSystemDefaultLangID(), GetUserDefaultLangID()) };
+    // 低 10 位是主语言 ID；0x04 = 中文。
+    let is_zh = |id: u16| id & 0x3FF == 0x04;
+    is_zh(user) || is_zh(sys)
+}
 fn build_abbr_tables(
     cfg: &LegacyConfig,
+    hints: &crate::abbrhints::HintTable,
 ) -> (
     kf_core::commandresolver::CommandTable,
     Vec<kf_core::abbrsuggest::RegisteredCommand>,
@@ -1343,10 +1371,19 @@ fn build_abbr_tables(
         }
 
         if table.register(scope, &cmd, steps) {
+            // 备注来自侧车 `abbr-hints.gen.txt`（设置面板生成）。
+            //
+            // 🔴 这里曾经写死 `String::new()`，导致候选列表右侧永远空白 ——
+            //    用户实测「下方匹配词右侧要有对应的备注」缺失。
+            //    侧车一直在生产树里，只是没人读它。
+            let note = hints
+                .get(&(scope.to_string(), cmd.clone()))
+                .cloned()
+                .unwrap_or_default();
             reg.push(kf_core::abbrsuggest::RegisteredCommand {
                 scope: scope.into(),
                 command: cmd.clone(),
-                note: String::new(),
+                note,
             });
             // 每个动作一条 id，供执行路径按序取用。
             for idx in 0..actions.len() {
@@ -2165,7 +2202,11 @@ fn main() {
     // 退出鼠标模式时把命令框正在显示的输入一起隐藏掉。
     let mut mouse_tip = mousetip::MouseTip::new();
     let mut mouse_tip_renderer = tipwin::WinTipRenderer::with_defaults();
-    let (abbr_table, abbr_registry, abbr_actions) = build_abbr_tables(&cfg);
+    // 备注侧车：与引擎 exe 同目录（设置面板生成时也写在那里）。
+    //
+    // 读不到就退化成空表 —— 候选列表只是没有备注，不影响任何功能。
+    let hints = crate::abbrhints::load(&exe_dir(), prefer_chinese_note());
+    let (abbr_table, abbr_registry, abbr_actions) = build_abbr_tables(&cfg, &hints);
     println!("  缩写命令: {} 条", abbr_table.len());
 
     // ── 插件加载（方案 A：编译进主程序）
@@ -3014,6 +3055,14 @@ fn main() {
                         } else {
                             let _ = commandbox::hide();
                         }
+                        // 🔴 **必须**同步引擎侧状态，否则 `is_visible()` 恒为真：
+                        //    下一轮 `decide()` 又命中「再按引导键」⇒ 再次 `cancel()`
+                        //    ⇒ 自带音效 ⇒ **无限循环，只能杀进程**。
+                        //
+                        //    这是 2026-11-30 解耦时引入的回归：原版这三行是有的
+                        //    （`279a8f0` 的 L2791-2793），重写时漏了。
+                        abbrbox::ABBR.mark_hidden();
+                        abbrbox::ABBR.clear_focus();
                         abbr_session.end();
                         esearchcmd::esearch_end();
                         end_ime_session(&mut ime_host, &mut ime_guard, &mut echo_mode);
@@ -3049,6 +3098,10 @@ fn main() {
                         }
                         // 执行完再关：`Finished` 走 0x402（无音效）。
                         let _ = commandbox::hide();
+                        // 🔴 同 Close 分支：不同步引擎侧状态会让 `is_visible()` 恒真，
+                        //    下一轮又命中判定，形成无限重放。
+                        abbrbox::ABBR.mark_hidden();
+                        abbrbox::ABBR.clear_focus();
                         abbr_session.end();
                         esearchcmd::esearch_end();
                         end_ime_session(&mut ime_host, &mut ime_guard, &mut echo_mode);
@@ -4477,7 +4530,7 @@ mod tests {
             }]
         }"#;
         let cfg = LegacyConfig::from_json(json).expect("测试配置应可解析");
-        let (table, _reg, ids) = build_abbr_tables(&cfg);
+        let (table, _reg, ids) = build_abbr_tables(&cfg, &Default::default());
 
         // 表里应有 aa
         let steps = table.get("capslock", "aa").expect("aa 应已注册");
@@ -4573,7 +4626,7 @@ mod tests {
             ]
         }"#;
         let cfg = LegacyConfig::from_json(json).expect("测试配置应可解析");
-        let (table, _reg, _ids) = build_abbr_tables(&cfg);
+        let (table, _reg, _ids) = build_abbr_tables(&cfg, &Default::default());
 
         assert!(
             table.get("capslock", "cw").is_some(),
