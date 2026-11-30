@@ -22,6 +22,30 @@
 //! | 其它 | 无 | ❌ 放行 |
 //!
 //! 🔴 最后一行最重要：**未命中必须放行**，否则用户键盘失灵。
+//!
+//! # 🔴 本模块的改动禁区
+//!
+//! 引导键 delay 窗口的完整不变量表在 [`crate::hotkey`] 模块文档顶部。
+//! 与**本模块**直接相关的有三条：
+//!
+//! | # | 不变量 | 破坏后的症状 | 守护测试 |
+//! |---|---|---|---|
+//! | 5 | `SwallowAndReplay` / `ExitModeAndReplay` 必须原样透传到 `Decision` | 吞成 `Pass` ⇒ `replay_vk()` 返回 None ⇒ **补发丢失、字母消失** | `tick_replay_request_is_not_swallowed` |
+//! | 7 | 单击引导键时，若 `singlePress` 是**单个按键**，走 `ExitModeAndReplay` 快速路径 | 绕回 `ACTIONS` 队列 ⇒ 实测 **16–437ms** 延迟 ⇒ 「单独点 f 卡一下」 | `unbound_key_in_mode_exits_and_replays_the_leader` |
+//! | 8 | 模式内未绑定的键：退出模式 + 补发引导键；但**守卫不满足**不退出 | 后者若也退出 ⇒ 窗口一不对就掉出模式，得重新按引导键 | `guarded_binding_is_blocked_when_condition_fails` |
+//!
+//! ## 关于第 7 条为什么不能「顺手统一成动作系统」
+//!
+//! `singlePress` 语义上确实是个动作（配置里是 `keysToSend: "{blind}{f}"`），
+//! 走动作系统「更统一」。但那条链路是：
+//!
+//! ```text
+//! 钩子入队 ACTIONS → 主循环 try_recv（每轮 sleep 5ms）→ SendInput
+//! ```
+//!
+//! 实测入队到执行 **16ms**，主循环忙时 **437ms**。而用户按 f 的期望是「立刻出字」。
+//! 所以单键形态走 `tap_vk` 快速补发，**组合键/文本仍走动作系统**
+//! （`binding::single_key_of_action` 负责判定，只认单键，宁可慢也不猜错）。
 
 use crate::hotkey::{KeyEvent, KeyOutcome, LeaderMachine, ModeRegistry, Mods};
 
@@ -383,13 +407,31 @@ impl Gate {
                 //
                 // 出栈交给调用方在动作执行之后做（见 Decision 的文档）。
                 if *single_press {
-                    // 🔴 快速路径：`singlePress` 是「单个按键」时直接补发，
-                    //    不走动作系统（2026-11-30 实测那条链路慢 16–437ms）。
+                    // 🔴 快速路径：`singlePress` 是「单个按键」时直接补发。
                     //
-                    // 语义与原来完全一致（都是「退出模式 + 发出那个键」），
-                    // 只是省掉 `ACTIONS` 队列 → 主循环轮询 → `SendInput`。
+                    // # 为什么必须绕过动作系统（2026-11-30 实测）
                     //
-                    // 组合键/文本形态仍走原路径 —— `single_press_of` 返回 None。
+                    // 动作链路：钩子入队 `ACTIONS` → 主循环 `try_recv`（每轮 sleep 5ms）
+                    // → `SendInput`。实测日志：
+                    //
+                    // ```text
+                    // 175171 ACT-QUEUE F 模式:singlePress
+                    // 175187 ACT-START F 模式:singlePress   ← 间隔 16ms
+                    // 181328 ACT-QUEUE F 模式:*b
+                    // 181765 ACT-START F 模式:*b            ← 主循环忙时 437ms
+                    // ```
+                    //
+                    // 而打字时走 `SwallowAndReplay` → `tap_vk`（`keybd_event`）约 0ms。
+                    // 同一个「按 f」两种手感 ⇒ 用户报「单独点 f 卡顿，打字不卡」。
+                    //
+                    // # 语义没有改变
+                    //
+                    // 原来 `SwallowExitAndRun` 由动作执行 `keysToSend: {blind}{f}`；
+                    // 现在 `ExitModeAndReplay` 直接补发同一个键。两者都是
+                    // 「退出模式 + 把那个键发出去」。
+                    //
+                    // ⚠️ 改动提示：不要为了「统一」把它改回动作系统。
+                    //    组合键/文本形态本来就仍走原路径 —— `single_press_of` 返回 None。
                     let mode_idx = self.registry.current_index();
                     if let Some(vk) = self.registry.single_press_of(mode_idx) {
                         // 先退出模式（与原逻辑一致：动作执行后才出栈，
