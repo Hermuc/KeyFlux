@@ -60,7 +60,7 @@ jobs:
             devtools/target
             kf-core/target
             kf-engine/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('config-ui-reactor/Cargo.lock', 'command-input/Cargo.lock', 'devtools/Cargo.lock', 'kf-core/Cargo.lock', 'kf-engine/Cargo.lock') }}
+          key: cargo-${{ runner.os }}-${{ hashFiles('config-ui-reactor/Cargo.lock', 'command-input/Cargo.lock', 'devtools/Cargo.lock', 'kf-core/Cargo.lock', 'kf-engine/Cargo.lock', 'launcher/Cargo.lock') }}
 
       - name: 'Cargo gates (fmt + clippy + test) -- config-ui-reactor (single source: tools/cargo-gates.ps1)'
         shell: pwsh
@@ -88,6 +88,13 @@ jobs:
       - name: 'Cargo gates (fmt + clippy + test) -- kf-engine (same single source)'
         shell: pwsh
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project kf-engine
+
+      # launcher = 用户双击的入口 KeyFlux.exe。它虽小（一个 schtasks 调用），
+      # 但**是用户唯一的启动路径** —— 编译不过等于程序打不开。
+      # 2026-11-30 接入：此前它在仓库里没有构建目标，也没有任何门禁。
+      - name: 'Cargo gates (fmt + clippy + test) -- launcher (same single source)'
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project launcher
 
   # 标识符冲突静态闸门 = `make lint`。
   #   AHK 大小写不敏感, 「局部变量遮蔽同名函数」是纯运行时崩溃, /Validate 查不出;

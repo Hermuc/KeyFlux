@@ -410,6 +410,10 @@ sync-plugins: | $(OUT_DIR)
 #      部署树 (实测把部署树命令框回退), 且随后 `patch-commandinput` 必失败 (哨兵不符, 见下)
 #      ⇒ make 在**破坏之后**才中断。/XF 后该路径整体消失, keycap patch 亦无重施必要。
 sync-out: sync-plugins | check-deploy-tree $(OUT_DIR)
+	# 🔴 启动器落在部署树**根目录**（用户双击的就是它），不是 bin/。
+	#    bin/ 的 '*.exe' 白名单 robocopy 碰不到根目录，所以单独一条。
+	@test -f launcher/target/release/KeyFlux.exe || (echo "[FAIL] 先跑 make launcher"; exit 1)
+	MSYS_NO_PATHCONV=1 cp launcher/target/release/KeyFlux.exe $(OUT_DIR)/KeyFlux.exe
 	@pwsh -NoProfile -Command '. ./tools/lib/kf-tools.ps1; Assert-KfEngineStopped; Write-Host "[ok] engine not running: bin/*.exe can be overwritten"'
 	MSYS_NO_PATHCONV=1 robocopy bin/lib $(OUT_DIR)/bin/lib /MIR /NFL /NDL /NJH /NJS; [ $$? -le 7 ]
 	MSYS_NO_PATHCONV=1 robocopy bin/templates $(OUT_DIR)/bin/templates /MIR /NFL /NDL /NJH /NJS; [ $$? -le 7 ]
@@ -471,6 +475,21 @@ kf-engine: check-engine
 	@test -f bin/kf-engine.exe || (echo "[FAIL] missing bin/kf-engine.exe"; exit 1)
 	@pwsh -NoProfile -Command 'Write-Host ("[ok] kf-engine -> bin/kf-engine.exe  md5=" + (Get-FileHash bin/kf-engine.exe -Algorithm MD5).Hash)'
 
+# launcher: 编译用户双击的入口 `KeyFlux.exe`（部署树**根目录**，不是 bin/）。
+#
+# 🔴 为什么不直接把 kf-engine.exe 改名成 KeyFlux.exe：
+#    引擎要装 WH_KEYBOARD_LL，必须高完整性令牌。普通进程 spawn 的子进程
+#    继承父令牌，装钩子会被 UIPI 拒绝。计划任务配了 RunLevel=HighestAvailable，
+#    只有经它拉起才拿得到 —— 所以启动器的职责是「触发计划任务」，不是「启动引擎」。
+#
+# 🔴 图标与版本信息由 launcher/build.rs 调 rc.exe 嵌入（PE 资源，不是文件旁的 .ico）。
+#    找不到 rc.exe 时 build.rs 会 warning 并跳过，**不让构建失败** —— 图标缺失
+#    不影响功能。但那样 exe 会是空白图标，用户会以为程序坏了，所以 CI 上要保证 SDK 在。
+launcher:
+	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (Test-Path ./config-ui-reactor/env.ps1) { . ./config-ui-reactor/env.ps1 }; cargo build --release --manifest-path launcher/Cargo.toml'
+	@test -f launcher/target/release/KeyFlux.exe || (echo "[FAIL] missing launcher/target/release/KeyFlux.exe"; exit 1)
+	@pwsh -NoProfile -Command 'Write-Host ("[ok] launcher -> launcher/target/release/KeyFlux.exe  md5=" + (Get-FileHash launcher/target/release/KeyFlux.exe -Algorithm MD5).Hash)'
+
 # check-engine: kf-core + kf-engine 的 fmt/clippy/test 闸门。
 # 🔴 由来 (2026-11-29 审计 BD-02): 装着全部钩子/执行/插件代码的两个 crate **从不**跑
 #    fmt/clippy/test —— .github/workflows/analyzers.yml 只覆盖 reactor + command-input,
@@ -501,7 +520,7 @@ out: sync-templates buildClientReactor sync-out
 #   (实测 make Error 1; 此时前置步骤其实已全部成功, 只是实例没被重启)。
 #   改为**单引号**包裹载荷 (与 buildClientAvalonia 的 i18n 校验行同款): 单引号阻断 sh 展开,
 #   make 的 $$ 折半后原样送进 pwsh; 载荷内只用双引号与 ASCII。
-deploy: buildClientReactor kf-engine check sync-out
+deploy: buildClientReactor kf-engine launcher check sync-out
 	@pwsh -NoProfile -Command '$$d=(Resolve-Path "$(OUT_DIR)").Path; Stop-Process -Name KeyFlux,KeyFlux-CommandInput -Force -ErrorAction SilentlyContinue; Start-Sleep 1; Start-Process (Join-Path $$d "KeyFlux.exe") -WorkingDirectory $$d'
 
 # verify-deploy: 部署「双腿」一致性机械校验 (多维度优化报告 #6)。
@@ -515,4 +534,4 @@ deploy: buildClientReactor kf-engine check sync-out
 verify-deploy:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- verify-deploy'
 
-.PHONY: ahk lint-ahk-style sync-templates buildClientReactor copyFiles upload build check check-texttypes check-hooks check-ime check-fuzzy check-plugins-mirror check-vendor check-vendor-patch check-command-input check-engine sync-plugin-mirror analyzers lint sync-out sync-plugins patch-commandinput check-commandinput-patch command-input kf-engine out deploy verify-deploy check-freshness check-upstream check-deps parity api-parity check-deploy-tree
+.PHONY: ahk lint-ahk-style sync-templates buildClientReactor copyFiles upload build check check-texttypes check-hooks check-ime check-fuzzy check-plugins-mirror check-vendor check-vendor-patch check-command-input check-engine sync-plugin-mirror analyzers lint sync-out sync-plugins patch-commandinput check-commandinput-patch command-input kf-engine launcher out deploy verify-deploy check-freshness check-upstream check-deps parity api-parity check-deploy-tree

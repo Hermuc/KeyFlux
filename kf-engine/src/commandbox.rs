@@ -54,7 +54,29 @@ pub const APP_RESULTS_SELECT: u32 = 0x0407;
 /// 收起结果列表（`config.rs:55`）。
 pub const APP_RESULTS_CLEAR: u32 = 0x0408;
 /// 显示搜索徽标（`config.rs:67`）。
+///
+/// 🔴 **wParam 必须带字形 ID**，不能是 0。
+///
+/// 命令框端 `protocol.rs:199-207` 的处理是：
+///
+/// ```text
+/// AppEvent::ShowBadge(glyph) => {
+///     if !badge::is_known(glyph) || st.badge == Some(glyph) {
+///         vec![]          // 未知字形 ⇒ 忽略（不崩、不重绘）
+///     } else { ... }
+/// }
+/// ```
+///
+/// 而 `badge::is_known` 只认 `GLYPH_MAGNIFIER = 1`。
+/// 曾经这里 `post(APP_BADGE_SHOW, 0, 0)` 传 wParam=0 —— 被当成未知字形静默忽略，
+/// 用户看到的就是「搜索能用，但放大镜徽标不出现」（2026-11-30 实测）。
 pub const APP_BADGE_SHOW: u32 = 0x040A;
+
+/// 放大镜徽标的字形 ID（命令框 `badge::GLYPH_MAGNIFIER`）。
+///
+/// 🔴 必须与 `command-input/src/badge.rs` 的常量保持一致。
+///    两处不同步 ⇒ 徽标静默不显示，且没有任何报错。
+pub const GLYPH_MAGNIFIER: u32 = 1;
 /// 隐藏搜索徽标（`config.rs:69`）。
 pub const APP_BADGE_HIDE: u32 = 0x040B;
 

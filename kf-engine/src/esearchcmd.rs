@@ -138,7 +138,13 @@ pub(crate) fn handle_esearch_char(ch: char) -> Option<()> {
     match intent {
         kf_core::esession::Intent::EnterSearch => {
             // 进搜索模式：激活命令框（摘 NOACTIVATE、自取前台焦点）、置徽标。
-            let _ = crate::commandbox::post(crate::commandbox::APP_BADGE_SHOW, 0, 0);
+            // 🔴 wParam 必须是字形 ID（`GLYPH_MAGNIFIER`），不能传 0。
+            //    命令框把 0 当作「未注册字形」静默忽略 ⇒ 徽标不显示。
+            let _ = crate::commandbox::post(
+                crate::commandbox::APP_BADGE_SHOW,
+                crate::commandbox::GLYPH_MAGNIFIER as usize,
+                0,
+            );
             // 🔴 不在这里调 `activate_search()` —— 前台锁已失效，调用静默失败。
             //    置标志，让**钩子回调**在下一次按键时发（那时本进程是前台）。
             ESEARCH_NEEDS_FOCUS.store(true, std::sync::atomic::Ordering::SeqCst);
