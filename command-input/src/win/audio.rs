@@ -89,6 +89,18 @@ impl WinmmSound {
             leak("keydown.wav"),
         ];
 
+        // 启动自检：4 个文件缺哪个就记哪个（只在缺失时写日志）。
+        //
+        // 这一条专治「部署漏文件」：`bin\sound\*.wav` 曾经不在 `make sync-out`
+        // 的 robocopy 白名单里（只带 *.ahk/*.exe/*.ps1/*.txt/*.dll），
+        // 新部署或重建部署树时整个 sound 目录不会过去 ⇒ 四个音效全哑。
+        for name in ["show.wav", "cancel.wav", "spaceKey.wav", "keydown.wav"] {
+            let p = resources::sound_file(exe_dir, name);
+            if !p.is_file() {
+                log_fail(&format!("missing: {}", p.display()));
+            }
+        }
+
         // 只启动一次播放线程（多实例时共用同一队列，音效仍然不打架）。
         let _ = TX.set(spawn_player());
 
@@ -111,16 +123,52 @@ fn spawn_player() -> SyncSender<Request> {
     tx
 }
 
-/// 同步播放一条音效（阻塞到播完）。失败静默（R24）。
+/// 音效诊断日志（**仅失败时写**，正常路径零开销）。
+///
+/// # 为什么需要
+///
+/// 音效这个 bug 反复复发过四轮（`06dd755` waveOut → `4f05576` 等播完 →
+/// `768c814` 回 PlaySoundW 队列）。每一轮都在改后端，但**没有任何可观测性**：
+/// `PlaySoundW` 失败被 `let _ =` 吞掉，文件缺失静默，`play()` 没被调用也看不出来。
+/// 结果是每次只能猜，猜完不知道对不对。
+///
+/// 四次失败面都不同，靠日志能一次分清：
+///
+/// | 日志内容 | 含义 |
+/// |---|---|
+/// | `missing: <path>` | 音效文件不在 exe 目录的 `sound\` 下（部署漏了） |
+/// | `PlaySoundW failed` | 文件在但播不出来（设备独占/格式问题） |
+/// | `queue full` | 播放线程卡住，队列积压 |
+/// | `TX not initialized` | `WinmmSound::new` 没跑过（装配问题） |
+/// | **日志为空** | `play()` 根本没被调用 —— 查协议/触发链路 |
+fn log_fail(msg: &str) {
+    use std::io::Write;
+    let path = std::env::temp_dir().join("kf-commandinput-sound.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+    {
+        let _ = writeln!(f, "{msg}");
+    }
+}
+
+/// 同步播放一条音效（阻塞到播完）。失败静默（R24），但**留痕**。
 fn play_blocking(path: &[u16]) {
     // SAFETY: path 以 NUL 结尾且为 `&'static`（播放期间必然有效）；
     // SND_SYNC 会等播完再返回，不依赖调用方栈上的数据。
-    unsafe {
-        let _ = PlaySoundW(
+    let ok = unsafe {
+        PlaySoundW(
             windows::core::PCWSTR::from_raw(path.as_ptr()),
             None,
             SND_FILENAME | SND_SYNC | SND_NODEFAULT,
-        );
+        )
+    };
+    if !ok.as_bool() {
+        // 路径是 UTF-16，转回可读串再记日志（只在失败时做，不影响热路径）。
+        let s = String::from_utf16_lossy(path);
+        let s = s.trim_end_matches('\0');
+        log_fail(&format!("PlaySoundW failed: {s}"));
     }
 }
 
@@ -135,8 +183,15 @@ impl SoundBackend for WinmmSound {
         let path = self.files[idx];
 
         // `try_send` 不阻塞：队列满就丢弃本次（音效是锦上添花，绝不拖慢输入）。
-        if let Some(tx) = TX.get() {
-            let _ = tx.try_send((key, path));
+        match TX.get() {
+            Some(tx) => {
+                if tx.try_send((key, path)).is_err() {
+                    // 队列满 = 播放线程卡住了（正常 8 条够连按十几次）。
+                    log_fail("queue full: 播放线程可能阻塞");
+                }
+            }
+            // 走到这里说明 `WinmmSound::new` 没执行过 —— 装配问题。
+            None => log_fail("TX not initialized"),
         }
     }
 }

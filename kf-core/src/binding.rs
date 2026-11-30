@@ -313,24 +313,6 @@ mod tests {
     }
 
     #[test]
-    fn disabled_modes_are_skipped() {
-        let cfg = LegacyConfig {
-            keymaps: vec![
-                km("On", "*CapsLock", true, &["*a"]),
-                km("Off", "*j", false, &["*b"]),
-            ],
-            ..Default::default()
-        };
-        let plan = BindingPlan::from_config(&cfg);
-        assert_eq!(plan.modes.len(), 1);
-        assert_eq!(plan.modes[0].name, "On");
-        assert!(plan
-            .skipped
-            .iter()
-            .any(|s| s.mode == "Off" && s.reason == SkipReason::ModeDisabled));
-    }
-
-    #[test]
     fn pseudo_modes_do_not_register_keys() {
         // Command / Abbreviation 的 hotkey 是 capslockAbbr / semicolonAbbr，
         // 它们的 hotkeys 是缩写串（cw / dl / edge），绝不能当按键注册

@@ -582,6 +582,15 @@ mod win_impl {
                             // 当前**根本不会执行**（`HotkeyGuard::allows` 在无守卫时直接返回）。
                             let win = hosts::current_window();
                             let d = gate.decide_with_window(ev, current_mods(), win.as_ref());
+                            // 🔴 音效/缩写会话排查用的判定诊断（`KF_DEBUG_DECIDE=1` 才生效）。
+                            //
+                            // 为什么需要：CapsLock 单击要产出 `CapsLock:singlePress` 才会
+                            // 触发 `EnterCapslockAbbr` → 打开命令框 → 有音效。这条链上任一环
+                            // 断掉，用户看到的现象都是「按 CapsLock 没声音」，而日志里
+                            // 只有「进入模式」—— 分不清是没判定、判错了、还是判对但没执行。
+                            //
+                            // 只打 Decision 的**变体名**（不含动作 id，避免字符串分配）：
+                            // 钩子回调里分配堆内存会推高耗时，逼近 LowLevelHooksTimeout。
                             // 诊断开关：`KF_DEBUG_DECIDE=1` 时打印每次判定的结果。
                             //
                             // 留着不是偷懒 —— 钩子路径的问题（模式不退出、动作不触发）
@@ -2698,7 +2707,31 @@ fn main() {
         //
         //    所以这里只在**会话不活跃**时执行模式出栈；会话活跃期间
         //    不清标志、不隐藏 —— 让 ABBR_CLOSE_REQUESTED 那条路径负责收尾。
+        // 🔴 本轮是否刚执行过「单击后的模式出栈」。
+        //
+        // # 为什么需要这个标记
+        //
+        // `CapsLock` 单击的动作序列是：
+        //   ① 钩子判 `SwallowExitAndRun { CapsLock:singlePress }`
+        //   ② `mark_pending_exit()` —— 记下「动作跑完后要出栈」
+        //   ③ 动作 `EnterCapslockAbbr` → `request_open` → 命令框弹出
+        //   ④ 本循环 `take_pending_exit()` → 出栈，`gate_depth` 从 2 变 1
+        //   ⑤ 紧接着下面那个「再按引导键就关框」的判定：`is_visible()` 为真、
+        //      `gate_depth() <= 1` 为真 ⇒ **刚弹出来的框被立刻关掉**。
+        //
+        // 用户看到的现象：按 CapsLock 什么都不发生（框闪一下就没了），
+        // 自然也没有 show 音效 —— 框的生命周期短到听不见。
+        //
+        // 根因是「出栈」与「关框」两个判定在同一轮里都成立，而它们的语义相反：
+        // 出栈是「这一击结束了，框留着等用户打字」，
+        // 关框是「用户又按了一次，不要了」。
+        //
+        // 修复：出栈的这一轮跳过关框判定。下一轮起 `pending_exit` 已消费，
+        // 用户再按 CapsLock 时 `gate_depth` 会走「同键再按」分支（深度先变 1），
+        // 那时才该关框。
+        let mut just_exited_mode = false;
         if !abbr_session.is_active() && win_impl::take_pending_exit() {
+            just_exited_mode = true;
             let depth = win_impl::gate_exit_mode();
             println!("  -> 退出模式 (深度 {depth})");
             // 🔴 T4-07：退出模式时收起鼠标提示窗。
@@ -2721,7 +2754,11 @@ fn main() {
         // 判据用 `ABBR_BOX_VISIBLE` 而不是 `is_active()`：
         //   `singlePress` 在抬起时执行，那一刻会话刚 `begin()` 还没结束，
         //   `is_active()` 为 true，用它会把刚弹出的框立刻关掉（实测句柄恒 0）。
-        if abbrbox::ABBR.is_visible() && win_impl::gate_depth() <= 1 {
+        // 🔴 `!just_exited_mode`：出栈的那一轮不关框。
+        //
+        // 没有这个条件时，`CapsLock` 单击会「弹出即关闭」—— 框的存活时间
+        // 短于一次渲染，用户看不到框也听不到 show 音效。
+        if !just_exited_mode && abbrbox::ABBR.is_visible() && win_impl::gate_depth() <= 1 {
             // 🔴 用 `cancel()`（0x403）而不是 `hide()`（0x402）。
             //
             //    用户反馈「关闭时没有音效，应该和弹出时的不同」。协议里这两条
