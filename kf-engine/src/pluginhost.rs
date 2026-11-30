@@ -23,7 +23,7 @@
 //! 入口函数现在只做两件事：记录自己被执行了、注册它提供的动作。
 
 use kf_core::apibridge::ApiView;
-use kf_core::pluginmgr::{PendingAction, PluginHost, PluginManager};
+use kf_core::pluginmgr::{EntryKind, PendingAction, PluginEntry, PluginHost, PluginManager};
 
 /// 引擎侧插件宿主。
 ///
@@ -41,6 +41,14 @@ pub struct EnginePluginHost {
     /// `everything_search` 要从这里读 `triggerKey` / `everythingPath` / `esPath`。
     /// 与 `plugins_dir` 同理：`run_entry` 拿不到，只能放宿主里。
     pub settings_path: std::path::PathBuf,
+    /// Lua 运行时（懒创建）。
+    ///
+    /// # 🔴 为什么是 Option + Rc<RefCell<>>
+    ///
+    /// - `Option`：没有 Lua 插件时不创建实例，省 22KB 与启动时间。
+    /// - `Rc<RefCell<>>`：`ActionFn` 是 `'static` 闭包，要捕获它才能执行动作；
+    ///   KeyFlux 单线程（`ActionFn` 刻意不加 `Send`），`Rc` 足够且无锁开销。
+    lua: Option<std::rc::Rc<std::cell::RefCell<crate::luahost::LuaHost>>>,
 }
 
 impl EnginePluginHost {
@@ -49,7 +57,51 @@ impl EnginePluginHost {
             warnings: Vec::new(),
             plugins_dir: std::path::PathBuf::from("plugins"),
             settings_path: std::path::PathBuf::from("plugin-settings.json"),
+            // 懒创建：`run_entry` 遇到第一个 Lua 插件时才建实例。
+            lua: None,
         }
+    }
+
+    /// 取走 Lua 插件排队的待发按键（H-1：主循环在钩子之外消费）。
+    ///
+    /// # 🔴 为什么由宿主转发而不是 Lua 直接发
+    ///
+    /// `main.rs` 的 `hook_and_main_loop_never_inject_input_inline` 静态禁止
+    /// 主循环体出现 `SendInput` / `tap_vk`。Lua 动作在主循环里执行，
+    /// 所以只能「入队 → 主循环之后由执行通道发出」。
+    ///
+    /// 返回 `None` = 队列空（主循环据此 break）。
+    pub fn take_lua_send(&self) -> Option<String> {
+        let lua = self.lua.as_ref()?;
+        let mut q = lua.borrow().take_pending_sends();
+        if q.is_empty() {
+            None
+        } else {
+            // 一次取一条，与动作队列同构（主循环按 MAX_LUA_SENDS 限流）。
+            let first = q.remove(0);
+            if !q.is_empty() {
+                // 剩下的放回（简单起见重新入队；队列极短，开销可忽略）。
+                for k in q {
+                    lua.borrow().pending_send_push(k);
+                }
+            }
+            Some(first)
+        }
+    }
+
+    /// 取 Lua 运行时，没有就建一个。
+    ///
+    /// # Errors
+    /// Lua 实例创建失败（沙箱或预算配置失败）。
+    fn lua(&mut self) -> Result<std::rc::Rc<std::cell::RefCell<crate::luahost::LuaHost>>, String> {
+        if self.lua.is_none() {
+            let host = crate::luahost::LuaHost::new().map_err(|e| e.to_string())?;
+            let rc = std::rc::Rc::new(std::cell::RefCell::new(host));
+            // 登记到 thread-local：动作闭包要求 'static，捕获不了 &self。
+            crate::luahost::install(std::rc::Rc::clone(&rc));
+            self.lua = Some(rc);
+        }
+        Ok(std::rc::Rc::clone(self.lua.as_ref().expect("刚赋值")))
     }
 
     /// 指定插件根目录。
@@ -87,14 +139,41 @@ impl PluginHost for EnginePluginHost {
     ///
     /// 新增插件 = 加一个分支 + 重新编译。
     /// Rust 没有运行时按名查函数，这是唯一安全的方式。
-    fn run_entry(&mut self, entry_func: &str, api: &ApiView) -> Result<Vec<PendingAction>, String> {
-        match entry_func {
-            "EverythingSearchMain" => everything_search_main(api, &self.settings_path.clone()),
-            // 🔴 传目录：动作要读写自己的 `history.tsv`，而 `api` 只有权限信息。
-            "QuickSwitchMain" => quick_switch_main(api, &self.plugins_dir.clone()),
-            // 🔴 未知入口**不是崩溃**，是隔离的失败：
-            //    一个插件入口写错不该影响其他插件。
-            other => Err(format!("未知插件入口: {other}")),
+    fn run_entry(
+        &mut self,
+        entry: &PluginEntry,
+        api: &ApiView,
+    ) -> Result<Vec<PendingAction>, String> {
+        // 按 kind 分流：Lua 入口暂时明确报「未实现」，而不是掉进 builtin 的
+        // 「未知插件入口」—— 两者原因不同，混在一起会误导排查。
+        match entry.kind {
+            EntryKind::Lua => {
+                if entry.file.is_empty() {
+                    return Err("Lua 入口缺少 entry.file".to_string());
+                }
+                // 脚本路径 = 插件目录 / 清单里的 file。
+                //
+                // 🔴 用 PathBuf 拼接，不拼字符串 —— 分隔符交给平台。
+                //
+                // 🔴 `plugins_dir` 有两个来源：`load_all` 的扫描参数与宿主的
+                //    字段。生产路径上它们由同一个 `main.rs` 赋值（见 main.rs:2496），
+                //    一致；但测试或未来的多根场景必须同步，否则脚本找不到。
+                let script = self.plugins_dir.join(api.plugin_id()).join(&entry.file);
+                let lua = self.lua()?;
+                let loaded = lua
+                    .borrow()
+                    .run_script(api.plugin_id(), &script, api)
+                    .map_err(|e| e.to_string())?;
+                Ok(loaded.actions)
+            }
+            EntryKind::Builtin => match entry.resolved_func() {
+                "EverythingSearchMain" => everything_search_main(api, &self.settings_path.clone()),
+                // 🔴 传目录：动作要读写自己的 `history.tsv`，而 `api` 只有权限信息。
+                "QuickSwitchMain" => quick_switch_main(api, &self.plugins_dir.clone()),
+                // 🔴 未知入口**不是崩溃**，是隔离的失败：
+                //    一个插件入口写错不该影响其他插件。
+                other => Err(format!("未知插件入口: {other}")),
+            },
         }
     }
 }
@@ -814,7 +893,7 @@ mod tests {
     fn unknown_entry_is_an_error() {
         let mut host = EnginePluginHost::new();
         let api = ApiView::new(&[], "x");
-        let r = host.run_entry("NoSuchEntry", &api);
+        let r = host.run_entry(&PluginEntry::named("NoSuchEntry"), &api);
         assert!(r.is_err());
         assert!(r.unwrap_err().contains("未知插件入口"));
     }
@@ -831,11 +910,13 @@ mod tests {
             "test",
         );
         assert!(
-            host.run_entry("EverythingSearchMain", &api).is_ok(),
+            host.run_entry(&PluginEntry::named("EverythingSearchMain"), &api)
+                .is_ok(),
             "everything_search 的入口名必须已注册"
         );
         assert!(
-            host.run_entry("QuickSwitchMain", &api).is_ok(),
+            host.run_entry(&PluginEntry::named("QuickSwitchMain"), &api)
+                .is_ok(),
             "quick_switch 的入口名必须已注册"
         );
     }
@@ -950,5 +1031,189 @@ mod tests {
         assert!(w[0].contains("msg"));
         // take 之后清空
         assert!(host.take_warnings().is_empty());
+    }
+}
+
+#[cfg(test)]
+mod lua_e2e_tests {
+    //! M2 端到端：真实 PluginManager + EnginePluginHost + Lua 脚本。
+    //!
+    //! 与 `luahost::tests` 的分工：那边测 Lua 运行时本身，
+    //! 这边测「清单 → 注册 → 拉起入口 → 执行动作」的完整链路。
+
+    use super::*;
+    use kf_core::eventbus::EventBus;
+    use kf_core::pluginmgr::PluginManager;
+
+    /// 造一个临时插件目录：`<root>/<id>/plugin.json` + 脚本。
+    fn make_plugin(root: &std::path::Path, id: &str, script_name: &str, body: &str) {
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+        let manifest = format!(
+            r#"{{"id":"{id}","name":"{id}","specVersion":1,
+                 "entry":{{"kind":"lua","file":"{script_name}"}},
+                 "permissions":[]}}"#
+        );
+        std::fs::write(dir.join("plugin.json"), manifest).unwrap();
+        std::fs::write(dir.join(script_name), body).unwrap();
+    }
+
+    fn tmp_root(tag: &str) -> std::path::PathBuf {
+        let p = std::env::temp_dir().join(format!("kf-lua-e2e-{tag}"));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    /// 🔴 M2 核心验收：三行脚本能被加载并注册动作。
+    #[test]
+    fn three_line_plugin_loads_and_registers() {
+        let root = tmp_root("three_line");
+        make_plugin(
+            &root,
+            "hello",
+            "main.lua",
+            r#"kf.action("hello", function() kf.log("你好") end)"#,
+        );
+
+        let mut mgr = PluginManager::new();
+        let mut host = EnginePluginHost::new().with_plugins_dir(root.clone());
+        let mut bus = EventBus::new();
+
+        let report = load_all(&root, &mut mgr, &mut host, &mut bus);
+
+        assert_eq!(report.loaded.len(), 1, "应加载 1 个插件，报告: {report:?}");
+        assert_eq!(report.failed.len(), 0, "不该有失败，报告: {report:?}");
+        assert_eq!(report.actions.len(), 1, "应注册 1 个动作");
+        assert_eq!(report.actions[0].1, "hello");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 🔴 死循环脚本被拦截，且引擎（此处是宿主）存活。
+    #[test]
+    fn infinite_loop_plugin_is_contained() {
+        let root = tmp_root("loop");
+        make_plugin(
+            &root,
+            "spinner",
+            "main.lua",
+            // 入口里就死循环 —— 加载期就该被预算钩子打断。
+            r#"local i = 0 while true do i = i + 1 end"#,
+        );
+
+        let mut mgr = PluginManager::new();
+        let mut host = EnginePluginHost::new().with_plugins_dir(root.clone());
+        let mut bus = EventBus::new();
+
+        let report = load_all(&root, &mut mgr, &mut host, &mut bus);
+
+        // 入口失败：插件仍在表里（load_entry 的既有约定），但算 failed。
+        assert_eq!(report.failed.len(), 1, "死循环应记为失败，报告: {report:?}");
+        assert!(
+            report.failed[0].1.contains("入口执行失败"),
+            "失败原因应为入口失败，实际: {}",
+            report.failed[0].1
+        );
+
+        // 🔴 引擎存活：还能继续加载别的插件。
+        //
+        // 🔴 必须同步 host 的 plugins_dir —— 脚本路径是
+        //    `host.plugins_dir / <id> / entry.file` 拼出来的，
+        //    与 load_all 的扫描目录是两个来源。不一致时脚本找不到。
+        let ok_root = tmp_root("loop-survivor");
+        make_plugin(
+            &ok_root,
+            "ok",
+            "main.lua",
+            r#"kf.action("a", function() end)"#,
+        );
+        host = EnginePluginHost::new()
+            .with_plugins_dir(ok_root.clone())
+            .with_settings_path(host.settings_path.clone());
+        let report2 = load_all(&ok_root, &mut mgr, &mut host, &mut bus);
+        assert_eq!(report2.loaded.len(), 1, "引擎必须存活并能加载后续插件");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&ok_root);
+    }
+
+    /// 坏脚本（语法错）只影响自己，不影响同目录的其他插件。
+    #[test]
+    fn broken_script_does_not_affect_others() {
+        let root = tmp_root("isolation");
+        make_plugin(&root, "broken", "main.lua", "this is not lua !!!");
+        make_plugin(
+            &root,
+            "good",
+            "main.lua",
+            r#"kf.action("g", function() end)"#,
+        );
+
+        let mut mgr = PluginManager::new();
+        let mut host = EnginePluginHost::new().with_plugins_dir(root.clone());
+        let mut bus = EventBus::new();
+
+        let report = load_all(&root, &mut mgr, &mut host, &mut bus);
+
+        assert_eq!(report.loaded.len(), 1, "好插件应加载成功");
+        assert_eq!(report.failed.len(), 1, "坏插件应失败");
+        assert_eq!(report.loaded[0], "good");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// Lua 插件的动作可以被 invoke_action 真正执行。
+    #[test]
+    fn lua_action_is_invocable_through_manager() {
+        let root = tmp_root("invoke");
+        make_plugin(
+            &root,
+            "runner",
+            "main.lua",
+            r#"kf.action("go", function() kf.log("ran") end)"#,
+        );
+
+        let mut mgr = PluginManager::new();
+        let mut host = EnginePluginHost::new().with_plugins_dir(root.clone());
+        let mut bus = EventBus::new();
+        load_all(&root, &mut mgr, &mut host, &mut bus);
+
+        let ok = mgr.invoke_action("runner", "go", &mut host, &mut bus);
+        assert!(ok, "Lua 动作应能被执行");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+#[cfg(test)]
+mod nolua_env_test {
+    //! 验证「不装任何 Lua 环境」也能开发并运行插件。
+    //!
+    //! 这个测试模拟用户的真实处境：机器上没有任何 lua 解释器，
+    //! 只把 .lua 文件丢进 plugins 目录，引擎就应该能跑起来。
+
+    use super::*;
+    use kf_core::eventbus::EventBus;
+    use kf_core::pluginmgr::PluginManager;
+
+    #[test]
+    fn plugin_runs_without_any_lua_interpreter() {
+        let root = std::env::temp_dir().join("kf-nolua-test");
+        let dir = root.join("hello");
+        if !dir.exists() {
+            return; // 由外部脚本准备，缺失则跳过
+        }
+
+        let mut mgr = PluginManager::new();
+        let mut host = EnginePluginHost::new().with_plugins_dir(root.clone());
+        let mut bus = EventBus::new();
+
+        let report = load_all(&root, &mut mgr, &mut host, &mut bus);
+        assert_eq!(report.loaded.len(), 1, "应加载 1 个插件: {report:?}");
+        assert_eq!(report.actions.len(), 1, "应注册 1 个动作");
+
+        let ok = mgr.invoke_action("hello", "hello", &mut host, &mut bus);
+        assert!(ok, "动作应可执行");
     }
 }

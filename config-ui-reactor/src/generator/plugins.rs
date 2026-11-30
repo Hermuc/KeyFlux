@@ -343,9 +343,29 @@ pub(crate) fn validate_manifest_body(manifest: &Manifest) -> Result<(), String> 
                 ));
             }
         }
+        // Lua 插件（DESIGN-LUA-PLUGIN.md）：入口是磁盘脚本，不走 AHK 生成。
+        // 🔴 与 script 的关键差别：
+        //   - 不需要 entry.func（那是 AHK 函数名）
+        //   - 不需要 entry.late（晚初始化是 AHK 概念）
+        //   - 只需要 entry.file，且必须存在
+        "lua" => {
+            // 🔴 生成端 ManifestEntry.file 是 String（缺省空串），不是 Option。
+            let file = &manifest.entry.file;
+            if file.trim().is_empty() {
+                return Err(format!("插件「{}」的 lua entry 缺少 file", manifest.id));
+            }
+            // 🔴 与 script 分支同样做路径安全校验：拒绝 .. 与绝对路径，
+            //    否则插件可以把引擎指向任意文件。
+            if !safe_plugin_rel_file(file) {
+                return Err(format!(
+                    "插件「{}」的 entry.file {:?} 不安全 (须为插件目录内的相对路径)",
+                    manifest.id, file
+                ));
+            }
+        }
         _ => {
             return Err(format!(
-                "插件「{}」的 entry.kind {:?} 不合法 (当前仅支持 script)",
+                "插件「{}」的 entry.kind {:?} 不合法 (可选: script / lua)",
                 manifest.id, manifest.entry.kind
             ));
         }
@@ -515,6 +535,9 @@ pub fn render_late_init(
         if removed.contains(&manifest.id) || disabled.contains(&manifest.id) {
             continue;
         }
+        // 🔴 晚初始化（entry.late）是 AHK 概念：渲染为「InitKeymap 之后的无参调用」。
+        //    Lua 插件由 Rust 引擎在 load_all 时执行，不参与 AHK 生成，
+        //    所以这里跳过是对的 —— 不是遗漏。
         if manifest.entry.kind != "script" || manifest.entry.file.is_empty() {
             continue;
         }
@@ -614,9 +637,14 @@ pub fn render_plugin_blocks(
             ));
             continue;
         }
+        // 🔴 Lua 插件**不该**走到这里报「仅支持 script」——它只是不走 AHK 生成，
+        //    不是错误。静默跳过，由 Rust 引擎侧的 load_all 加载。
+        if manifest.entry.kind == "lua" {
+            continue;
+        }
         if manifest.entry.kind != "script" || manifest.entry.file.is_empty() {
             bootstrap.push_str(&format!(
-                "\n; [插件警告] {}: 仅支持 script 入口 (entry.file), 已跳过",
+                "\n; [插件警告] {}: 仅支持 script / lua 入口 (entry.file), 已跳过",
                 manifest.id
             ));
             continue;
@@ -835,6 +863,69 @@ mod tests {
     }
 
     /// 注入块：示例插件各产出 1 行 Include + Register/LoadEntry。
+    /// 🔴 M1.5 验收：lua 入口必须被接受（此前被硬拒「仅支持 script」）。
+    ///
+    /// 这条测试守护的是「面板保存 Lua 插件清单不会被拒」——
+    /// 没有它，M1.5 的改动会在下次重构中静默回退。
+    #[test]
+    fn accepts_lua_entry_kind() {
+        let m = Manifest {
+            id: "lua_plug".to_string(),
+            name: "Lua 插件".to_string(),
+            spec_version: SPEC_VERSION,
+            entry: ManifestEntry {
+                kind: "lua".to_string(),
+                file: "main.lua".to_string(),
+                func: String::new(), // lua 不需要 func
+                late: String::new(), // lua 不需要 late
+            },
+            ..Default::default()
+        };
+        assert!(
+            validate_manifest_body(&m).is_ok(),
+            "lua 入口应被接受: {:?}",
+            validate_manifest_body(&m)
+        );
+    }
+
+    /// lua 入口缺 file 必须被拒（脚本路径是唯一必需信息）。
+    #[test]
+    fn rejects_lua_entry_without_file() {
+        let m = Manifest {
+            id: "lua_plug".to_string(),
+            name: "Lua 插件".to_string(),
+            spec_version: SPEC_VERSION,
+            entry: ManifestEntry {
+                kind: "lua".to_string(),
+                file: String::new(),
+                func: String::new(),
+                late: String::new(),
+            },
+            ..Default::default()
+        };
+        let err = validate_manifest_body(&m).unwrap_err();
+        assert!(err.contains("file"), "错误应指出缺 file，实际: {err}");
+    }
+
+    /// lua 入口的 file 同样要过路径安全校验（防插件把引擎指向任意文件）。
+    #[test]
+    fn rejects_lua_entry_with_unsafe_file() {
+        let m = Manifest {
+            id: "lua_plug".to_string(),
+            name: "Lua 插件".to_string(),
+            spec_version: SPEC_VERSION,
+            entry: ManifestEntry {
+                kind: "lua".to_string(),
+                file: "../../evil.lua".to_string(),
+                func: String::new(),
+                late: String::new(),
+            },
+            ..Default::default()
+        };
+        let err = validate_manifest_body(&m).unwrap_err();
+        assert!(err.contains("不安全"), "应拒绝穿越路径，实际: {err}");
+    }
+
     #[test]
     fn renders_include_and_bootstrap_for_example() {
         let (includes, bootstrap) =

@@ -131,7 +131,16 @@ pub trait PluginHost {
     ///
     /// 所以入口**产出**动作，由 `load_entry` 在借用结束后统一注册。
     /// 插件仍然只知道 `ApiView`，不知道管理器存在。
-    fn run_entry(&mut self, entry_func: &str, api: &ApiView) -> Result<Vec<PendingAction>, String>;
+    /// # 🔴 为什么收 `&PluginEntry` 而不是入口名
+    ///
+    /// 旧签名只收 `&str`，于是清单里的 `entry.kind` / `entry.file` 永远到不了
+    /// 宿主 —— Lua 入口无法被分派（`run_entry` 里根本写不出 `match kind`）。
+    /// 传整个 entry 是把「入口怎么解释」交给宿主，而不是让核心替它猜。
+    fn run_entry(
+        &mut self,
+        entry: &PluginEntry,
+        api: &ApiView,
+    ) -> Result<Vec<PendingAction>, String>;
 }
 
 /// 插件入口声明。
@@ -140,20 +149,83 @@ pub trait PluginHost {
 /// （`PluginManager.ahk:114`）。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PluginEntry {
-    /// 入口函数名。空串 = 用 [`DEFAULT_ENTRY_FUNC`]。
+    /// 入口类型。
+    ///
+    /// 🔴 缺省为 [`EntryKind::Builtin`] —— 既有清单（`entry.func` 或空）行为不变。
+    pub kind: EntryKind,
+    /// 入口函数名（builtin 用）。空串 = 用 [`DEFAULT_ENTRY_FUNC`]。
     pub func: String,
+    /// 入口脚本文件（lua 用，相对插件目录）。builtin 为空。
+    pub file: String,
+}
+
+/// 插件入口类型。
+///
+/// # 为什么用枚举而不是字符串
+///
+/// 拼错的类型名在编译期暴露，而不是运行时静默走到「未知入口」分支
+/// （与 `eventbus::EventType` 同一理由）。
+///
+/// # 为什么默认是 `Builtin`
+///
+/// 两个随包插件（`everything_search` / `quick_switch`）的清单里
+/// `entry.kind` 仍是 `"script"`（AHK 时代遗留）。解析层把它映射为
+/// `Builtin`，于是 `PluginEntry::default()` 与既有清单的行为完全一致，
+/// 29 个既有测试无需改动语义。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum EntryKind {
+    /// 编译进主程序的 Rust 入口函数。
+    #[default]
+    Builtin,
+    /// 磁盘上的 Lua 脚本。
+    Lua,
+}
+
+impl EntryKind {
+    /// 从清单字符串解析。
+    ///
+    /// `"script"` 是 AHK 时代的写法，等价于 `Builtin`（入口是编译进
+    /// 主程序的函数，不是脚本文件）。未知值返回 `None`，由调用方决定
+    /// 是拒绝还是回落 —— 解析层不替调用方做架构决策。
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "builtin" | "script" => Some(Self::Builtin),
+            "lua" => Some(Self::Lua),
+            _ => None,
+        }
+    }
 }
 
 impl PluginEntry {
-    /// 构造具名入口。
+    /// 构造具名内置入口（`kind = Builtin`）。
+    ///
+    /// 既有调用点全部走这里，加字段不破坏它们。
     pub fn named(func: impl Into<String>) -> Self {
-        Self { func: func.into() }
+        Self {
+            kind: EntryKind::Builtin,
+            func: func.into(),
+            file: String::new(),
+        }
+    }
+
+    /// 构造 Lua 脚本入口（`kind = Lua`）。
+    ///
+    /// `file` 是相对插件目录的路径，如 `"main.lua"`。
+    pub fn lua(file: impl Into<String>) -> Self {
+        Self {
+            kind: EntryKind::Lua,
+            func: String::new(),
+            file: file.into(),
+        }
     }
 
     /// 实际要调用的入口函数名（空串回落默认值）。
     ///
     /// 对应 AHK：`fnName := (IsObject(e) && e.Has("func") && e["func"] != "")
     /// ? e["func"] : "Register"`。
+    ///
+    /// 🔴 只对 [`EntryKind::Builtin`] 有意义。Lua 入口用 [`Self::file`]，
+    ///    不经过这里 —— 宿主按 `kind` 分流后再决定读 `func` 还是 `file`。
     pub fn resolved_func(&self) -> &str {
         if self.func.is_empty() {
             DEFAULT_ENTRY_FUNC
@@ -409,13 +481,18 @@ impl PluginManager {
         let resolved = self
             .plugins
             .get(id)
-            .map(|r| (r.entry.resolved_func().to_string(), r.api.clone()));
-        let Some((entry_func, api)) = resolved else {
+            .map(|r| (r.entry.clone(), r.api.clone()));
+        let Some((entry, api)) = resolved else {
             self.record_error(id, "LoadEntry rejected: plugin not registered", host, bus);
             return false;
         };
+        // 错误信息里要报「哪个入口」：builtin 报函数名，lua 报文件名。
+        let entry_desc = match entry.kind {
+            EntryKind::Builtin => entry.resolved_func().to_string(),
+            EntryKind::Lua => entry.file.clone(),
+        };
 
-        match host.run_entry(&entry_func, &api) {
+        match host.run_entry(&entry, &api) {
             Ok(pending) => {
                 // 入口执行成功 → 注册它产出的动作。
                 //
@@ -430,7 +507,7 @@ impl PluginManager {
             Err(message) => {
                 self.record_error(
                     id,
-                    &format!("entry '{entry_func}' failed: {message}"),
+                    &format!("entry '{entry_desc}' failed: {message}"),
                     host,
                     bus,
                 );
@@ -666,11 +743,16 @@ mod tests {
 
         fn run_entry(
             &mut self,
-            entry_func: &str,
+            entry: &PluginEntry,
             api: &ApiView,
         ) -> Result<Vec<PendingAction>, String> {
+            // 记下「哪个入口被拉起」：builtin 记函数名，lua 记文件名。
+            let desc = match entry.kind {
+                EntryKind::Builtin => entry.resolved_func().to_string(),
+                EntryKind::Lua => entry.file.clone(),
+            };
             self.entry_calls
-                .push(format!("{}::{entry_func}", api.plugin_id()));
+                .push(format!("{}::{desc}", api.plugin_id()));
             self.last_granted = api
                 .granted()
                 .iter()

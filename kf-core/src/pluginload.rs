@@ -23,7 +23,7 @@
 
 use serde_json::Value;
 
-use crate::pluginmgr::{PluginEntry, PluginManifest};
+use crate::pluginmgr::{EntryKind, PluginEntry, PluginManifest};
 
 /// 一个插件的完整解析结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,10 +122,19 @@ pub fn parse_manifest(text: &str, dir: &str) -> Result<ParsedPlugin, ParseError>
         })
         .unwrap_or_default();
 
+    // 🔴 `kind` 映射：`"script"`（AHK 遗留）与 `"builtin"` 都归到 `Builtin`，
+    //    `"lua"` 归到 `Lua`。未知值回落 `Builtin` 并保留原文在
+    //    `ParsedPlugin.entry_kind` 里 —— 拒绝与否是调用方的事（解析层只如实翻译）。
+    let kind = EntryKind::parse(&entry_kind).unwrap_or_default();
+
     Ok(ParsedPlugin {
         manifest: PluginManifest {
             id: id.to_string(),
-            entry: Some(PluginEntry { func }),
+            entry: Some(PluginEntry {
+                kind,
+                func,
+                file: entry_file.clone(),
+            }),
             permissions,
         },
         entry_kind,

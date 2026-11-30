@@ -13,6 +13,14 @@ publish = false
 kf-core = { path = "../kf-core" }
 serde_json = "1.0"
 
+# Lua 插件运行时（设计文档 DESIGN-LUA-PLUGIN.md）。
+#   lua54   —— 5.4 而非 5.1/LuaJIT：mlua 对 5.4 支持最完整，且 5.1 的
+#              setfenv 语义与 mlua 的沙箱设计不匹配。
+#   vendored —— 随包编译 Lua 源码，不依赖系统已装 Lua；便携分发必需。
+# 实测（2026-11-30）：release exe 1,798,144 B → 见 docs/DESIGN-LUA-PLUGIN.md
+#   的 M0 记录。体积与延迟指标以本仓实测为准，不用交接文档的转引值。
+mlua = { version = "0.12", features = ["lua54", "vendored"] }
+
 [target.'cfg(windows)'.dependencies]
 windows = { version = "=0.62.2", features = [
     "Win32_Foundation",

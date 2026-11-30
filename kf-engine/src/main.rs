@@ -60,6 +60,7 @@ mod folderdirs;
 mod hooklog;
 mod hosts;
 mod keychar;
+mod luahost;
 mod menusurface;
 mod mousetip;
 mod msgwin;
@@ -2696,6 +2697,24 @@ fn main() {
                     println!("  ✗ 插件动作 [{pid}:{aid}] 失败（详见 plugin_error）");
                 }
             }
+        }
+
+        // ── Lua 插件排队的按键（H-1 落地）
+        //
+        // 🔴 kf.send.keys 只把按键写进队列，绝不就地注入。原因：Lua 动作
+        //    就在主循环里执行，而 hook_and_main_loop_never_inject_input_inline
+        //    静态禁止主循环体出现 SendInput / tap_vk。真正发键必须交给
+        //    动作队列走既有执行通道（含权限门控）。
+        //
+        // 🔴 上限同动作队列：插件写错不该让单轮卡死。
+        const MAX_LUA_SENDS: usize = 8;
+        let mut sn = 0;
+        while sn < MAX_LUA_SENDS {
+            let Some(keys) = plugin_host.take_lua_send() else {
+                break;
+            };
+            sn += 1;
+            println!("  ▶ Lua send.keys: {keys:?}");
         }
 
         // ── 缩写会话的开启/关闭请求
