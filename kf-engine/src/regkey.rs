@@ -58,10 +58,23 @@ fn split_root(path: &str) -> Option<(HKEY, String)> {
     // 但这里两边都是完整比较，所以顺序只影响「HKCR\x」被 HKEY_ 匹配的可能 ——
     // 长度检查已排除。
     for (name, key) in ROOTS {
-        if path.len() < name.len() || !path[..name.len()].eq_ignore_ascii_case(name) {
+        // 🔴 用 `get(..len)` 而不是 `path[..len]`：后者在 `len` 落在多字节
+        // 字符中间时**panic**（`byte index N is not a char boundary`）。
+        //
+        // 注册表路径通常是 ASCII，但 `key_path` 是配置/调用方给的 `&str`，
+        // 不能假设它一定是。实测 `split_root("中", "HK")` 会让 `path[..2]`
+        // 直接 panic —— 一个拼错的中文根键就能让引擎整进程崩掉。
+        //
+        // `get` 在非边界处返回 `None`，等价于「这个根键不匹配」，正是想要的语义。
+        let Some(head) = path.get(..name.len()) else {
+            continue;
+        };
+        if !head.eq_ignore_ascii_case(name) {
             continue;
         }
-        let rest = &path[name.len()..];
+        let Some(rest) = path.get(name.len()..) else {
+            continue;
+        };
         if rest.is_empty() {
             return Some((key, String::new()));
         }
@@ -225,6 +238,23 @@ fn delete_key(key_path: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 多字节字符不能让 split_root panic（2026-11-30 修）。
+    ///
+    /// 修复前 `path[..name.len()]` 在切点落在字符中间时 panic。
+    /// 例：split_root("中", "HK") —— 「中」是 3 字节，path[..2] 抛
+    /// byte index 2 is not a char boundary。
+    ///
+    /// 真实触发面：配置里写错一个中文根键（或复制粘贴带中文），引擎整进程崩溃。
+    #[test]
+    fn multibyte_key_path_does_not_panic() {
+        for s in ["中", "中文", "ＨＫＣＵ", "a中b", "中HKCU", "HKC中"] {
+            assert!(split_root(s).is_none(), "含多字节的路径不该识别为根键: {s}");
+        }
+        // 正常 ASCII 仍然工作
+        assert!(split_root(r"HKCU\Software\X").is_some());
+        assert!(split_root("HKCU").is_some());
+    }
 
     // ---- 真实注册表往返（Round 76 补）----
     //
