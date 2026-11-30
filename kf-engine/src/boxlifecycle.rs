@@ -1,5 +1,33 @@
 //! 命令框生命周期的**唯一决策出口**。
 //!
+//! # ⚠️ 改动禁区（先读这张表再动手）
+//!
+//! 这里的每一条都对应一次**真实回归**，都让用户实际踩到了。
+//! 改这个模块或它周围的主循环前，逐条对照：
+//!
+//! | # | 不变量 | 破坏后的症状 | 回归测试 |
+//! |---|---|---|---|
+//! | 1 | 出栈那一轮**不许**关框（`just_exited_mode`） | 按 CapsLock 框闪一下就没了，show 音效听不见 | `the_round_that_exited_the_mode_does_not_close_the_box` |
+//! | 2 | 待收尾命令未到期时**不许**被「再按引导键」抢关 | 输入 `fe` 的最后一击，框立刻消失 | `pending_command_is_not_closed_early_by_the_reopen_rule` |
+//! | 3 | 关闭后**必须**同步 `ABBR.mark_hidden()` + `clear_focus()` | `is_visible()` 恒真 ⇒ 每轮再关 ⇒ cancel 音效无限循环，只能杀进程 | `closing_once_leaves_nothing_pending` |
+//! | 4 | 取走待执行命令后**不许**再返回 `ExecutePending` | 命令每轮重放，音效刷屏 | `executing_clears_the_pending_slot` |
+//! | 5 | `Finished` **无**音效，`UserCancel` **有**音效 | 正常执行完也响 cancel，用户以为出错了 | `finished_close_is_silent` |
+//! | 6 | `FINISH_DELAY_MS` 不许设 0 | ≤1 帧有丢终止字符的风险 | `session.rs` 的 `assert_eq!(FINISH_DELAY_MS, 30)` |
+//!
+//! ## 第 3 条是最贵的一条
+//!
+//! 它不在 `decide()` 里，而在**调用方**（`main.rs` 的两个分支）。
+//! `decide()` 是纯函数、只看输入，测试再全也覆盖不到「调用方忘了同步状态」。
+//! 2026-11-30 解耦时就是这样漏的：`decide` 的 12 个测试全绿，
+//! 但主循环漏了 `mark_hidden()`，线上立刻无限循环。
+//!
+//! 🔴 **改 `decide` 的返回值时，必须同步检查 `main.rs` 里对应的 `match` 分支。**
+//!
+//! ## 第 5 条的音效语义来自协议
+//!
+//! `0x403`（取消）带音效、`0x402`（收尾）不带，见 `command-input/src/protocol.rs`
+//! 与 AHK `type9_keyflux.ahk:77-96`。改这里等于改协议，要三处一起动。
+//!
 //! # 为什么要有这个模块
 //!
 //! 这个 bug 修了六轮才收敛，根因不在音频、不在钩子，而在**关闭判定散落四处**：
@@ -40,12 +68,23 @@
 
 /// 命中命令后的收尾延迟（ms）。
 ///
-/// 与 AHK `CommandInputHooks.FinishDelayMs := 30` 一致。理由见
-/// `kf_core::session` 模块文档：终止字符要经 `EchoTerminalChar` 补投，
-/// 「投递 → 处理 → 绘制」需要 1~2 帧；投完立刻隐藏，那个字符来不及上屏。
+/// 与 AHK `CommandInputHooks.FinishDelayMs := 30` 一致。
 ///
-/// 🔴 不要设 0 —— ≤1 帧有丢字符风险。AHK 首版用 150ms 被用户判为「太慢」，
-/// 30ms ≈ 2 帧是实测的平衡点。
+/// # ⚠️ 改动禁区第 6 条：不要设 0，也不要随手调大
+///
+/// 这个数字同时被两个相反的约束夹着：
+///
+/// | 值 | 后果 |
+/// |---|---|
+/// | **0 / ≤1 帧（<17ms）** | 终止字符来不及上屏 ⇒ 用户看到「最后一个字母不显示」 |
+/// | **150ms** | AHK 首版的值，被用户判为「太慢」 |
+/// | **30ms（当前）** | ≈2 帧（60Hz），既保证上屏又不拖沓 |
+///
+/// 原因：终止字符要经 `EchoTerminalChar` 补投，而「投递 → 命令框处理 → 绘制」
+/// 需要 1~2 个绘制周期。投完立刻隐藏，那个字符就丢了。
+///
+/// 🔴 用户实测反馈过「能看清 fe 了，但停留太久」—— 那是**动作执行慢**，
+///    不是这个常量的问题。调它之前先量 PENDING → RUN-START → HIDE 三段耗时。
 pub const FINISH_DELAY_MS: u64 = 30;
 
 /// 命令框为什么关。

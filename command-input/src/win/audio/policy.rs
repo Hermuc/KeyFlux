@@ -25,10 +25,22 @@ use super::SoundKey;
 
 /// 该音效是否独占通道（正在播就不重播）。
 ///
-/// 🔴 `KeyDown` / `SpaceKey` 必须返回 `false`。
+/// # ⚠️ 改动禁区：`KeyDown` / `SpaceKey` 必须返回 `false`
 ///
-/// 若打字音效独占，`spaceKey.wav` 的 550ms 会让后面十几声 `keydown.wav`
-/// 全部静默 —— 用户实测症状正是「长按只有第一声和最后一声」。
+/// 这是那个「长按只有首尾两声音效」bug 的**最后一层**。
+/// 前五轮都在调播放标志位，没人想到独占判定也在其中：
+///
+/// | 音效 | 时长 | 独占后会发生什么 |
+/// |---|---|---|
+/// | `keydown.wav` | 22ms | 33ms 间隔下大致还行，但抖一下就连丢 |
+/// | `spaceKey.wav` | **550ms** | 长按空格时后面十几声全部静默 |
+///
+/// 用户实测症状：「长按只有第一声和最后一声」。
+///
+/// 🔴 窗口动作（`Show` / `Cancel`）独占是**对的**：用户一次操作只想听一声。
+///    别因为怕出 bug 就把独占整个删掉 —— 那会让弹出/关闭变成回声。
+///
+/// 回归测试：`typing_sounds_are_never_exclusive`、`window_actions_are_exclusive`。
 pub fn is_exclusive(key: SoundKey) -> bool {
     matches!(key, SoundKey::Show | SoundKey::Cancel)
 }

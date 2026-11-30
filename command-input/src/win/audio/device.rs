@@ -156,6 +156,24 @@ impl WaveOutDevice {
     /// 该槽位是否有缓冲正在播（含排队中）。
     ///
     /// `WHDR_INQUEUE = 0x10`：置位表示这条缓冲还在队列里。
+    ///
+    /// # ⚠️ 这个标志比音频本身**活得久**，别用它判断「播完了没」
+    ///
+    /// 2026-11-30 实测（本机，`show.wav`，68ms 音频）：
+    ///
+    /// ```text
+    /// prepare 后        flags=0x2  DONE=false INQUEUE=false
+    /// write 立即        flags=0x12 DONE=false INQUEUE=true
+    /// t= 82ms           flags=0x12 DONE=false INQUEUE=true   ← 音频早已播完
+    /// t= 92ms           flags=0x3  DONE=true  INQUEUE=false  ← 系统才清
+    /// ```
+    ///
+    /// 也就是说：**68ms 的音频，`INQUEUE` 要到 92ms 才清**，多出 24ms 的滞后。
+    /// 拿它做「能不能播下一声」的判据时，必须知道这 24ms 存在。
+    ///
+    /// 🔴 判断「播完」应该看 `WHDR_DONE (0x01)`，不是看 `INQUEUE` 的反面。
+    ///    两者在 `t=92ms` 同时翻转，但 `DONE` 的语义是明确的「已完成」，
+    ///    而 `INQUEUE` 只是「在队列里」—— 别把否定当肯定用。
     pub fn is_playing(&self, slot: usize) -> bool {
         const WHDR_INQUEUE: u32 = 0x0000_0010;
         self.clips[slot]
@@ -165,6 +183,11 @@ impl WaveOutDevice {
     }
 
     /// 找一条空闲缓冲的下标。
+    ///
+    /// 判据是 `WHDR_INQUEUE` 未置位 —— 即这条缓冲不在队列里。
+    /// 注意 `INQUEUE` 的清零比音频结束晚约 24ms（见 [`Self::is_playing`] 的实测表）。
+    ///
+    /// 返回 `None` 表示四条缓冲全忙，调用方应当**丢弃**这次播放而不是排队。
     fn free_buffer(&self, slot: usize) -> Option<usize> {
         const WHDR_INQUEUE: u32 = 0x0000_0010;
         self.clips[slot]
