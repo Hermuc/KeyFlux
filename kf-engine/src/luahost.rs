@@ -53,12 +53,12 @@ use kf_core::pluginmgr::PendingAction;
 /// **初始值，未标定**。设计意图是「让正常脚本跑得完，让死循环在毫秒级被打断」。
 /// 主循环每轮 `sleep(5ms)`，所以单次动作应控制在个位数毫秒内。
 /// 实测标定留到有真实插件后（设计文档 M2 验收项）。
-const DEFAULT_MAX_INSTRUCTIONS: u64 = 2_000_000;
+pub const DEFAULT_MAX_INSTRUCTIONS: u64 = 2_000_000;
 
 /// 单实例内存上限（字节）。
 ///
 /// **初始值，未标定**。16MB 足够容纳脚本与数据，又不至于让失控的插件吃光内存。
-const DEFAULT_MAX_MEMORY: usize = 16 * 1024 * 1024;
+pub const DEFAULT_MAX_MEMORY: usize = 16 * 1024 * 1024;
 
 /// Lua 运行时错误。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -119,6 +119,18 @@ pub struct LuaHost {
     instructions: Rc<AtomicU64>,
     /// 待发送的按键序列（H-1：Lua 只入队，主循环之外才真正注入）。
     pending_sends: Rc<RefCell<Vec<String>>>,
+    /// 当前插件的根目录（`require` 的解析基准）。
+    ///
+    /// 🔴 每次 `run_script` 更新：单实例多插件，模块必须解析到
+    /// **当前插件**的 lua/ 下，否则 A 插件能 require 到 B 插件的模块。
+    /// 用 `Rc<RefCell<>>`：`run_script` 收 `&self`，而 require 闭包要求
+    /// `'static` —— 只能共享所有权。单线程模型，RefCell 的运行时检查无竞争。
+    plugin_root: Rc<RefCell<std::path::PathBuf>>,
+    /// 插件设置文件路径（`kf.config.get` 读它）。
+    ///
+    /// 🔴 由宿主在构造时注入：`LuaHost` 不该自己猜配置在哪 ——
+    /// 生产路径与测试路径不同，猜错会静默读到空配置。
+    settings_path: std::path::PathBuf,
 }
 
 impl LuaHost {
@@ -126,6 +138,11 @@ impl LuaHost {
     ///
     /// # Errors
     /// Lua 实例创建失败、预算设置失败或沙箱配置失败。
+    /// 用默认预算创建（测试与无配置场景用）。
+    ///
+    /// # Errors
+    /// Lua 实例创建失败。
+    #[cfg(test)]
     pub fn new() -> Result<Self, LuaError> {
         Self::with_limits(DEFAULT_MAX_INSTRUCTIONS, DEFAULT_MAX_MEMORY)
     }
@@ -134,7 +151,24 @@ impl LuaHost {
     ///
     /// # Errors
     /// 同上。
+    /// 用指定预算创建（测试注入小预算用）。
+    ///
+    /// # Errors
+    /// 同上。
+    #[cfg(test)]
     pub fn with_limits(max_instructions: u64, max_memory: usize) -> Result<Self, LuaError> {
+        Self::with_settings_path(max_instructions, max_memory, std::path::PathBuf::new())
+    }
+
+    /// 指定设置文件路径创建（宿主用）。
+    ///
+    /// # Errors
+    /// 同上。
+    pub fn with_settings_path(
+        max_instructions: u64,
+        max_memory: usize,
+        settings_path: std::path::PathBuf,
+    ) -> Result<Self, LuaError> {
         // Lua::new() 只装 StdLib::ALL_SAFE —— debug / ffi 默认未加载，
         // 但 os / io / package 默认【已加载】，必须显式移除。
         let lua = mlua::Lua::new();
@@ -175,6 +209,8 @@ impl LuaHost {
             lua,
             instructions,
             pending_sends: Rc::new(RefCell::new(Vec::new())),
+            plugin_root: Rc::new(RefCell::new(std::path::PathBuf::new())),
+            settings_path,
         };
         Ok(host)
     }
@@ -239,6 +275,94 @@ impl LuaHost {
             .map_err(|e| LuaError::Sandbox(format!("创建 kf.log 失败: {e}")))?;
         kf.set("log", log_fn)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.log 失败: {e}")))?;
+
+        // ── 受限 require：只允许加载本插件目录下的 lua/ 模块 ─────────────
+        //
+        // # 🔴 为什么必须自己实现
+        //
+        // 沙箱移除了 `package` 库，连带的 `require` 也没了。没有它，
+        // 插件只能写成单文件 —— 与「注意代码的模块化」的要求直接冲突。
+        //
+        // # 🔴 为什么不能让用户自己写 require
+        //
+        // 标准 require 会沿 `package.path` 找文件，等于给了插件
+        // 任意文件读取能力（沙箱白做了）。这里把它限制在
+        // `<插件目录>/lua/` 内，且拒绝 `..` 穿越。
+        //
+        // # 缓存
+        //
+        // 与 Lua 标准 require 一致：同一模块只执行一次，结果存 `_kf_modules`。
+        // 不缓存会让循环依赖无限递归。
+        // 🔴 共享所有权：require 闭包要求 'static，捕获不了 &self。
+        let root_shared = Rc::clone(&self.plugin_root);
+        let module_dir_of = move || root_shared.borrow().clone();
+        let modules = self
+            .lua
+            .create_table()
+            .map_err(|e| LuaError::Sandbox(format!("创建模块缓存失败: {e}")))?;
+        self.lua
+            .globals()
+            .set("_kf_modules", modules)
+            .map_err(|e| LuaError::Sandbox(format!("注入模块缓存失败: {e}")))?;
+
+        let require_fn = self
+            .lua
+            .create_function(move |lua, name: String| {
+                // 已缓存直接返回。
+                let cache: mlua::Table = lua.globals().get("_kf_modules")?;
+                if let Ok(v) = cache.get::<mlua::Value>(name.as_str()) {
+                    if !v.is_nil() {
+                        return Ok(v);
+                    }
+                }
+
+                // 🔴 模块名只允许标识符与斜杠，拒绝 ".."、绝对路径、盘符。
+                //    不挡这些，require 就成了任意文件读取（沙箱白做了）。
+                if name.contains("..")
+                    || name.starts_with('/')
+                    || name.starts_with('\\')
+                    || name.contains(':')
+                {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "require: 模块名 {name:?} 非法（禁止路径穿越）"
+                    )));
+                }
+                if !name
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '/' || c == '.')
+                {
+                    return Err(mlua::Error::RuntimeError(format!(
+                        "require: 模块名 {name:?} 含非法字符"
+                    )));
+                }
+
+                // 解析到 <插件目录>/lua/<name>.lua
+                let rel = name.replace('.', "/");
+                let mut path = module_dir_of().join("lua");
+                for seg in rel.split('/').filter(|s| !s.is_empty()) {
+                    path.push(seg);
+                }
+                path.set_extension("lua");
+
+                let src = std::fs::read_to_string(&path).map_err(|e| {
+                    mlua::Error::RuntimeError(format!(
+                        "require: 找不到模块 {name:?}（{}）: {e}",
+                        path.display()
+                    ))
+                })?;
+
+                // 🔴 set_name 让模块内的报错指向模块文件，而不是 require 调用点。
+                let chunk_name = format!("@{}", path.display());
+                let result: mlua::Value = lua.load(&src).set_name(chunk_name).eval()?;
+
+                cache.set(name.as_str(), result.clone())?;
+                Ok(result)
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 require 失败: {e}")))?;
+        self.lua
+            .globals()
+            .set("require", require_fn)
+            .map_err(|e| LuaError::Sandbox(format!("注入 require 失败: {e}")))?;
 
         // ── kf.ui.tip：基础反馈，不门控（APIBridge.ahk:12）─────────────
         let ui = self
@@ -336,6 +460,93 @@ impl LuaHost {
         kf.set("send", send_tbl)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.send 失败: {e}")))?;
 
+        // ── kf.config.get：需 settings 权限（映射到 config 命名空间）─────
+        //
+        // 对应 Rust 侧 `pluginconfig` 的扁平 KV：`{ "<pluginId>:<key>": "<value>" }`。
+        // 🔴 只读不写：写路径的唯一所有者是后端 API（CONTRACTS.md:1194），
+        //    Lua 直接写会绕过面板的校验与并发保护。
+        let cfg = self
+            .lua
+            .create_table()
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.config 失败: {e}")))?;
+        let allowed_cfg = api.has(kf_core::apibridge::Namespace::Config);
+        let settings_file = self.settings_path.clone();
+        let pid = api.plugin_id().to_string();
+        let cfg_get = self
+            .lua
+            .create_function(move |_lua, key: String| {
+                if !allowed_cfg {
+                    println!("    · [lua deny] config.get: 插件未申请 settings 权限");
+                    return Ok(mlua::Value::Nil);
+                }
+                let full_key = format!("{pid}:{key}");
+                let Ok(text) = std::fs::read_to_string(&settings_file) else {
+                    return Ok(mlua::Value::Nil);
+                };
+                let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+                    return Ok(mlua::Value::Nil);
+                };
+                match v.get(&full_key).and_then(|x| x.as_str()) {
+                    Some(s) => Ok(mlua::Value::String(_lua.create_string(s)?)),
+                    None => Ok(mlua::Value::Nil),
+                }
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.config.get 失败: {e}")))?;
+        cfg.set("get", cfg_get)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.config.get 失败: {e}")))?;
+        kf.set("config", cfg)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.config 失败: {e}")))?;
+
+        // ── kf.window：需 window 权限 ────────────────────────────────
+        //
+        // 这是 quick_switch 迁到 Lua 的前置能力。
+        let win = self
+            .lua
+            .create_table()
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.window 失败: {e}")))?;
+        let allowed_win = api.has(kf_core::apibridge::Namespace::Window);
+
+        // is_file_dialog()：当前前台是不是文件对话框
+        let w_is_dialog = self
+            .lua
+            .create_function(move |_lua, ()| {
+                if !allowed_win {
+                    println!("    · [lua deny] window.is_file_dialog: 插件未申请 window 权限");
+                    return Ok(false);
+                }
+                Ok(crate::pluginhost::current_file_dialog().is_some())
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.window.is_file_dialog 失败: {e}")))?;
+        win.set("is_file_dialog", w_is_dialog)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.window.is_file_dialog 失败: {e}")))?;
+
+        // jump_to(path)：在文件对话框里跳到指定目录
+        let allowed_win2 = api.has(kf_core::apibridge::Namespace::Window);
+        let w_jump = self
+            .lua
+            .create_function(move |_lua, path: String| {
+                if !allowed_win2 {
+                    println!("    · [lua deny] window.jump_to: 插件未申请 window 权限");
+                    return Ok(false);
+                }
+                let Some(hwnd) = crate::pluginhost::current_file_dialog() else {
+                    return Ok(false);
+                };
+                match crate::dialoginspector::jump_to(hwnd, &path) {
+                    Ok(()) => Ok(true),
+                    Err(e) => {
+                        println!("    · [lua err] window.jump_to({path}) 失败: {e:?}");
+                        Ok(false)
+                    }
+                }
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.window.jump_to 失败: {e}")))?;
+        win.set("jump_to", w_jump)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.window.jump_to 失败: {e}")))?;
+
+        kf.set("window", win)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.window 失败: {e}")))?;
+
         self.lua
             .globals()
             .set("kf", kf)
@@ -382,6 +593,12 @@ impl LuaHost {
         // 🔴 单实例多插件：能力表必须**按当前插件的权限重建**。
         //    只建一次会让先加载的插件决定后加载插件的权限 —— 静默越权。
         //    重建是幂等的（整体覆盖 kf 表），成本是一次表构造。
+        //
+        // 🔴 plugin_root 同理：require 的解析基准必须跟着当前插件走。
+        //    plugin_root 是 `Cell`，因为 run_script 收的是 &self。
+        if let Some(parent) = script_path.parent() {
+            *self.plugin_root.borrow_mut() = parent.to_path_buf();
+        }
         self.install_kf_api(api)?;
 
         let src = std::fs::read_to_string(script_path)

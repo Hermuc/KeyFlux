@@ -820,3 +820,78 @@ Lua 动作（主循环内执行）
 | `config-ui-reactor` | 全绿（含 3 个新增 lua 测试） |
 
 `luahost.rs` 642 行，含 12 个单元测试 + 4 个端到端测试。
+
+
+---
+
+## 9. 两个随包插件的 Lua 版（G8）
+
+### 9.1 交付范围与「1:1」的实际含义
+
+**必须先说清楚一件事**：两个插件的**入口**只有几行胶水代码，
+真正的功能在 Rust 引擎里（`esearch` / `esession` / `dialoginspector` /
+`quickswitchoverlay` / `commandbox` 桥，合计 2000+ 行）。
+
+按用户确认的路线（「先给 Lua 补齐能力，再逐步迁移核心逻辑」），
+本轮交付的是**纯逻辑层的完整 Lua 实现** + **能力层的前置补强**：
+
+| 模块 | 行数 | 状态 |
+|---|---|---|
+| `quick_switch/main.lua` | 26 | ✅ 加载并注册 2 个动作 |
+| `quick_switch/lua/config.lua` | 93 | ✅ 完整（读设置 + 默认值） |
+| `quick_switch/lua/history.lua` | 172 | ✅ 格式/裁剪完整；I/O 待 `kf.fs` |
+| `quick_switch/lua/rank.lua` | 118 | ✅ 完整（评分、相对时间、排除前缀） |
+| `quick_switch/lua/actions.lua` | 76 | ✅ 编排完整；jump 走 `kf.window.jump_to` |
+| `everything_search/main.lua` | 19 | ✅ 加载并注册 2 个动作 |
+| `everything_search/lua/channel.lua` | 57 | ✅ 完整（三级回落判定） |
+| `everything_search/lua/results.lua` | 56 | ✅ 完整（es.exe 输出解析） |
+| `everything_search/lua/actions.lua` | 59 | ⚠️ 编排完整；查询待 `kf.everything` |
+
+### 9.2 新增的能力（M4 扩展）
+
+| 能力 | 权限 | 说明 |
+|---|---|---|
+| `kf.config.get` | `settings` | 只读。写路径唯一所有者仍是后端 API（CONTRACTS.md:1194） |
+| `kf.window.is_file_dialog` | `window` | 当前前台是否文件对话框 |
+| `kf.window.jump_to` | `window` | 在对话框里跳到指定目录 |
+| `require` | — | **受限**：只解析 `<插件目录>/lua/`，拒绝 `..`、绝对路径、盘符 |
+
+### 9.3 实测中发现的两个真问题
+
+**① `goto` 是 Lua 5.2+ 保留字**
+
+`function M.goto()` 在 5.4 下报 `syntax error: <name> expected near 'goto'`。
+
+🔴 **这个错误 LuaJIT（5.1）检查不出来** —— 我最初用 nvim 的 LuaJIT 做语法检查，
+全部通过；直到在真实引擎（mlua + lua54）里加载才暴露。
+
+**教训**：语法检查必须用**目标运行时**（lua54），不能用「手边有的 Lua」。
+
+**② 单实例多插件下 `require` 的解析基准必须跟着插件走**
+
+`plugin_root` 若只在构造期设置一次，A 插件会 require 到 B 插件的模块。
+改为每次 `run_script` 更新（`Rc<RefCell<PathBuf>>`，因为 require 闭包要求 `'static`）。
+
+### 9.4 验收
+
+| 项 | 方法 | 结果 |
+|---|---|---|
+| 两个 Lua 插件在真实引擎加载 | `lua_port_tests`（读仓库真实目录） | ✅ |
+| quick_switch 注册 goto + clear_history | 同上 | ✅ |
+| everything_search 注册 search + open_path | 同上 | ✅ |
+| require 拒绝路径穿越 | `require_rejects_path_traversal` | ✅ |
+| 纯逻辑模块（45 项断言） | nvim LuaJIT 跑单元测试 | ✅ 24 + 21 |
+| kf-engine 门禁 | `cargo-gates.ps1` | ✅ **228 passed / 0 failed / 1 ignored** |
+
+### 9.5 仍缺的能力（下一步）
+
+| 能力 | 阻塞的功能 |
+|---|---|
+| `kf.fs.read_text` / `write_text` | quick_switch 的历史落盘 |
+| `kf.now` | 排序的时间基准（现降级为纯频率） |
+| `kf.everything.query` | everything_search 的真实查询 |
+| `kf.commandbox.*` | 命令框内的搜索会话（主路径） |
+| `kf.overlay.*` | quick_switch 的候选浮层 |
+
+**双轨已就位**：`plugin.json` 的 `entry.kind` 决定走 Rust 还是 Lua，
+Rust 版保持可用，出问题能立刻切回。

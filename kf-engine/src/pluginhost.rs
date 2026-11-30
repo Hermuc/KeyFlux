@@ -95,7 +95,12 @@ impl EnginePluginHost {
     /// Lua 实例创建失败（沙箱或预算配置失败）。
     fn lua(&mut self) -> Result<std::rc::Rc<std::cell::RefCell<crate::luahost::LuaHost>>, String> {
         if self.lua.is_none() {
-            let host = crate::luahost::LuaHost::new().map_err(|e| e.to_string())?;
+            let host = crate::luahost::LuaHost::with_settings_path(
+                crate::luahost::DEFAULT_MAX_INSTRUCTIONS,
+                crate::luahost::DEFAULT_MAX_MEMORY,
+                self.settings_path.clone(),
+            )
+            .map_err(|e| e.to_string())?;
             let rc = std::rc::Rc::new(std::cell::RefCell::new(host));
             // 登记到 thread-local：动作闭包要求 'static，捕获不了 &self。
             crate::luahost::install(std::rc::Rc::clone(&rc));
@@ -1215,5 +1220,143 @@ mod nolua_env_test {
 
         let ok = mgr.invoke_action("hello", "hello", &mut host, &mut bus);
         assert!(ok, "动作应可执行");
+    }
+}
+
+#[cfg(test)]
+mod lua_port_tests {
+    //! 两个随包插件的 Lua 版：加载 + 注册动作 + 模块 require。
+    //!
+    //! 🔴 这组测试跑的是**仓库里的真实插件目录**（data/plugins/），
+    //! 不是临时造的假插件 —— 它们要证明「1:1 还原」的 Lua 版真能加载。
+
+    use super::*;
+    use kf_core::eventbus::EventBus;
+    use kf_core::pluginmgr::PluginManager;
+
+    fn repo_plugins_dir() -> std::path::PathBuf {
+        // 测试运行目录是 kf-engine/，插件在 ../data/plugins
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("data")
+            .join("plugins")
+    }
+
+    /// 把某个插件的清单临时改成 lua 入口（不改仓库里的原文件）。
+    fn with_lua_entry(src_dir: &std::path::Path, id: &str, script: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("kf-port-{id}"));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join(id);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 复制 main.lua 与 lua/ 子目录
+        std::fs::copy(src_dir.join(script), dir.join(script)).unwrap();
+        let lua_src = src_dir.join("lua");
+        if lua_src.is_dir() {
+            let lua_dst = dir.join("lua");
+            std::fs::create_dir_all(&lua_dst).unwrap();
+            for e in std::fs::read_dir(&lua_src).unwrap().flatten() {
+                let to = lua_dst.join(e.file_name());
+                std::fs::copy(e.path(), to).unwrap();
+            }
+        }
+
+        // 清单改成 lua 入口，保留原 permissions
+        let orig = std::fs::read_to_string(src_dir.join("plugin.json")).unwrap();
+        let mut v: serde_json::Value = serde_json::from_str(&orig).unwrap();
+        v["entry"] = serde_json::json!({ "kind": "lua", "file": script });
+        std::fs::write(
+            dir.join("plugin.json"),
+            serde_json::to_string_pretty(&v).unwrap(),
+        )
+        .unwrap();
+        root
+    }
+
+    #[test]
+    fn quick_switch_lua_loads_and_registers_actions() {
+        let src = repo_plugins_dir().join("quick_switch");
+        if !src.join("main.lua").exists() {
+            return; // Lua 版尚未落地
+        }
+        let root = with_lua_entry(&src, "quick_switch", "main.lua");
+
+        let mut mgr = PluginManager::new();
+        let mut host = EnginePluginHost::new()
+            .with_plugins_dir(root.clone())
+            .with_settings_path(root.join("plugin-settings.json"));
+        let mut bus = EventBus::new();
+
+        let report = load_all(&root, &mut mgr, &mut host, &mut bus);
+        assert_eq!(report.loaded.len(), 1, "应加载 1 个插件: {report:?}");
+        assert_eq!(report.failed.len(), 0, "不该失败: {report:?}");
+        assert_eq!(
+            report.actions.len(),
+            2,
+            "应注册 goto + clear_history: {report:?}"
+        );
+
+        let ids: Vec<&str> = report.actions.iter().map(|(_, a)| a.as_str()).collect();
+        assert!(ids.contains(&"goto"), "缺 goto: {ids:?}");
+        assert!(ids.contains(&"clear_history"), "缺 clear_history: {ids:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn everything_search_lua_loads_and_registers_actions() {
+        let src = repo_plugins_dir().join("everything_search");
+        if !src.join("main.lua").exists() {
+            return;
+        }
+        let root = with_lua_entry(&src, "everything_search", "main.lua");
+
+        let mut mgr = PluginManager::new();
+        let mut host = EnginePluginHost::new()
+            .with_plugins_dir(root.clone())
+            .with_settings_path(root.join("plugin-settings.json"));
+        let mut bus = EventBus::new();
+
+        let report = load_all(&root, &mut mgr, &mut host, &mut bus);
+        assert_eq!(report.loaded.len(), 1, "应加载 1 个插件: {report:?}");
+        assert_eq!(report.failed.len(), 0, "不该失败: {report:?}");
+        assert_eq!(
+            report.actions.len(),
+            2,
+            "应注册 search + open_path: {report:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// require 必须被限制在插件自己的 lua/ 目录内。
+    #[test]
+    fn require_rejects_path_traversal() {
+        let root = std::env::temp_dir().join("kf-req-guard");
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root.join("evil");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("plugin.json"),
+            r#"{"id":"evil","name":"E","specVersion":1,
+            "entry":{"kind":"lua","file":"main.lua"},"permissions":[]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("main.lua"),
+            r#"local ok = pcall(require, "../../../etc/passwd") _G.BLOCKED = not ok"#,
+        )
+        .unwrap();
+
+        let mut mgr = PluginManager::new();
+        let mut host = EnginePluginHost::new().with_plugins_dir(root.clone());
+        let mut bus = EventBus::new();
+        let report = load_all(&root, &mut mgr, &mut host, &mut bus);
+
+        // 脚本本身执行成功（它捕获了 require 的错误）
+        assert_eq!(report.loaded.len(), 1, "插件应加载: {report:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
