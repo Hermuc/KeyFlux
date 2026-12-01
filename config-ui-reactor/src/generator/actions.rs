@@ -641,6 +641,98 @@ mod tests {
     use super::*;
     use crate::generator::model::config_from_json;
 
+
+    // ── win_title_warning（TypeID 1 的配置体检）──
+    //
+    // 这个警告是纯提示：写错 winTitle 不会崩，只是动作**永远匹配不到窗口**，
+    // 用户会以为「热键没反应」。所以生成的 AHK 里要留一行注释点明。
+
+    /// 裸写 xxx.exe 会被 AHK 当窗口标题子串匹配 ⇒ 必须警告。
+    #[test]
+    fn win_title_warning_flags_bare_exe_suffix() {
+        let w = win_title_warning("notepad.exe");
+        assert!(w.contains("[配置警告]"), "{w}");
+        assert!(w.contains("ahk_exe"), "应提示正确写法: {w}");
+        assert!(w.starts_with("; "), "警告必须是 AHK 注释: {w}");
+    }
+
+    /// 已用 ahk_ 条件、或含 ahk_ 组合串 ⇒ 不警告。
+    #[test]
+    fn win_title_warning_silent_when_ahk_condition_present() {
+        assert_eq!(win_title_warning("ahk_exe notepad.exe"), "");
+        assert_eq!(win_title_warning("ahk_class Notepad"), "");
+        assert_eq!(win_title_warning("ahk-expression:WinExist(1)"), "");
+        assert_eq!(win_title_warning("我的窗口 ahk_exe app.exe"), "");
+    }
+
+    /// 空串与普通标题（不以 .exe 结尾）都不警告。
+    #[test]
+    fn win_title_warning_silent_for_empty_and_plain_title() {
+        assert_eq!(win_title_warning(""), "");
+        assert_eq!(win_title_warning("记事本"), "");
+        assert_eq!(win_title_warning("notepad"), "", "无 .exe 后缀不警告");
+    }
+
+    /// 大小写不敏感：.EXE 同样警告。
+    #[test]
+    fn win_title_warning_is_case_insensitive_for_exe() {
+        assert!(win_title_warning("App.EXE").contains("[配置警告]"));
+    }
+
+    // ── remap_value / send_value（TypeID 7 的两张值表）──
+    //
+    // 这两张表把界面上的「值 ID」翻译成 AHK 的键名/发送串。
+    // 表错的表现是**按了热键发出错误的按键**，比崩溃更难察觉。
+
+    /// remap 表：已知 ID 映射到方向/编辑键名。
+    #[test]
+    fn remap_value_maps_known_ids_to_key_names() {
+        assert_eq!(remap_value(1), Some("up"));
+        assert_eq!(remap_value(4), Some("right"));
+        assert_eq!(remap_value(21), Some("backspace"));
+        assert_eq!(remap_value(25), Some("tab"));
+    }
+
+    /// 未定义的 ID ⇒ None（不是 panic、不是空串）。
+    #[test]
+    fn remap_value_returns_none_for_unknown_ids() {
+        assert_eq!(remap_value(0), None);
+        assert_eq!(remap_value(999), None);
+        assert_eq!(remap_value(-1), None);
+    }
+
+    /// send 表：blind 修饰与组合键串必须逐字正确。
+    ///
+    /// {blind} 的作用是「不释放用户已按住的修饰键」，漏了会让 Ctrl 被吃掉。
+    #[test]
+    fn send_value_maps_known_ids_to_ahk_send_strings() {
+        assert_eq!(send_value(7), Some("{blind}^{left}"));
+        assert_eq!(send_value(9), Some("{blind}+{up}"));
+        assert_eq!(send_value(18), Some("^{backspace}"));
+        assert_eq!(send_value(33), Some("{home}+{end}{backspace}"));
+        assert_eq!(send_value(22), Some("{blind}{enter}"));
+    }
+
+    /// 未定义 ID ⇒ None。
+    #[test]
+    fn send_value_returns_none_for_unknown_ids() {
+        assert_eq!(send_value(0), None);
+        assert_eq!(send_value(1), None, "1 属于 remap 表，不在 send 表");
+        assert_eq!(send_value(999), None);
+    }
+
+    /// 两张表的值域不重叠 —— 同一个 ID 不会既 remap 又 send。
+    ///
+    /// 重叠意味着 TypeID 7 的分支判定有歧义，生成的代码会二选一。
+    #[test]
+    fn remap_and_send_tables_do_not_overlap() {
+        for id in 0..40 {
+            assert!(
+                remap_value(id).is_none() || send_value(id).is_none(),
+                "ID {id} 同时出现在两张表里"
+            );
+        }
+    }
     /// 多行输入框产生的命令行必须逐行拆开（含孤 \r 与 \r\n 两种形态）。
     /// 回归 (2026-10-07 用户报障)：edge 键配置三行命令, 旧实现只按 \n 切,
     /// 原始 CR 落进 Send 字面量 → 生成的 KeyFlux.ahk 85 行 Missing " 引擎加载失败。
