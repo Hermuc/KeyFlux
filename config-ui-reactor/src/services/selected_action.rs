@@ -691,6 +691,150 @@ mod tests {
         }
     }
 
+    // ── 覆盖判定原语（is_custom_ref / trimmed_eq / ext_hit / entry_covers*）──
+    //
+    // 这层决定「哪些行为适用于当前选中的文件/文字」。
+    // 错的表现是**界面上少了或多了候选行为**，不会崩。
+
+    /// is_custom_ref 只认 type: 前缀。
+    #[test]
+    fn is_custom_ref_requires_type_prefix() {
+        assert!(is_custom_ref("type:netdisk"));
+        assert!(!is_custom_ref("netdisk"));
+        assert!(!is_custom_ref("Type:netdisk"), "大小写敏感");
+        assert!(!is_custom_ref(""));
+    }
+
+    /// trimmed_eq：忽略首尾空白与 ASCII 大小写。
+    #[test]
+    fn trimmed_eq_ignores_whitespace_and_case() {
+        assert!(trimmed_eq("abc", "abc"));
+        assert!(trimmed_eq("  ABC  ", "abc"));
+        assert!(!trimmed_eq("abc", "abd"));
+        assert!(!trimmed_eq("中文", "中 文"), "中间空白不忽略");
+    }
+
+    /// ext_hit：**只归一 exts 一侧**（去前导点），两侧都忽略大小写。
+    ///
+    /// 🔴 这里刻意不断言 value 侧的 .JPG：实测实现是
+    ///   trimmed_eq(ext.trim_matches('.'), value) —— 只处理 exts。
+    /// 调用方传入的 value 已由 ref_values/normalize_ext 归一过。
+    /// 我最初断言两侧都归一，测试失败；回看实现后改测试而非改实现。
+    #[test]
+    fn ext_hit_normalizes_dot_on_exts_side_only() {
+        let exts = vec![".jpg".to_string(), "PNG".to_string()];
+        assert!(ext_hit(&exts, "jpg"), "exts 侧的前导点应去掉");
+        assert!(ext_hit(&exts, "JPG"), "大小写忽略");
+        assert!(ext_hit(&exts, "png"));
+        assert!(!ext_hit(&exts, "gif"));
+        assert!(!ext_hit(&exts, ".JPG"), "value 侧的点不归一，故不命中");
+        assert!(!ext_hit(&[], "jpg"), "空表不命中");
+    }
+
+    /// entry_covers：kind 不匹配直接 false。
+    #[test]
+    fn entry_covers_rejects_kind_mismatch() {
+        let e = applies("fileExt", None, Some(vec!["jpg"]), false);
+        assert!(!entry_covers(&e, "textType", &["jpg".to_string()]));
+    }
+
+    /// fileExt：规则值集必须 ⊆ 前提集；通配 * 双向语义。
+    #[test]
+    fn entry_covers_file_ext_requires_subset_and_handles_wildcard() {
+        let e = applies("fileExt", None, Some(vec!["jpg", "png"]), false);
+        assert!(entry_covers(&e, "fileExt", &["jpg".to_string()]));
+        assert!(entry_covers(
+            &e,
+            "fileExt",
+            &["jpg".to_string(), "png".to_string()]
+        ));
+        assert!(
+            !entry_covers(&e, "fileExt", &["gif".to_string()]),
+            "越界即不覆盖"
+        );
+
+        let star = applies("fileExt", None, Some(vec!["*"]), false);
+        assert!(
+            entry_covers(&star, "fileExt", &["jpg".to_string()]),
+            "* 前提覆盖任意"
+        );
+        assert!(
+            entry_covers(&star, "fileExt", &["*".to_string()]),
+            "* 规则被 * 前提覆盖"
+        );
+
+        assert!(
+            !entry_covers(&e, "fileExt", &["*".to_string()]),
+            "任意文件规则不能靠具体前提覆盖"
+        );
+    }
+
+    /// textType：单值精确匹配；plain 前提覆盖自定义引用（两段式）。
+    #[test]
+    fn entry_covers_text_type_supports_plain_for_custom_ref() {
+        let url = applies("textType", Some("url"), None, false);
+        assert!(entry_covers(&url, "textType", &["url".to_string()]));
+        assert!(!entry_covers(&url, "textType", &["path".to_string()]));
+        assert!(
+            !entry_covers(&url, "textType", &["url".to_string(), "path".to_string()]),
+            "多值一律 false"
+        );
+
+        let plain = applies("textType", Some("plain"), None, false);
+        assert!(
+            entry_covers(&plain, "textType", &["type:netdisk".to_string()]),
+            "plain 覆盖自定义引用"
+        );
+        assert!(
+            !entry_covers(&plain, "textType", &["url".to_string()]),
+            "plain 不覆盖内置特征"
+        );
+    }
+
+    /// entry_covers_exact 不含通配与 plain 继承。
+    ///
+    /// 这是「专属 / 继承」分段用的：通配前提必须归入继承段，否则展示顺序错。
+    #[test]
+    fn entry_covers_exact_excludes_wildcard_and_plain() {
+        let star = applies("fileExt", None, Some(vec!["*"]), false);
+        assert!(entry_covers(&star, "fileExt", &["jpg".to_string()]));
+        assert!(
+            !entry_covers_exact(&star, "fileExt", &["jpg".to_string()]),
+            "通配不算专属"
+        );
+
+        let plain = applies("textType", Some("plain"), None, false);
+        assert!(!entry_covers_exact(
+            &plain,
+            "textType",
+            &["type:netdisk".to_string()]
+        ));
+
+        let jpg = applies("fileExt", None, Some(vec!["jpg"]), false);
+        assert!(
+            entry_covers_exact(&jpg, "fileExt", &["jpg".to_string()]),
+            "具体后缀算专属"
+        );
+    }
+
+    /// covers：包内任一前提覆盖即真；空前提表为假。
+    #[test]
+    fn covers_is_true_when_any_entry_matches() {
+        let p = pack(
+            "p",
+            vec![applies("fileExt", None, Some(vec!["jpg"]), false)],
+            None,
+        );
+        assert!(covers(&p, "fileExt", &["jpg".to_string()]));
+        assert!(!covers(&p, "fileExt", &["gif".to_string()]));
+
+        let empty = pack("e", vec![], None);
+        assert!(
+            !covers(&empty, "fileExt", &["jpg".to_string()]),
+            "无前提不覆盖"
+        );
+    }
+
     #[test]
     fn rule_values_split_exts_and_lowercase_text() {
         assert_eq!(rule_values("textType", " URL "), vec!["url"]);
