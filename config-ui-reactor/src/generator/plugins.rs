@@ -985,6 +985,170 @@ mod tests {
         assert!(bootstrap.contains("已被用户移除"), "{bootstrap}");
     }
 
+    // ── safe_plugin_rel_file（入口路径安全校验）──
+    //
+    // 这是插件系统的安全边界：manifest 的 entry.file 会拼进 plugins_dir 后读盘。
+    // 放过一个 ../ 就等于让插件读到任意文件。
+
+    /// 拒绝绝对路径、盘符、上跳段。
+    #[test]
+    fn safe_plugin_rel_file_rejects_absolute_and_traversal() {
+        assert!(!safe_plugin_rel_file("/etc/passwd"), "绝对路径");
+        assert!(!safe_plugin_rel_file(r"\\server\share\x"), "UNC 路径");
+        assert!(!safe_plugin_rel_file("C:/windows/x"), "盘符");
+        assert!(!safe_plugin_rel_file("../x.lua"), "上跳");
+        assert!(!safe_plugin_rel_file("a/../../x.lua"), "夹在中间的上跳");
+        assert!(!safe_plugin_rel_file("./x.lua"), "当前目录段");
+        assert!(!safe_plugin_rel_file(""), "空路径");
+    }
+
+    /// 正常相对路径放行，含子目录。
+    #[test]
+    fn safe_plugin_rel_file_accepts_plain_relative_paths() {
+        assert!(safe_plugin_rel_file("main.lua"));
+        assert!(safe_plugin_rel_file("lua/actions.lua"));
+        assert!(safe_plugin_rel_file(r"a\b\c.ahk"), "反斜杠分隔也应放行");
+        assert!(safe_plugin_rel_file("x..y.lua"), "名字里含两个点不算上跳");
+    }
+
+    // ── ahk_string_lit（AHK 字符串字面量转义）──
+    //
+    // 生成物是 AHK 源码：引号或反引号没转义会截断语句，整份 KeyFlux.ahk 加载失败。
+
+    /// 双引号与反引号都要转义；换行必须拍平成空格（AHK 字符串不能跨行）。
+    #[test]
+    fn ahk_string_lit_escapes_quotes_backticks_and_newlines() {
+        assert_eq!(ahk_string_lit("plain"), "\"plain\"");
+        assert_eq!(ahk_string_lit("a\"b"), "\"a`\"b\"", "双引号前加反引号");
+        assert_eq!(ahk_string_lit("a`b"), "\"a``b\"", "反引号自身翻倍");
+        assert_eq!(ahk_string_lit("a\nb"), "\"a b\"", "LF 拍平成空格");
+        assert_eq!(ahk_string_lit("a\r\nb"), "\"a b\"", "CRLF 只产出一个空格");
+        assert_eq!(ahk_string_lit("a\rb"), "\"a b\"", "孤 CR 也拍平");
+    }
+
+    /// 中文与 emoji 原样保留（不做 ASCII 转义）。
+    #[test]
+    fn ahk_string_lit_keeps_unicode_as_is() {
+        assert_eq!(ahk_string_lit("中文"), "\"中文\"");
+        assert_eq!(ahk_string_lit("a🎉b"), "\"a🎉b\"");
+    }
+
+    // ── render_late_init（插件晚初始化行）──
+    //
+    // 空块必须零字节：模板行尾拼接下多一个 \n 就会让基线漂移。
+
+    /// 不存在的插件目录 ⇒ 空串（不是 panic、不是换行）。
+    #[test]
+    fn render_late_init_is_empty_for_missing_dir() {
+        let out = render_late_init(
+            std::path::Path::new("../data/definitely-not-here"),
+            &HashSet::new(),
+            &HashSet::new(),
+        );
+        assert_eq!(out, "", "目录不存在时应为空串");
+    }
+
+    /// 两个随包插件已转 Lua ⇒ 不产出任何晚初始化行。
+    ///
+    /// 🔴 这不是遗漏：entry.late 是 AHK 概念，Lua 插件由引擎在 load_all 执行。
+    ///    若这里产出了行，说明有人给 lua 插件重新加回 AHK 注入。
+    #[test]
+    fn render_late_init_skips_lua_plugins() {
+        let out = render_late_init(&examples_dir(), &HashSet::new(), &HashSet::new());
+        assert_eq!(out, "", "Lua 插件不该产生晚初始化行，实际: {out:?}");
+    }
+
+    // ── validate_settings / validate_provides（加载期坏包隔离）──
+    //
+    // 这两个是插件清单的「自洽性」校验：不合法就隔离该插件，不污染其他插件。
+    // 错的表现是**某个插件静默不加载**，用户只看到功能少了。
+
+    fn manifest_with_settings(keys: &[&str]) -> Manifest {
+        Manifest {
+            id: "p".into(),
+            name: "P".into(),
+            spec_version: SPEC_VERSION,
+            permissions: vec![SETTINGS_PERMISSION.to_string()],
+            settings: keys
+                .iter()
+                .map(|k| Setting {
+                    key: (*k).to_string(),
+                    // type 是必填项：空 type 会被 validate_settings 拒（只认
+                    // char/text/number/file/bool）。这里给合法值，让 key 的
+                    // 校验成为唯一的失败来源。
+                    kind: "text".to_string(),
+                    label: "L".to_string(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    /// 无 settings 直接放行（不需要 settings 权限）。
+    #[test]
+    fn validate_settings_ok_when_empty() {
+        let mut m = manifest_with_settings(&[]);
+        m.permissions.clear();
+        assert!(validate_settings(&m).is_ok());
+    }
+
+    /// 有 settings 但没申请权限 ⇒ 拒绝。
+    #[test]
+    fn validate_settings_requires_permission() {
+        let mut m = manifest_with_settings(&["a"]);
+        m.permissions.clear();
+        let e = validate_settings(&m).unwrap_err();
+        assert!(e.contains("未申请"), "错误应点明缺权限: {e}");
+    }
+
+    /// key 重复 ⇒ 拒绝（重复键会让后一个静默覆盖前一个）。
+    #[test]
+    fn validate_settings_rejects_duplicate_keys() {
+        let m = manifest_with_settings(&["dup", "dup"]);
+        let e = validate_settings(&m).unwrap_err();
+        assert!(e.contains("重复"), "{e}");
+    }
+
+    /// key 非法（数字开头、含连字符）⇒ 拒绝。
+    #[test]
+    fn validate_settings_rejects_illegal_keys() {
+        for bad in ["1abc", "a-b", "", "a b"] {
+            let m = manifest_with_settings(&[bad]);
+            assert!(validate_settings(&m).is_err(), "key {bad:?} 应被拒");
+        }
+    }
+
+    /// 合法 key（字母开头、含数字下划线）⇒ 通过。
+    #[test]
+    fn validate_settings_accepts_legal_keys() {
+        let m = manifest_with_settings(&["triggerKey", "path_2", "A"]);
+        assert!(validate_settings(&m).is_ok(), "{:?}", validate_settings(&m));
+    }
+
+    /// 无 provides ⇒ 放行。
+    #[test]
+    fn validate_provides_ok_when_absent() {
+        let m = Manifest {
+            id: "p".into(),
+            spec_version: SPEC_VERSION,
+            ..Default::default()
+        };
+        assert!(validate_provides(&m).is_ok());
+    }
+
+    /// 声明了 provides 但 actions 为空 ⇒ 拒绝（空声明无意义）。
+    #[test]
+    fn validate_provides_rejects_empty_actions() {
+        let mut m = Manifest {
+            id: "p".into(),
+            spec_version: SPEC_VERSION,
+            ..Default::default()
+        };
+        m.provides = Some(Provides { actions: vec![] });
+        let e = validate_provides(&m).unwrap_err();
+        assert!(e.contains("没有任何 action"), "{e}");
+    }
     /// BOM 剥离 + 目录名不一致的拒绝口径。
     #[test]
     fn parse_manifest_strips_bom_and_checks_id() {

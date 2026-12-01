@@ -902,7 +902,7 @@ mod tests {
     #[test]
     fn catalog_get_returns_first_match() {
         let c = cat(vec![pk("a", vec![]), pk("a", vec![])]);
-        assert!(c.get("a").is_some());
+        assert_eq!(c.get("a").map(|p| p.id.as_str()), Some("a"), "应返回首个 a");
         assert!(c.get("missing").is_none());
     }
 
