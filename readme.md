@@ -4,7 +4,9 @@
 
 # ⌨️ KeyFlux
 
-> 基于 [AutoHotkey](https://www.autohotkey.com/) 的 Windows 键盘效率工具 —— **让双手不必离开主键区**。
+> Windows 键盘效率工具 —— **让双手不必离开主键区**。
+>
+> 引擎已用 Rust 重写，AutoHotkey 运行时于 **2026-12-01 完全退场**。
 
 程序启动切换、键盘控制鼠标、按键重映射，一套键位覆盖大部分重复操作。
 
@@ -63,7 +65,7 @@
 
 ## 🧩 架构与扩展生态
 
-引擎已从 AutoHotkey 全面重写为 Rust（2026-12-01 完成 AHK 退场），并为插件生态打好地基：
+引擎已从 AutoHotkey 全面重写为 Rust（2026-12-01 完成 AHK 退场），并已落地 Lua 插件系统：
 
 | 模块 | 职责 |
 | --- | --- |
@@ -76,7 +78,8 @@
 
 - 📇 **缩写命令查表化**：由「生成时硬编码 switch」改为「运行时注册表查表」，CapsLock / 分号两域隔离，并与配置声明的集合自动对账（`kf-core/abbrreconcile`），两侧不一致即时暴露
 - 📡 **事件总线**：模式进出 / 缩写提交 / 选中动作 / 插件生命周期统一广播
-- 🔌 **插件框架（Lua）**：`kf.*` 能力层按权限裁剪 —— selection / window / send / run / ui / config / events 命名空间，`kf.suggest` 提供通用候选词能力，`kf.everything` 提供搜索；Lua 5.4 编译进引擎，插件无需外部运行时
+- 📚 **插件开发**：示例插件与各自 `README.md` 在 `plugins/examples/`（`everything_search` 35 KB 文档含完整能力用法），`data/plugins/` 是随包副本；设计文档见 [DESIGN-LUA-PLUGIN](./docs/DESIGN-LUA-PLUGIN.md)，交接背景见 [HANDOFF-LUA-PLUGIN](./docs/HANDOFF-LUA-PLUGIN.md)
+- 🔌 **插件框架（Lua）**：`kf.*` 能力层共 12 张子表 —— `action` / `log` / `ui` / `selection` / `run` / `window` / `send` / `config` / `fs` / `now` / `everything` / `suggest`。其中 `selection` / `window` / `run` / `send` / `config` 五项受权限门控（未授权记日志并返回 nil，不抛出）；`fs` 读写限定在插件私有目录；`everything` 负责搜索、`suggest` 负责把候选投递给命令框，两者解耦 —— 任一插件都能用 `suggest` 显示自己的候选。权限模型另预留 `events` 命名空间（Lua 侧尚未挂载）。Lua 5.4 编译进引擎，插件无需外部运行时
 
 <details>
 <summary>🗺️ 功能进展</summary>
@@ -97,10 +100,10 @@
 <details>
 <summary>🛠️ 构建说明（开发者）</summary>
 
-- **源码**：`config-ui-reactor/`（Rust + windows-reactor 0.100 / WinUI3；2026-09-28 起取代 `config-ui-avalonia/`），单元测试随源码（`cargo test`，157 项）
+- **源码**：`config-ui-reactor/`（Rust + windows-reactor 0.100 / WinUI3；2026-09-28 起取代 `config-ui-avalonia/`），单元测试随源码（`cargo test`，427 项；全仓 6 个 crate 合计 1970 项）
 - **构建**：`make buildClientReactor`（完整构建 `make build` 已包含）——先跑三道闸门（`cargo fmt --check` / `clippy -D warnings` / `cargo test`）再发布；自包含 Windows App Runtime，产物整体拷入 `bin/ui/`（不入库）并改名为 `KeyFlux.Settings.exe`；工具链经 `config-ui-reactor/env.ps1` 注入
 - **运行原理**：GUI 拉起 `settings.exe --headless` 子进程（Mutex 单实例 + Job Object 兜底回收，`BREAKAWAY_OK` 保托盘存活），经 localhost HTTP 调用既有 API；GUI 不直接写 config.json
-- **入口**：AHK 设置入口（`bin/lib/core/Functions.ahk`）启动 `bin\ui\KeyFlux.Settings.exe`；旧浏览器版设置页已随 Vue 源码移除
+- **入口**：`launcher/` 构建的 `KeyFlux.exe` 经计划任务拉起引擎；设置面板由托盘菜单或直接运行 `bin\ui\KeyFlux.Settings.exe` 打开（原 AHK 入口已于 2026-12-01 随 AHK 退场移除）
 
 </details>
 
