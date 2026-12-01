@@ -16,8 +16,6 @@ mod check_deps;
 mod check_freshness;
 mod check_upstream_reactor;
 mod check_vendor_hashes;
-mod lint_ahk_style;
-mod lint_ident;
 mod patch_command_input;
 mod sync_plugins;
 mod texttype;
@@ -38,9 +36,7 @@ fn main() -> ExitCode {
 
     let code = match command {
         "patch-command-input" => patch_command_input::run(rest),
-        "lint-ident" => lint_ident::run(rest),
         "texttype-conformance" => texttype::run(rest),
-        "lint-ahk-style" => lint_ahk_style::run(rest),
         "check-vendor-hashes" => check_vendor_hashes::run(rest),
         "verify-deploy" => verify_deploy::run(rest),
         "check-upstream-reactor" => check_upstream_reactor::run(rest),

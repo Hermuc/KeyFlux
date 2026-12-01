@@ -58,7 +58,7 @@ buildClientReactor:
 	@pwsh -NoProfile -Command 'Copy-Item "config-ui-reactor/target/release/settings.exe" "bin/settings.exe" -Force; if(!(Test-Path bin/settings.exe)){Write-Error "[FAIL] missing bin/settings.exe"; exit 1}; Write-Host ("[OK] settings.exe (CLI/backend) -> bin/  md5=" + (Get-FileHash bin/settings.exe -Algorithm MD5).Hash)'
 	@test -f bin/ui/KeyFlux.Settings.exe || (echo "[FAIL] missing bin/ui/KeyFlux.Settings.exe"; exit 1)
 
-copyFiles: CopyAHK
+copyFiles:
 	rm -f -r $(folder)
 	mkdir $(folder)
 	mkdir $(folder)/shortcuts
@@ -73,11 +73,6 @@ copyFiles: CopyAHK
 	cp KeyFlux.exe $(folder)/
 	cp 误报病毒时执行这个.bat $(folder)/
 
-# 如果直接用 wsl 的 cp 命令复制, 复制出的文件会有 read-only 属性, 比较奇怪
-CopyAHK:
-	@echo '@copy /y "C:\\Program Files\\AutoHotkey\\v2\AutoHotkey64.exe" .\\bin\\' > CopyAHK.bat
-	cmd.exe /c CopyAHK.bat
-	rm CopyAHK.bat
 
 build: sync-templates buildClientReactor copyFiles
 	cd bin; ./settings.exe ChangeVersion $(version)
@@ -121,9 +116,6 @@ upload: uploadLanZou createRelease
 	@echo ------------------------- upload ok -------------------------------
 
 # 下面是开发时用到的命令:
-
-ahk:
-	@bin/settings.exe GenerateAHK ./data/config.json ./templates/keyflux.tmpl ./bin/KeyFlux.ahk
 
 # ===== 编译输出目录 (单一真源) =====
 # 编译产物的最终落点, 默认 = **与仓库同级**的 KeyFlux-compiled (相对路径 ⇒ 跨机器一致;
@@ -190,18 +182,6 @@ check-deps:
 # 运行时崩溃; 详见阶段 0 §7.3)。扫描 bin/lib 下全部 AHK 源文件, 有 ERROR 即非零退出。
 # (原 tools/lint_ident.py 已移植为独立轻量 crate devtools/; env.ps1 仅本机需要 —— 钉的是本机
 #  MSVC 路径, CI 上 cargo 已在 PATH 故跳过, 见 analyzers.yml 的「刻意不传 -EnvScript」同理)
-lint:
-	pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- lint-ident @args' $$(find bin/lib -name '*.ahk')
-
-# lint-ahk-style: AHK 侧「风格一致性 + 静默失败面」护栏 (2026-10-08, 规范化批 G)。
-#   检查项: try 无 catch/finally、catch 无留痕、日志 sink 数、BOM/CRLF/缩进偏差、拼写分裂。
-#   判据 = **不高于基线**（tools/lint_ahk_style.baseline.json）—— 存量债分批偿还
-#   （批 L/M/N/O 各把对应数字往下压一次），每条改完重新 --write-baseline。
-#   上线首日即绿（基线就是当时的实态）；它守的是"不让它变坏"，而不是"立刻归零"。
-#   ⚠️ 有意放宽某类计数时必须显式重写基线，不得绕门禁。
-lint-ahk-style:
-	pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- lint-ahk-style'
-
 # check-texttypes: 内置文本特征**三端一致性**闸门 (Rust 镜像 services/selected_action.rs
 # ::TEXT_TYPES ⇄ AHK TextFeatureSpecs ⇄ 共享向量 testdata/text_types.json)。
 # 两层: ① 静态对账 (值/大小写开关/正则/顺序逐项比对, 兜底项唯一且居末);
@@ -282,11 +262,8 @@ deploy-panel:
 #         /Validate 校验这一份; 再复制一份回仓库 bin/ 供 oracle.ps1 用 (它硬编码读 $repo\bin\KeyFlux.ahk)。
 #   注: 生成幂等 (同一 config ⇒ 同一字节, 已用 SHA256 验证), 不改变运行时行为;
 #       唯一新增约束是校验期间实例不应正持锁写入同一文件 (deploy 流程本就要求先关窗)。
-check: sync-templates check-freshness lint lint-ahk-style check-texttypes check-plugins-mirror check-vendor check-vendor-patch check-command-input check-engine sync-plugins | check-deploy-tree $(OUT_DIR)
+check: sync-templates check-freshness check-texttypes check-plugins-mirror check-vendor check-vendor-patch check-command-input check-engine sync-plugins | check-deploy-tree $(OUT_DIR)
 	@mkdir -p "$(DEPLOY_DIR)/bin"
-	MSYS_NO_PATHCONV=1 bin/settings.exe GenerateAHK "$(CHECK_CONFIG)" ./templates/keyflux.tmpl "$(DEPLOY_DIR)/bin/KeyFlux.ahk"
-	cp "$(DEPLOY_DIR)/bin/KeyFlux.ahk" ./bin/KeyFlux.ahk
-	MSYS_NO_PATHCONV=1 bin/AutoHotkey64.exe /ErrorStdOut /Validate "$(DEPLOY_DIR)/bin/KeyFlux.ahk"
 	# 缩写注册表对账（替代 tools/oracle.ps1 的核心验证）。
 	#
 	# 原来的 oracle 用 AutoHotkey64.exe 跑生成的脚本、导出 AHK 运行时注册表，
@@ -374,7 +351,6 @@ sync-out: sync-plugins | check-deploy-tree $(OUT_DIR)
 	@test -f launcher/target/release/KeyFlux.exe || (echo "[FAIL] 先跑 make launcher"; exit 1)
 	MSYS_NO_PATHCONV=1 cp launcher/target/release/KeyFlux.exe $(OUT_DIR)/KeyFlux.exe
 	@pwsh -NoProfile -Command '. ./tools/lib/kf-tools.ps1; Assert-KfEngineStopped; Write-Host "[ok] engine not running: bin/*.exe can be overwritten"'
-	MSYS_NO_PATHCONV=1 robocopy bin/lib $(OUT_DIR)/bin/lib /MIR /NFL /NDL /NJH /NJS; [ $$? -le 7 ]
 	MSYS_NO_PATHCONV=1 robocopy bin/templates $(OUT_DIR)/bin/templates /MIR /NFL /NDL /NJH /NJS; [ $$? -le 7 ]
 	MSYS_NO_PATHCONV=1 robocopy site-assets $(OUT_DIR)/bin/site /MIR /NFL /NDL /NJH /NJS; [ $$? -le 7 ]
 	MSYS_NO_PATHCONV=1 robocopy bin/ui $(OUT_DIR)/bin/ui /MIR /NFL /NDL /NJH /NJS; [ $$? -le 7 ]
@@ -493,4 +469,4 @@ deploy: buildClientReactor kf-engine launcher check sync-out
 verify-deploy:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- verify-deploy'
 
-.PHONY: ahk lint-ahk-style sync-templates buildClientReactor copyFiles upload build check check-texttypes check-plugins-mirror check-vendor check-vendor-patch check-command-input check-engine sync-plugin-mirror analyzers lint sync-out sync-plugins patch-commandinput check-commandinput-patch command-input kf-engine launcher out deploy verify-deploy check-freshness check-upstream check-deps parity api-parity check-deploy-tree
+.PHONY: sync-templates buildClientReactor copyFiles upload build check check-texttypes check-plugins-mirror check-vendor check-vendor-patch check-command-input check-engine sync-plugin-mirror analyzers lint sync-out sync-plugins patch-commandinput check-commandinput-patch command-input kf-engine launcher out deploy verify-deploy check-freshness check-upstream check-deps parity api-parity check-deploy-tree

@@ -1,29 +1,28 @@
 {
   "version": 1,
   "comment": "Differential-parity corpus for the generator. Inputs are frozen; reference/ holds byte-exact outputs captured from the reference implementation (Go backend, retired 2026-10-06 -- the baseline is now the frozen contract).",
-  "template": "templates/keyflux.tmpl",
   "skinTemplate": "templates/CommandInputSkin.tmpl",
   "items": [
     {
       "name": "factory",
       "config": "corpus/factory/config.json",
-      "artifacts": ["plan", "ahk", "skin"]
+      "artifacts": ["plan", "skin"]
     },
     {
       "name": "factory-plugins",
       "config": "corpus/factory/config.json",
       "plugins": "plugins/examples",
-      "artifacts": ["plan", "ahk", "skin"]
+      "artifacts": ["plan", "skin"]
     },
     {
       "name": "synthetic",
       "config": "corpus/synthetic/config.json",
-      "artifacts": ["plan", "ahk", "skin"]
+      "artifacts": ["plan", "skin"]
     },
     {
       "name": "no-capslock-abbr",
       "config": "corpus/no-capslock-abbr/config.json",
-      "artifacts": ["plan", "ahk", "skin"]
+      "artifacts": ["plan", "skin"]
     }
   ]
 }
