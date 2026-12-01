@@ -641,7 +641,6 @@ mod tests {
     use super::*;
     use crate::generator::model::config_from_json;
 
-
     // ── win_title_warning（TypeID 1 的配置体检）──
     //
     // 这个警告是纯提示：写错 winTitle 不会崩，只是动作**永远匹配不到窗口**，

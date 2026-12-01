@@ -652,7 +652,6 @@ mod tests {
         }
     }
 
-
     // ── entry_values / display_value（P2：纯函数补测，原密度 2.7/百行）──
     //
     // 这两个函数决定「行为规则在界面上怎么显示」，是 Go behaviors.go 的移植。
@@ -773,7 +772,11 @@ mod tests {
     fn find_text_feature_is_case_and_whitespace_insensitive() {
         assert_eq!(find_text_feature("url"), Some("url"));
         assert_eq!(find_text_feature("URL"), Some("url"), "大写应归一");
-        assert_eq!(find_text_feature("  Url  "), Some("url"), "首尾空格应被去掉");
+        assert_eq!(
+            find_text_feature("  Url  "),
+            Some("url"),
+            "首尾空格应被去掉"
+        );
         assert_eq!(find_text_feature("unknown"), None);
         assert_eq!(find_text_feature(""), None);
     }
@@ -823,7 +826,12 @@ mod tests {
     }
 
     fn pk(id: &str, applies: Vec<RawAppliesToEntry>) -> RawPack {
-        RawPack { id: id.into(), name: id.into(), applies_to: applies, source: "user".into() }
+        RawPack {
+            id: id.into(),
+            name: id.into(),
+            applies_to: applies,
+            source: "user".into(),
+        }
     }
 
     fn ext_entry(exts: &[&str]) -> RawAppliesToEntry {
@@ -833,7 +841,6 @@ mod tests {
             value: String::new(),
         }
     }
-
 
     // ── ref_values / is_custom_ref / catalog_from_packs ──
 
@@ -851,8 +858,16 @@ mod tests {
     #[test]
     fn ref_values_splits_and_normalizes_file_ext() {
         assert_eq!(ref_values("fileExt", "jpg,png"), vec!["jpg", "png"]);
-        assert_eq!(ref_values("fileExt", ".jpg, .png"), vec!["jpg", "png"], "点与空格应归一");
-        assert_eq!(ref_values("fileExt", "jpg,,png"), vec!["jpg", "png"], "空项应丢弃");
+        assert_eq!(
+            ref_values("fileExt", ".jpg, .png"),
+            vec!["jpg", "png"],
+            "点与空格应归一"
+        );
+        assert_eq!(
+            ref_values("fileExt", "jpg,,png"),
+            vec!["jpg", "png"],
+            "空项应丢弃"
+        );
         assert!(ref_values("fileExt", "").is_empty());
     }
 
@@ -867,7 +882,11 @@ mod tests {
     #[test]
     fn ref_values_treats_non_file_ext_as_single_value() {
         assert_eq!(ref_values("textType", "url"), vec!["url"]);
-        assert_eq!(ref_values("textType", " a,b "), vec!["a,b"], "文本类型不拆逗号");
+        assert_eq!(
+            ref_values("textType", " a,b "),
+            vec!["a,b"],
+            "文本类型不拆逗号"
+        );
         assert!(ref_values("textType", "   ").is_empty(), "纯空白 ⇒ 空表");
     }
 
@@ -893,19 +912,34 @@ mod tests {
         let c = cat(vec![pk("p", vec![ext_entry(&["jpg", "png"])])]);
         assert!(c.covers("p", "fileExt", &["jpg".to_string()]));
         assert!(c.covers("p", "fileExt", &["jpg".to_string(), "png".to_string()]));
-        assert!(!c.covers("p", "fileExt", &["gif".to_string()]), "gif 不在前提里");
-        assert!(!c.covers("p", "fileExt", &["jpg".to_string(), "gif".to_string()]), "部分越界即不覆盖");
+        assert!(
+            !c.covers("p", "fileExt", &["gif".to_string()]),
+            "gif 不在前提里"
+        );
+        assert!(
+            !c.covers("p", "fileExt", &["jpg".to_string(), "gif".to_string()]),
+            "部分越界即不覆盖"
+        );
     }
 
     /// 通配 *：前提有 * 覆盖任意；规则是 * 时也要求前提有 *。
     #[test]
     fn covers_handles_wildcard_both_directions() {
         let with_star = cat(vec![pk("p", vec![ext_entry(&["*"])])]);
-        assert!(with_star.covers("p", "fileExt", &["jpg".to_string()]), "* 前提覆盖任意后缀");
-        assert!(with_star.covers("p", "fileExt", &["*".to_string()]), "* 规则被 * 前提覆盖");
+        assert!(
+            with_star.covers("p", "fileExt", &["jpg".to_string()]),
+            "* 前提覆盖任意后缀"
+        );
+        assert!(
+            with_star.covers("p", "fileExt", &["*".to_string()]),
+            "* 规则被 * 前提覆盖"
+        );
 
         let without_star = cat(vec![pk("p", vec![ext_entry(&["jpg"])])]);
-        assert!(!without_star.covers("p", "fileExt", &["*".to_string()]), "任意文件规则不能靠具体前提覆盖");
+        assert!(
+            !without_star.covers("p", "fileExt", &["*".to_string()]),
+            "任意文件规则不能靠具体前提覆盖"
+        );
     }
 
     /// 大小写与点号不影响覆盖判定。
@@ -938,14 +972,24 @@ mod tests {
             value: "plain".into(),
         };
         let c = cat(vec![pk("p", vec![plain])]);
-        assert!(c.covers("p", "textType", &["plain".to_string()]), "plain 自覆盖");
-        assert!(!c.covers("p", "textType", &["url".to_string()]), "url 不被 plain 覆盖");
+        assert!(
+            c.covers("p", "textType", &["plain".to_string()]),
+            "plain 自覆盖"
+        );
+        assert!(
+            !c.covers("p", "textType", &["url".to_string()]),
+            "url 不被 plain 覆盖"
+        );
     }
 
     /// textType 多值 ⇒ false（文本特征只能是单值）。
     #[test]
     fn covers_text_type_rejects_multi_value() {
-        let e = RawAppliesToEntry { kind: "textType".into(), exts: vec![], value: "url".into() };
+        let e = RawAppliesToEntry {
+            kind: "textType".into(),
+            exts: vec![],
+            value: "url".into(),
+        };
         let c = cat(vec![pk("p", vec![e])]);
         assert!(!c.covers("p", "textType", &["url".to_string(), "path".to_string()]));
     }
