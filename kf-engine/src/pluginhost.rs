@@ -351,34 +351,11 @@ pub fn ensure_esearch_channel(settings_path: &std::path::Path) {
         return; // 插件已经设过了，尊重它
     }
     // 从 everything_search 的设置里读路径；读不到就用空串走自动探测。
-    let (es_path, everything_path) = read_everything_paths(settings_path, "everything_search");
-
-    // 🔴 插件自带的 es.exe 位置**从 config 目录推**，不从 Everything 路径推。
-    //
-    // 实测（2026-11-30）：用户的 Everything 在
-    // `D:\PortableApps\Scoop\apps\tubatools\1.9.1\app\src\Tools\其他工具\Everything\` ——
-    // 从那儿往上回溯 4 层根本到不了 `<prod>/data/plugins`，
-    // 所以 `guess_plugin_es_paths` 全落空，es.exe 仍是 None。
-    //
-    // config 目录才是正确的基准：`settings_path` 是 `<config>/plugin-settings.json`，
-    // 上一级就是 `<config>`，而插件在 `<config>/plugins/<id>/bin/`。
-    let es = if es_path.is_empty() {
-        let bundled = settings_path
-            .parent()
-            .map(|cfg| {
-                cfg.join("plugins")
-                    .join("everything_search")
-                    .join("bin")
-                    .join("es.exe")
-            })
-            .filter(|p| p.is_file());
-        match bundled {
-            Some(p) => Some(p),
-            None => kf_core::esearch::resolve_es(&es_path, &everything_path),
-        }
-    } else {
-        kf_core::esearch::resolve_es(&es_path, &everything_path)
-    };
+    // es.exe 解析统一走 crate::luahost::resolve_plugin_es：
+    // 回落顺序（设置 → <config>/plugins/<id>/bin → 历史探测）只维护一份，
+    // 避免引擎侧与 Lua 侧再次分叉（2026-12-01 的 bug 根因）。
+    let (_, everything_path) = read_everything_paths(settings_path, "everything_search");
+    let es = crate::luahost::resolve_plugin_es(settings_path, "everything_search");
     let everything = if !everything_path.is_empty() {
         Some(std::path::PathBuf::from(&everything_path))
     } else {

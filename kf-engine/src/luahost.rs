@@ -693,13 +693,31 @@ impl LuaHost {
             .lua
             .create_function(move |lua, (query, limit): (String, Option<u32>)| {
                 if !allowed_ev {
-                    println!("    · [lua deny] everything.query: 插件未申请 run 权限");
+                    crate::hooklog::push(
+                        "    · [lua deny] everything.query: 插件未申请 run 权限".to_string(),
+                    );
                     return Ok(mlua::Value::Nil);
                 }
-                // 从插件设置里取 es.exe / everything.exe 路径
-                let (es_path, ev_path) = read_everything_paths(&ev_settings, &ev_pid);
-                let Some(es) = kf_core::esearch::resolve_es(&es_path, &ev_path) else {
-                    println!("    · [lua err] everything.query: 找不到 es.exe");
+                // es.exe 解析统一走 resolve_plugin_es（与引擎侧同一套回落顺序）。
+                // 🔴 插件自带的 es.exe 必须从 **config 目录** 推，不能从 Everything 路径推。
+                //
+                // 实测（2026-12-01）：用户的 Everything 在
+                // `D:\PortableApps\Scoop\apps\tubatools\...\Everything\`，
+                // 从那儿往上回溯 4 层到不了 `<config>/plugins`，所以
+                // `resolve_es` 的三级回落全落空 ⇒ 每次查询都返回 nil
+                // ⇒ 命令框候选列表永远空白（用户报障「搜索模式不显示候选」的根因）。
+                //
+                // `pluginhost::ensure_esearch_channel`（同文件 :356-381）早已修过这套
+                // 逻辑，但 Lua 侧的这条查询路径当年漏了 —— 两处解析顺序必须一致，
+                // 否则「引擎说通道就绪」与「插件查不到 es.exe」会同时成立，极难排查。
+                let es = resolve_plugin_es(&ev_settings, &ev_pid);
+                let Some(es) = es else {
+                    // 走 hooklog 而不是 println!：计划任务没有 stdout 重定向，
+                    // println 在线上彻底丢失（实测：日志里 [lua err] 出现 0 次）。
+                    crate::hooklog::push(format!(
+                        "    · [lua err] everything.query: 找不到 es.exe（config 目录={:?}）",
+                        ev_settings.parent()
+                    ));
                     return Ok(mlua::Value::Nil);
                 };
                 let limit = limit.unwrap_or(kf_core::esession::MAX_RESULTS);
@@ -721,7 +739,10 @@ impl LuaHost {
                     }
                     Err(e) => {
                         // EsError 没有实现 Display，用 Debug。
-                        println!("    · [lua err] everything.query({query:?}): {e:?}");
+                        crate::hooklog::push(format!(
+                            "    · [lua err] everything.query({query:?}): {e:?}（es={}）",
+                            es.display()
+                        ));
                         Ok(mlua::Value::Nil)
                     }
                 }
@@ -1431,6 +1452,116 @@ fn read_everything_paths(settings: &std::path::Path, plugin_id: &str) -> (String
     (get("esPath"), get("everythingPath"))
 }
 
+/// 解析插件应使用的 `es.exe` 路径。
+///
+/// # 🔴 为什么必须集中在一处
+///
+/// 2026-12-01 的 bug：`pluginhost::ensure_esearch_channel`（引擎侧）与
+/// `kf.everything.query`（Lua 侧）各有一份解析逻辑，引擎侧修了「从 config 目录
+/// 推插件 bin」，Lua 侧漏了 ⇒ 引擎日志说「通道就绪」，插件查询却永远返回 nil，
+/// 用户看到的是「候选列表空白」而日志里只有一句「查询失败」。
+///
+/// 回落顺序（不可调换）：
+/// 1. 设置里显式写的 `esPath`
+/// 2. `<config>/plugins/<id>/bin/es.exe` —— **从 config 目录推，不从 Everything 推**
+/// 3. `resolve_es` 的历史回落（Everything 同目录 → 猜插件路径 → PATH）
+///
+/// 第 2 步是实测结论：用户的 Everything 在 `D:\PortableApps\Scoop\...\Everything\`，
+/// 从那儿往上回溯 4 层到不了 `<config>/plugins`，所以第 3 步必然落空。
+pub(crate) fn resolve_plugin_es(
+    settings_path: &std::path::Path,
+    plugin_id: &str,
+) -> Option<std::path::PathBuf> {
+    let (es_path, everything_path) = read_everything_paths(settings_path, plugin_id);
+    if !es_path.is_empty() {
+        return kf_core::esearch::resolve_es(&es_path, &everything_path);
+    }
+    let bundled = settings_path
+        .parent()
+        .map(|cfg| {
+            cfg.join("plugins")
+                .join(plugin_id)
+                .join("bin")
+                .join("es.exe")
+        })
+        .filter(|p| p.is_file());
+    bundled.or_else(|| kf_core::esearch::resolve_es(&es_path, &everything_path))
+}
+
+#[cfg(test)]
+mod resolve_es_tests {
+    //! 回归：`es.exe` 解析必须从 **config 目录**推插件 bin。
+    //!
+    //! 2026-12-01 的线上 bug：用户的 Everything 装在
+    //! `D:\PortableApps\Scoop\...\Everything\`，而插件自带的 es.exe 在
+    //! `<config>/plugins/everything_search/bin/`。旧实现只从 Everything 路径
+    //! 往上回溯 4 层，永远到不了 config 树 ⇒ 每次查询返回 nil ⇒
+    //! 命令框候选列表空白。
+    //!
+    //! 这组测试锁死正确行为：只要 `<config>/plugins/<id>/bin/es.exe` 存在，
+    //! 就必须解析到它 —— 无论 Everything 装在哪。
+
+    use super::*;
+
+    /// 造一个假的 config 树，返回 `<tmp>/config/plugin-settings.json` 路径。
+    fn make_config_tree(plugin_id: &str, with_es: bool) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "kf-es-resolve-{}-{}",
+            plugin_id,
+            std::process::id()
+        ));
+        let cfg = root.join("config");
+        let bin = cfg.join("plugins").join(plugin_id).join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        if with_es {
+            std::fs::write(bin.join("es.exe"), b"").unwrap();
+        }
+        cfg.join("plugin-settings.json")
+    }
+
+    /// 设置里没有 esPath ⇒ 必须回落到 `<config>/plugins/<id>/bin/es.exe`。
+    #[test]
+    fn falls_back_to_bundled_bin_under_config() {
+        let settings = make_config_tree("probe_plugin", true);
+        let got = resolve_plugin_es(&settings, "probe_plugin");
+        let expect = settings
+            .parent()
+            .unwrap()
+            .join("plugins")
+            .join("probe_plugin")
+            .join("bin")
+            .join("es.exe");
+        assert_eq!(
+            got.as_deref(),
+            Some(expect.as_path()),
+            "必须解析到插件自带的 es.exe"
+        );
+        let _ = std::fs::remove_dir_all(settings.parent().unwrap().parent().unwrap());
+    }
+
+    /// 插件 bin 下没有 es.exe ⇒ 返回 None（不 panic、不瞎猜）。
+    #[test]
+    fn returns_none_when_nothing_found() {
+        let settings = make_config_tree("empty_plugin", false);
+        let got = resolve_plugin_es(&settings, "empty_plugin");
+        assert!(got.is_none(), "什么都没找到时应返回 None，实际 {got:?}");
+        let _ = std::fs::remove_dir_all(settings.parent().unwrap().parent().unwrap());
+    }
+
+    /// plugin_id 决定路径：A 插件不会拿到 B 插件的 es.exe。
+    #[test]
+    fn uses_plugin_id_not_a_hardcoded_name() {
+        let settings = make_config_tree("alpha", true);
+        let got = resolve_plugin_es(&settings, "alpha");
+        assert!(got.is_some(), "alpha 应能找到自己的 es.exe");
+        let wrong = resolve_plugin_es(&settings, "beta");
+        assert!(
+            wrong.is_none(),
+            "beta 不该拿到 alpha 的 es.exe，实际 {wrong:?}"
+        );
+        let _ = std::fs::remove_dir_all(settings.parent().unwrap().parent().unwrap());
+    }
+}
 #[cfg(test)]
 mod suggest_tests {
     //! 候选词能力的**通用性**（A18）。
