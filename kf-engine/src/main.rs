@@ -52,6 +52,7 @@ mod audio;
 mod boxlifecycle;
 mod brightness;
 mod brightnesspanel;
+mod clockutil;
 mod collecttext;
 mod commandbox;
 mod dialoginspector;
@@ -1155,41 +1156,6 @@ mod win_impl {
     }
 }
 
-// ───────────────────────── 主程序 ─────────────────────────
-
-/// 单实例保护。
-///
-/// # 为什么必须有
-///
-/// 两个 kf-engine 同时跑时，各自装一个 `WH_KEYBOARD_LL`。按
-/// `kf-core/HOOK-CHAIN.md` 的实测：后装的先进链，先收到的若吞键就截断链。
-/// 结果是**两个实例互相踩踏** —— 谁先收到取决于启动顺序，行为不可预测。
-/// 更糟的是两个实例各自维护 `ModeRegistry`，模式状态会分叉。
-///
-/// # 为什么用命名 Mutex 而不是锁文件
-///
-/// 命名 Mutex 由内核管理：进程崩溃时句柄自动释放，不会留下「上次没清干净
-/// 导致这次起不来」的僵局。锁文件需要额外处理 PID 复用与残留判断。
-///
-/// 返回 `None` 表示已有实例在跑。调用方应立即退出。
-///
-/// 🔴 句柄必须在进程生命周期内**一直持有**。一旦 drop 掉，Mutex 就释放了，
-/// 后来的实例会误以为没人占用。
-/// 当前本地时间的 `HH:MM:SS` 形式（日志前缀用）。
-///
-/// 不引入 chrono：这里只需要「哪次启动」，完整日期由文件系统时间戳提供。
-/// 当前时间戳（`HH:MM:SS`，东八区）。
-///
-/// 只负责取时间；格式化与溢出处理在 `kf_core::timefmt`（纯逻辑，可测）。
-fn now_stamp() -> String {
-    use std::time::{SystemTime, UNIX_EPOCH};
-    let secs = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    kf_core::timefmt::hms_utc8(secs)
-}
-
 /// `--brightness` 子命令。返回进程退出码。
 fn run_brightness(spec: &str) -> i32 {
     let (backend, list) = match brightness::detect() {
@@ -1727,7 +1693,7 @@ impl LogSink {
                 .open(p)
             {
                 Ok(mut f) => {
-                    let _ = writeln!(f, "\n=== kf-engine 启动 {} ===", now_stamp());
+                    let _ = writeln!(f, "\n=== kf-engine 启动 {} ===", clockutil::now_stamp());
                     Some(f)
                 }
                 Err(e) => {

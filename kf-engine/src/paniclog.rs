@@ -117,7 +117,7 @@ fn write_entry(info: &std::panic::PanicHookInfo<'_>) -> std::io::Result<()> {
     // 这里用 `[panic]` 作 mode，便于 grep 时与 `[warn]` 区分。
     let line = format!(
         "{} [panic] thread={thread_name} at {location}\n    {payload}",
-        crate::now_stamp()
+        crate::clockutil::now_stamp()
     );
 
     // 主日志：完整时间线。
