@@ -46,12 +46,11 @@ fn everything_search_parses_from_the_real_file() {
     let p = parse_manifest(&text, &dir).expect("真实清单应能解析");
 
     assert_eq!(p.manifest.id, "everything_search");
-    assert_eq!(p.entry_kind, "script", "真实清单的 kind 是 script");
-    assert_eq!(p.entry_file, "main.ahk");
-    assert_eq!(
-        p.manifest.entry.as_ref().unwrap().func,
-        "EverythingSearchMain"
-    );
+    // 🔴 2026-12-01: 两个随包插件已全面转 Lua（AHK 源码已删）。
+    //    清单的 kind/file 随之变成 lua / main.lua，且不再有 func/late
+    //    —— 那是 AHK 的入口函数名与晚初始化钩子。
+    assert_eq!(p.entry_kind, "lua", "真实清单的 kind 是 lua");
+    assert_eq!(p.entry_file, "main.lua");
     assert_eq!(p.entry_late, "", "该插件没有 late");
     // 真实权限列表
     assert_eq!(p.manifest.permissions, vec!["selection", "run", "settings"]);
@@ -65,11 +64,10 @@ fn quick_switch_parses_from_the_real_file() {
     let p = parse_manifest(&text, &dir).expect("真实清单应能解析");
 
     assert_eq!(p.manifest.id, "quick_switch");
-    assert_eq!(p.manifest.entry.as_ref().unwrap().func, "QuickSwitchMain");
-    assert_eq!(
-        p.entry_late, "InitQuickSwitch",
-        "quick_switch 有 late 字段，必须解析出来"
-    );
+    // 同上：转 Lua 后没有 func / late 字段。
+    assert_eq!(p.entry_kind, "lua");
+    assert_eq!(p.entry_file, "main.lua");
+    assert_eq!(p.entry_late, "", "lua 入口没有 late 钩子");
     assert_eq!(p.manifest.permissions, vec!["window", "settings"]);
 }
 

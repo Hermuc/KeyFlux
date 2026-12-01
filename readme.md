@@ -63,31 +63,32 @@
 
 ## 🧩 架构与扩展生态
 
-本 fork 已完成七阶段模块化重构（**零行为变更**，每阶段均通过生成产物对比与运行时对账验证），为插件生态打好地基：
+引擎已从 AutoHotkey 全面重写为 Rust（2026-12-01 完成 AHK 退场），并为插件生态打好地基：
 
 | 模块 | 职责 |
 | --- | --- |
-| `bin/lib/core/` | 核心引擎 |
-| `bin/lib/actions/` | 动作注册表 + 内置动作 |
-| `bin/lib/commands/` | 缩写命令运行时查表 |
-| `bin/lib/context/` | 选中文本统一入口 |
-| `bin/lib/rules/` | 选中动作规则 |
-| `bin/lib/plugins/` | 插件框架（L1 进程内 / L2 子进程 JSON-RPC） |
+| `kf-core/` | 纯逻辑：动作计划、缩写对账、模糊匹配、文本特征、搜索结果解析（零 Win32 依赖，可单测） |
+| `kf-engine/` | Win32 宿主：键盘钩子、模式机、命令框桥、Lua 插件宿主（`luahost`） |
+| `command-input/` | 命令框（独立 exe，KFR3 结果协议） |
+| `config-ui-reactor/` | 设置面板（Rust + windows-reactor / WinUI3）+ `settings.exe` 后端 |
+| `launcher/` | 用户双击的入口 `KeyFlux.exe`（调计划任务拉起引擎） |
+| `data/plugins/` | 随包插件（Lua）：`everything_search` / `quick_switch` |
 
-- 📇 **缩写命令查表化**：由「生成时硬编码 switch」改为「运行时注册表查表」，CapsLock / 分号两域隔离，并与生成端自动对账（Oracle），两侧数据不一致即时暴露
-- 📡 **事件总线**：`IKeyEventBus` 抽象落地，模式进出 / 缩写提交 / 选中动作 / 插件生命周期统一广播；接口预留 Rust FFI 重写
-- 🔌 **插件框架**：`PluginManager` + `APIBridge` 按冻结契约落地 —— 6 项权限词表、按权限裁剪的 7 组 API 命名空间（selection / window / send / run / ui / events / config）、错误隔离
+- 📇 **缩写命令查表化**：由「生成时硬编码 switch」改为「运行时注册表查表」，CapsLock / 分号两域隔离，并与配置声明的集合自动对账（`kf-core/abbrreconcile`），两侧不一致即时暴露
+- 📡 **事件总线**：模式进出 / 缩写提交 / 选中动作 / 插件生命周期统一广播
+- 🔌 **插件框架（Lua）**：`kf.*` 能力层按权限裁剪 —— selection / window / send / run / ui / config / events 命名空间，`kf.suggest` 提供通用候选词能力，`kf.everything` 提供搜索；Lua 5.4 编译进引擎，插件无需外部运行时
 
 <details>
 <summary>🗺️ 功能进展</summary>
 
 | 功能 | 状态 |
 | --- | --- |
-| 命令模糊输入 | ✅ 已实现：逐字符实时后缀校验（误输 `dfc` 时尾部命中 `fc` 立即执行，最长后缀优先）；编辑距离容错与候选提示仍在规划 |
-| Everything 本地搜索插件 | 框架就位，插件本体待做 |
-| 外接脚本/函数正式化（L1 插件） | ScriptHost 已实现，生成端接入待做 |
-| 开放 API / 插件市场 | 接口与 L2 协议已冻结，待接入 + 首个真实插件 |
-| Rust 重写（键盘捕获与事件分发） | `IKeyEventBus` 已就位，守护进程待做 |
+| Rust 引擎重写 | ✅ 完成（2026-12-01 AHK 退场）：键盘钩子、模式机、命令框桥、插件宿主全在 `kf-engine` |
+| Lua 插件系统 | ✅ 完成：`kf.*` 能力层 + 权限门控 + 受限 `require`，Lua 5.4 编译进引擎 |
+| Everything 本地搜索插件 | ✅ 已实现（Lua）：实时刷新候选、`es.exe` 查询、自动拉起 Everything |
+| 快速切换插件 | ✅ 已实现（Lua）：文件夹历史、候选浮层、自动跳转 |
+| 命令模糊输入 | ✅ 逐字符实时后缀校验（误输 `dfc` 时尾部命中 `fc` 立即执行，最长后缀优先）；编辑距离容错仍在规划 |
+| 插件市场 / 第三方插件分发 | 接口就绪，尚无分发渠道 |
 
 </details>
 

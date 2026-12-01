@@ -3,7 +3,7 @@
 //! 已迁移：`text`（AHK 文本层）/ `model`（配置模型）/ `behaviors`（行为目录）/
 //! `config`（ParseConfig+Preprocess）/ `plan`（注册计划）/ `actions`（动作渲染器）/
 //! `plugins`（插件注入）/ `template`（两模板的字节级改写）/ `scripts`（GenerateScripts/
-//! ChangeVersion/UseOriginalAHK）。
+//! ChangeVersion）。
 //!
 //! 迁移纪律（与 `docs/plan-rust-migration.md` 一致）：
 //! 1. 不许"照着 Go 猜"——语义有疑问的一律以**冻结对账夹具 / parity 基线**为准

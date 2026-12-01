@@ -1,4 +1,4 @@
-//! `settings.exe` 的 Rust 版（**drop-in 替代**，P3）—— 已实现全部子命令：DumpPlan / GenerateAHK / GenerateScripts / ChangeVersion / UseOriginalAHK。
+//! `settings.exe` 的 Rust 版（**drop-in 替代**，P3）—— 已实现全部子命令：DumpPlan / GenerateAHK / GenerateScripts / ChangeVersion。
 //!
 //! 契约（**逐字不变**，见 `docs/plan-rust-migration.md` §2）：
 //! * 二进制名最终必须叫 `settings.exe`（`bin/Launcher.ahk` / `tools/oracle.ps1` /
@@ -54,13 +54,6 @@ fn main() -> ExitCode {
                 }
             }
         }
-        "UseOriginalAHK" => match scripts::use_original_ahk() {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("{error}");
-                ExitCode::from(1)
-            }
-        },
         // 面板后端 HTTP 服务模式（Go: main.go:26 `headless := len(os.Args) == 2 &&
         // os.Args[1] == "--headless"`）：bind → stdout 首行通告 KEYFLUX_PORT= →
         // 永久服务。仅接受恰一个参数的形态（与 Go 分派条件一致）。
