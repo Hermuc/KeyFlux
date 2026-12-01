@@ -713,9 +713,10 @@ mod tests {
         // ID 字典序: everything_search 在前
         let plugin = &catalog.plugins[0];
         assert_eq!(plugin.id, "everything_search");
-        assert_eq!(plugin.entry.kind, "script");
-        assert_eq!(plugin.entry.file, "main.ahk");
-        assert_eq!(plugin.entry.func, "EverythingSearchMain");
+        // 2026-12-01: 两个随包插件已全面转 Lua（plugin.json entry.kind = "lua"），
+        // AHK 源码已删。断言随之更新 —— 它们不再参与 AHK 生成。
+        assert_eq!(plugin.entry.kind, "lua");
+        assert_eq!(plugin.entry.file, "main.lua");
         assert!(plugin.has_permission("settings"));
         // 2026-10-05: limit 设置随「结果条数固定上限 1000」移除 (管线策略, 非用户设置);
         // examples 副本由 data/plugins 镜像同步, 两边清单恒一致。
@@ -729,7 +730,9 @@ mod tests {
         // 内置 ID 经目录加载放行（导入路径仍拒绝冒名，见 validate_manifest 拆分）
         let builtin = &catalog.plugins[1];
         assert_eq!(builtin.id, "quick_switch");
-        assert_eq!(builtin.entry.func, "QuickSwitchMain");
+        // 2026-12-01: 转 Lua 后没有 func 字段（那是 AHK 入口函数名）。
+        assert_eq!(builtin.entry.kind, "lua");
+        assert_eq!(builtin.entry.file, "main.lua");
         assert!(builtin.has_permission("window"));
         // P5 (2026-10-02)：9 项声明式设置 + settings 能力位。
         assert!(builtin.has_permission("settings"));
@@ -742,7 +745,6 @@ mod tests {
         assert_eq!(excluded.kind, "text");
         assert!(excluded.multiline, "排除前缀 = 多行文本 (换行分隔)");
         // P7b (2026-10-02)：quick_switch 声明 entry.late + provides.actions（消费切换完成）。
-        assert_eq!(builtin.entry.late, "InitQuickSwitch");
         assert!(builtin.bundled, "随包分发标记");
         let provides = builtin.provides.as_ref().expect("provides 已声明");
         assert_eq!(provides.actions.len(), 2);
@@ -927,25 +929,14 @@ mod tests {
     }
 
     #[test]
-    fn renders_include_and_bootstrap_for_example() {
+    fn lua_plugins_produce_no_ahk_injection() {
         let (includes, bootstrap) =
             render_plugin_blocks(&examples_dir(), &HashSet::new(), &HashSet::new());
-        assert_eq!(
-            includes,
-            "\n#Include ../data/plugins/everything_search/main.ahk\n\
-             #Include ../data/plugins/quick_switch/main.ahk"
-        );
-        assert!(bootstrap.contains(
-            "\nPluginManager.Register(Map(\"id\", \"everything_search\", \"name\", \"Everything 搜索\""
-        ), "{bootstrap}");
-        assert!(
-            bootstrap.contains("\nPluginManager.LoadEntry(\"everything_search\")"),
-            "{bootstrap}"
-        );
-        assert!(
-            bootstrap.ends_with("\nPluginManager.LoadEntry(\"quick_switch\")"),
-            "{bootstrap}"
-        );
+        // 🔴 2026-12-01：两个随包插件已全面转 Lua，**不参与 AHK 生成**。
+        //    includes 与 bootstrap 都应为空 —— 插件由 Rust 引擎的
+        //    load_all 直接执行 main.lua，不需要任何 AHK 侧注册。
+        assert_eq!(includes, "", "Lua 插件不该产生 #Include");
+        assert_eq!(bootstrap, "", "Lua 插件不该产生 PluginManager 注册");
     }
 
     /// 空目录 / 不存在的目录 ⇒ 两块皆空串（模板行尾拼接下产物字节不变）。
@@ -966,16 +957,16 @@ mod tests {
         let disabled: HashSet<String> = ["everything_search".to_string()].into_iter().collect();
         let (includes, bootstrap) =
             render_plugin_blocks(&examples_dir(), &disabled, &HashSet::new());
-        assert_eq!(includes, "\n#Include ../data/plugins/quick_switch/main.ahk");
-        assert!(bootstrap.contains("\n; [插件] everything_search 已在配置中停用, 跳过加载"));
-        assert!(
-            !bootstrap.contains("\nPluginManager.Register(Map(\"id\", \"everything_search\""),
-            "{bootstrap}"
-        );
-        assert!(
-            bootstrap.contains("\nPluginManager.Register(Map(\"id\", \"quick_switch\""),
-            "{bootstrap}"
-        );
+        // 🔴 Lua 插件本就不参与 AHK 生成 ⇒ 停用与否都是空串。
+        //    「停用生效」现在由 Rust 引擎的 load_all 负责（它读配置的
+        //    disabled 列表跳过插件），不再走 AHK 的注释行。
+        //    本测试保留为**回归护栏**：一旦有人给 lua 插件重新加回
+        //    AHK 注入，这里会立刻红。
+        assert_eq!(includes, "", "Lua 插件不该产生 #Include");
+        // 停用仍会留一行注释（可读性，说明为什么少了这个插件），
+        // 但**不能**有 PluginManager.Register —— 那才是「真的注入了」。
+        assert!(!bootstrap.contains("PluginManager.Register"), "{bootstrap}");
+        assert!(bootstrap.contains("已在配置中停用"), "{bootstrap}");
     }
 
     /// 墓碑（2026-10-02 P4）：removed 中的随包内置插件不注入、只产注释行 ——
@@ -985,19 +976,13 @@ mod tests {
         let removed: HashSet<String> = ["quick_switch".to_string()].into_iter().collect();
         let (includes, bootstrap) =
             render_plugin_blocks(&examples_dir(), &HashSet::new(), &removed);
-        assert_eq!(
-            includes,
-            "\n#Include ../data/plugins/everything_search/main.ahk"
-        );
-        assert!(bootstrap.contains("\n; [插件] quick_switch 已被用户移除 (墓碑), 跳过加载"));
-        assert!(
-            !bootstrap.contains("\nPluginManager.Register(Map(\"id\", \"quick_switch\""),
-            "{bootstrap}"
-        );
-        assert!(
-            bootstrap.contains("\nPluginManager.LoadEntry(\"everything_search\")"),
-            "{bootstrap}"
-        );
+        // 🔴 同上：Lua 插件不参与 AHK 生成，墓碑（removed）与停用（disabled）
+        //    在 AHK 侧都表现为「什么都不注入」。墓碑语义仍有效 ——
+        //    它防止 sync-plugins 把用户删掉的插件带回目录，
+        //    但那条逻辑在 sync_plugins，不在渲染层。
+        assert_eq!(includes, "", "Lua 插件不该产生 #Include");
+        assert!(!bootstrap.contains("PluginManager.Register"), "{bootstrap}");
+        assert!(bootstrap.contains("已被用户移除"), "{bootstrap}");
     }
 
     /// BOM 剥离 + 目录名不一致的拒绝口径。

@@ -27,6 +27,9 @@ M.MAX_RESULTS = 200
 -- 上一次查询的检索词，用于去重（on_query 每次文本变化都会调）。
 local last_query = nil
 
+-- Everything 是否已经试过拉起（避免每次按键都试）。
+local ev_launched = false
+
 --- 探测当前环境。
 --- @return table probes
 function M.probe()
@@ -35,6 +38,32 @@ function M.probe()
     es_path = kf.config.get("esPath") or "",
     everything_path = kf.config.get("everythingPath") or "",
   }
+end
+
+--- 确保 Everything 在跑。
+---
+--- # 🔴 为什么必须有这一步（2026-12-01 实测）
+---
+--- es.exe 在 Everything 主程序未运行时返回
+--- `Error 8: Everything IPC not found`，查询直接失败 ——
+--- 用户看到的是「搜索模式里什么都不显示」。
+---
+--- 用户不会先手动开 Everything 再搜索。原实现判定出 GUI 通道后
+--- **没有任何地方真正启动它**，所以 Everything 一退出就永久空白。
+---
+--- @return boolean 是否可用
+function M.ensure_everything()
+  if ev_launched then
+    return true
+  end
+  local ok = kf.everything.ensure_running()
+  if ok then
+    ev_launched = true
+    -- 进程建起来要 1-2 秒（实测），给 es.exe 一点时间连上 IPC。
+    -- 不等待的话第一次查询仍会 Error 8。
+    kf.log("Everything 未运行，已拉起（首次查询可能需重试一次）")
+  end
+  return ok
 end
 
 --- 把查询结果转成候选词行。
@@ -75,10 +104,18 @@ function M.refresh(query)
     return 0
   end
 
+  -- 查询前确保 Everything 活着。
+  M.ensure_everything()
+
   local rows = kf.everything.query(query, M.MAX_RESULTS)
   if rows == nil then
-    kf.log("查询失败: " .. query)
-    return 0
+    -- 第一次查询可能因为 Everything 刚启动还没连上 IPC 而失败。
+    -- 重试一次，仍失败才放弃。
+    rows = kf.everything.query(query, M.MAX_RESULTS)
+    if rows == nil then
+      kf.log("查询失败: " .. query)
+      return 0
+    end
   end
 
   local n = #rows

@@ -663,4 +663,29 @@ mod tests {
             &lines[idx - 2..idx]
         );
     }
+
+    /// 【临时】重新录制 AHK 基线 —— 删完 bin/lib 后调用点不存在了，
+    /// 基线必须重录才能继续守护生成器输出。
+    #[test]
+    #[ignore]
+    fn capture_keyflux_references() {
+        let out = std::path::Path::new("../tools/parity/reference");
+        for (corpus, plugins, name) in [
+            ("factory", "../data/no-plugins-here", "factory.keyflux.ahk"),
+            (
+                "synthetic",
+                "../data/no-plugins-here",
+                "synthetic.keyflux.ahk",
+            ),
+            (
+                "factory",
+                "../plugins/examples",
+                "factory-plugins.keyflux.ahk",
+            ),
+        ] {
+            let bytes = render_keyflux(corpus, plugins);
+            std::fs::write(out.join(name), &bytes).unwrap();
+            eprintln!("写出 {name} ({} B)", bytes.len());
+        }
+    }
 }

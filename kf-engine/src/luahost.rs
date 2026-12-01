@@ -684,6 +684,11 @@ impl LuaHost {
         let ev_settings = self.settings_path.clone();
         let ev_pid = api.plugin_id().to_string();
 
+        // 🔴 必须在 ev_query 创建**之前** clone：下面那个闭包会把
+        //    ev_settings / ev_pid move 走，之后再 clone 就是 use-after-move。
+        let ev_settings2 = ev_settings.clone();
+        let ev_pid2 = ev_pid.clone();
+
         let ev_query = self
             .lua
             .create_function(move |lua, (query, limit): (String, Option<u32>)| {
@@ -725,6 +730,43 @@ impl LuaHost {
         ev_tbl
             .set("query", ev_query)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.everything.query 失败: {e}")))?;
+        // ── kf.everything.ensure_running：Everything 没跑就拉起来 ──────
+        //
+        // # 🔴 为什么需要它
+        //
+        // es.exe 在 Everything 主程序未运行时返回
+        // `Error 8: Everything IPC not found`（实测）。
+        // 用户不会先手动开 Everything 再搜索 —— 插件必须自己兜住。
+        //
+        // # 与 channel.lua 的 GUI 分支的区别
+        //
+        // GUI 分支只是「判定还有这条路可走」，判定本身不启动任何东西。
+        // 真正的启动必须显式调用本函数 —— 原实现缺了这一步，
+        // 导致 Everything 一退出，候选列表就永久空白（实测 2026-12-01）。
+        let ev_ensure = self
+            .lua
+            .create_function(move |_lua, ()| {
+                if !allowed_ev {
+                    return Ok(false);
+                }
+                let (_es_path, everything_path) = read_everything_paths(&ev_settings2, &ev_pid2);
+                if everything_path.is_empty() {
+                    return Ok(false);
+                }
+                // 已经在跑就不用再拉（避免每次按键都试一遍）。
+                if kf_core::esearch::is_everything_running() {
+                    return Ok(true);
+                }
+                let started = kf_core::esearch::launch_everything(&everything_path);
+                Ok(started)
+            })
+            .map_err(|e| {
+                LuaError::Sandbox(format!("创建 kf.everything.ensure_running 失败: {e}"))
+            })?;
+        ev_tbl.set("ensure_running", ev_ensure).map_err(|e| {
+            LuaError::Sandbox(format!("挂载 kf.everything.ensure_running 失败: {e}"))
+        })?;
+
         kf.set("everything", ev_tbl)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.everything 失败: {e}")))?;
 
@@ -836,7 +878,9 @@ impl LuaHost {
             .lua
             .create_function(|lua, f: mlua::Function| {
                 let reg: mlua::RegistryKey = lua.create_registry_value(f)?;
-                crate::luahost::set_query_callback(reg);
+                // 🔴 捕获**注册时**的 kf 表 —— 见 QUERY_CALLBACK 的文档。
+                let kf_tbl: mlua::Table = lua.globals().get("kf")?;
+                crate::luahost::set_query_callback(reg, kf_tbl);
                 Ok(())
             })
             .map_err(|e| LuaError::Sandbox(format!("创建 kf.suggest.on_query 失败: {e}")))?;
@@ -1590,14 +1634,23 @@ mod suggest_tests {
 // 用 RefCell<Option<RegistryKey>> 而不是直接存 Function：
 // RegistryKey 是 'static 的，Function 不是。
 thread_local! {
-    static QUERY_CALLBACK: std::cell::RefCell<Option<mlua::RegistryKey>> =
+    /// 回调 + **注册时的 kf 表**。
+    ///
+    /// 🔴 必须连 kf 表一起存：`install_kf_api` 每次 run_script 都**重建全局 kf**，
+    /// 后加载插件会覆盖先加载插件的 `kf.config.get` 闭包（它捕获了自己的
+    /// plugin_id）。回调触发时若用全局 `kf`，读的是**最后加载插件**的配置。
+    ///
+    /// 实测症状（2026-12-01）：候选列表不显示，日志刷
+    /// 「查询跳过：Everything 通道: 无」—— 因为 `kf.config.get("everythingPath")`
+    /// 被 quick_switch 的闭包执行，读 `quick_switch:everythingPath` = nil。
+    static QUERY_CALLBACK: std::cell::RefCell<Option<(mlua::RegistryKey, mlua::Table)>> =
         const { std::cell::RefCell::new(None) };
 }
 
 /// 注册检索词变化回调（覆盖旧的）。
-pub(crate) fn set_query_callback(key: mlua::RegistryKey) {
+pub(crate) fn set_query_callback(key: mlua::RegistryKey, kf: mlua::Table) {
     QUERY_CALLBACK.with(|c| {
-        *c.borrow_mut() = Some(key);
+        *c.borrow_mut() = Some((key, kf));
     });
 }
 
@@ -1610,12 +1663,49 @@ pub fn fire_query_callback(text: &str) -> Option<String> {
     let host = host.borrow();
     QUERY_CALLBACK.with(|c| {
         let g = c.borrow();
-        let key = g.as_ref()?;
+        let (key, kf_tbl) = g.as_ref()?;
+
+        // 🔴 必须把全局 kf 临时换成**注册者**的，否则回调读到别人的配置。
+        //
+        // # 实测症状（2026-12-01）
+        //
+        // 用户在搜索模式输入字符，候选列表不显示，日志刷：
+        //     查询跳过：Everything 通道: 无（请检查 everythingPath / esPath 设置）
+        //
+        // 但启动时同一段 probe 明明成功打出了 `Everything 通道: gui（...）`。
+        //
+        // # 根因
+        //
+        // 引擎是**单 Lua 实例 + 每插件一个 _ENV**。`run_script` 会把 _ENV
+        // 切成当前插件的，加载完不还原 —— 于是「最后一次 run_script 的插件」
+        // 决定了 _ENV 是谁。
+        //
+        // 加载顺序是 everything_search → quick_switch，所以回调触发时
+        // _ENV 属于 quick_switch：`kf.config.get("everythingPath")` 读的是
+        // **quick_switch 的配置**（没有这个键）⇒ 空 ⇒ 通道判定为「无」。
+        //
+        // # 修法
+        //
+        // 注册时连 _ENV 一起存（见 set_query_callback），触发时切回去，
+        // 调用完还原。这样回调看到的 `kf` 一定是它注册时那个插件的。
+        let prev: mlua::Value = match host.lua.globals().get("kf") {
+            Ok(v) => v,
+            Err(e) => return Some(format!("读 kf 失败: {e}")),
+        };
+        if let Err(e) = host.lua.globals().set("kf", kf_tbl.clone()) {
+            return Some(format!("切 kf 失败: {e}"));
+        }
+
         let f: mlua::Function = match host.lua.registry_value(key) {
             Ok(f) => f,
             Err(e) => return Some(format!("取回调失败: {e}")),
         };
-        match f.call::<()>(text.to_string()) {
+        let r = f.call::<()>(text.to_string());
+
+        // 还原：不还原会让后续所有 Lua 代码都用这个插件的配置表。
+        let _ = host.lua.globals().set("kf", prev);
+
+        match r {
             Ok(()) => None,
             Err(e) => Some(format!("{e}")),
         }
@@ -1686,5 +1776,50 @@ mod on_query_tests {
         let err = fire_query_callback("q");
         assert!(err.is_some(), "应返回错误文本");
         assert!(err.unwrap().contains("boom"), "应含原始错误");
+    }
+
+    /// 🔴 回调必须看到**注册者自己**的 `kf.config.get`，不是最后加载插件的。
+    ///
+    /// # 这条测试守的是真实缺陷（2026-12-01）
+    ///
+    /// 症状：搜索模式输入字符，候选列表不显示，日志刷
+    /// 「查询跳过：Everything 通道: 无」。
+    ///
+    /// 根因：`install_kf_api` 每次 run_script 都**重建全局 kf**，而
+    /// `kf.config.get` 的闭包捕获了自己的 plugin_id。加载顺序是
+    /// everything_search → quick_switch，后者的闭包覆盖了前者 ⇒
+    /// 回调里的 `kf.config.get("everythingPath")` 实际查
+    /// `quick_switch:everythingPath`（不存在）⇒ nil ⇒ 通道判定为「无」。
+    ///
+    /// 修法：注册时连 kf 表一起存，触发时临时换回去。
+    #[test]
+    fn query_callback_sees_its_own_kf_not_the_last_loaded() {
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+
+        // 插件 A：给**它自己的 kf 表**打标记，再注册回调
+        let pa = super::tests::tmp_script(
+            "cfg_a.lua",
+            r#"
+            _G.SEEN = nil
+            kf.__marker = "A"
+            kf.suggest.on_query(function(text)
+                _G.SEEN = kf.__marker or "nil"
+            end)
+            "#,
+        );
+        let api_a = ApiView::new(&[], "cfg_a");
+        host.borrow().run_script("cfg_a", &pa, &api_a).unwrap();
+
+        // 插件 B：加载后 install_kf_api **重建**全局 kf，没有 A 的标记
+        let pb = super::tests::tmp_script("cfg_b.lua", r#"_G.OK = true"#);
+        let api_b = ApiView::new(&[], "cfg_b");
+        host.borrow().run_script("cfg_b", &pb, &api_b).unwrap();
+
+        // 触发回调：必须看到 A 的表，不是 B 的（B 没有 __marker）
+        assert!(fire_query_callback("x").is_none());
+        let g = host.borrow();
+        let seen: String = g.lua_handle().globals().get("SEEN").unwrap();
+        assert_eq!(seen, "A", "回调应看到注册者的 kf 表，实际看到 {seen}");
     }
 }

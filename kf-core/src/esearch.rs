@@ -133,6 +133,65 @@ fn guess_plugin_es_paths(from: &Path) -> Vec<PathBuf> {
     out
 }
 
+/// Everything 主程序是否在运行。
+///
+/// # 🔴 为什么必须能判断
+///
+/// `es.exe` 在 Everything 未运行时返回
+/// `Error 8: Everything IPC not found`（实测 2026-12-01）。
+/// 插件要先知道「要不要拉起」，不能每次都盲目启动一个进程。
+///
+/// # 用 tasklist 而不是 FindWindow
+///
+/// Everything 的主窗口可能被用户设成「隐藏到托盘」，
+/// 那时 `FindWindow` 找不到窗口但它其实在跑（IPC 可用）。
+/// 按**进程名**判断才是可靠的。
+#[cfg(windows)]
+pub fn is_everything_running() -> bool {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let Ok(out) = std::process::Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq Everything.exe", "/NH", "/FO", "CSV"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+    else {
+        return false;
+    };
+    String::from_utf8_lossy(&out.stdout).contains("Everything.exe")
+}
+
+#[cfg(not(windows))]
+pub fn is_everything_running() -> bool {
+    false
+}
+
+/// 拉起 Everything 主程序（静默到托盘）。
+///
+/// # `-startup` 的含义
+///
+/// 让 Everything 以「启动时最小化」的方式起来 —— 不弹主窗口，
+/// 只在托盘驻留。用户搜索时不该被一个文件管理器窗口打断。
+///
+/// # 返回值
+///
+/// 是否**成功发起**启动。进程建起来需要时间（实测 1-2 秒），
+/// 所以调用方不能立刻查询，要等一等。
+#[cfg(windows)]
+pub fn launch_everything(everything_exe: &str) -> bool {
+    if everything_exe.is_empty() || !Path::new(everything_exe).is_file() {
+        return false;
+    }
+    std::process::Command::new(everything_exe)
+        .arg("-startup")
+        .spawn()
+        .is_ok()
+}
+
+#[cfg(not(windows))]
+pub fn launch_everything(_everything_exe: &str) -> bool {
+    false
+}
+
 /// 构造 `es.exe` 的参数表（纯函数，可单测）。
 ///
 /// # 🔴 为什么单独抽出来
