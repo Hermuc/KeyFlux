@@ -1,6 +1,16 @@
 # AHK → Rust 覆盖表
 
-> Round 88 实测。方法：解析 `bin/KeyFlux.ahk` 的 `#Include` 递归闭包，
+> 🔴 **2026-12-01 状态：本文是历史审计记录，不是当前清单。**
+>
+> AHK 引擎已整体退场：`bin/lib/**`（47 个 .ahk）、`bin/KeyFlux.ahk`、
+> `bin/AutoHotkey64.exe`、`bin/Launcher.ahk` 全部删除。本文的价值在于
+> **功能对照关系**（哪个 AHK 文件的能力搬到了哪个 Rust 模块），
+> 文中的「行数」「文件数」与「未移植」判断均已过时。
+>
+> 当前插件是 Lua（`data/plugins/*/main.lua`），见
+> `docs/DESIGN-LUA-PLUGIN.md`。
+
+> Round 88 实测（历史）。方法：解析 `bin/KeyFlux.ahk` 的 `#Include` 递归闭包，
 > 得到**引擎实际加载**的 61 个文件，再逐个对照 Rust 侧。
 
 ## 一、关键区分：引擎 vs 独立工具
@@ -93,10 +103,12 @@
 
 ## 四、插件（data 下，另计）
 
-| 插件 | AHK 行 | Rust |
+| 插件 | AHK 行 | 当前实现 |
 |---|---|---|
-| `everything_search` | 2,192 | 仅入口占位，业务逻辑未移植 |
-| `quick_switch` | 1,495 | `history` + `rank` 已移植，UI 层未移植 |
+| `everything_search` | 2,192 | ✅ **已完整实现为 Lua**（`main.lua` + `lua/{actions,channel,results}.lua`）：实时刷新候选、`es.exe` 查询、自动拉起 Everything、通道三级回落 |
+| `quick_switch` | 1,495 | ✅ **已完整实现为 Lua**（`main.lua` + `lua/{actions,config,history,rank}.lua`）：文件夹历史、候选浮层、自动跳转 |
+
+> 上表的「AHK 行」是历史规模；两个插件的 AHK 源码已删除，功能由 Lua 版 1:1 承担。
 
 ## 五、结论
 

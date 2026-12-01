@@ -5,6 +5,29 @@
 > `cmd/settings` 等）由 **`config-ui-reactor`**（Rust: 生成器 `src/generator/`、
 > 后端 `src/server/`、CLI `src/bin/settings.rs`）接管；历史小节保留原文作为契约演化记录。
 
+> 🔴🔴 **2026-12-01 AHK 引擎退场 —— 本文的 AHK 实现描述已全部失效**
+>
+> `bin/lib/**`（47 个 .ahk）、`bin/AutoHotkey64.exe`、`bin/Launcher.ahk`、
+> `templates/keyflux.tmpl` 均已删除；引擎是 `kf-engine.exe`（Rust），
+> 插件是 Lua（`kf.*` 能力层），计划任务直接启动引擎。
+>
+> 因此本文中所有形如「`bin/lib/xxx.ahk` 实现上述契约」「回归守门人 =
+> `tools/command_input_hooks_test.ahk`」的**实现位置**描述都已过时，仅保留为
+> **契约演化记录**（接口语义仍然有效，只是实现搬到了 Rust）。
+>
+> 当前实现位置对照：
+>
+> | 本文提到的 AHK 位置 | 现在在哪 |
+> |---|---|
+> | `bin/lib/actions/` | `kf-core/src/actionplan.rs` + `kf-engine/src/winexec.rs` |
+> | `bin/lib/commands/CommandResolver.ahk` | `kf-core/src/commandresolver.rs` |
+> | `bin/lib/plugins/`（PluginManager / APIBridge） | `kf-engine/src/pluginhost.rs` + `kf-core/src/apibridge.rs` |
+> | `bin/lib/rules/SelectedAction.ahk` | `kf-core/src/sadispatch.rs` + `sahandlers.rs` |
+> | `bin/lib/core/CommandInputHooks.ahk` | `command-input/`（独立 exe） |
+> | `tools/command_input_hooks_test.ahk`（探针） | 已删；行为由 `kf-engine` 测试守护 |
+>
+> **新写代码请以 `docs/DESIGN-LUA-PLUGIN.md` 与各 crate 源码为准。**
+
 > 本文档是模块化重构的**唯一权威契约**。所有接口先在此定义并冻结,再迁移实现。
 > 状态:**骨架版(阶段 0)** — 接口签名已定,实现细节随阶段推进补充。
 > 分支:`dev`(原名 refactor/modularize, 重构完成后更名, 继续承载新功能开发)
