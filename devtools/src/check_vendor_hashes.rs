@@ -34,18 +34,10 @@ enum Kind {
 
 /// 「什么算 vendored」的单一真源（增删条目后须跑 `-Write` 重录）。
 const TARGETS: &[Target] = &[
-    Target {
-        key: "file:bin/lib/Monitor.ahk",
-        kind: Kind::File,
-        path: "bin/lib/Monitor.ahk",
-        exclude: &[],
-    },
-    Target {
-        key: "file:bin/AutoHotkey64.exe",
-        kind: Kind::File,
-        path: "bin/AutoHotkey64.exe",
-        exclude: &[],
-    },
+    // 2026-12-01: 移除了 bin/lib/Monitor.ahk 与 bin/AutoHotkey64.exe ——
+    // 两者随 AHK 引擎退场一并删除（前者是 AHK 的显示器配置类库，
+    // 后者是 AHK 运行时）。它们已不存在，保留条目只会让门禁报
+    // "missing vendored file"。
     Target {
         key: "file:bin/SoundControl.exe",
         kind: Kind::File,
@@ -263,13 +255,10 @@ mod tests {
 
     #[test]
     fn ps_sort_is_case_insensitive_primary() {
-        let mut v = vec!["SoundControl.exe", "lib/Monitor.ahk", "AutoHotkey64.exe"];
+        let mut v = vec!["SoundControl.exe", "Rexplorer_x64.exe"];
         v.sort_by(|a, b| ps_less(a, b));
         // 文化感知（大小写不敏感）：a < l < s，而非字节序的 A < S < l
-        assert_eq!(
-            v,
-            vec!["AutoHotkey64.exe", "lib/Monitor.ahk", "SoundControl.exe"]
-        );
+        assert_eq!(v, vec!["Rexplorer_x64.exe", "SoundControl.exe"]);
     }
 
     #[test]

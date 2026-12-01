@@ -265,17 +265,12 @@ jobs:
       - name: 'make -n check (parse every prerequisite, no side effects)'
         run: make -n check
 
-  # 断链护栏二: check-hooks 真跑 (AHK 运行时断言 = provider 分发契约)。
-  #   与 make-parse 互补: 前者保证「门禁可被调度」, 本 job 保证「门禁真断言到行为」。
-  #   bin/AutoHotkey64.exe 已入库, 无需额外准备; 不并入 check 是因为它属回归探针,
-  #   不是「随时可跑」的无副作用静态闸门 (见 Makefile 该目标上方注释)。
-  check-hooks:
-    runs-on: windows-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v5
-      - name: 'make check-hooks (AHK provider dispatch contract)'
-        run: make check-hooks
+  # 2026-12-01: check-hooks job 已删除。
+  #   它跑 `make check-hooks` → `bin/AutoHotkey64.exe tools/command_input_hooks_test.ahk`，
+  #   守的是 AHK 特有的「obj.Method 不绑定 this」缺陷。AHK 引擎退场后
+  #   该目标、探针、解释器三者都已删除，故 job 必须一并移除。
+  #   断链护栏仍有 make-parse：它 `make -n check` 只解析不执行，
+  #   能兜住「目标名/依赖拼写」类断链 —— 正是当初加这两个 job 的初衷。
   # 断链护栏三: 「官方插件两树镜像」闸门 (2026-10-07 加)。
   #   plugins/examples 与 data/plugins 必须逐字节一致: 前者是规范源 (sync-plugins / CI 沙箱 /
   #   cargo 生成器测试都读它), 后者被 .gitignore 反选放行、是发布打包 (copyFiles / release.yml
