@@ -355,15 +355,14 @@ sync-out: sync-plugins | check-deploy-tree $(OUT_DIR)
 	MSYS_NO_PATHCONV=1 robocopy bin/ui $(OUT_DIR)/bin/ui /MIR /NFL /NDL /NJH /NJS; [ $$? -le 7 ]
 	# 文件模式必须加引号: 否则在 make 工作目录(仓库根)被 shell 展开, *.exe 会变成根目录下的 KeyFlux.exe,
 	# 导致 bin/settings.exe 等永远同步不到部署目录 (历史遗留缺陷)
-	# /XF 追加 abbr-hints.gen.txt: 它是**按本机 config 生成**的派生物 (缩写备注), 仓库里那份
-	# 对应仓库配置 —— 一并推过去会把部署树的备注覆盖成仓库的 (条数都对不上)。
-	# 正确来源是部署树的 settings.exe GenerateAHK (见 hints.rs), 故与 KeyFlux.ahk 同列排除。
+	# 同步白名单: 只复制源码树里真实存在的产物类型。**不**含 *.ahk ——
+	# 仓库已无 AutoHotkey 源码，产物由 settings.exe GenerateAHK 直接在部署树生成。
 	# 🔴 `*.wav` 必须在内（2026-11-30 补）：命令框的四条音效在 `bin/sound/*.wav`，
 #   而 `sound_file()` 按 `exe 目录\sound\<name>` 解析。白名单漏了 wav ⇒
 #   整个 sound 目录不会被复制 ⇒ `SND_NODEFAULT` 下 PlaySoundW 静默失败 ⇒
 #   弹出/关闭/打字/退格**四个音效全哑**，且编译期毫无提示。
 #   这正是「音效 bug 修了好几次总复发」的一半原因：代码改对了，文件没部署过去。
-MSYS_NO_PATHCONV=1 robocopy bin $(OUT_DIR)/bin '*.ahk' '*.exe' '*.ps1' '*.txt' '*.dll' '*.wav' /XF KeyFlux.ahk KeyFlux-CommandInput.exe abbr-hints.gen.txt /NFL /NDL /NJH /NJS; [ $$? -le 7 ]
+MSYS_NO_PATHCONV=1 robocopy bin $(OUT_DIR)/bin '*.exe' '*.ps1' '*.txt' '*.dll' '*.wav' /XF KeyFlux-CommandInput.exe /NFL /NDL /NJH /NJS; [ $$? -le 7 ]
 
 # patch-commandinput: 对**闭源上游**命令框 exe 重施「抑制八角 keycap」数据 patch (契约 §3.11)。
 # 🔴 现状 (2026-10-07): 命令框已是自研 Rust 产物 (command-input/), 不含上游那段 0x1CCA0

@@ -2,7 +2,7 @@
 //!
 //! 解析口径: 行式 `key = value`,`#RRGGBB` / 十进制 / 小数; fail-safe —— 未知键忽略、
 //! 单键非法回落该键内建默认、全文件缺失由调用方传 `""` 得 `DEFAULT`
-//! (R27; 对齐参考实现 doc/reference/EverythingQueryEdit.ahk:163-192 的 `_Skin` 语义)。
+//! (R27; 对齐参考实现 doc/reference/EverythingQueryEdit.txt:163-192 的 `_Skin` 语义)。
 //! 合成公式逐行移植自参考实现 (已实测净观感与原框 Δ2 以内):
 //!   - 整窗 alpha = round(backgroundOpacity × 255)      (同 :158-159);
 //!   - 网格内容色反解 `_GridContentColor`               (同 :199-215);

@@ -31,9 +31,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use crate::generator::behaviors::{self, PackCatalog};
-use crate::generator::model::{
-    Action, Config, Keymap, SelectedAction, WindowGroup, group_to_win_tile,
-};
+use crate::generator::model::{Action, Config, Keymap, SelectedAction};
 use crate::generator::plan::{SELECTED_ACTION_KEY_CAP, sort_actions, sort_hotkeys};
 use crate::generator::text::{ahk_string, contains_only_modifier, divide, to_ahk_func_arg};
 
@@ -625,17 +623,6 @@ pub fn render_keymap(km: &Keymap, config: &Config) -> String {
 
 // --------------------------------------------------------------------------- 窗口组
 
-/// Go `generators.go` 的 `GroupDisableKeyFlux`：取 `ID == -1` 的窗口组转 `GroupToWinTile`；
-/// 无则返回 `AhkString("")`（即 `""`）。
-pub fn group_disable_keyflux(groups: &[WindowGroup]) -> String {
-    for group in groups {
-        if group.id == -1 {
-            return group_to_win_tile(group);
-        }
-    }
-    ahk_string("")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -768,8 +755,6 @@ mod tests {
         abbr_registry: Vec<AbbrCase>,
         #[serde(rename = "renderKeymap")]
         render_keymap: Vec<RenderKeymapCase>,
-        #[serde(rename = "groupDisableKeyFlux")]
-        group_disable_keyflux: Vec<GroupCase>,
         #[serde(rename = "selectedAction")]
         selected_action: Vec<SelectedCase>,
     }
@@ -799,14 +784,6 @@ mod tests {
     struct RenderKeymapCase {
         #[serde(rename = "in")]
         keymap: Keymap,
-        out: String,
-    }
-
-    #[derive(Deserialize)]
-    struct GroupCase {
-        /// Go 的 nil slice ⇒ JSON `null` ⇒ 读成 `None`（与 Go range nil 等价）。
-        #[serde(rename = "in", default)]
-        groups: Option<Vec<WindowGroup>>,
         out: String,
     }
 
@@ -905,20 +882,6 @@ mod tests {
                 case.keymap.id,
                 case.keymap.hotkey
             );
-        }
-    }
-
-    /// `GroupDisableKeyFlux` 逐值对账（含 nil slice ⇒ null 的容错）。
-    #[test]
-    fn matches_go_group_disable_keyflux_fixture() {
-        let (_, fixture) = fixture();
-        assert!(
-            !fixture.group_disable_keyflux.is_empty(),
-            "夹具应含窗口组用例"
-        );
-        for case in &fixture.group_disable_keyflux {
-            let groups: &[WindowGroup] = case.groups.as_deref().unwrap_or(&[]);
-            assert_eq!(group_disable_keyflux(groups), case.out);
         }
     }
 

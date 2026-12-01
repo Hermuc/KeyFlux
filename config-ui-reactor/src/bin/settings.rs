@@ -133,14 +133,6 @@ fn generate_ahk(args: &[String]) -> ExitCode {
         }
     };
 
-    // 与运行时路径（GenerateScripts）保持一致：先设行为目录，再 Preprocess。
-    // 行为目录口径同 Go：内置包取 `<settings.exe 目录>/behaviors`，用户/插件包取 config 同级。
-    let catalog = behaviors::load_catalog_for_config(config_file, &exe_dir());
-    // 插件注入目录 = `<config.json 目录>/plugins`（与 behaviors 的插件贡献包同口径）。
-    let plugins_dir = config_file
-        .parent()
-        .unwrap_or(Path::new("."))
-        .join("plugins");
     config_parse::preprocess(&mut config);
 
     // Go: `if outDir := filepath.Dir(outputFile); outDir != "" && outDir != "." { _ = InstallCommandFont(...) }`
@@ -160,11 +152,10 @@ fn generate_ahk(args: &[String]) -> ExitCode {
         .and_then(|name| name.to_str())
         .unwrap_or_default();
     let rendered = match template_name {
-        "keyflux.tmpl" => template::render_keyflux_ahk(&mut config, Some(&catalog), &plugins_dir),
         "CommandInputSkin.tmpl" => template::render_command_input_skin(&config),
         other => {
             eprintln!(
-                "GenerateAHK: unsupported template {other:?} (expected keyflux.tmpl or CommandInputSkin.tmpl)"
+                "GenerateAHK: unsupported template {other:?} (expected CommandInputSkin.tmpl)"
             );
             return ExitCode::from(2);
         }
@@ -175,20 +166,5 @@ fn generate_ahk(args: &[String]) -> ExitCode {
         return ExitCode::from(1);
     }
 
-    // 生成脚本的伴生产物: 缩写备注侧车 (`abbr-hints.gen.txt`, 与 KeyFlux.ahk 同目录)。
-    // 引擎 (AHK) 运行时读不到 config.json, 候选列表的备注只能由生成期落盘;
-    // 放在这里而不是塞进生成脚本, 是为了不动 `CommandResolver.Register` 的冻结签名、
-    // 也不让 parity 基线跟着漂 (见 generator/hints.rs 的说明)。
-    if template_name == "keyflux.tmpl" {
-        let dir = if out_dir.as_os_str().is_empty() {
-            Path::new(".")
-        } else {
-            out_dir
-        };
-        if let Err(error) = config_ui_reactor::generator::hints::write(&config, dir) {
-            // 备注缺失只影响"候选没有说明", 不该让整个生成失败
-            eprintln!("abbr-hints: {error}");
-        }
-    }
     ExitCode::SUCCESS
 }
