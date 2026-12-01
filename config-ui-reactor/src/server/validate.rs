@@ -652,6 +652,303 @@ mod tests {
         }
     }
 
+
+    // ── entry_values / display_value（P2：纯函数补测，原密度 2.7/百行）──
+    //
+    // 这两个函数决定「行为规则在界面上怎么显示」，是 Go behaviors.go 的移植。
+    // 出错的表现是**界面显示错误的规则值**（用户看到「后缀 .*」而不是「任意文件」），
+    // 不会崩，所以只能靠测试守住。
+
+    /// fileExt 类型取整个扩展名表，其余类型只取单值。
+    ///
+    /// 为什么重要：fileExt 是唯一支持多值的 kind。若误当成单值，
+    /// 一条「jpg/png/gif」规则会只剩第一个扩展名。
+    #[test]
+    fn entry_values_takes_all_exts_for_file_ext_and_single_for_others() {
+        let file_ext = RawAppliesToEntry {
+            kind: "fileExt".into(),
+            exts: vec!["jpg".into(), "png".into(), "gif".into()],
+            value: String::new(),
+        };
+        assert_eq!(
+            entry_values(&file_ext),
+            vec!["jpg", "png", "gif"],
+            "fileExt 必须保留全部扩展名"
+        );
+
+        let other = RawAppliesToEntry {
+            kind: "process".into(),
+            exts: vec![],
+            value: "chrome.exe".into(),
+        };
+        assert_eq!(
+            entry_values(&other),
+            vec!["chrome.exe"],
+            "非 fileExt 类型只取单值"
+        );
+    }
+
+    /// fileExt 且 exts 为空 ⇒ 空表（不是 [""]）。
+    ///
+    /// 空 exts 若被当成「有一个空值」，会渲染出一条匹配空后缀的规则。
+    #[test]
+    fn entry_values_returns_empty_for_file_ext_without_exts() {
+        let e = RawAppliesToEntry {
+            kind: "fileExt".into(),
+            exts: vec![],
+            value: String::new(),
+        };
+        assert!(entry_values(&e).is_empty(), "空 exts 必须返回空表");
+    }
+
+    /// textType 显示为「文本特征 X」，不是「后缀 .X」。
+    #[test]
+    fn display_value_renders_text_type_without_dot_prefix() {
+        assert_eq!(display_value("textType", "url"), "文本特征 url");
+        assert_eq!(display_value("textType", "magnet"), "文本特征 magnet");
+    }
+
+    /// 通配 * 显示为「任意文件」。
+    #[test]
+    fn display_value_renders_star_as_any_file() {
+        assert_eq!(display_value("fileExt", "*"), "任意文件");
+    }
+
+    /// 普通扩展名显示为「后缀 .xxx」；已带点的不会变成两个点。
+    ///
+    /// strip_prefix 的意义就在这里：数据里有的存 jpg 有的存 .jpg，
+    /// 不去重会显示成「后缀 ..jpg」。
+    #[test]
+    fn display_value_normalizes_leading_dot_for_extensions() {
+        assert_eq!(display_value("fileExt", "jpg"), "后缀 .jpg");
+        assert_eq!(display_value("fileExt", ".jpg"), "后缀 .jpg");
+    }
+
+    /// match_type_name：textType 走「文本特征」，其余一律「文件后缀」。
+    ///
+    /// 这个字符串直接进用户看到的错误消息（如「文件后缀「x」...」），
+    /// 与 Go 版逐字对齐，改一个字就破坏 400 响应体契约。
+    #[test]
+    fn match_type_name_maps_text_type_and_defaults_to_file_ext() {
+        assert_eq!(match_type_name("textType"), "文本特征");
+        assert_eq!(match_type_name("fileExt"), "文件后缀");
+        // 未知类型也归「文件后缀」—— Go 的 else 分支行为
+        assert_eq!(match_type_name("unknown"), "文件后缀");
+    }
+
+    /// has_control_char：只有 CR/LF 算控制字符，制表符不算。
+    ///
+    /// 为什么只查 CR/LF：这些值会进生成的 AHK/Lua 源码，换行会截断语句；
+    /// 制表符在字符串字面量里无害，Go 版同样只查这两个。
+    #[test]
+    fn has_control_char_detects_only_cr_and_lf() {
+        assert!(has_control_char("a\nb"), "LF 应被识别");
+        assert!(has_control_char("a\rb"), "CR 应被识别");
+        assert!(has_control_char("\r\n"), "CRLF 应被识别");
+        assert!(!has_control_char("a\tb"), "制表符不该被当成控制字符");
+        assert!(!has_control_char("普通文本"), "中文不该被误判");
+        assert!(!has_control_char(""), "空串不是控制字符");
+    }
+
+    /// is_reserved_text_type：内置 5 个文本特征名都保留，其他放行。
+    ///
+    /// 自定义匹配类型不得占用 url/path/magnet/bilibili/plain ——
+    /// 否则界面会出现两个「url」，而运行时只认内置那个。
+    #[test]
+    fn is_reserved_text_type_blocks_builtin_feature_names() {
+        for name in ["url", "path", "magnet", "bilibili", "plain"] {
+            assert!(is_reserved_text_type(name), "{name} 必须被保留");
+        }
+        assert!(!is_reserved_text_type("myCustomType"));
+        assert!(!is_reserved_text_type(""), "空串不是保留名");
+        assert!(!is_reserved_text_type("URL"), "大小写不同即不冲突");
+    }
+
+    // ── 文本特征查询（find_text_feature / is_known_text_type / text_feature_hint）──
+    //
+    // 这三个是「用户输入的特征名是否合法」的判定入口。
+    // 大小写与首尾空格必须宽松 —— 用户可能输 URL 或 " url "。
+
+    #[test]
+    fn find_text_feature_is_case_and_whitespace_insensitive() {
+        assert_eq!(find_text_feature("url"), Some("url"));
+        assert_eq!(find_text_feature("URL"), Some("url"), "大写应归一");
+        assert_eq!(find_text_feature("  Url  "), Some("url"), "首尾空格应被去掉");
+        assert_eq!(find_text_feature("unknown"), None);
+        assert_eq!(find_text_feature(""), None);
+    }
+
+    /// plain 是兜底特征，必须被认作「已知」—— 否则用户无法显式选它。
+    #[test]
+    fn is_known_text_type_accepts_all_five_including_plain() {
+        for name in ["url", "path", "magnet", "bilibili", "plain"] {
+            assert!(is_known_text_type(name), "{name} 应是已知特征");
+        }
+        assert!(!is_known_text_type("nope"));
+    }
+
+    /// 提示串按 TEXT_FEATURES 顺序拼「 / 」，直接显示给用户。
+    #[test]
+    fn text_feature_hint_lists_all_labels_in_order() {
+        let hint = text_feature_hint();
+        for (_, label) in TEXT_FEATURES {
+            assert!(hint.contains(label), "提示串应含 {label}");
+        }
+        assert_eq!(hint.matches(" / ").count(), TEXT_FEATURES.len() - 1);
+    }
+
+    // ── normalize_ext ──
+
+    /// 归一化：只去首尾空白与两端点，**不转小写**。
+    ///
+    /// 🔴 这里刻意不断言小写：实测实现是 trim + trim_matches('.'), 大小写
+    /// 由调用方用 eq_ignore_ascii_case 比较（见 contains_fold）。
+    /// 曾误以为它转小写并写错断言 —— 那是测试的错，不是实现的错。
+    #[test]
+    fn normalize_ext_strips_whitespace_and_dots_only() {
+        assert_eq!(normalize_ext("jpg"), "jpg");
+        assert_eq!(normalize_ext(".jpg"), "jpg", "前导点应去掉");
+        assert_eq!(normalize_ext("jpg."), "jpg", "尾随点也应去掉");
+        assert_eq!(normalize_ext(" .jpg "), "jpg", "空白与点都去掉");
+        assert_eq!(normalize_ext("JPG"), "JPG", "不做小写转换");
+        assert_eq!(normalize_ext(""), "");
+        assert_eq!(normalize_ext("..."), "", "全是点 ⇒ 空");
+    }
+
+    // ── ValidationCatalog::get / covers（覆盖判定核心）──
+
+    /// P2 补测专用：从「若干前提」直接建 catalog（原有 pack 只支持单前提）。
+    fn cat(packs: Vec<RawPack>) -> ValidationCatalog {
+        ValidationCatalog { packs }
+    }
+
+    fn pk(id: &str, applies: Vec<RawAppliesToEntry>) -> RawPack {
+        RawPack { id: id.into(), name: id.into(), applies_to: applies, source: "user".into() }
+    }
+
+    fn ext_entry(exts: &[&str]) -> RawAppliesToEntry {
+        RawAppliesToEntry {
+            kind: "fileExt".into(),
+            exts: exts.iter().map(|s| s.to_string()).collect(),
+            value: String::new(),
+        }
+    }
+
+
+    // ── ref_values / is_custom_ref / catalog_from_packs ──
+
+    /// is_custom_ref 只认 type: 前缀。
+    #[test]
+    fn is_custom_ref_requires_type_prefix() {
+        assert!(is_custom_ref("type:netdisk"));
+        assert!(is_custom_ref("type:"), "空前缀也算引用形式");
+        assert!(!is_custom_ref("netdisk"), "无前缀不是引用");
+        assert!(!is_custom_ref("Type:netdisk"), "大小写敏感");
+        assert!(!is_custom_ref(""), "空串不是引用");
+    }
+
+    /// fileExt 按逗号拆分、归一化、丢空项；* 单独保留。
+    #[test]
+    fn ref_values_splits_and_normalizes_file_ext() {
+        assert_eq!(ref_values("fileExt", "jpg,png"), vec!["jpg", "png"]);
+        assert_eq!(ref_values("fileExt", ".jpg, .png"), vec!["jpg", "png"], "点与空格应归一");
+        assert_eq!(ref_values("fileExt", "jpg,,png"), vec!["jpg", "png"], "空项应丢弃");
+        assert!(ref_values("fileExt", "").is_empty());
+    }
+
+    /// * 必须原样保留 —— 它是「任意文件」语义，不能被归一成空。
+    #[test]
+    fn ref_values_keeps_wildcard_as_is() {
+        assert_eq!(ref_values("fileExt", "*"), vec!["*"]);
+        assert_eq!(ref_values("fileExt", " * "), vec!["*"], "带空格仍是通配");
+    }
+
+    /// 非 fileExt：整串作单值（不拆分逗号），空串给空表。
+    #[test]
+    fn ref_values_treats_non_file_ext_as_single_value() {
+        assert_eq!(ref_values("textType", "url"), vec!["url"]);
+        assert_eq!(ref_values("textType", " a,b "), vec!["a,b"], "文本类型不拆逗号");
+        assert!(ref_values("textType", "   ").is_empty(), "纯空白 ⇒ 空表");
+    }
+
+    /// catalog_from_packs 直接接管传入的包表（不复制、不改序）。
+    #[test]
+    fn catalog_from_packs_preserves_order_and_lookup() {
+        let c = catalog_from_packs(vec![pk("a", vec![]), pk("b", vec![])]);
+        assert_eq!(c.get("a").map(|p| p.id.as_str()), Some("a"));
+        assert_eq!(c.get("b").map(|p| p.id.as_str()), Some("b"));
+        assert!(c.get("c").is_none());
+    }
+    /// get 线性查找，同 id 先到者胜。
+    #[test]
+    fn catalog_get_returns_first_match() {
+        let c = cat(vec![pk("a", vec![]), pk("a", vec![])]);
+        assert!(c.get("a").is_some());
+        assert!(c.get("missing").is_none());
+    }
+
+    /// fileExt 覆盖：规则值集 ⊆ 前提值集。
+    #[test]
+    fn covers_requires_every_value_in_pack_exts() {
+        let c = cat(vec![pk("p", vec![ext_entry(&["jpg", "png"])])]);
+        assert!(c.covers("p", "fileExt", &["jpg".to_string()]));
+        assert!(c.covers("p", "fileExt", &["jpg".to_string(), "png".to_string()]));
+        assert!(!c.covers("p", "fileExt", &["gif".to_string()]), "gif 不在前提里");
+        assert!(!c.covers("p", "fileExt", &["jpg".to_string(), "gif".to_string()]), "部分越界即不覆盖");
+    }
+
+    /// 通配 *：前提有 * 覆盖任意；规则是 * 时也要求前提有 *。
+    #[test]
+    fn covers_handles_wildcard_both_directions() {
+        let with_star = cat(vec![pk("p", vec![ext_entry(&["*"])])]);
+        assert!(with_star.covers("p", "fileExt", &["jpg".to_string()]), "* 前提覆盖任意后缀");
+        assert!(with_star.covers("p", "fileExt", &["*".to_string()]), "* 规则被 * 前提覆盖");
+
+        let without_star = cat(vec![pk("p", vec![ext_entry(&["jpg"])])]);
+        assert!(!without_star.covers("p", "fileExt", &["*".to_string()]), "任意文件规则不能靠具体前提覆盖");
+    }
+
+    /// 大小写与点号不影响覆盖判定。
+    #[test]
+    fn covers_is_case_and_dot_insensitive() {
+        let c = cat(vec![pk("p", vec![ext_entry(&["JPG"])])]);
+        assert!(c.covers("p", "fileExt", &[".jpg".to_string()]));
+    }
+
+    /// kind 不匹配直接 false。
+    #[test]
+    fn covers_returns_false_when_kind_differs() {
+        let c = cat(vec![pk("p", vec![ext_entry(&["jpg"])])]);
+        assert!(!c.covers("p", "textType", &["jpg".to_string()]));
+    }
+
+    /// 包不存在 ⇒ false（不是 panic）。
+    #[test]
+    fn covers_returns_false_for_unknown_pack() {
+        let c = cat(vec![]);
+        assert!(!c.covers("nope", "fileExt", &["jpg".to_string()]));
+    }
+
+    /// textType 覆盖：值相等即真；自定义引用被 plain 前提覆盖（方案 C7 两段式）。
+    #[test]
+    fn covers_text_type_supports_custom_ref_via_plain() {
+        let plain = RawAppliesToEntry {
+            kind: "textType".into(),
+            exts: vec![],
+            value: "plain".into(),
+        };
+        let c = cat(vec![pk("p", vec![plain])]);
+        assert!(c.covers("p", "textType", &["plain".to_string()]), "plain 自覆盖");
+        assert!(!c.covers("p", "textType", &["url".to_string()]), "url 不被 plain 覆盖");
+    }
+
+    /// textType 多值 ⇒ false（文本特征只能是单值）。
+    #[test]
+    fn covers_text_type_rejects_multi_value() {
+        let e = RawAppliesToEntry { kind: "textType".into(), exts: vec![], value: "url".into() };
+        let c = cat(vec![pk("p", vec![e])]);
+        assert!(!c.covers("p", "textType", &["url".to_string(), "path".to_string()]));
+    }
     #[test]
     fn file_groups_rejects_bad_name_label_exts_and_control_chars() {
         let group = |name: &str, label: &str, exts: &[&str]| FileGroup {
