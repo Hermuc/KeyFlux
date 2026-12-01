@@ -69,7 +69,6 @@ copyFiles:
 	cp -r data $(folder)/
 	cp -r bin $(folder)/
 	cp -r tools $(folder)/
-	rm -f $(folder)/tools/oracle.ps1
 	cp KeyFlux.exe $(folder)/
 	cp 误报病毒时执行这个.bat $(folder)/
 

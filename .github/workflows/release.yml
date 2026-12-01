@@ -69,10 +69,9 @@ jobs:
           if (!(Test-Path "bin/settings.exe")) { Write-Error "missing bin/settings.exe"; exit 1 }
           Write-Host "[OK] settings.exe (Rust) -> bin/"
 
-      - name: Generate + validate AHK script (/Validate)
-        run: |
-          bin/settings.exe GenerateAHK ./data/config.json ./templates/keyflux.tmpl ./bin/KeyFlux.ahk
-          MSYS_NO_PATHCONV=1 bin/AutoHotkey64.exe /ErrorStdOut /Validate ./bin/KeyFlux.ahk
+      # 2026-12-01: AHK 引擎已退场（bin/lib 与 templates/keyflux.tmpl 均已删除），
+      # GenerateAHK + /Validate 这一步失去意义 —— 生成的 KeyFlux.ahk 没有任何
+      # 消费者（引擎不读、launcher 是 Rust）。删除以免 release 因缺文件失败。
 
       # 单一真源 = Makefile sync-templates（批 P：此前这里内联 `rm -rf` + `cp -r`，与
       # Makefile 配方逐字重复 —— 同步口径一旦变化必然漏改这一份；analyzers.yml 早已走 make）
@@ -130,7 +129,6 @@ jobs:
           cp -r data "$FOLDER/"
           cp -r bin "$FOLDER/"
           cp -r tools "$FOLDER/"
-          rm -f "$FOLDER/tools/oracle.ps1"
           cp KeyFlux.exe "$FOLDER/"
           cp -- *.bat "$FOLDER/"
 

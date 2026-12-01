@@ -56,7 +56,6 @@ $work = New-KfSandbox 'kfparity'
 # Artifact kinds: id -> @{ Work = file name inside the item work dir; Ref = reference file suffix }
 $ArtifactMap = @{
   plan = @{ Work = 'plan.json';   Ref = 'plan.json' }
-  ahk  = @{ Work = 'keyflux.ahk'; Ref = 'keyflux.ahk' }
   skin = @{ Work = 'skin.txt';    Ref = 'skin.txt' }
 }
 
@@ -65,7 +64,6 @@ $ArtifactMap = @{
 function Invoke-Produce([string]$Kind, [string]$Cfg, [string]$Out) {
   switch ($Kind) {
     'plan' { & $Exe DumpPlan $Cfg $Out | Out-Null; return $LASTEXITCODE }
-    'ahk'  { & $Exe GenerateAHK $Cfg $template $Out | Out-Null; return $LASTEXITCODE }
     'skin' { & $Exe GenerateAHK $Cfg $skinTemplate $Out | Out-Null; return $LASTEXITCODE }
     default { return 127 }
   }
@@ -82,7 +80,9 @@ try {
     $name = $item.name
     $total++
     $itemKinds = @($item.artifacts)
-    if ($itemKinds.Count -eq 0) { $itemKinds = @('plan', 'ahk') }
+    # 2026-12-01: 'ahk' 已从产物类型中移除（AHK 引擎退场，keyflux.tmpl 已删）。
+    # 现在只有 plan（DumpPlan 投影）与 skin（命令框皮肤）两种。
+    if ($itemKinds.Count -eq 0) { $itemKinds = @('plan', 'skin') }
     if ($Kinds.Count -gt 0) { $itemKinds = @($itemKinds | Where-Object { $Kinds -contains $_ }) }
     if ($itemKinds.Count -eq 0) { continue }
 
