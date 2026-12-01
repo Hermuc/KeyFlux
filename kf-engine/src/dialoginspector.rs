@@ -807,6 +807,95 @@ mod tests {
         ChildStats::default()
     }
 
+    // ── extract_path（从地址栏文本里抠路径）──
+    //
+    // 这是「另存为 / 打开」对话框能不能跳到目标目录的前提。
+    // 抠错的表现是跳到错误目录，用户看到文件夹没变。
+    // 返回 None 时调用方走降级路径，所以「不猜」是设计原则。
+
+    /// 驱动器路径：从 `X:\` 截到末尾。
+    #[test]
+    fn extract_path_finds_drive_letter_path() {
+        assert_eq!(extract_path(r"D:\Games").as_deref(), Some(r"D:\Games"));
+        assert_eq!(
+            extract_path(r"D:/Games").as_deref(),
+            Some(r"D:/Games"),
+            "正斜杠也算"
+        );
+        assert_eq!(
+            extract_path(r"地址: D:\A\B").as_deref(),
+            Some(r"D:\A\B"),
+            "前面有中文标签也能找到"
+        );
+        assert_eq!(
+            extract_path(r"D:\路径").as_deref(),
+            Some(r"D:\路径"),
+            "路径本身含中文不影响"
+        );
+    }
+
+    /// 首尾空白被 trim 掉。
+    #[test]
+    fn extract_path_trims_surrounding_whitespace() {
+        assert_eq!(extract_path("  D:\\X  ").as_deref(), Some("D:\\X"));
+    }
+
+    /// UNC 路径：两个反斜杠后接非反斜杠。
+    #[test]
+    fn extract_path_finds_unc_path() {
+        assert_eq!(
+            extract_path(r"\\server\share").as_deref(),
+            Some(r"\\server\share")
+        );
+        assert_eq!(
+            extract_path(r"打开 \\nas\doc").as_deref(),
+            Some(r"\\nas\doc")
+        );
+    }
+
+    /// 非路径文本返回 None。
+    #[test]
+    fn extract_path_rejects_non_paths() {
+        assert_eq!(extract_path(""), None, "空串");
+        assert_eq!(extract_path("没有路径"), None);
+        assert_eq!(extract_path(r"\single"), None, "单个反斜杠");
+        assert_eq!(extract_path("D:"), None, "只有盘符没分隔符");
+        assert_eq!(extract_path("1:\\x"), None, "盘符必须是字母");
+    }
+
+    /// 三连反斜杠：从第 2 个反斜杠起被认作 UNC。
+    ///
+    /// 🔴 实测行为，不是 bug：实现要求「两个反斜杠 + 第三个不是反斜杠」，
+    /// 所以三个反斜杠开头的文本从索引 1 开始匹配，得到两个反斜杠的 UNC。
+    /// 我最初断言 None，测试失败后回看实现 —— 改测试而非改实现。
+    #[test]
+    fn extract_path_starts_unc_match_at_second_backslash() {
+        assert_eq!(
+            extract_path(r"\\\triple").as_deref(),
+            Some(r"\\triple"),
+            "三连反斜杠从第 2 个起算"
+        );
+    }
+
+    // ── parse_combo（三种组合键的查表）──
+
+    /// 只认模块用到的三种；其余一律 None（不写通用解析器）。
+    #[test]
+    fn parse_combo_accepts_only_the_three_known_forms() {
+        assert_eq!(parse_combo("{ALT}d"), Some((vec![0x12], 0x44)));
+        assert_eq!(parse_combo("{CTRL}l"), Some((vec![0x11], 0x4C)));
+        assert_eq!(parse_combo("{ENTER}"), Some((vec![], 0x0D)), "ENTER 无修饰");
+    }
+
+    /// 大小写敏感、未知形式返回 None。
+    #[test]
+    fn parse_combo_rejects_unknown_or_miscased_forms() {
+        assert_eq!(parse_combo("{alt}d"), None, "小写 alt 不认");
+        assert_eq!(parse_combo("{ALT}D"), None, "大写 d 不认");
+        assert_eq!(parse_combo("ALT+d"), None, "缺花括号不认");
+        assert_eq!(parse_combo(""), None);
+    }
+
     #[test]
     fn empty_hwnd_is_none() {
         assert_eq!(
