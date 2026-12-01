@@ -1,14 +1,18 @@
-﻿# 切到 Rust 引擎（需要管理员）
+# 把计划任务切到源码树构建的引擎（需要管理员）
 #
 # 双击运行。会弹 UAC，同意即可。
 #
+# 用途：开发时验证 `cargo build --release` 的新构建，不必先部署到生产树。
+# 生产环境用的是 `D:\PortableApps\KeyFlux-compiled\bin\kf-engine.exe`；
+# 本脚本切到 `kf-engine\target\release\kf-engine.exe`，两者是不同文件。
+#
 # 做了什么：
-#   1. 停掉 KeyFlux（AHK 版）—— 约 1 秒空窗，键盘正常，热键失效
-#   2. 计划任务改指向 Rust 引擎
-#   3. 立即启动 Rust 引擎
+#   1. 停掉当前引擎 —— 约 1 秒空窗，键盘正常，热键失效
+#   2. 计划任务改指向源码树 exe（并补齐命令框/字体/音效依赖）
+#   3. 立即启动
 #   4. 显示状态
 #
-# 出问题就双击 switch-to-ahk.cmd 回滚。
+# 切回生产树 exe：把计划任务手动改回 `KeyFlux-compiled\bin\kf-engine.exe`。
 
 
 # 中文输出必须显式声明编码 —— cmd 在中文 Windows 上是 936 (GBK)，
@@ -22,7 +26,7 @@ $here = Split-Path -Parent $MyInvocation.MyCommand.Path
 
 Write-Host ''
 Write-Host '即将切换到 Rust 引擎' -ForegroundColor Cyan
-Write-Host '  回滚：双击 switch-to-ahk.cmd' -ForegroundColor Yellow
+Write-Host '  目标：源码树 kf-engine\target\release\kf-engine.exe' -ForegroundColor Yellow
 Write-Host ''
 
 & (Join-Path $here 'switch-engine.ps1') -To Rust

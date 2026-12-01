@@ -102,13 +102,15 @@ D:\Repos\KeyFlux-source\kf-engine\target\release\kf-engine.exe --brightness list
 | 命令框不弹 | UIPI | 日志会有 `拒绝访问`，功能其余正常 |
 | 缩写命令数 < 43 | 配置读取问题 | 记录实际数字 |
 
-## 四、回滚
+## 四、切回生产树
 
-双击 `D:\Repos\KeyFlux-source\kf-engine\switch-to-ahk.cmd`
+切到源码树构建后要回到生产版，把计划任务的目标改回：
 
-同样弹 UAC，自动恢复计划任务到 AHK 版并启动 KeyFlux。
+```
+D:\PortableApps\KeyFlux-compiled\bin\kf-engine.exe --config ... --log ... --intercept --allow-input --exec
+```
 
-**回滚是完整的**：切换脚本只改计划任务的目标，不改任何配置文件。你的 `config.json` 始终没被动过。
+切换脚本只改计划任务的目标，不改任何配置文件，`config.json` 始终不动。
 
 ## 五、紧急逃生
 
