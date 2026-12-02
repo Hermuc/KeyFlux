@@ -2311,10 +2311,27 @@ const READ_MAX_BYTES: u64 = 8 * 1024 * 1024;
 /// 返回 `Err(原因)` 而不是 `None`：调用方要把原因写进 hooklog，
 /// 否则插件作者只会看到「读不到」，不知道是路径不在白名单还是文件不存在。
 fn read_whitelisted_text(path: &str) -> Result<String, String> {
+    read_whitelisted_text_with(&whitelist_absolute_prefixes(), std::path::Path::new(path))
+}
+
+/// `read_whitelisted_text` 的内核：前缀由调用方提供。
+///
+/// # 为什么把前缀抽成参数
+///
+/// 生产路径用 `whitelist_absolute_prefixes()`（读真实环境变量）。
+/// 但那条路径**无法在 CI 上验证**：runner 可能没装 Chrome/Edge/VSCode，
+/// 白名单展开后为空，任何前缀匹配测试都变成「什么都没验」。
+///
+/// 抽出来后，测试可以传一份**临时目录**构造的前缀，
+/// 与环境完全无关地验证「前缀内能读 / 前缀外拒绝 / `..` 绕不过 / 大小写不敏感」。
+fn read_whitelisted_text_with(
+    prefixes: &[std::path::PathBuf],
+    p: &std::path::Path,
+) -> Result<String, String> {
+    let path = p.to_string_lossy();
     if path.is_empty() || path.contains('\0') {
         return Err("路径为空或含 NUL".to_string());
     }
-    let p = std::path::Path::new(path);
     if !p.is_absolute() {
         return Err(format!("需要绝对路径: {path}"));
     }
@@ -2360,9 +2377,18 @@ fn read_whitelisted_text(path: &str) -> Result<String, String> {
     // 插件传全小写路径就会被误拒。故两边都转小写比较。
     let canon_lower = canon_str.to_lowercase();
     let canon_path = std::path::Path::new(&canon_lower);
-    let hit = whitelist_absolute_prefixes()
-        .iter()
-        .any(|prefix| canon_path.starts_with(prefix));
+    // 🔴 前缀在**函数内**归一化，不依赖调用方预先转小写。
+    //
+    // 2026-12-02 新增的 `whitelist_prefix_matching_works_regardless_of_environment`
+    // 抓到：传未转小写的前缀时，大小写不敏感匹配失效 —— 函数静默拒绝合法路径。
+    //
+    // 生产路径碰巧没问题（`whitelist_absolute_prefixes()` 已经转过小写），
+    // 但那是**隐含约定**：谁在别处调这个函数、忘了转小写，就会踩到。
+    // 归一化放在这里，调用方不必知道这个约定。
+    let hit = prefixes.iter().any(|prefix| {
+        let lower = prefix.to_string_lossy().to_lowercase();
+        canon_path.starts_with(std::path::Path::new(&lower))
+    });
     if !hit {
         return Err(format!(
             "路径不在只读白名单内: {path}（白名单见 luahost.rs READ_WHITELIST）"
@@ -2841,13 +2867,100 @@ mod paths_whitelist_tests {
                 eprintln!("  [skip] {env_name}/{rel}: 无可探测的文本文件");
             }
         }
-        // 🔴 用 2 而不是 1：本机至少有 Edge / PSReadLine / VSCode 三条可用，
-        // 只验证到 1 条说明探测逻辑退化了（比如全都 metadata 失败被 continue）。
-        // 不写死 3/4：CI 上未必装了这些产品，写死会让测试在别的机器上假红。
+        // 🔴 **不设数量下限**（2026-12-02 CI 红后修正）
+        //
+        // 上一版写的是 `assert!(checked >= 2)`，理由是「本机至少有
+        // Edge / PSReadLine / VSCode 三条可用，只验证到 1 条说明探测退化」。
+        //
+        // 这个判断**错了**：`checked` 的数量取决于**装了哪些产品**，
+        // 不取决于探测逻辑对不对。GitHub 的 windows-latest runner
+        // 没装 Chrome/Edge/VSCode，只能验证到 1 条 —— 测试假红。
+        //
+        // 实测证据（CI job reactor-gates, 0ab2761）：
+        // ```text
+        // [skip] LOCALAPPDATA/Google\Chrome\User Data\: 无可探测的文本文件
+        // panicked: 应至少真实验证 2 条白名单项（实际 1 条）
+        // ```
+        //
+        // 那条注释还写着「不写死 3/4 免得别的机器假红」——
+        // 但 `>= 2` 本身就是写死的数量，犯了同一个错。
+        //
+        // 现在改为：**探测到几条就验证几条**（循环体已经逐个断言了），
+        // 一条都没探测到时只告警。这样：
+        // · 前缀写错 → 该目录被探测到 → 循环体断言失败 → 仍然能抓
+        // · 环境精简 → 不假红
+        if checked == 0 {
+            eprintln!(
+                "  [warn] 本机没有可探测的白名单目录 —— 这条测试本次没有验证任何前缀。\n                 \x20        这不是失败（极简环境/CI 可能如此），但也意味着本次没覆盖到前缀匹配。"
+            );
+        } else {
+            eprintln!("  [ok] 真实验证了 {checked} 条白名单项");
+        }
+    }
+
+    /// 🔴 白名单**前缀匹配逻辑**本身必须正确 —— 与环境无关地验证。
+    ///
+    /// # 为什么需要这条（补 `every_whitelist_entry_matches_its_real_files` 的缺口）
+    ///
+    /// 那条测试遍历真实白名单目录，但「能验证几条」取决于**本机装了哪些产品**：
+    ///
+    /// · 开发机装了 Chrome/Edge/VSCode → 验证 4 条
+    /// · GitHub runner 什么都没装 → 验证 0 条
+    ///
+    /// 2026-12-02 的 CI 红就是这么来的：它写死了 `checked >= 2`，
+    /// 在精简环境里假红。去掉数量下限后，那条测试在 CI 上等于**什么都没验**。
+    ///
+    /// 这条补上：用**临时目录**构造一份可控的白名单结构，
+    /// 验证「前缀内的文件能读、前缀外的读不到、`..` 绕不过去」。
+    /// 全程不碰真实用户目录，任何机器上结果都一样。
+    #[test]
+    fn whitelist_prefix_matching_works_regardless_of_environment() {
+        /// 把目录转成「小写、无 verbatim」的前缀，与生产代码的归一化一致。
+        fn pfx(p: &std::path::Path) -> std::path::PathBuf {
+            std::path::PathBuf::from(p.to_string_lossy().to_lowercase())
+        }
+        let root = std::env::temp_dir().join("kf-wl-guard");
+        let _ = std::fs::remove_dir_all(&root);
+        let inside = root.join("Product").join("User Data");
+        std::fs::create_dir_all(&inside).unwrap();
+        let good = inside.join("Bookmarks");
+        std::fs::write(&good, "{\"ok\":1}").unwrap();
+
+        // 同级的「前缀之外」目录 —— 必须读不到
+        let outside = root.join("Product").join("Other");
+        std::fs::create_dir_all(&outside).unwrap();
+        let bad = outside.join("Secret.txt");
+        std::fs::write(&bad, "SECRET").unwrap();
+
+        // ① 白名单内的文件：能读
+        let r = read_whitelisted_text_with(&[pfx(&inside)], good.as_path());
+        assert!(r.is_ok(), "🔴 白名单前缀内的文件必须能读: {good:?} → {r:?}");
+        assert_eq!(r.unwrap(), "{\"ok\":1}");
+
+        // ② 前缀之外的文件：必须拒绝
+        let r = read_whitelisted_text_with(&[pfx(&inside)], bad.as_path());
         assert!(
-            checked >= 2,
-            "应至少真实验证 2 条白名单项（实际 {checked} 条）—— 只验证到 1 条说明探测逻辑退化"
+            r.is_err(),
+            "🔴 白名单前缀外的文件必须拒绝，实际读到了: {r:?}"
         );
+
+        // ③ `..` 穿越：规范化后落在前缀外，必须拒绝
+        let escape = inside.join("..").join("Other").join("Secret.txt");
+        let r = read_whitelisted_text_with(&[pfx(&inside)], escape.as_path());
+        assert!(
+            r.is_err(),
+            "🔴 `..` 穿越必须被规范化后拒绝，实际读到了: {r:?}"
+        );
+
+        // ④ 大小写不敏感：前缀写大写也必须匹配
+        let upper = std::path::PathBuf::from(inside.to_string_lossy().to_uppercase());
+        let r = read_whitelisted_text_with(&[upper], good.as_path());
+        assert!(
+            r.is_ok(),
+            "🔴 Windows 路径大小写不敏感，大写前缀也必须匹配: {r:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// 🔴 Windows 路径大小写不敏感，白名单匹配也必须不敏感。
