@@ -1455,13 +1455,42 @@ const READ_WHITELIST: &[(&str, &str)] = &[
 ///
 /// 环境变量缺失（罕见）时跳过该项，不报错 —— 白名单整体为空会让所有
 /// `paths.read_text` 调用失败，但那是正确的降级方向。
+/// 剥掉 Windows verbatim 路径前缀（`\\?\` 或 `\\?\UNC\`）。
+///
+/// # 为什么必须剥
+///
+/// `std::fs::canonicalize` 在 Windows 上返回 verbatim 形式：
+///   `C:\Users\X\a.txt` → `\\?\C:\Users\X\a.txt`
+///   `\\server\share\a`   → `\\?\UNC\server\share\a`
+///
+/// 实测确认：不剥的话，白名单前缀（普通形式）与规范化结果永远不匹配，
+/// `kf.paths.read_text` 会**拒绝一切路径**，包括白名单内的合法文件。
+fn strip_verbatim_prefix(p: &std::path::Path) -> std::path::PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return std::path::PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return std::path::PathBuf::from(rest);
+    }
+    p.to_path_buf()
+}
+
+/// 把白名单展开成绝对路径前缀（**小写**，用于大小写不敏感比较）。
+///
+/// 环境变量缺失（罕见）时跳过该项，不报错 —— 白名单整体为空会让所有
+/// `paths.read_text` 调用失败，但那是正确的降级方向。
 fn whitelist_absolute_prefixes() -> Vec<std::path::PathBuf> {
     let mut out = Vec::new();
     for (env_name, rel) in READ_WHITELIST {
         let Some(root) = std::env::var_os(env_name) else {
             continue;
         };
-        out.push(std::path::Path::new(&root).join(rel));
+        // 转小写：Windows 路径大小写不敏感，比较时两边都归一。
+        let full = std::path::Path::new(&root).join(rel);
+        out.push(std::path::PathBuf::from(
+            full.to_string_lossy().to_lowercase(),
+        ));
     }
     out
 }
@@ -1487,7 +1516,16 @@ fn read_whitelisted_text(path: &str) -> Result<String, String> {
         Ok(c) => c,
         Err(e) => return Err(format!("路径无法解析 {path}: {e}")),
     };
-    let canon_str = canonical.to_string_lossy().replace('/', "\\");
+    // 🔴 `canonicalize` 在 Windows 上返回 **verbatim 路径**（`\\?\C:\...`）。
+    //
+    // 实测（rustc 探针）：对 `C:\Users\X\AppData\Roaming\...\ConsoleHost_history.txt`
+    // 调用 canonicalize，得到 `\\?\C:\Users\X\AppData\Roaming\...`。
+    // 这个前缀与普通路径永远匹配不上 —— 白名单**一个都命中不了**，
+    // `kf.paths.read_text` 实际上完全不可用。
+    //
+    // 必须剥掉。两种形式都处理：`\\?\` 与 `\\?\UNC\`。
+    let canon_clean = strip_verbatim_prefix(&canonical);
+    let canon_str = canon_clean.to_string_lossy().replace('/', "\\");
 
     // 🔴 必须用 `starts_with` 精确前缀判断，**不能**用 `contains`。
     //
@@ -1495,9 +1533,10 @@ fn read_whitelisted_text(path: &str) -> Result<String, String> {
     // `...\Temp\AppData\Local\Google\Chrome\User Data\Bookmarks`，
     // 也含白名单子串 —— 白名单形同虚设。
     //
-    // 前缀用 `starts_with` 判断是安全的：`canonicalize` 已解析掉 `..`
-    // 与符号链接，得到的是真实绝对路径。
-    let canon_path = std::path::Path::new(&canon_str);
+    // 另一个洞（实测确认）：`starts_with` 在 Windows 上是**大小写敏感**的，
+    // 而 Windows 路径不敏感。插件传全小写路径就会被误拒。故转小写比较。
+    let canon_lower = canon_str.to_lowercase();
+    let canon_path = std::path::Path::new(&canon_lower);
     let hit = whitelist_absolute_prefixes()
         .iter()
         .any(|prefix| canon_path.starts_with(prefix));
@@ -1756,6 +1795,60 @@ mod paths_whitelist_tests {
                 "环境变量名应是 LOCALAPPDATA 或 APPDATA: {env_name:?}"
             );
         }
+    }
+
+    /// 🔴 端到端：白名单内的真实文件必须能读到。
+    ///
+    /// 前几个测试只验证「拒绝」，但拒绝一切也能让它们全绿 ——
+    /// 那种实现毫无用处。这条验证**正向可用性**。
+    ///
+    /// 用 PowerShell 的历史文件：白名单里有 PSReadLine 目录，
+    /// 该文件由 pwsh 自己维护，本机大概率存在。不存在时跳过。
+    #[test]
+    fn reads_real_file_inside_whitelist() {
+        let Some(appdata) = std::env::var_os("APPDATA") else {
+            return;
+        };
+        let hist = std::path::Path::new(&appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("PowerShell")
+            .join("PSReadLine")
+            .join("ConsoleHost_history.txt");
+        if !hist.exists() {
+            return; // 没跑过 pwsh 就没有这个文件
+        }
+        let r = read_whitelisted_text(&hist.to_string_lossy());
+        assert!(r.is_ok(), "白名单内的真实文件必须能读: {hist:?} → {r:?}");
+    }
+
+    /// 🔴 Windows 路径大小写不敏感，白名单匹配也必须不敏感。
+    ///
+    /// 实测：`canonicalize` **保留原样大小写**，不会规范化成磁盘真实大小写
+    /// （`C:\WINDOWS\WIN.INI` 规范化后仍是全大写）。
+    /// 若用大小写敏感的 `starts_with`，插件传 `c:\users\x\appdata\...`
+    /// 就会被误拒 —— 这是 Windows 上真实会发生的输入。
+    #[test]
+    fn whitelist_match_is_case_insensitive() {
+        let Some(appdata) = std::env::var_os("APPDATA") else {
+            return;
+        };
+        let hist = std::path::Path::new(&appdata)
+            .join("Microsoft")
+            .join("Windows")
+            .join("PowerShell")
+            .join("PSReadLine")
+            .join("ConsoleHost_history.txt");
+        if !hist.exists() {
+            return;
+        }
+        // 全部转小写再传 —— 应仍能通过白名单
+        let lower = hist.to_string_lossy().to_lowercase();
+        let r = read_whitelisted_text(&lower);
+        assert!(
+            r.is_ok(),
+            "全小写路径应通过白名单（Windows 路径不区分大小写）: {lower} → {r:?}"
+        );
     }
 
     /// 🔴 回归：在白名单路径**之外的目录里伪造同名子路径**必须被拒绝。
