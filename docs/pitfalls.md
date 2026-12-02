@@ -40,7 +40,7 @@
 |---|---|---|---|
 | A2-1 | 结果多时反而报「查询失败/超时」 | 在 `try_wait` 返回 `Some` 之后才 `read_to_end`。Windows 管道缓冲约 64 KiB，子进程输出超过它就**阻塞在写上**，永远不退出 ⇒ 轮询永远 `None` ⇒ 误判超时 | `esearch::run_with_timeout`：spawn 后**立刻**起读线程消费管道，主线程只轮询退出状态。守护测试 `run_with_timeout_handles_large_output` |
 | A2-2 | Everything 重建索引时引擎假死 | `query_es_sorted` 用 `cmd.output()`，无超时 | 同上，`ES_TIMEOUT` = 3s（正常实测 121~136ms，20 倍余量） |
-| A2-3 | 亮度调节时短暂无响应 | `brightness::run_pwsh` 起 `pwsh` 跑 WMI，**无超时**。pwsh 启动本身 300ms+，WMI 更久 | ⚠️ **尚未修**（见下方「已知未修」） |
+| A2-3 | 亮度调节时短暂无响应 | `brightness::run_pwsh` 起 `pwsh` 跑 WMI，**无超时**。pwsh 启动本身 300ms+，WMI 更久 | ⚠️ 无超时（但**不在主循环**，见下方「已知未修」） |
 
 **判据**：主循环里的任何子进程调用都必须有超时。契约见
 [CONTRACTS.md](CONTRACTS.md) §「错误隔离 + 阻塞隔离」（回调 ≤50ms，长任务走子进程）。
@@ -48,8 +48,23 @@
 ### 已知未修
 
 - `kf-engine/src/brightness.rs` 的 `run_pwsh`（`wmi_set` / `detect`）无超时。
-  调用链：`subcommands.rs:60` → 动作执行 → 主循环。
-- `kf.paths.read_text` 读 8 MiB 实测 44.57ms，接近可感知阈值；
+
+  🔴 **2026-12-02 复核修正**：这里原写「调用链：`subcommands.rs:60` → 动作执行 → 主循环」，
+  **这是错的**。实际调用路径：
+
+  | 入口 | 是否主循环 | 阻塞影响 |
+  |---|---|---|
+  | `--brightness` 子命令（`subcommands.rs:9`） | ❌ 独立进程 | 只卡自己，进程退出即结束 |
+  | `--brightness-panel-test`（`main.rs:1735`） | ❌ 仅调试参数，生产不调用 | 同上 |
+  | `brightnesspanel` 窗口回调 | ❌ 生产路径不创建该窗口 | 不适用 |
+
+  也就是说：**`run_pwsh` 无超时不会让主循环停摆**。
+  真实影响是「`--brightness` 命令可能长时间不返回」，而不是热键全失效。
+
+  仍建议补超时（命令行工具卡住也是缺陷），但优先级低于 A2-1 / A2-2。
+
+- `kf.paths.read_text` 读 8 MiB 的耗时：**实测 2.3–9.2 ms**（热缓存，5 次）。
+  （此处原写 44.57ms，2026-12-02 复测无法复现，已更正。）
   若 AppData 被重定向到网络盘可能达数秒。需要异步化（接口变更），本轮未做。
 
 ---
