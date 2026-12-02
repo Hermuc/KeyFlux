@@ -79,8 +79,6 @@ static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
 static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// 上一次的剪贴板内容，用于去重（AHK 的 `last`）。
 static LAST: Mutex<String> = Mutex::new(String::new());
-/// 是否已经退出。
-static QUIT: Mutex<bool> = Mutex::new(false);
 
 /// 读当前剪贴板文本（非文本返回 `None`）。
 ///
@@ -134,9 +132,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             LRESULT(0)
         }
         WM_DESTROY => {
-            if let Ok(mut q) = QUIT.lock() {
-                *q = true;
-            }
+            // 🔴 这里曾有一个 `QUIT` 静态标志（置 true 后无人读取）。
+            //    删掉的理由：消息循环靠 `GetMessageW` 返回 0 自然结束，
+            //    收尾工作（RemoveClipboardFormatListener / DestroyWindow）
+            //    在循环之后无条件执行 —— 那个标志从未参与任何判断，
+            //    是纯粹的死代码。留着会让下一个读代码的人以为「退出时还有
+            //    依赖它的分支没写」。
             unsafe { windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) };
             LRESULT(0)
         }
