@@ -37,9 +37,30 @@
 //
 // # 与 `println!` 的关系
 //
-// 无控制台时 stdout 无效，`println!` 的写入失败会被宏内部忽略（不 panic），
-// 所以 224 处 `println!` 不会因此崩溃 —— 它们只是不再有地方可去。
+// 无控制台时 stdout 句柄**无效**，`println!` 的写入失败会被宏内部忽略（不 panic），
+// 所以这些 `println!` 不会因此崩溃 —— 它们只是不再有地方可去。
 // 真正的日志走 `--log` 的文件 sink（`LogSink`），不依赖控制台。
+//
+// # 🔴 但「句柄有效、管道已关闭」时会 panic
+//
+// 上面那句只说对了一半。Rust 的 `_print` 对两类失败处理不同：
+//   * 句柄无效（无控制台）→ 忽略
+//   * 句柄有效但 write 返回 ERROR_BROKEN_PIPE → **panic**
+//
+// 实测证据（`logs/engine_error.log`，2026-11-30 12:44:49）：
+// ```text
+// [panic] thread=main at .../std/src/io/stdio.rs:1166:9
+//     failed printing to stdout: 管道正在被关闭。 (os error 232)
+// ```
+// 那次是从**终端**启动的（不是计划任务），终端关闭后管道断开，
+// 引擎下一次 `println!` 直接 panic 退出。
+//
+// 生产不受影响：计划任务的 Action 无 stdout 重定向，且 release 用
+// `windows_subsystem = "windows"` ⇒ 句柄无效 ⇒ 走「忽略」分支。
+//
+// 若将来要让「终端手动启动」也稳定，得在 `main` 开头把 stdout 重定向到
+// `Stdio::null()`，或全局替换 `println!` 为不 panic 的写法。当前不做 ——
+// 那属于「开发期调试便利」与「生产稳定性」的取舍，生产已无风险。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
