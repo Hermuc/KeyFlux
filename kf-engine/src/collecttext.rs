@@ -92,9 +92,9 @@ fn read_clipboard_text() -> Option<String> {
     crate::winexec::read_clipboard_text()
 }
 
-/// 写剪贴板文本（同样复用 `winexec`）。
-fn write_clipboard_text(text: &str) {
-    crate::winexec::write_clipboard_text(text);
+/// 写剪贴板文本（同样复用 `winexec`）。返回是否确实写入成功。
+fn write_clipboard_text(text: &str) -> bool {
+    crate::winexec::write_clipboard_text(text)
 }
 
 /// 去掉尾部空白（AHK 的 `RTrim(text, " `t`r`n")`）。

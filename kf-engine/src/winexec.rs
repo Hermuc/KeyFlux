@@ -265,8 +265,15 @@ pub fn read_clipboard_text() -> Option<String> {
     }
 }
 
-/// 写纯文本到剪贴板。
-pub fn write_clipboard_text(text: &str) {
+/// 写纯文本到剪贴板。返回是否**确实写入成功**。
+///
+/// # 为什么返回 bool 而不是 ()
+///
+/// `OpenClipboard` 会失败 —— 别的程序正占用剪贴板是常见情况
+/// （剪贴板管理器、输入法、某些编辑器的「粘贴中」状态）。
+/// 早期签名是 `()`，调用方无法知道失败，只能假定成功；
+/// 剪贴板历史这类插件会把「没写进去」记成「已复制」，用户粘贴时才发现是旧的。
+pub fn write_clipboard_text(text: &str) -> bool {
     use windows::Win32::Foundation::HANDLE;
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
@@ -278,18 +285,20 @@ pub fn write_clipboard_text(text: &str) {
     // SAFETY: 全局内存由系统在 SetClipboardData 成功后接管，不在此释放。
     unsafe {
         if OpenClipboard(None).is_err() {
-            return;
+            return false;
         }
         let _ = EmptyClipboard();
+        let mut ok = false;
         if let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
             let p = GlobalLock(h);
             if !p.is_null() {
                 std::ptr::copy_nonoverlapping(wide.as_ptr(), p as *mut u16, wide.len());
                 let _ = GlobalUnlock(h);
-                let _ = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(h.0)));
+                ok = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(h.0))).is_ok();
             }
         }
         let _ = CloseClipboard();
+        ok
     }
 }
 
@@ -1761,7 +1770,10 @@ impl WinExecutor {
         while std::time::Instant::now() < deadline {
             if let Some(text) = read_clipboard_text() {
                 // 去格式：只写回纯文本
-                write_clipboard_text(&text);
+                // 写失败（剪贴板被占用）时仍返回 Ok —— 调用方要的是
+                // 「剪贴板里是纯文本」，此时剪贴板里是目标程序刚填的富文本，
+                // 比清空更接近意图；且这条路径在动作链上，报错会中断后续注入。
+                let _ = write_clipboard_text(&text);
                 return Ok(());
             }
             std::thread::sleep(std::time::Duration::from_millis(20));
@@ -2688,7 +2700,9 @@ impl Executor for WinExecutor {
         // AHK: A_Clipboard := text; Send("{LShift down}{Insert down}{Insert up}{LShift up}")
         // 即 Shift+Insert = 粘贴。用 Ctrl+V 语义相同但会绕过部分终端的
         // 粘贴处理，所以沿用 Shift+Insert。
-        write_clipboard_text(&fixed);
+        // 写失败时仍继续粘贴：此时剪贴板是 `get_selection` 采到的原文，
+        // 粘出来的只是「没补空格」，比中止整条动作更可接受。
+        let _ = write_clipboard_text(&fixed);
         self.inject(&[
             InputOp::KeyDown(0xA0),
             InputOp::KeyDown(0x2D),

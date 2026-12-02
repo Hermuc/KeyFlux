@@ -444,26 +444,14 @@ impl LuaHost {
             .lua
             .create_table()
             .map_err(|e| LuaError::Sandbox(format!("创建 kf.clipboard 失败: {e}")))?;
-        let allowed_cb = api.has(kf_core::apibridge::Namespace::Selection);
-
-        // read() → 剪贴板文本；空或非文本返回 nil（不抛错：剪贴板里有图片是常态）
-        let cb_read = self
-            .lua
-            .create_function(move |lua, ()| {
-                if !allowed_cb {
-                    crate::hooklog::push(
-                        "    · [lua deny] clipboard.read: 插件未申请 clipboard 权限".to_string(),
-                    );
-                    return Ok(mlua::Value::Nil);
-                }
-                match crate::winexec::read_clipboard_text() {
-                    Some(t) => Ok(mlua::Value::String(lua.create_string(&t)?)),
-                    None => Ok(mlua::Value::Nil),
-                }
-            })
-            .map_err(|e| LuaError::Sandbox(format!("创建 kf.clipboard.read 失败: {e}")))?;
-        cb.set("read", cb_read)
-            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.clipboard.read 失败: {e}")))?;
+        // 🔴 只提供 write，不提供 read。
+        //
+        // 上一版我加了 read，但它的实现与 `selection.get_text` **一字不差**
+        // （都调 `winexec::read_clipboard_text()`）。我当时辩称「一个按用途命名、
+        // 一个按数据源命名」—— 那只是给重复找理由：同一份数据两个入口，
+        // 将来改读取逻辑要改两处，且插件作者会纠结该用哪个。
+        //
+        // 读剪贴板统一走 `selection.get_text`；这里只补它做不到的那件事：写入。
 
         // write(text) → 写入剪贴板，返回 true/false
         let allowed_cb2 = api.has(kf_core::apibridge::Namespace::Selection);
@@ -476,8 +464,15 @@ impl LuaHost {
                     );
                     return Ok(false);
                 }
-                crate::winexec::write_clipboard_text(&text);
-                Ok(true)
+                // 返回**真实结果**：剪贴板被别的程序占用时 OpenClipboard 会失败。
+                // 早先这里无条件 Ok(true)，插件会把「没写进去」记成「已复制」。
+                let ok = crate::winexec::write_clipboard_text(&text);
+                if !ok {
+                    crate::hooklog::push(
+                        "    · [lua err] clipboard.write: 剪贴板被占用或系统拒绝".to_string(),
+                    );
+                }
+                Ok(ok)
             })
             .map_err(|e| LuaError::Sandbox(format!("创建 kf.clipboard.write 失败: {e}")))?;
         cb.set("write", cb_write)
@@ -486,7 +481,7 @@ impl LuaHost {
         kf.set("clipboard", cb)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.clipboard 失败: {e}")))?;
 
-        // ── kf.paths：只读白名单文件访问，需 settings 权限 ───────────────
+        // ── kf.paths：只读白名单文件访问，需 selection 权限 ───────────────
         //
         // # 为什么不放开 kf.fs
         //
@@ -506,14 +501,23 @@ impl LuaHost {
             .lua
             .create_table()
             .map_err(|e| LuaError::Sandbox(format!("创建 kf.paths 失败: {e}")))?;
-        let allowed_paths = api.has(kf_core::apibridge::Namespace::Config);
+        // 🔴 用 Selection 而不是 Config。
+        //
+        // `Permission::Settings` 的语义是「读写插件**自己的**配置」
+        // （apibridge.rs:57），拿它授权读用户书签属于张冠李戴 ——
+        // 更糟的是 everything_search 已申请 settings，等于它自动获得
+        // 读 Chrome 书签的能力，用户从未为此做过选择。
+        //
+        // `Permission::Selection` 的语义是「读取选中内容」（apibridge.rs:49），
+        // 与「读用户书签」同属「访问用户数据」，是六个权限里最贴切的。
+        let allowed_paths = api.has(kf_core::apibridge::Namespace::Selection);
 
         let paths_read = self
             .lua
             .create_function(move |lua, path: String| {
                 if !allowed_paths {
                     crate::hooklog::push(
-                        "    · [lua deny] paths.read_text: 插件未申请 settings 权限".to_string(),
+                        "    · [lua deny] paths.read_text: 插件未申请 selection 权限".to_string(),
                     );
                     return Ok(mlua::Value::Nil);
                 }
@@ -1426,23 +1430,41 @@ mod tests {
 /// - 拒绝空名
 ///
 /// 返回 `None` = 非法，调用方应报错而不是静默失败。
-/// 只读白名单：允许 `kf.paths.read_text` 读取的绝对路径前缀。
+/// 只读白名单：允许 `kf.paths.read_text` 读取的路径，**相对于 AppData 根**。
+///
+/// # 为什么存相对路径而不是绝对路径
+///
+/// 绝对路径含用户名（`C:\Users\An1\...`），换台机器就失效。
+/// 这里存相对 AppData 的部分，运行时用 `%LOCALAPPDATA%` / `%APPDATA%`
+/// 展开成绝对路径，再用 `starts_with` 做**前缀**判断。
 ///
 /// # 为什么是编译期常量
 ///
-/// 插件不能改它，配置也不能改它。每加一条路径都该是一次有意识的代码改动，
-/// 而不是一个可以在设置页勾选的开关 —— 后者会让「白名单」名存实亡。
-///
-/// 末尾统一带分隔符，避免 `...\Bookmarks` 误匹配 `...\Bookmarks2`。
-const READ_WHITELIST: &[&str] = &[
-    // Chromium 系书签（Chrome / Edge / Brave / Vivaldi 共用结构）
-    "\\AppData\\Local\\Google\\Chrome\\User Data\\",
-    "\\AppData\\Local\\Microsoft\\Edge\\User Data\\",
-    "\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\",
-    // 终端与编辑器
-    "\\AppData\\Roaming\\Microsoft\\Windows\\PowerShell\\PSReadLine\\",
-    "\\AppData\\Roaming\\Code\\User\\",
+/// 插件不能改它，配置也不能改它。每加一条都该是一次有意识的代码改动，
+/// 而不是设置页里可以勾选的开关 —— 后者会让「白名单」名存实亡。
+const READ_WHITELIST: &[(&str, &str)] = &[
+    // (环境变量名, AppData 下的相对路径)
+    ("LOCALAPPDATA", "Google\\Chrome\\User Data\\"),
+    ("LOCALAPPDATA", "Microsoft\\Edge\\User Data\\"),
+    ("APPDATA", "Mozilla\\Firefox\\Profiles\\"),
+    ("APPDATA", "Microsoft\\Windows\\PowerShell\\PSReadLine\\"),
+    ("APPDATA", "Code\\User\\"),
 ];
+
+/// 把白名单展开成绝对路径前缀。
+///
+/// 环境变量缺失（罕见）时跳过该项，不报错 —— 白名单整体为空会让所有
+/// `paths.read_text` 调用失败，但那是正确的降级方向。
+fn whitelist_absolute_prefixes() -> Vec<std::path::PathBuf> {
+    let mut out = Vec::new();
+    for (env_name, rel) in READ_WHITELIST {
+        let Some(root) = std::env::var_os(env_name) else {
+            continue;
+        };
+        out.push(std::path::Path::new(&root).join(rel));
+    }
+    out
+}
 
 /// 单文件上限：书签文件通常 < 1 MiB，8 MiB 留足余量又不至于被拿来读大文件。
 const READ_MAX_BYTES: u64 = 8 * 1024 * 1024;
@@ -1467,11 +1489,18 @@ fn read_whitelisted_text(path: &str) -> Result<String, String> {
     };
     let canon_str = canonical.to_string_lossy().replace('/', "\\");
 
-    let hit = READ_WHITELIST.iter().any(|prefix| {
-        // 白名单存的是「\AppData\...」形式（不含用户名），
-        // 这里比对时只看 AppData 之后的部分 —— 用户名因人而异。
-        canon_str.contains(prefix)
-    });
+    // 🔴 必须用 `starts_with` 精确前缀判断，**不能**用 `contains`。
+    //
+    // contains 的洞（实测确认）：在任意可写目录下建
+    // `...\Temp\AppData\Local\Google\Chrome\User Data\Bookmarks`，
+    // 也含白名单子串 —— 白名单形同虚设。
+    //
+    // 前缀用 `starts_with` 判断是安全的：`canonicalize` 已解析掉 `..`
+    // 与符号链接，得到的是真实绝对路径。
+    let canon_path = std::path::Path::new(&canon_str);
+    let hit = whitelist_absolute_prefixes()
+        .iter()
+        .any(|prefix| canon_path.starts_with(prefix));
     if !hit {
         return Err(format!(
             "路径不在只读白名单内: {path}（白名单见 luahost.rs READ_WHITELIST）"
@@ -1677,11 +1706,14 @@ mod paths_whitelist_tests {
     /// 说明白名单形同虚设。
     #[test]
     fn rejects_paths_outside_whitelist() {
-        // 系统目录里稳定存在、且绝不该被插件读的文件
+        // 🔴 只用**跨机器稳定存在**的路径。
+        //
+        // 早先这里有一条 `D:\\PortableApps\\...\\config.json` —— 它只在本机存在，
+        // CI 上 canonicalize 先失败，断言就变成了「路径无法解析」，
+        // 测试挂掉却与白名单无关。测试不能依赖开发机的目录布局。
         for bad in [
             "C:\\Windows\\System32\\drivers\\etc\\hosts",
             "C:\\Windows\\win.ini",
-            "D:\\PortableApps\\KeyFlux-compiled\\data\\config.json",
         ] {
             let r = read_whitelisted_text(bad);
             assert!(r.is_err(), "应拒绝白名单外路径: {bad} → {r:?}");
@@ -1704,22 +1736,68 @@ mod paths_whitelist_tests {
         }
     }
 
-    /// 白名单本身必须是非空常量，且每条都带路径分隔符结尾。
+    /// 白名单本身必须是非空常量，且每条的相对路径都带分隔符结尾。
     ///
-    /// 少了分隔符会让 `...\\Bookmarks` 误匹配 `...\\Bookmarks2`。
+    /// 少了分隔符会让 `...\Bookmarks` 误匹配 `...\Bookmarks2`。
     #[test]
     fn whitelist_entries_end_with_separator() {
         assert!(!READ_WHITELIST.is_empty(), "白名单不能为空");
-        for prefix in READ_WHITELIST {
+        for (env_name, rel) in READ_WHITELIST {
             assert!(
-                prefix.ends_with('\\'),
-                "白名单项必须以分隔符结尾，否则会误匹配: {prefix:?}"
+                rel.ends_with('\\'),
+                "白名单项必须以分隔符结尾，否则会误匹配: {rel:?}"
             );
             assert!(
-                prefix.starts_with('\\'),
-                "白名单项应以 \\ 开头（不含盘符，盘符因人而异）: {prefix:?}"
+                !rel.starts_with('\\') && !rel.contains(':'),
+                "相对路径不应含盘符或前导分隔符: {rel:?}"
+            );
+            assert!(
+                ["LOCALAPPDATA", "APPDATA"].contains(env_name),
+                "环境变量名应是 LOCALAPPDATA 或 APPDATA: {env_name:?}"
             );
         }
+    }
+
+    /// 🔴 回归：在白名单路径**之外的目录里伪造同名子路径**必须被拒绝。
+    ///
+    /// 这是上一版实现的真实漏洞：用 `contains` 判断时，
+    /// `C:\Users\X\AppData\Local\Temp\AppData\Local\Google\Chrome\User Data\Bookmarks`
+    /// 也含白名单子串，于是被判通过 —— 白名单形同虚设。
+    ///
+    /// 修复后改用 `starts_with`（白名单先按环境变量展开成绝对前缀）。
+    /// 本测试直接构造那个伪造路径，确认它被拒。
+    #[test]
+    fn rejects_forged_appdata_segment_outside_whitelist() {
+        let Some(local) = std::env::var_os("LOCALAPPDATA") else {
+            return; // 非 Windows 或环境缺失时跳过
+        };
+        let base = std::path::Path::new(&local);
+        // 模拟攻击者在 Temp 下造一个含 "AppData\Local\Google\Chrome\User Data" 的树
+        let forged = base
+            .join("Temp")
+            .join("AppData")
+            .join("Local")
+            .join("Google")
+            .join("Chrome")
+            .join("User Data");
+        if std::fs::create_dir_all(&forged).is_err() {
+            return;
+        }
+        let target = forged.join("Bookmarks");
+        if std::fs::write(&target, "{}").is_err() {
+            let _ = std::fs::remove_dir_all(base.join("Temp").join("AppData"));
+            return;
+        }
+
+        let result = read_whitelisted_text(&target.to_string_lossy());
+        let _ = std::fs::remove_dir_all(base.join("Temp").join("AppData"));
+
+        assert!(
+            result.is_err(),
+            "伪造的 AppData 片段必须被拒绝，实际却通过了: {result:?}"
+        );
+        let msg = result.unwrap_err();
+        assert!(msg.contains("白名单"), "拒绝理由应指向白名单: {msg}");
     }
 
     /// 上限必须是个合理值：太小读不了书签，太大会被当通用读文件工具。

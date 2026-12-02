@@ -778,14 +778,14 @@ end)
 | `kf.ui` | `tip` | 无 | 基础反馈，不门控（`APIBridge.ahk:12`） |
 | `kf.suggest` | `show` / `clear` / `on_query` | 无 | 通用候选词投递 + 输入变化回调 |
 | `kf.selection` | `get_text` | `selection` | 读剪贴板文本（语义 = 「选中的内容」） |
-| `kf.clipboard` | `read` / `write` | `selection`（`clipboard` 权限） | 原始剪贴板读写，含写入 |
+| `kf.clipboard` | `write` | `selection`（`clipboard` 权限） | 写剪贴板（读请用 `selection.get_text`） |
 | `kf.run` | `program` | `run` | 启动程序 |
 | `kf.send` | `keys` | `run`（授 send） | 🔴 **只入队，不注入** |
 | `kf.config` | `get` | `settings` | 读插件配置 |
 | `kf.window` | `is_file_dialog` / `jump_to` | `window` | 文件对话框检测与跳转 |
 | `kf.fs` | `read_text` / `write_text` / `exists` | 无（限插件私有目录） | 插件数据目录读写 |
 | `kf.everything` | `query` / `ensure_running` | `run` | Everything 查询与拉起 |
-| `kf.paths` | `read_text` | `settings` | 只读白名单文件访问（书签等） |
+| `kf.paths` | `read_text` | `selection` | 只读白名单文件访问（书签等），路径按环境变量展开 |
 
 **未实现**：`kf.window.activate`。原因：`activate_window_by_match` 需要
 `kf_core::WinMatch` 结构（含匹配模式、大小写策略等 4 个字段），
