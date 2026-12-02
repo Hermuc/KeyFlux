@@ -3445,8 +3445,24 @@ fn main() {
         // 一次取走全部、逐条显示：show_tip 的 addition=false 会替换上一条，
         // 所以用户最终看到的是最后一条 —— 提示表达「当前状态」，
         // 不是消息流。日志里每一条都在，排查时不会丢。
+        // 🔴 去重：相同文本不重复调用 show_tip。
+        //
+        // TipState::show 内部**不去重** —— 同样的文本也会返回 TipAction::Show，
+        // 每次都重新算位置（mouse_pos + screen_size 两次 Win32 调用）并重绘窗口。
+        //
+        // 而插件的 kf.ui.tip 挂在 on_query 回调上：用户每敲一个字符触发一次
+        // （esession.rs:277 只在检索词**变了**时返回 Refresh），
+        // 失败信息相同却会重绘 N 次。输入 10 个字符 = 10 次无谓重绘。
+        //
+        // 用一个 static 记住上次显示的文本，相同就跳过。
+        // 注意：只有「成功显示过」才记录，否则失败后会永远跳过。
         for text in crate::tiptqueue::take() {
+            let mut last = LAST_LUA_TIP.lock().unwrap_or_else(|e| e.into_inner());
+            if last.as_deref() == Some(text.as_str()) {
+                continue;
+            }
             tipflow::show_tip(&mut tip, &mut tip_renderer, &text, false);
+            *last = Some(text);
         }
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -3927,6 +3943,9 @@ struct QuickSwitchCfg<'a> {
     /// `excludedPrefixes`：自动跳转与候选过滤共用的排除前缀。
     excluded: &'a [String],
 }
+
+/// 上一次成功显示过的 Lua 提示文本（用于去重，见主循环里的注释）。
+static LAST_LUA_TIP: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 struct TipPair<'a> {
     state: &'a mut kf_core::inputtip::TipState,
