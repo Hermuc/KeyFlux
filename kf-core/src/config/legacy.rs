@@ -313,19 +313,69 @@ impl Default for MouseOptions {
     }
 }
 
+/// 鼠标单步位移的合法范围（像素）。
+///
+/// 下界 1：0 等于「按键没反应」，用户会以为坏了。
+/// 上界 1000：超过任何屏幕的单边像素数，再大只会让光标飞出边界。
+pub const MIN_STEP_PX: i32 = 1;
+/// 见 [`MIN_STEP_PX`]。
+pub const MAX_STEP_PX: i32 = 1000;
+
+/// 重复延迟的合法范围（秒）。
+///
+/// 下界 1ms：0 会让重复循环空转（`sleep(0)` 不真正让出）。
+/// 上界 5s：再长用户会以为热键卡死。
+pub const MIN_DELAY_S: f64 = 0.001;
+/// 见 [`MIN_DELAY_S`]。
+pub const MAX_DELAY_S: f64 = 5.0;
+
 impl MouseOptions {
-    /// 解析为 [`crate::mouse::MouseSpeed`]。解析失败回落到实测默认值。
+    /// 解析为 [`crate::mouse::MouseSpeed`]。
+    ///
+    /// # 🔴 解析失败**和**越界值都回落到默认值（2026-12-02 自查补）
+    ///
+    /// 第一版只处理「解析失败」（`unwrap_or`），实测发现越界值会被直接接受：
+    ///
+    /// ```text
+    /// fastSingle="-999"   => fast=(single_px=-999, repeat_px=-1)
+    /// fastSingle="999999" => fast=(single_px=999999, repeat_px=999999)
+    /// ```
+    ///
+    /// 这些值直接进 `SetCursorPos` 的位移量（`winexec.rs:3094`）——
+    /// 负位移让鼠标往反方向跳，999999 让光标飞出屏幕。
+    /// 设置面板也只是原样存字符串（`state.rs:507`），不做范围校验。
+    ///
+    /// 所以钳制必须在这里做。上下界取「能正常用」的宽范围，
+    /// 不是「常见值」——避免误伤用户刻意的慢速/快速设置。
     pub fn speed(&self, fast: bool) -> crate::mouse::MouseSpeed {
         let (s, r) = if fast {
             (&self.fast_single, &self.fast_repeat)
         } else {
             (&self.slow_single, &self.slow_repeat)
         };
+        // 像素位移：1..=1000。0 等于「按键没反应」，>1000 会飞出任何屏幕。
+        let clamp_px = |raw: &str, dflt: i32| -> i32 {
+            raw.parse::<i32>()
+                .map(|v| v.clamp(MIN_STEP_PX, MAX_STEP_PX))
+                .unwrap_or(dflt)
+        };
+        // 延迟：0.001..=5.0 秒。0 会让重复循环空转，>5 用户以为卡死。
+        let clamp_delay = |raw: &str, dflt: f64| -> f64 {
+            raw.parse::<f64>()
+                .map(|v| {
+                    if v.is_finite() {
+                        v.clamp(MIN_DELAY_S, MAX_DELAY_S)
+                    } else {
+                        dflt
+                    }
+                })
+                .unwrap_or(dflt)
+        };
         crate::mouse::MouseSpeed {
-            single_px: s.parse().unwrap_or(if fast { 110 } else { 10 }),
-            repeat_px: r.parse().unwrap_or(if fast { 70 } else { 13 }),
-            delay1_s: self.delay1.parse().unwrap_or(0.13),
-            delay2_s: self.delay2.parse().unwrap_or(0.01),
+            single_px: clamp_px(s, if fast { 110 } else { 10 }),
+            repeat_px: clamp_px(r, if fast { 70 } else { 13 }),
+            delay1_s: clamp_delay(&self.delay1, 0.13),
+            delay2_s: clamp_delay(&self.delay2, 0.01),
         }
     }
 }
@@ -749,6 +799,84 @@ mod tests {
             cfg.unknown_top_level_fields().is_empty(),
             "✅ 正确配置不应报未知字段，实际: {:?}",
             cfg.unknown_top_level_fields()
+        );
+    }
+
+    /// 🔴 越界的鼠标参数必须被钳制 —— 否则光标会反跳或飞出屏幕。
+    ///
+    /// # 这条守护什么
+    ///
+    /// 配置里所有数值都是字符串（设置面板输入框原文）。第一版只处理
+    /// 「解析失败」（`unwrap_or`），越界值被**直接接受**：
+    ///
+    /// ```text
+    /// fastSingle="-999"   => single_px=-999   （鼠标往反方向跳）
+    /// fastSingle="999999" => single_px=999999 （光标飞出屏幕）
+    /// ```
+    ///
+    /// 这些值直接进 `SetCursorPos` 的位移量（`winexec.rs:3094`）。
+    /// 设置面板也只存字符串（`state.rs:507`），不做校验 —— 钳制只能在这里。
+    #[test]
+    fn out_of_range_mouse_values_are_clamped() {
+        // (输入, 期望的 single_px, 期望的 repeat_px)
+        // 两个字段用**同一个输入**，但各自的默认值不同（110 / 70），
+        // 所以解析失败时它们会回落到不同的默认值 —— 这正是要断言的。
+        let cases = vec![
+            ("110", 110, 110),
+            ("-999", MIN_STEP_PX, MIN_STEP_PX),
+            ("999999", MAX_STEP_PX, MAX_STEP_PX),
+            ("0", MIN_STEP_PX, MIN_STEP_PX),
+            ("abc", 110, 70), // 解析失败 -> 各自的默认值
+            ("", 110, 70),
+        ];
+        for (raw, want_single, want_repeat) in cases {
+            let json = format!(
+                r#"{{"keymaps":[],"options":{{"mouse":{{"fastSingle":"{raw}","fastRepeat":"{raw}"}}}}}}"#
+            );
+            let cfg = LegacyConfig::from_json(&json).expect("应能解析");
+            let sp = cfg.options.mouse.speed(true);
+            assert_eq!(
+                sp.single_px, want_single,
+                "🔴 fastSingle={raw:?} 应钳制到 {want_single}，实际 {}",
+                sp.single_px
+            );
+            assert_eq!(
+                sp.repeat_px, want_repeat,
+                "🔴 fastRepeat={raw:?} 应钳制到 {want_repeat}，实际 {}",
+                sp.repeat_px
+            );
+        }
+    }
+
+    /// 🔴 延迟同理：0 会让重复循环空转，NaN/inf 会让 sleep 行为未定义。
+    #[test]
+    fn out_of_range_delays_are_clamped() {
+        let cases = vec![
+            ("0.13", 0.13),
+            ("0", MIN_DELAY_S),
+            ("-5.0", MIN_DELAY_S),
+            ("9999.0", MAX_DELAY_S),
+            ("abc", 0.13),
+        ];
+        for (raw, want) in cases {
+            let json = format!(r#"{{"keymaps":[],"options":{{"mouse":{{"delay1":"{raw}"}}}}}}"#);
+            let cfg = LegacyConfig::from_json(&json).expect("应能解析");
+            let sp = cfg.options.mouse.speed(true);
+            assert!(
+                (sp.delay1_s - want).abs() < 1e-9,
+                "🔴 delay1={raw:?} 应钳制到 {want}，实际 {}",
+                sp.delay1_s
+            );
+        }
+
+        // NaN 必须回落默认值，不能透传（clamp 对 NaN 会 panic）
+        let json = r#"{"keymaps":[],"options":{"mouse":{"delay1":"NaN"}}}"#;
+        let cfg = LegacyConfig::from_json(json).expect("应能解析");
+        let sp = cfg.options.mouse.speed(true);
+        assert!(
+            sp.delay1_s.is_finite(),
+            "🔴 NaN 必须回落默认值，实际 {}",
+            sp.delay1_s
         );
     }
 }
