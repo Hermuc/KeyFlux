@@ -709,6 +709,26 @@ impl LeaderMachine {
         }
     }
 
+    /// `held` 里除 `except` 外是否还有**修饰键**按下。
+    ///
+    /// 用于 `wildcard = false` 的引导键判断：裸 `f` 在按住 Shift 时不该进模式。
+    ///
+    /// 修饰键清单取 Windows 虚拟键码的通用范围（0x10–0x12 与 0x5B/0x5C）：
+    /// Shift / Ctrl / Alt / 左右 Win。不含 CapsLock —— 它是锁定键不是修饰键。
+    fn has_other_modifier_held(&self, except: u16) -> bool {
+        const MODIFIERS: [u16; 6] = [
+            0x10, // VK_SHIFT（通用）
+            0x11, // VK_CONTROL（通用）
+            0x12, // VK_MENU（Alt）
+            0x5B, // VK_LWIN
+            0x5C, // VK_RWIN
+            0xA0, // VK_LSHIFT（部分输入法只报具体键）
+        ];
+        MODIFIERS
+            .iter()
+            .any(|m| *m != except && self.held.contains(m))
+    }
+
     /// 该虚拟键码是否是引导键。
     pub fn is_leader(&self, vk: u16) -> bool {
         self.leader_bindings.contains_key(&vk)
@@ -809,7 +829,23 @@ impl LeaderMachine {
                     }
                 }
                 match self.leader_bindings.get(&vk).copied() {
-                    Some((mode, delay_ms, _wildcard)) => {
+                    // 🔴 wildcard = false 的引导键在按住修饰符时不触发（HK-27）
+                    //
+                    // 对应 AHK：`hotkey='f'`（裸 f）下 Shift+F **不进** F 模式，
+                    // 用户能正常打大写 F；`hotkey='*CapsLock'` 则任意修饰符都命中。
+                    //
+                    // 此前这里解构成 `_wildcard` 直接丢弃，而 `main.rs` 调的是
+                    // `bind_leader_with_delay`（硬编码 wildcard=true），
+                    // 结果 `binding.rs:81` 的 `leader_wildcard` 字段全仓零读取 ——
+                    // 配置写了也没用，Shift+F 照样吞掉并进模式。
+                    //
+                    // `held` 里此刻已包含刚按下的这个键，所以判断修饰符时
+                    // 要排除它自己（引导键本身可能就是修饰键，如 CapsLock）。
+                    Some((mode, delay_ms, wildcard)) => {
+                        if !wildcard && self.has_other_modifier_held(vk) {
+                            // 修饰符不匹配 ⇒ 当作普通按键放行，不进模式。
+                            return KeyOutcome::PassThrough;
+                        }
                         if delay_ms == 0 {
                             self.state = SessionState::AwaitRelease {
                                 leader_vk: vk,
@@ -2320,6 +2356,91 @@ mod tests {
             m.on_tick(1100),
             KeyOutcome::EnterMode { mode: 9 },
             "到期应进模式"
+        );
+    }
+
+    /// 🔴 HK-27：`wildcard = false` 的引导键在按住修饰符时**不该**进模式。
+    ///
+    /// # 这条守护什么
+    ///
+    /// `binding.rs:81` 定义了 `leader_wildcard`（`hotkey` 带 `*` 前缀为 true），
+    /// 但 `main.rs` 此前调的是 `bind_leader_with_delay` —— 它**硬编码 wildcard=true**，
+    /// 于是那个字段全仓零读取。
+    ///
+    /// 后果：F 模式配裸 `f`（AHK 下 Shift+F 不进模式，用户能打大写 F），
+    /// Rust 侧却按通配处理 ⇒ 想打大写 F 被吞掉并进模式，全部重映射生效。
+    ///
+    /// 生产配置 F 模式 `enable:false` 所以今天无可见后果，
+    /// 用户一旦启用就会踩到 —— 这类「配置项静默无效」最难排查。
+    #[test]
+    fn non_wildcard_leader_does_not_fire_with_modifier() {
+        let mut m = LeaderMachine::new();
+        // 裸 f：wildcard = false
+        m.bind_leader_with_wildcard(0x46, 7, 0, false);
+
+        // 先按住 Shift（0x10），再按 f
+        m.on_event(KeyEvent::Down { vk: 0x10, at_ms: 0 });
+        let out = m.on_event(KeyEvent::Down {
+            vk: 0x46,
+            at_ms: 10,
+        });
+        assert_eq!(
+            out,
+            KeyOutcome::PassThrough,
+            "🔴 裸 f 在 Shift 按下时不该进模式（AHK 行为：Shift+F 是打大写 F）"
+        );
+    }
+
+    /// 对照组：`wildcard = true` 的引导键在按住修饰符时**仍**进模式。
+    ///
+    /// 与上一条互补 —— 只测前者会让修复变成「一律不通配」，
+    /// 那样 CapsLock（`*CapsLock`）就会在按 Shift 时失灵。
+    #[test]
+    fn wildcard_leader_fires_with_modifier() {
+        let mut m = LeaderMachine::new();
+        // *f：wildcard = true
+        m.bind_leader_with_wildcard(0x46, 7, 0, true);
+
+        m.on_event(KeyEvent::Down { vk: 0x10, at_ms: 0 });
+        let out = m.on_event(KeyEvent::Down {
+            vk: 0x46,
+            at_ms: 10,
+        });
+        assert_eq!(
+            out,
+            KeyOutcome::EnterMode { mode: 7 },
+            "🔴 通配引导键在任意修饰符下都该进模式"
+        );
+    }
+
+    /// 无修饰符时，裸引导键**照常**进模式（不能因为修复而失效）。
+    #[test]
+    fn non_wildcard_leader_fires_without_modifier() {
+        let mut m = LeaderMachine::new();
+        m.bind_leader_with_wildcard(0x46, 7, 0, false);
+
+        let out = m.on_event(KeyEvent::Down { vk: 0x46, at_ms: 0 });
+        assert_eq!(
+            out,
+            KeyOutcome::EnterMode { mode: 7 },
+            "🔴 无修饰符时裸引导键必须正常进模式"
+        );
+    }
+
+    /// 引导键自己就是修饰键时，不该被「自己按着自己」判成不匹配。
+    ///
+    /// 例如把 Ctrl 配成裸引导键（wildcard=false）：按下 Ctrl 时
+    /// `held` 里已经有 0x11，若不排除它自己就会被误判为「有修饰符」。
+    #[test]
+    fn leader_that_is_itself_a_modifier_still_fires() {
+        let mut m = LeaderMachine::new();
+        m.bind_leader_with_wildcard(0x11, 3, 0, false); // 裸 Ctrl
+
+        let out = m.on_event(KeyEvent::Down { vk: 0x11, at_ms: 0 });
+        assert_eq!(
+            out,
+            KeyOutcome::EnterMode { mode: 3 },
+            "🔴 引导键本身是修饰键时不该被自己挡住"
         );
     }
 }

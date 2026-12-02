@@ -1257,7 +1257,16 @@ fn build_mode_tables(
         mode_names.insert(*idx, name.clone());
         if let Some(m) = plan.modes.iter().find(|m| &m.name == name) {
             if let Some(l) = m.leader {
-                leader.bind_leader_with_delay(l.vk, *idx, m.delay_ms);
+                // 🔴 传真实的 wildcard，不能用 `bind_leader_with_delay`（它硬编码 true）
+                //
+                // HK-27：`binding.rs` 解析出 `leader_wildcard`（`hotkey` 带 `*` 前缀
+                // 为 true），但此前全仓零读取 —— 配置写了也不生效。
+                //
+                // 后果：F 模式配的是裸 `f`（wildcard=false，AHK 下 Shift+F 不进模式），
+                // Rust 侧却按 wildcard=true 处理 ⇒ 用户想打大写 F 被吞掉并进模式。
+                // 生产配置里 F 模式 `enable:false`，所以今天无可见后果；
+                // 用户一旦启用就会踩到。
+                leader.bind_leader_with_wildcard(l.vk, *idx, m.delay_ms, m.leader_wildcard);
             }
         }
     }
