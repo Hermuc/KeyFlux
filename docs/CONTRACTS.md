@@ -1206,7 +1206,12 @@ v4.1 焦点降级语义 + 延后收尾状态 + 终止字符强制投递语义) +
   这也印证了「插件需要的是权限判断, 不是能力转发」。
 - `permissions` 词表: `selection` / `clipboard` / `window` / `run` / `settings` / `events` / `paths`
   (7 项；`clipboard` 经 APIBridge 归并到 selection 命名空间，`paths` 为 2026-12-02 新增的独立命名空间)。**声明 `settings` 必须同时申请
-  `settings` 权限**(校验器拒绝自相矛盾声明)。APIBridge 命名空间映射见
+  `settings` 权限**(校验器拒绝自相矛盾声明)。
+- 🔴 **`run` 是唯一授予「完全信任」的权限**（2026-12-02 实测确认）：
+  `kf.run.program` 直接调 `ShellExecuteW`，不校验 target。
+  持此权限的插件可执行任意命令 ⇒ 可读写任意文件、可起子进程绕过内存与指令预算。
+  **因此 `paths` / `fs` 等白名单在持 `run` 的插件面前不构成隔离**。
+  权限系统的真实边界是「是否授予 `run`」，授予即等于声明完全信任。APIBridge 命名空间映射见
   `bin/lib/plugins/APIBridge.ahk`(`settings -> config.*`)。
 - `settings` 是**数组**(每项一个 `Setting`), 不是对象表; 类型词表(冻结):
   `char` / `text` / `number` / `file` / `bool`(2026-10-01 P1; 值域严格 `"true"`/`"false"`)。

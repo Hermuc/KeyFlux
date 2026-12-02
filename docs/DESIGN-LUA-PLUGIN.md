@@ -567,6 +567,30 @@ pub struct Budget {
 | `config` | `get` / `set` | `settings` | ✅（自己作用域） | 否 |
 | `shared` | `get` / `set`（全局 KV） | 不门控 | ✅ | 否 |
 
+> 🔴 **`run` 权限 = 完全信任 = 任意代码执行**（2026-12-02 实测）
+>
+> `kf.run.program(target, args)` 直接调 `ShellExecuteW`，**不校验 target**。
+> 实测持 `run` 权限的脚本用 `kf.run.program("powershell.exe", "-Command ...")`
+> 成功写入了插件目录外的任意路径。
+>
+> 后果（这是**能力事实**，不是缺陷）：
+>
+> | 其他沙箱措施 | 在持 `run` 的插件面前 |
+> |---|---|
+> | `kf.paths` 只读白名单 | **失效** —— 起 powershell 可读任何文件 |
+> | `kf.fs` 限制在数据目录 | **失效** —— 可写任意路径 |
+> | 内存 / 指令预算 | **可绕过** —— 子进程不受 Lua 限制 |
+> | `dofile`/`loadfile`/`coroutine` 移除 | 无关 —— 有更直接的路径 |
+>
+> **所以权限系统的真正边界是「是否授予 `run`」**，
+> 而不是 `paths` / `selection` 那些细粒度白名单。
+>
+> 授予 `run` 就等于声明「完全信任此插件」。
+> 当前 `everything_search` 持有 `run`（用于启动 Everything 与打开文件），
+> `quick_switch` 没有。
+>
+> 守护测试：`run_permission_grants_arbitrary_execution`
+
 > 🔴 `config.set` 与 `CONTRACTS.md:1194`「`plugin-settings.json` 唯一写入者是后端 API」冲突。
 > **处理**：改为只读加写插件私有 `<plugin>/data/settings.json`（Q3）。
 
