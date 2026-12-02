@@ -1268,6 +1268,27 @@ impl LuaHost {
             .map_err(|e| LuaError::Runtime(format!("取动作失败: {e}")))?;
         f.call::<()>(()).map_err(|e| match e {
             mlua::Error::RuntimeError(m) if m.contains("指令数超限") => LuaError::Runtime(m),
+            // 🔴 内存超限要与普通运行错误区分开。
+            //
+            // # 变体是 MemoryError，不是 RuntimeError（2026-12-02 实测）
+            //
+            // 第一版按 `RuntimeError(m) if m.contains("not enough memory")` 写，
+            // 测试直接报「错误信息仍是笼统的运行错误」。
+            // 打印实际变体才看到是：
+            //     MemoryError("not enough memory")
+            //
+            // mlua 把它做成了**独立变体**，压根不进 RuntimeError 分支 ——
+            // 所以那个 `contains` 守卫永远不会命中。
+            //
+            // 若不处理，插件作者只会看到「脚本运行错误: memory error: …」，
+            // 与「函数名拼错」「nil 索引」长得一样，无法判断该优化数据量还是查逻辑。
+            //
+            // 上限是 DEFAULT_MAX_MEMORY（16 MiB）；
+            // 真实量级（1000 条 Everything 结果）实测远低于它，不会被误杀。
+            mlua::Error::MemoryError(m) => LuaError::Runtime(format!(
+                "内存超限（上限 {} MiB）: {m}",
+                DEFAULT_MAX_MEMORY / (1024 * 1024)
+            )),
             other => LuaError::Runtime(other.to_string()),
         })
     }
@@ -1553,6 +1574,91 @@ mod tests {
             elapsed < std::time::Duration::from_millis(100),
             "默认预算打断了死循环，但耗时 {elapsed:?} 超过 100ms —— \
              预算可能被调大，或钩子计数器失效（注释标定值是 18.5ms）"
+        );
+    }
+
+    /// 🔴 内存超限必须被拦截，且错误信息要能区分「内存不够」与「逻辑错误」。
+    ///
+    /// # 这条守护什么
+    ///
+    /// `set_memory_limit` 被调用了（`with_settings_path`），但此前**没有任何测试**
+    /// 验证它真的生效。实测（2026-12-02）：分配 10 MB 表在 1 MB 上限下
+    /// 被正确拦截，报 `memory error: not enough memory`。
+    ///
+    /// # 为什么断言错误信息含「内存超限」
+    ///
+    /// 不加这层识别时，错误是笼统的「脚本运行错误: memory error: …」——
+    /// 与「函数名拼错」「nil 索引」长得一样，插件作者无法判断
+    /// 该去优化数据量还是查逻辑。
+    ///
+    /// 用 1 MB 上限而不是默认 16 MB：让测试在毫秒级完成，
+    /// 且不依赖机器内存。
+    #[test]
+    fn memory_limit_is_enforced_and_labelled() {
+        let host = Rc::new(RefCell::new(
+            LuaHost::with_limits(10_000_000, 1024 * 1024).unwrap(),
+        ));
+        install(Rc::clone(&host));
+        let p = tmp_script(
+            "mem.lua",
+            r#"
+kf.action("hog", function()
+  local t = {}
+  -- 每项 100 字节 × 10 万 ≈ 10 MB，远超 1 MB 上限
+  for i = 1, 100000 do
+    t[i] = "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  end
+  return #t
+end)
+"#,
+        );
+        let api = ApiView::new(&[], "p");
+        let loaded = host.borrow().run_script("p", &p, &api).unwrap();
+        let mut actions = loaded.actions;
+        let r = (actions[0].run)();
+
+        assert!(r.is_err(), "超过内存上限必须被拦截，实际返回 Ok");
+        let msg = r.unwrap_err();
+        assert!(
+            msg.contains("内存超限"),
+            "错误信息应明确指向内存超限（而不是笼统的运行错误），实际: {msg}"
+        );
+    }
+
+    /// 🔴 真实量级的数据**不能**被内存上限误杀。
+    ///
+    /// 与上一条互补：上一条证明「超限会拦」，这条证明「正常不拦」。
+    /// 只有前者会让上限被调得过于保守；只有后者则拦不住失控脚本。
+    ///
+    /// 1000 条是 `everything_search` 的 `MAX_RESULTS` 上限，
+    /// 即插件能遇到的最大真实数据量。
+    #[test]
+    fn real_sized_payload_fits_under_default_memory_limit() {
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let p = tmp_script(
+            "memreal.lua",
+            r#"
+kf.action("load1000", function()
+  local t = {}
+  for i = 1, 1000 do
+    t[i] = {
+      path = "C:\\Users\\An1\\Documents\\some\\fairly\\long\\path\\file" .. i .. ".txt",
+      name = "file" .. i .. ".txt",
+      is_folder = false
+    }
+  end
+  return #t
+end)
+"#,
+        );
+        let api = ApiView::new(&[], "p");
+        let loaded = host.borrow().run_script("p", &p, &api).unwrap();
+        let mut actions = loaded.actions;
+        let r = (actions[0].run)();
+        assert!(
+            r.is_ok(),
+            "1000 条结果（插件真实上限）不应触发内存超限，实际: {r:?}"
         );
     }
 
