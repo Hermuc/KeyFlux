@@ -18,15 +18,29 @@
 //! | `run` | `run` + `send` | 🔴 自动化发送是运行类动作的配套能力 |
 //! | `settings` | `config` | 权限名与命名空间名不同 |
 //! | `events` | `events` | |
+//! | `paths` | `paths` | 🔴 只读白名单文件访问（书签等），与 `selection` **刻意分开** |
 //!
 //! 注意三个不直观的地方：
 //!
 //! 1. **`clipboard` 不产生 `clipboard` 命名空间**，而是并入 `selection`
 //! 2. **`run` 一次授予两个命名空间**（`run` 和 `send`）
 //! 3. **`settings` 对应 `config` 命名空间**，名字不一致
+//! 4. **`paths` 与 `selection` 不合并**，尽管两者都读用户数据 ——
+//!    见下方「为什么 paths 要独立」
 //!
 //! 这三条都是映射表的设计，不是笔误。任何一条写错，插件就会拿到它没申请的权限
 //! 或者拿不到它申请的权限。
+//!
+//! # 为什么 `paths` 要独立，不和 `selection` 合并
+//!
+//! 两者都读用户数据，但**敏感度差一个量级**：
+//!
+//! * `selection`：用户当下选中的文字。范围有限、意图明确。
+//! * `paths`：AppData 下的文件。能读到浏览器书签（全部浏览记录浓缩成一份 JSON）、
+//!   PowerShell 历史（用户敲过的每条命令）、编辑器配置。
+//!
+//! 若共用门控，插件说「我要读选中的文字」就顺手拿到「我要读你的浏览记录」——
+//! 而用户批准时看到的是前者。最小权限原则要求这两件事分开授权。
 //!
 //! # `ui.*` 不门控
 //!
@@ -58,6 +72,11 @@ pub enum Permission {
     Settings,
     /// 订阅事件总线。
     Events,
+    /// 只读白名单文件访问（书签 / 历史 / 编辑器配置）。
+    ///
+    /// 与 `Selection` **刻意分开**：两者都读用户数据，但敏感度差一个量级。
+    /// 共用门控会让「我要读选中的文字」顺手拿到「我要读你的浏览记录」。
+    Paths,
 }
 
 impl Permission {
@@ -70,6 +89,7 @@ impl Permission {
             "run" => Some(Self::Run),
             "settings" => Some(Self::Settings),
             "events" => Some(Self::Events),
+            "paths" => Some(Self::Paths),
             _ => None,
         }
     }
@@ -82,6 +102,7 @@ impl Permission {
             Self::Run => "run",
             Self::Settings => "settings",
             Self::Events => "events",
+            Self::Paths => "paths",
         }
     }
 
@@ -99,21 +120,23 @@ impl Permission {
             // 🔴 settings 对应 config，名字不同
             Self::Settings => &[Namespace::Config],
             Self::Events => &[Namespace::Events],
+            Self::Paths => &[Namespace::Paths],
         }
     }
 
-    /// 全部六种权限（`CONTRACTS §4` 冻结词表）。
-    pub const ALL: [Permission; 6] = [
+    /// 全部七种权限（`CONTRACTS §4` 词表；`paths` 为 2026-12-02 新增）。
+    pub const ALL: [Permission; 7] = [
         Self::Selection,
         Self::Clipboard,
         Self::Window,
         Self::Run,
         Self::Settings,
         Self::Events,
+        Self::Paths,
     ];
 }
 
-/// API 命名空间（`CONTRACTS §3.7`，7 组）。
+/// API 命名空间（`CONTRACTS §3.7`，8 组；`paths` 为 2026-12-02 新增）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Namespace {
     /// `selection.*` —— 选中文本与文件。
@@ -128,6 +151,8 @@ pub enum Namespace {
     Config,
     /// `events.*` —— 事件订阅。
     Events,
+    /// `paths.*` —— 只读白名单文件访问。
+    Paths,
 }
 
 impl Namespace {
@@ -139,6 +164,7 @@ impl Namespace {
             Self::Send => "send",
             Self::Config => "config",
             Self::Events => "events",
+            Self::Paths => "paths",
         }
     }
 }
@@ -256,9 +282,13 @@ mod tests {
     use super::*;
 
     #[test]
-    fn permission_vocabulary_is_six() {
-        // CONTRACTS §4 冻结词表
-        assert_eq!(Permission::ALL.len(), 6);
+    fn permission_vocabulary_matches_contracts() {
+        // CONTRACTS §4 词表：原 6 项，2026-12-02 加 `paths` 成 7 项。
+        //
+        // 🔴 这条数字变更是有意的契约变更，不是笔误 —— 改它的人应当
+        //    同时更新 CONTRACTS §4 与 apibridge 模块文档的映射表。
+        assert_eq!(Permission::ALL.len(), 7);
+        assert!(Permission::ALL.contains(&Permission::Paths));
     }
 
     #[test]

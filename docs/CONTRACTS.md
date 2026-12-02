@@ -1204,8 +1204,8 @@ v4.1 焦点降级语义 + 延后收尾状态 + 终止字符强制投递语义) +
   在越界时返回可读错误。实测两个随包插件(`everything_search` / `quick_switch`)
   只用到 `api.has()` 与 `api.plugin_id()`, 没有任何能力调用 ——
   这也印证了「插件需要的是权限判断, 不是能力转发」。
-- `permissions` 词表(冻结): `selection` / `window` / `run` / `settings` / `events`
-  (`clipboard` 经 APIBridge 归并到 selection 命名空间)。**声明 `settings` 必须同时申请
+- `permissions` 词表: `selection` / `clipboard` / `window` / `run` / `settings` / `events` / `paths`
+  (7 项；`clipboard` 经 APIBridge 归并到 selection 命名空间，`paths` 为 2026-12-02 新增的独立命名空间)。**声明 `settings` 必须同时申请
   `settings` 权限**(校验器拒绝自相矛盾声明)。APIBridge 命名空间映射见
   `bin/lib/plugins/APIBridge.ahk`(`settings -> config.*`)。
 - `settings` 是**数组**(每项一个 `Setting`), 不是对象表; 类型词表(冻结):

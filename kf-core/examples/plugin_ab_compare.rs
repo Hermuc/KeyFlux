@@ -82,6 +82,8 @@ pub fn dispatch_b(entry_fn: CEntryFn, api: &ApiView) -> Result<(), String> {
             Namespace::Send => 8,
             Namespace::Config => 16,
             Namespace::Events => 32,
+            // 2026-12-02 新增；位掩码顺延，不复用已占用的位
+            Namespace::Paths => 64,
         };
         acc | bit
     });

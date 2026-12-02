@@ -481,7 +481,7 @@ impl LuaHost {
         kf.set("clipboard", cb)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.clipboard 失败: {e}")))?;
 
-        // ── kf.paths：只读白名单文件访问，需 selection 权限 ───────────────
+        // ── kf.paths：只读白名单文件访问，需 paths 权限 ───────────────────
         //
         // # 为什么不放开 kf.fs
         //
@@ -501,23 +501,28 @@ impl LuaHost {
             .lua
             .create_table()
             .map_err(|e| LuaError::Sandbox(format!("创建 kf.paths 失败: {e}")))?;
-        // 🔴 用 Selection 而不是 Config。
+        // 🔴 用独立的 Paths 命名空间，**不**复用 Selection 或 Config。
         //
-        // `Permission::Settings` 的语义是「读写插件**自己的**配置」
-        // （apibridge.rs:57），拿它授权读用户书签属于张冠李戴 ——
-        // 更糟的是 everything_search 已申请 settings，等于它自动获得
-        // 读 Chrome 书签的能力，用户从未为此做过选择。
+        // 三轮判断，每轮都推翻了上一轮：
         //
-        // `Permission::Selection` 的语义是「读取选中内容」（apibridge.rs:49），
-        // 与「读用户书签」同属「访问用户数据」，是六个权限里最贴切的。
-        let allowed_paths = api.has(kf_core::apibridge::Namespace::Selection);
+        // ① 最初用 Settings —— 语义是「读写插件自己的配置」（apibridge.rs:57），
+        //    拿它授权读用户书签属于张冠李戴。
+        // ② 改用 Selection —— 语义「读取选中内容」看着贴切，但两者敏感度
+        //    差一个量级：读选中文字是「用户当下选中的」，读 AppData 是
+        //    「浏览器书签（全部浏览记录浓缩）+ PowerShell 历史（敲过的每条命令）」。
+        //    共用门控 = 插件说「我要读选中的文字」就顺手拿到「我要读你的浏览记录」，
+        //    而用户批准时看到的是前者。
+        // ③ 最终：新增独立 `paths` 命名空间（2026-12-02，用户裁定）。
+        //
+        // 权限词表由 6 项扩到 7 项，`Permission::ALL` 与 CONTRACTS §4 已同步。
+        let allowed_paths = api.has(kf_core::apibridge::Namespace::Paths);
 
         let paths_read = self
             .lua
             .create_function(move |lua, path: String| {
                 if !allowed_paths {
                     crate::hooklog::push(
-                        "    · [lua deny] paths.read_text: 插件未申请 selection 权限".to_string(),
+                        "    · [lua deny] paths.read_text: 插件未申请 paths 权限".to_string(),
                     );
                     return Ok(mlua::Value::Nil);
                 }

@@ -785,7 +785,7 @@ end)
 | `kf.window` | `is_file_dialog` / `jump_to` | `window` | 文件对话框检测与跳转 |
 | `kf.fs` | `read_text` / `write_text` / `exists` | 无（限插件私有目录） | 插件数据目录读写 |
 | `kf.everything` | `query` / `ensure_running` | `run` | Everything 查询与拉起 |
-| `kf.paths` | `read_text` | `selection` | 只读白名单文件访问（书签等），路径按环境变量展开 |
+| `kf.paths` | `read_text` | `paths` | 只读白名单文件访问（书签等），路径按环境变量展开 |
 
 **未实现**：`kf.window.activate`。原因：`activate_window_by_match` 需要
 `kf_core::WinMatch` 结构（含匹配模式、大小写策略等 4 个字段），

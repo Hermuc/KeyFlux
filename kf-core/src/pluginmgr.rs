@@ -1295,7 +1295,8 @@ mod tests {
 
     #[test]
     fn permission_vocabulary_comes_from_apibridge_not_a_local_copy() {
-        // 复用校验：本模块不另立词表，六项冻结词表必须与 Permission::ALL 完全一致
+        // 复用校验：本模块不另立词表，词表必须与 Permission::ALL 完全一致
+        // （2026-12-02 由 6 项扩到 7 项，加了 paths）
         let mut pm = PluginManager::new();
         let mut host = FakeHost::default();
         let mut bus = EventBus::new();
@@ -1305,6 +1306,15 @@ mod tests {
             m = m.with_permission(p.as_str());
         }
         assert!(pm.register(m, &mut host, &mut bus));
-        assert_eq!(pm.get("all").unwrap().permissions().len(), 6);
+        // 🔴 这里刻意用**字面量 7** 而不是 `Permission::ALL.len()`。
+        //
+        // 用常量会变成同义反复：`register` 内部就是遍历 ALL 逐项登记，
+        // 两边都取自同一个常量，写错了也测不出来。
+        // 字面量才能发现「登记环节漏了某一项」。
+        assert_eq!(
+            pm.get("all").unwrap().permissions().len(),
+            7,
+            "pluginmgr 应登记全部 7 项权限（含 2026-12-02 新增的 paths）"
+        );
     }
 }
