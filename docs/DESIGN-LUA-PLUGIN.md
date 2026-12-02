@@ -787,6 +787,20 @@ end)
 | `kf.everything` | `query` / `ensure_running` | `run` | Everything 查询与拉起 |
 | `kf.paths` | `read_text` | `paths` | 只读白名单文件访问（书签等），路径按环境变量展开 |
 
+### 🔴 两个新能力的实际使用状态
+
+`kf.clipboard` 与 `kf.paths` 是**为后续插件准备的前置能力**，当前状态：
+
+| 能力 | 实现 | 测试 | 插件使用 |
+|---|---|---|---|
+| `kf.clipboard.write` | ✅ | 2 个 | **0 个** |
+| `kf.paths.read_text` | ✅ | 9 个 | **0 个** |
+
+也就是说，**它们没有经过真实使用验证**，只有单元测试。
+用它们之前请先跑一遍端到端，别假定「有测试就等于能用」——
+`kf.paths` 就曾经因为 `canonicalize` 返回 `\\?\` 前缀而**拒绝一切路径**，
+而当时的测试全绿（只测负向、没测正向，见 `pitfalls.md` A2 节附近）。
+
 **未实现**：`kf.window.activate`。原因：`activate_window_by_match` 需要
 `kf_core::WinMatch` 结构（含匹配模式、大小写策略等 4 个字段），
 Lua 侧的构造约定还没定 —— 这是**已知缺口，不是遗漏**。
