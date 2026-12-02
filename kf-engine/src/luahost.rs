@@ -1876,6 +1876,74 @@ _G.R.co_t = type(coroutine)
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 🔴 指令预算不能被「换个执行上下文」绕过。
+    ///
+    /// # 这条守护什么
+    ///
+    /// 第 28 轮发现 `coroutine` 能绕过预算（hook 是线程级的），已移除。
+    /// 但移除一个入口不代表没有别的 —— 这条把**其他可能的执行上下文**
+    /// 一次性钉死，防止将来有人「为了灵活性」放开某个入口。
+    ///
+    /// 实测（2026-12-02，预算 1000 指令）：下面 5 种方式**全部被拦截**：
+    ///
+    /// | 方式 | 为什么共享 hook |
+    /// |---|---|
+    /// | `load()` 出的 chunk | 同一 lua_State |
+    /// | `string.gsub` 的替换函数 | 同一线程回调 |
+    /// | `table.sort` 的比较函数 | 同一线程回调 |
+    /// | `__index` 元方法 | 同一线程回调 |
+    /// | `load(env)` | 同一 lua_State |
+    ///
+    /// 只有 `coroutine` 会新建 lua_State，所以它是唯一需要移除的。
+    ///
+    /// # 为什么断言「被拦截」而不是「耗时」
+    ///
+    /// 跑死循环测耗时会在回归时挂死测试套件（第 28 轮踩过）。
+    /// 这里断言 `run_script` 返回 Err —— 确定性、毫秒级。
+    #[test]
+    fn instruction_budget_cannot_be_bypassed_via_callbacks() {
+        let cases: [(&str, &str); 5] = [
+            ("load", "local f = load('local i=0 while true do i=i+1 end') f()"),
+            (
+                "gsub",
+                "string.rep('a', 10):gsub('a', function() local i=0 while true do i=i+1 end end)",
+            ),
+            (
+                "sort",
+                "local t = {} for i=1,100 do t[i]=i end table.sort(t, function(a,b) local i=0 while true do i=i+1 end end)",
+            ),
+            (
+                "metamethod",
+                "local t = setmetatable({}, {__index = function() local i=0 while true do i=i+1 end end}) local x = t.anything",
+            ),
+            (
+                "load_env",
+                "local f = load('local i=0 while true do i=i+1 end', 'c', 't', {}) f()",
+            ),
+        ];
+
+        let dir = std::env::temp_dir().join("kf-budget-bypass");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for (name, code) in cases {
+            let host = Rc::new(RefCell::new(
+                LuaHost::with_limits(1_000, 16 * 1024 * 1024).unwrap(),
+            ));
+            install(Rc::clone(&host));
+            let entry = dir.join(format!("{name}.lua"));
+            std::fs::write(&entry, code).unwrap();
+            let r = host
+                .borrow()
+                .run_script("p", &entry, &ApiView::new(&[], "p"));
+            assert!(
+                r.is_err(),
+                "🔴 {name} 方式的死循环没有被预算拦截 —— 换执行上下文绕过了 hook"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn missing_file_is_read_error() {
         let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
