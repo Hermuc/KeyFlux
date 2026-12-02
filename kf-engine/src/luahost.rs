@@ -1451,7 +1451,9 @@ const READ_WHITELIST: &[(&str, &str)] = &[
     // (环境变量名, AppData 下的相对路径)
     ("LOCALAPPDATA", "Google\\Chrome\\User Data\\"),
     ("LOCALAPPDATA", "Microsoft\\Edge\\User Data\\"),
-    ("APPDATA", "Mozilla\\Firefox\\Profiles\\"),
+    // 🔴 刻意**不**含 Firefox：它的书签在 `places.sqlite`（SQLite 二进制），
+    // `read_text` 读不了。列进来只会让插件以为能读，实际拿到乱码或失败。
+    // 要支持 Firefox 得先有 SQLite 读取能力，那是另一件事。
     ("APPDATA", "Microsoft\\Windows\\PowerShell\\PSReadLine\\"),
     ("APPDATA", "Code\\User\\"),
 ];
@@ -1978,6 +1980,26 @@ mod paths_whitelist_tests {
         let bad = [0xFF, 0xFE_u8.wrapping_add(1), b'a'];
         let out = decode_text(&bad);
         assert!(!out.is_empty(), "有损解码应仍有输出: {out:?}");
+    }
+
+    /// 🔴 白名单里不该出现「存二进制数据的目录」。
+    ///
+    /// 这条是**设计约束**的守护：`kf.paths.read_text` 只读文本，
+    /// 把 SQLite / 数据库目录列进来，插件会以为能读，实际拿到乱码或失败。
+    ///
+    /// 曾经的错误：白名单里有一条 `APPDATA\\Mozilla\\Firefox\\Profiles\\`，
+    /// 但 Firefox 书签在 `places.sqlite`（SQLite 二进制）—— 该项毫无用处。
+    #[test]
+    fn whitelist_excludes_binary_store_dirs() {
+        for (_, rel) in READ_WHITELIST {
+            let lower = rel.to_lowercase();
+            for banned in ["firefox", "places.sqlite", "mozilla"] {
+                assert!(
+                    !lower.contains(banned),
+                    "白名单不应含 {banned}（其数据是 SQLite 二进制，read_text 读不了）: {rel:?}"
+                );
+            }
+        }
     }
 
     /// 上限必须是个合理值：太小读不了书签，太大会被当通用读文件工具。
