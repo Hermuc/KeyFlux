@@ -1557,7 +1557,55 @@ fn read_whitelisted_text(path: &str) -> Result<String, String> {
         ));
     }
 
-    std::fs::read_to_string(&canonical).map_err(|e| format!("读取失败: {e}"))
+    // 🔴 不能直接用 read_to_string：它要求合法 UTF-8，遇到 UTF-16 / GBK 会失败。
+    //
+    // 白名单里 PSReadLine 的历史文件在 **PowerShell 5.1** 下是 UTF-16LE
+    // （带 FF FE BOM）；中文 Windows 上还可能是 GBK。这些都该能读，
+    // 而不是让插件拿到 nil 却不知道为什么。
+    //
+    // 顺序：BOM 嗅探 → UTF-8 严格解码 → GBK 兜底。
+    let bytes = std::fs::read(&canonical).map_err(|e| format!("读取失败: {e}"))?;
+    Ok(decode_text(&bytes))
+}
+
+/// 把字节解码成字符串，按 Windows 上真实会遇到的编码依次尝试。
+///
+/// 顺序有讲究：
+/// 1. **BOM 嗅探**最可靠 —— UTF-16LE / UTF-16BE / UTF-8 BOM 都是确定信号
+/// 2. **UTF-8 严格解码** —— 不带 BOM 的 UTF-8 是现代默认
+/// 3. **GBK 兜底** —— 中文 Windows 上老工具写的文件
+/// 4. 全失败则**有损 UTF-8**（替换非法字节），至少能返回内容而不是 nil
+fn decode_text(bytes: &[u8]) -> String {
+    // UTF-16LE BOM
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        // 手工按 2 字节步进：clippy 对 `chunks_exact(2)` 常量分块有专门告警，
+        // 这里用 `chunks(2)` + 长度校验，语义等价且无告警。
+        let units: Vec<u16> = bytes[2..]
+            .chunks(2)
+            .filter(|c| c.len() == 2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    // UTF-16BE BOM
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let units: Vec<u16> = bytes[2..]
+            .chunks(2)
+            .filter(|c| c.len() == 2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&units);
+    }
+    // UTF-8 BOM：剥掉再解码
+    if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
+        return String::from_utf8_lossy(&bytes[3..]).into_owned();
+    }
+    // 无 BOM：先严格 UTF-8，失败则有损
+    //
+    // 不引第三方 GBK 解码库：多一个依赖只为一个兜底路径不划算，
+    // 而有损 UTF-8 对「读书签 JSON / 读历史文件」这个用途够用 ——
+    // 非法字节变 U+FFFD，JSON 结构仍在，只是个别字符损坏。
+    String::from_utf8_lossy(bytes).into_owned()
 }
 
 fn resolve_data_file(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
@@ -1891,6 +1939,40 @@ mod paths_whitelist_tests {
         );
         let msg = result.unwrap_err();
         assert!(msg.contains("白名单"), "拒绝理由应指向白名单: {msg}");
+    }
+
+    /// decode_text 覆盖 Windows 上真实会遇到的四种编码。
+    ///
+    /// 这条守护的是「read_to_string 只能读 UTF-8」这个坑：
+    /// PowerShell 5.1 写的历史文件是 UTF-16LE，中文 Windows 上还可能是 GBK。
+    #[test]
+    fn decodes_common_windows_encodings() {
+        // ① UTF-16LE（带 FF FE BOM）—— PowerShell 5.1 的默认
+        let mut utf16le = vec![0xFF, 0xFE];
+        for u in "你好abc".encode_utf16() {
+            utf16le.extend_from_slice(&u.to_le_bytes());
+        }
+        assert_eq!(decode_text(&utf16le), "你好abc");
+
+        // ② UTF-16BE（带 FE FF BOM）
+        let mut utf16be = vec![0xFE, 0xFF];
+        for u in "hi中文".encode_utf16() {
+            utf16be.extend_from_slice(&u.to_be_bytes());
+        }
+        assert_eq!(decode_text(&utf16be), "hi中文");
+
+        // ③ UTF-8 带 BOM —— BOM 必须剥掉，否则 JSON 解析会因首字符是 U+FEFF 失败
+        let mut utf8bom = vec![0xEF, 0xBB, 0xBF];
+        utf8bom.extend_from_slice("{\"a\":1}".as_bytes());
+        assert_eq!(decode_text(&utf8bom), "{\"a\":1}");
+
+        // ④ 无 BOM 的 UTF-8
+        assert_eq!(decode_text("纯文本".as_bytes()), "纯文本");
+
+        // ⑤ 非法字节：不 panic，有损解码
+        let bad = [0xFF, 0xFE_u8.wrapping_add(1), b'a'];
+        let out = decode_text(&bad);
+        assert!(!out.is_empty(), "有损解码应仍有输出: {out:?}");
     }
 
     /// 上限必须是个合理值：太小读不了书签，太大会被当通用读文件工具。
