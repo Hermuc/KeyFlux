@@ -2858,6 +2858,16 @@ fn main() {
                             let gui = dir.join("ui").join("KeyFlux.Settings.exe");
                             if gui.exists() {
                                 // 工作目录设 bin：GUI 以相对路径找 settings.exe 作后端
+                                //
+                                // 🔴 部署约束：`ui\KeyFlux.Settings.exe` 与 `settings.exe`
+                                //    **必须同一次构建产出**，不能只换其中一个。
+                                //
+                                // 两者是 GUI + 后端的关系：面板以相对路径找同目录的
+                                // `settings.exe` 调用。版本不匹配时表现为「设置面板打不开」
+                                // 或「改了设置没保存」，且不会有任何报错 —— 因为协议层
+                                // 没有版本握手。
+                                //
+                                // 判断是否同批：比较两个文件的 mtime 是否一致。
                                 if let Err(e) = winexec::shell_execute_in(
                                     &gui.to_string_lossy(),
                                     None,
