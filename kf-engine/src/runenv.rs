@@ -179,7 +179,71 @@ impl RunEnv for RealRunEnv {
         )
     }
 
+    /// 向用户显示一条提示。
+    ///
+    /// # 🔴 HK-26：这里原本是 `println!`，用户永远看不到
+    ///
+    /// `println!` 的内容在计划任务启动的引擎里**没有去处**（stdout 未重定向），
+    /// 等于静默丢弃。策略层调用本函数的唯一场景是
+    /// 「托盘程序唤不出来，需要告诉用户手动打开」（`runpolicy.rs:225`）——
+    /// 用户等了几秒、什么都没发生、也没看到任何说明，只能以为程序坏了。
+    ///
+    /// # 为什么投递而不是直接画
+    ///
+    /// `RunEnv` 由 `runpolicy` 的策略层持有，拿不到主循环的
+    /// `tip`/`tip_renderer`（那两个实例被主循环独占）。
+    /// `tiptqueue` 就是为这种「回调里拿不到 UI 句柄」设计的通道，
+    /// Lua 插件的 `kf.ui.tip` 走的是同一条路（见 `main.rs:3503` 注释）。
+    ///
+    /// 主循环每轮取走并显示，5 秒后自动隐藏。
     fn tip(&mut self, msg: &str) {
-        println!("    ⚠ {msg}");
+        // 同时留一行日志：提示窗是给用户看的，日志是给排查用的。
+        crate::hooklog::push(format!("    · [tip] {msg}"));
+        crate::tiptqueue::push(msg.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kf_core::runpolicy::RunEnv;
+
+    /// 🔴 HK-26：`tip` 必须把文本送进提示队列，不能只 `println!`。
+    ///
+    /// # 这条守护什么
+    ///
+    /// `RunEnv::tip` 原本是 `println!("    ⚠ {msg}")`。引擎由计划任务启动，
+    /// stdout 没有去处 —— 用户**永远看不到**这条提示。
+    ///
+    /// 而它的唯一调用场景是「托盘程序唤不出来，需要告诉用户手动打开」
+    /// （`runpolicy.rs:225`）：用户按了热键、等了几秒、什么都没发生、
+    /// 也没有任何说明，只能以为程序坏了。
+    ///
+    /// # 为什么三件事写在同一个测试里
+    ///
+    /// `tiptqueue` 是**全局单例**（主循环和这里共用）。拆成多个测试会让它们
+    /// 并行跑、互相清空队列 —— 实测拆开时 `take` 拿到 0 条而假红。
+    /// 一个测试内顺序验证「投递 → 取走 → 再取为空」，既无竞态，
+    /// 又把 `take` 的清空语义一并钉住。
+    ///
+    /// `take` 必须清空：若改成「读而不清」，同一条提示会在主循环每轮（5ms）
+    /// 重复推送，去重逻辑（`LAST_LUA_TIP`）虽能挡住重绘，但队列会无限增长。
+    #[test]
+    fn tip_goes_to_the_visible_queue_and_is_drained() {
+        // 清掉可能残留的条目（同进程其它测试可能推过）
+        let _ = crate::tiptqueue::take();
+
+        let mut env = RealRunEnv::new(false);
+        env.tip("托盘程序唤不出来，请手动打开");
+
+        let first = crate::tiptqueue::take();
+        assert!(
+            first.iter().any(|s| s.contains("托盘程序唤不出来")),
+            "🔴 tip 必须投递到提示队列（用户能看到的通道），实际队列: {first:?}"
+        );
+        assert_eq!(first.len(), 1, "一次 tip 只该产生一条，实际: {first:?}");
+
+        let second = crate::tiptqueue::take();
+        assert!(second.is_empty(), "取过之后应清空，实际: {second:?}");
     }
 }
