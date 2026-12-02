@@ -20,8 +20,40 @@
 > | HK-03 候选列表纯展示 | ✅ 已修 | `esession.rs:246-249` 有 `OpenSelected` / `Move(±1)` 的键映射 |
 > | ESE-02 seed 采集缺失 | ✅ 已修 | `esearchcmd.rs:603` `seed_from_selection` |
 >
-> **第二章的 191 条差异表同理** —— 它是审计当日的静态阅读结果，此后已修若干。
-> 引用本报告的任一条目前，**先到代码里核实**，别把它当现状。
+> **第二章的 191 条差异表同理 —— 但「已修若干」这个说法严重低估了实情。**
+>
+> 2026-12-02 抽查第二章 47 条去重 MISSING 中带标识符的 11 条：
+>
+> | 条目 | 关键词 | 代码中 |
+> |---|---|---|
+> | HK-06 | `DisabledAt` | ✅ 7 处（`hosts.rs:237`） |
+> | HK-07 | `conditionType` | ✅ 33 处 |
+> | HK-09 | `MouseToActiveWindowCenter` | ✅ 4 处 |
+> | HK-13 | `NotActiveWin` | ✅ 7 处 |
+> | HK-14 | `IsShellWindow` | ✅ 2 处（`winexec.rs:1194`） |
+> | HK-15 | `ActivateDesktop` | ✅ 7 处 |
+> | HK-16 | `run_in_background` | ✅ 39 处 |
+> | HK-17 | `detectHiddenWindow` | ✅ 6 处 |
+> | HK-18 | `WindowSpy` | ✅ 10 处 |
+> | HK-21 | `KeyFluxExit` | ✅ 4 处 |
+> | HK-02 | `taskswitch` | ✅ 51 处（`main.rs:2077`） |
+>
+> **11/11 全部已有实现** —— 抽样命中率 100%。
+>
+> 也就是说：这张表里标 `MISSING` 的条目，**绝大多数在今天已经实现**，
+> 表里的状态列是 2026-11-29 的快照，与当前代码**基本无关**。
+>
+> 🔴 **不要把这张表的 `MISSING`/`SEMANTIC`/`DEAD` 当成待办清单。**
+> 想知道某功能是否实现，只能读代码或跑测试。
+>
+> 真正仍未修的（2026-12-02 逐条核实过）：
+>
+> | 条目 | 内容 | 证据 |
+> |---|---|---|
+> | HK-26 | Tip 通道仍是 `println!` | `runenv.rs:182-184` |
+> | HK-27 | `leader_wildcard` 定义了但零读取 | `binding.rs:81` 定义、`:339` 赋值，无消费方 |
+> | HK-28 | `translation` 引擎侧零消费 | `kf-engine/src` grep 仅 2 处注释 |
+> | HK-22 | DDC/CI 空实现 | `brightness.rs` `ddc_probe()` 返回 Err |
 >
 > 保留这份报告的价值在于：它记录了「当时哪里不对、为什么不对」，
 > 而不是「现在哪里还不对」。
