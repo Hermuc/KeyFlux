@@ -76,6 +76,7 @@ mod sampleplay;
 mod searchbridge;
 mod selftest;
 mod subcommands;
+mod tiptqueue;
 
 pub mod abbrbox;
 mod runenv;
@@ -3436,6 +3437,17 @@ fn main() {
         // 每秒最多 flush 一次，避免每键一次 write+flush 系统调用
         log.flush_if_due();
 
+        // 🔴 Lua 插件的 `kf.ui.tip` 出口。
+        //
+        // 插件回调跑在本循环里，拿不到 `tip`/`tip_renderer`（都被这里持有），
+        // 所以它只往 tiptqueue 投递文本，由这里取走并画到屏幕上。
+        //
+        // 一次取走全部、逐条显示：show_tip 的 addition=false 会替换上一条，
+        // 所以用户最终看到的是最后一条 —— 提示表达「当前状态」，
+        // 不是消息流。日志里每一条都在，排查时不会丢。
+        for text in crate::tiptqueue::take() {
+            tipflow::show_tip(&mut tip, &mut tip_renderer, &text, false);
+        }
         std::thread::sleep(Duration::from_millis(5));
     }
 

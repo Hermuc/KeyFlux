@@ -387,10 +387,23 @@ impl LuaHost {
             .lua
             .create_table()
             .map_err(|e| LuaError::Sandbox(format!("创建 kf.ui 失败: {e}")))?;
+        // 🔴 不能 println!：引擎由**计划任务**启动，没有 stdout 重定向。
+        //
+        // 实测（2026-12-02）：生产日志 136,205 行里 `[lua tip]` 出现 **0 次**
+        // —— 这个能力从上线起就从未生效过，插件调它等于什么都没做。
+        //
+        // 现在两条路都走：
+        //   · hooklog —— 进日志文件，便于事后排查「用户当时看到了什么」
+        //   · tiptqueue —— 主循环取走并画到屏幕上，用户当场可见
+        //
+        // 之所以不能在这里直接调 tipflow::show_tip：它要 `&mut TipState`
+        // 与 `&mut WinTipRenderer`，两者都归主循环持有（main.rs:2144-2145），
+        // 插件回调拿不到。强共享会让两个 TipState 争同一个窗口。
         let tip = self
             .lua
             .create_function(|_lua, msg: String| {
-                println!("    · [lua tip] {msg}");
+                crate::hooklog::push(format!("    · [lua tip] {msg}"));
+                crate::tiptqueue::push(msg);
                 Ok(())
             })
             .map_err(|e| LuaError::Sandbox(format!("创建 kf.ui.tip 失败: {e}")))?;
