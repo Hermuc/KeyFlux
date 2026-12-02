@@ -1286,6 +1286,113 @@ mod tests {
         p
     }
 
+    /// 🔴 真实插件脚本必须能被沙箱**成功加载**（语法 + 顶层执行 + require 链）。
+    ///
+    /// # 为什么需要这条
+    ///
+    /// Lua 没有编译期检查。改插件 .lua 时写错一个 `end`、拼错函数名、
+    /// 或 require 了一个不存在的模块，单测全绿、引擎编译通过，
+    /// 只有用户实际用插件时才炸。
+    ///
+    /// # 为什么要把整个 lua/ 目录都写进临时目录
+    ///
+    /// 插件是**多文件**的（actions.lua + channel.lua + results.lua），
+    /// 彼此用 `require` 串联，而沙箱的 require 只允许加载
+    /// 「脚本所在目录下的 lua/ 子目录」。第一版只写 actions.lua 一个文件，
+    /// 测试直接报 `require: 找不到模块 "channel"` —— 这反而证明了
+    /// require 白名单是生效的。
+    ///
+    /// # 用 include_str! 而不是运行时读文件
+    ///
+    /// CI 的工作目录不一定是仓库根，运行时读会因路径不对而跳过 ——
+    /// 那种「跳过」看起来是绿的，等于没测。
+    #[test]
+    fn real_plugin_scripts_load_in_sandbox() {
+        // (插件名, [(文件名, 内容)])
+        const PLUGINS: &[(&str, &[(&str, &str)])] = &[
+            (
+                "everything_search",
+                &[
+                    (
+                        "actions.lua",
+                        include_str!("../../plugins/examples/everything_search/lua/actions.lua"),
+                    ),
+                    (
+                        "channel.lua",
+                        include_str!("../../plugins/examples/everything_search/lua/channel.lua"),
+                    ),
+                    (
+                        "results.lua",
+                        include_str!("../../plugins/examples/everything_search/lua/results.lua"),
+                    ),
+                ],
+            ),
+            (
+                "quick_switch",
+                &[
+                    (
+                        "actions.lua",
+                        include_str!("../../plugins/examples/quick_switch/lua/actions.lua"),
+                    ),
+                    (
+                        "config.lua",
+                        include_str!("../../plugins/examples/quick_switch/lua/config.lua"),
+                    ),
+                    (
+                        "history.lua",
+                        include_str!("../../plugins/examples/quick_switch/lua/history.lua"),
+                    ),
+                    (
+                        "rank.lua",
+                        include_str!("../../plugins/examples/quick_switch/lua/rank.lua"),
+                    ),
+                ],
+            ),
+        ];
+
+        for (plugin, files) in PLUGINS.iter() {
+            let plugin: &str = plugin;
+            // 🔴 布局必须与真实一致：
+            //   入口   = <插件根>/actions.lua
+            //   模块   = <插件根>/lua/<name>.lua
+            //
+            // 因为沙箱 require 拼的是 `module_dir_of().join("lua")`，
+            // 而 module_dir_of() 返回插件根。第一版把入口也放进 lua/，
+            // 于是 require 去找 `.../lua/lua/channel.lua` —— 找不到。
+            let root = std::env::temp_dir().join("kf-lua-real-plugin").join(plugin);
+            let mod_dir = root.join("lua");
+            std::fs::create_dir_all(&mod_dir).unwrap();
+            for (name, body) in files.iter() {
+                // actions.lua 是入口，放插件根；其余是模块，放 lua/
+                let target = if *name == "actions.lua" {
+                    root.join(name)
+                } else {
+                    mod_dir.join(name)
+                };
+                std::fs::write(target, body).unwrap();
+            }
+
+            let entry = root.join("actions.lua");
+            let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+            install(Rc::clone(&host));
+            let api = ApiView::new(
+                &[
+                    kf_core::apibridge::Permission::Selection,
+                    kf_core::apibridge::Permission::Run,
+                    kf_core::apibridge::Permission::Settings,
+                    kf_core::apibridge::Permission::Window,
+                    kf_core::apibridge::Permission::Paths,
+                ],
+                plugin.to_string(),
+            );
+            let r = host.borrow().run_script(plugin, &entry, &api);
+            assert!(
+                r.is_ok(),
+                "真实插件 {plugin}/actions.lua 必须能在沙箱里加载（含 require 链）: {r:?}"
+            );
+        }
+    }
+
     #[test]
     fn sandbox_removes_os_io_package() {
         let host = LuaHost::new().unwrap();

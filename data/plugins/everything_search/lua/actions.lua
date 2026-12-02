@@ -66,6 +66,30 @@ function M.ensure_everything()
   return ok
 end
 
+--- 查询失败后复位「已拉起」标记，让下一次能重新尝试。
+---
+--- # 🔴 为什么必须有这个函数（2026-12-02 自查发现）
+---
+--- `ev_launched` 只会被置 true，从不复位。于是：
+---   ① 首次搜索 → 拉起 Everything → ev_launched = true
+---   ② 用户后来退出 Everything（或它崩溃）
+---   ③ 再搜索 → ensure_everything() 看到 true 直接返回 → **不检查也不拉起**
+---      → 查询失败 → 候选列表永久空白
+---
+--- 这正是本文件 :52 注释里写的「Everything 一退出就永久空白」——
+--- 之前的修复只加了「首次拉起」，没处理「拉起后又退出」。
+---
+--- 只在**明确表示 Everything 不可用**的错误码上复位：
+---   · everything-down  —— 进程没了
+---   · es-timeout       —— 卡住，下次重试
+--- 不动 no-permission / es-not-found：那不是「拉起来就能好」的问题，
+--- 每次按键重试只会白白起子进程。
+function M.note_failure(err)
+  if err == "everything-down" or err == "es-timeout" then
+    ev_launched = false
+  end
+end
+
 --- 把查询结果转成候选词行。
 --- @param rows table[]
 --- @return table[]
@@ -119,6 +143,8 @@ function M.refresh(query)
     rows, err = kf.everything.query(query, M.MAX_RESULTS)
     if rows == nil then
       kf.log(("查询失败(%s): %s"):format(err or "unknown", query))
+      -- 复位「已拉起」标记：Everything 可能中途退出了，下次要能重试。
+      M.note_failure(err)
       -- 按错误码给不同提示：用户要做的事不一样。
       if err == "everything-down" then
         kf.ui.tip("Everything 没在运行，已尝试拉起")
