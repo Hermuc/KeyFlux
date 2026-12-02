@@ -1031,6 +1031,25 @@ impl LuaHost {
                         None => (-1, RowStyle::Stacked),
                     };
 
+                    // 🔴 投递前先检查上限。
+                    //
+                    // 命令框侧（command-input/src/results.rs:278、win/wndproc.rs:425）
+                    // 会**拒绝**超过 MAX_PAYLOAD_BYTES 的载荷并静默忽略 —— 不报错、
+                    // 不出列表。若这里不检查，插件拿到 true 却什么都没显示。
+                    //
+                    // 历史事故（2026-10-04）：everything_search 对英文短词 ge
+                    // 返回 72,870 条、载荷 9-11 MB，被静默拒绝 ⇒ 命令框不出列表。
+                    // 当时只在插件层限了 1000 条，引擎层始终没查。
+                    let est = kf_core::resultpayload::estimate_payload_bytes(&rows);
+                    if est > kf_core::resultpayload::MAX_PAYLOAD_BYTES {
+                        crate::hooklog::push(format!(
+                            "    · [lua err] suggest.show: 载荷 {est} 字节超过上限 {}，命令框会静默丢弃（{} 条候选）",
+                            kf_core::resultpayload::MAX_PAYLOAD_BYTES,
+                            rows.len()
+                        ));
+                        return Ok(false);
+                    }
+
                     let payload = encode_payload(&rows, selected, style);
                     match crate::commandbox::post_results(&payload) {
                         Ok(()) => Ok(true),

@@ -79,6 +79,30 @@ pub struct Item {
     pub subtitle: String,
 }
 
+/// 按 KFR3 布局计算 `items` 编码后的字节数（**不实际编码**）。
+///
+/// # 为什么需要它
+///
+/// `encode_payload` 不做上限检查 —— 它只是拼字节。而命令框侧
+/// （`command-input/src/results.rs:278`、`win/wndproc.rs:425`）会**拒绝**
+/// 超过 `MAX_PAYLOAD_BYTES` 的载荷并静默忽略。
+///
+/// 调用方若想「投递前就知道会不会被拒」，就需要一个不产生 4 MiB 临时分配的估算。
+///
+/// # 历史事故（2026-10-04）
+///
+/// `everything_search` 曾对英文短词 `ge` 返回 72,870 条，载荷 9-11 MB，
+/// 超过 4 MiB ⇒ 命令框静默拒绝 ⇒ **命令框不出列表**，且没有任何报错。
+/// 当时的修法是在插件层限到 1000 条，但引擎层始终没有检查 ——
+/// 任何插件投递超限载荷仍会静默失败。
+pub fn estimate_payload_bytes(items: &[Item]) -> usize {
+    HEADER_BYTES
+        + items
+            .iter()
+            .map(|it| 4 + it.title.len() + 4 + it.subtitle.len())
+            .sum::<usize>()
+}
+
 /// 编码 KFR3 载荷。
 ///
 /// `selected` 是 0 基高亮下标，`-1` 表示无高亮。
@@ -205,6 +229,64 @@ mod tests {
         // 混合：ASCII 转，非 ASCII 留。
         assert_eq!(uppercase_ascii_only("aßb"), "AßB");
     }
+    /// `estimate_payload_bytes` 必须与 `encode_payload` 的实际长度**完全一致**。
+    ///
+    /// 这条是防止两者漂移：估算值用于「投递前判断会不会超限」，
+    /// 若它比实际小，就会放行一个注定被命令框拒绝的载荷。
+    #[test]
+    fn estimate_matches_actual_encoded_length() {
+        let cases: Vec<Vec<Item>> = vec![
+            vec![],
+            vec![Item {
+                title: "a".into(),
+                subtitle: "".into(),
+            }],
+            vec![
+                Item {
+                    title: "短".into(),
+                    subtitle: "副标题".into(),
+                },
+                Item {
+                    title: "another".into(),
+                    subtitle: "D:\\path\\to\\file.txt".into(),
+                },
+            ],
+            // 多字节：字节数 ≠ 字符数
+            vec![Item {
+                title: "中文标题🎉".into(),
+                subtitle: "路径".into(),
+            }],
+        ];
+        for items in cases {
+            let est = estimate_payload_bytes(&items);
+            let real = encode_payload(&items, -1, RowStyle::Stacked).len();
+            assert_eq!(est, real, "估算与实际编码长度必须一致: {items:?}");
+        }
+    }
+
+    /// 超限载荷应能被**投递前**判定出来（不必真的分配 4 MiB）。
+    ///
+    /// 历史事故（2026-10-04）：72,870 条候选 → 载荷 9-11 MB，
+    /// 命令框静默拒绝 ⇒ 不出列表且无报错。
+    #[test]
+    fn oversized_payload_is_detectable_before_encoding() {
+        // 每条 60 字节（4+11+4+41），10 万条 ≈ 5.7 MiB，超过 4 MiB 上限。
+        //
+        // 🔴 第一版写 5 万条，实际只有 2.86 MiB —— 没超限，测试红了。
+        //    算清楚再写：4194304 / 60 ≈ 69906 条才越线。
+        let items: Vec<Item> = (0..100_000)
+            .map(|i| Item {
+                title: format!("file-{i:06}"),
+                subtitle: "D:\\some\\fairly\\long\\path\\segment\\here.txt".into(),
+            })
+            .collect();
+        let est = estimate_payload_bytes(&items);
+        assert!(
+            est > MAX_PAYLOAD_BYTES,
+            "10 万条候选的估算载荷应超过上限（4 MiB），实际 {est} 字节"
+        );
+    }
+
     #[test]
     fn empty_payload_is_exactly_header() {
         let p = encode_payload(&[], -1, RowStyle::Stacked);
