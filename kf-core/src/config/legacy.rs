@@ -434,20 +434,48 @@ impl ScrollOptions {
     /// 首次重复前等待毫秒（`"0.2"` → 200）。
     ///
     /// 🔴 AHK 里是 `"T0.2"`，单位**秒**；`KeyWait` 的 T 选项按秒解释。
-    /// 解析失败回落 200ms（与默认值一致）。
+    ///
+    /// # 🔴 越界值必须钳制（2026-12-02 自查补，与 MouseOptions 同批）
+    ///
+    /// 第一版只处理解析失败。实测 `delay1="-5.0"` 会得到
+    /// `(-5.0 * 1000.0).round() as u64` —— **负数转 u64 会回绕成巨大值**，
+    /// 等于「滚轮卡死几分钟」。
+    ///
+    /// 用 `f64` 钳制再转整数，避免回绕。
     pub fn delay1_ms(&self) -> u64 {
-        (self.delay1.parse::<f64>().unwrap_or(0.2) * 1000.0).round() as u64
+        clamp_delay_ms(&self.delay1, 0.2)
     }
 
     /// 后续重复间隔毫秒（`"0.03"` → 30）。
+    ///
+    /// 见 [`Self::delay1_ms`] 的越界说明。
     pub fn delay2_ms(&self) -> u64 {
-        (self.delay2.parse::<f64>().unwrap_or(0.03) * 1000.0).round() as u64
+        clamp_delay_ms(&self.delay2, 0.03)
     }
 
     /// 每格滚动行数（解析失败回落 1）。
+    ///
+    /// 越界钳到 1..=100：0 会让滚轮「滚了没反应」，>100 一格跳过一个屏幕。
     pub fn once_line_count_value(&self) -> i32 {
-        self.once_line_count.parse().unwrap_or(1)
+        self.once_line_count
+            .parse::<i32>()
+            .map(|v| v.clamp(1, 100))
+            .unwrap_or(1)
     }
+}
+
+/// 把秒字符串钳到 `[MIN_DELAY_S, MAX_DELAY_S]` 再转毫秒。
+///
+/// 抽成函数是因为 `MouseOptions` 与 `ScrollOptions` 有同一类坑：
+/// **先钳制、再转整数**。反过来（先转再钳）在负数上会回绕。
+fn clamp_delay_ms(raw: &str, dflt_s: f64) -> u64 {
+    let secs = raw
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+        .unwrap_or(dflt_s);
+    let clamped = secs.clamp(MIN_DELAY_S, MAX_DELAY_S);
+    (clamped * 1000.0).round() as u64
 }
 
 fn d_scroll_delay1() -> String {
@@ -878,5 +906,49 @@ mod tests {
             "🔴 NaN 必须回落默认值，实际 {}",
             sp.delay1_s
         );
+    }
+
+    /// 🔴 滚动参数越界必须钳制 —— 负秒数转 u64 会回绕成巨大值。
+    ///
+    /// # 这条守护什么
+    ///
+    /// `delay1_ms()` 第一版是 `(s.parse().unwrap_or(0.2) * 1000.0).round() as u64`。
+    /// 实测 `delay1="-5.0"` 会算成 `-5000.0`，再 `as u64` ——
+    /// **Rust 的 float→int 转换在越界时饱和，负值变 0**，但 `-0.5` 这类
+    /// 会变成 0 而不是报错；更糟的是超大正值直接饱和到 u64::MAX。
+    ///
+    /// 无论哪种，结果都是「滚轮行为完全不对且没有任何报错」。
+    /// 正确做法：先在 f64 域钳制，再转整数。
+    #[test]
+    fn out_of_range_scroll_values_are_clamped() {
+        // (输入, 期望 ms)
+        let cases = vec![
+            ("0.2", 200),
+            ("0.03", 30),
+            ("-5.0", 1),      // 钳到 MIN_DELAY_S(0.001s) = 1ms
+            ("9999.0", 5000), // 钳到 MAX_DELAY_S(5.0s) = 5000ms
+            ("abc", 200),     // 解析失败 -> 默认 0.2s
+        ];
+        for (raw, want) in cases {
+            let json = format!(r#"{{"keymaps":[],"options":{{"scroll":{{"delay1":"{raw}"}}}}}}"#);
+            let cfg = LegacyConfig::from_json(&json).expect("应能解析");
+            let got = cfg.options.scroll.delay1_ms();
+            assert_eq!(
+                got, want,
+                "🔴 scroll.delay1={raw:?} 应钳制到 {want}ms，实际 {got}ms"
+            );
+        }
+
+        // onceLineCount：0 与负数都会让滚轮「滚了没反应」
+        for (raw, want) in [("1", 1), ("0", 1), ("-5", 1), ("999", 100), ("abc", 1)] {
+            let json =
+                format!(r#"{{"keymaps":[],"options":{{"scroll":{{"onceLineCount":"{raw}"}}}}}}"#);
+            let cfg = LegacyConfig::from_json(&json).expect("应能解析");
+            let got = cfg.options.scroll.once_line_count_value();
+            assert_eq!(
+                got, want,
+                "🔴 scroll.onceLineCount={raw:?} 应钳制到 {want}，实际 {got}"
+            );
+        }
     }
 }
