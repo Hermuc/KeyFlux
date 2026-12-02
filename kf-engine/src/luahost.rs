@@ -1796,12 +1796,27 @@ fn read_whitelisted_text(path: &str) -> Result<String, String> {
 
     // 🔴 必须用 `starts_with` 精确前缀判断，**不能**用 `contains`。
     //
-    // contains 的洞（实测确认）：在任意可写目录下建
-    // `...\Temp\AppData\Local\Google\Chrome\User Data\Bookmarks`，
-    // 也含白名单子串 —— 白名单形同虚设。
+    // # 为什么（2026-12-02 负向对照修正了这段注释）
     //
-    // 另一个洞（实测确认）：`starts_with` 在 Windows 上是**大小写敏感**的，
-    // 而 Windows 路径不敏感。插件传全小写路径就会被误拒。故转小写比较。
+    // 这里原先写的是「contains 的洞（实测确认）」，并给了一个伪造路径例子。
+    // **那个说法不准确**：把实现改成 `contains` 后，
+    // `rejects_forged_appdata_segment_outside_whitelist` **仍然通过**。
+    //
+    // 原因：白名单前缀**结尾带 \\**（`...\User Data\\`），
+    // 而伪造路径里那一段是 `...\User Data\Bookmarks` ——
+    // `"...user data\\bookmarks".contains("...user data\\")` 为 false。
+    // 也就是说，在**当前的前缀格式下** contains 恰好也匹配不上。
+    //
+    // contains 真正的洞是**语义上的**：它允许前缀出现在路径任意位置。
+    // 一旦有人把前缀改成不带结尾分隔符（`...\User Data`），
+    // contains 立刻会放行 `...\Temp\AppData\...\User Data\x`。
+    // `starts_with` 从根上杜绝这类退化，所以仍然必须用它 ——
+    // 但不能声称「已实测 contains 会被绕过」，那是没验证过的断言。
+    //
+    // # 大小写（这一条是实测确认的）
+    //
+    // `starts_with` 在 Windows 上是**大小写敏感**的，而 Windows 路径不敏感。
+    // 插件传全小写路径就会被误拒。故两边都转小写比较。
     let canon_lower = canon_str.to_lowercase();
     let canon_path = std::path::Path::new(&canon_lower);
     let hit = whitelist_absolute_prefixes()
@@ -2203,6 +2218,12 @@ mod paths_whitelist_tests {
             //
             // 不以 `\\` 结尾会变成**前缀匹配**：`Code\\User` 会命中
             // `Code\\Username_evil\\` —— 那是白名单逃逸。
+            //
+            // 🔴 这一条还顺带保住了「contains 也不会被绕过」的性质：
+            //    实测（2026-12-02）把实现换成 contains 后，
+            //    伪造路径测试**仍然通过** —— 因为前缀带 \\
+            //    而伪造路径里那一段后面接的是 `Bookmarks`，匹配不上。
+            //    一旦这里允许不带 \\ 的前缀，contains 就会放行伪造路径。
             assert!(
                 rel.ends_with('\\'),
                 "白名单相对路径 {rel:?} 必须以 \\\\ 结尾，否则会误匹配同前缀的其他目录"
