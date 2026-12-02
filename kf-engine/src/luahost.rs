@@ -2385,8 +2385,28 @@ fn read_whitelisted_text_with(
     // 生产路径碰巧没问题（`whitelist_absolute_prefixes()` 已经转过小写），
     // 但那是**隐含约定**：谁在别处调这个函数、忘了转小写，就会踩到。
     // 归一化放在这里，调用方不必知道这个约定。
+    // 🔴 前缀也必须走一次 `canonicalize`（2026-12-02 CI 红后修正）
+    //
+    // 被比较的路径已经 canonicalize 了，但前缀是**环境变量原样拼接**的。
+    // 两者形式不一致时永远匹配不上：
+    //
+    // · Windows 短名：`C:\Users\RUNNER~1\AppData` → 规范化为 `C:\Users\runneradmin\...`
+    // · 符号链接 / junction：环境变量指向链接，规范化后是真实路径
+    //
+    // 实测证据（CI job reactor-gates, 3841405）：GitHub runner 的
+    // `std::env::temp_dir()` 落在含短名的路径下，前缀匹配失败 ——
+    // 「白名单内的文件必须能读」直接报红。本机 temp 路径没有短名，所以本地绿。
+    //
+    // 处理：前缀能规范化就规范化（同时剥 verbatim 前缀），不能就用原样
+    // —— 目录可能还不存在，那时 `canonicalize` 会失败，不该因此拒绝。
     let hit = prefixes.iter().any(|prefix| {
-        let lower = prefix.to_string_lossy().to_lowercase();
+        let normalized = std::fs::canonicalize(prefix)
+            .map(|c| strip_verbatim_prefix(&c))
+            .unwrap_or_else(|_| prefix.clone());
+        let lower = normalized
+            .to_string_lossy()
+            .to_lowercase()
+            .replace('/', "\\");
         canon_path.starts_with(std::path::Path::new(&lower))
     });
     if !hit {
