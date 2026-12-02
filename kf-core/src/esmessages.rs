@@ -52,6 +52,16 @@ pub enum EsError {
     ///
     /// 没有对应的 es.exe 退出码：这是**调用方**在启动进程之前就该判掉的。
     Empty,
+    /// es.exe 超时未返回（`ES_ERR_TIMEOUT` = `"es-timeout"`）。
+    ///
+    /// 没有对应的 es.exe 退出码：进程被我们主动 kill 了。
+    ///
+    /// # 为什么单独一个变体而不是归到 `Query`
+    ///
+    /// 用户要做的事完全不同：`Query` 是「换个词试试」，
+    /// `Timeout` 是「Everything 在忙（多半在重建索引），等一下再搜」。
+    /// 压成一句「查询失败」会让用户白折腾。
+    Timeout,
 }
 
 impl EsError {
@@ -65,6 +75,7 @@ impl EsError {
             Self::Export => "export-failed",
             Self::Query => "query-failed",
             Self::Empty => "empty-query",
+            Self::Timeout => "es-timeout",
         }
     }
 
@@ -81,6 +92,10 @@ impl EsError {
             Self::NotFound => "err_es_not_found",
             // AHK `_ErrorKey` 无 export 分支 ⇒ 落到 err_query
             Self::Export | Self::Query => "err_query",
+            // 复用 err_query：本仓库没有 i18n 键表（message_key 只在
+            // esmessages 内部流转），凭空造一个新键会让消费方查不到文案。
+            // 区分超时靠 `code()`（"es-timeout"），那才是给日志与探针用的。
+            Self::Timeout => "err_query",
         }
     }
 

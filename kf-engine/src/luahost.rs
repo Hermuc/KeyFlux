@@ -1553,6 +1553,15 @@ fn read_whitelisted_text(path: &str) -> Result<String, String> {
         ));
     }
 
+    // 🔴 这条调用跑在**主循环**里（invoke_action，无 thread::spawn）。
+    //
+    // 实测：读 8 MiB 文件 44.57ms —— 已接近用户可感知阈值（50-100ms）。
+    // 所以体积上限不只是「防读大文件」，也是**耗时上限**：
+    // 本地 SSD 上 8 MiB ≈ 45ms，是可接受的边界。
+    //
+    // 已知未覆盖：若 AppData 被重定向到网络盘，8 MiB 可能要数秒。
+    // 那个场景需要异步化（把读文件丢到工作线程），属于接口变更，本轮不做。
+    // 记录在此，避免下次有人以为「有上限就没问题」。
     let meta = std::fs::metadata(&canonical).map_err(|e| format!("取元信息失败: {e}"))?;
     if !meta.is_file() {
         return Err(format!("不是文件: {path}"));

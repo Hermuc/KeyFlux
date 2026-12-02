@@ -192,6 +192,120 @@ pub fn launch_everything(_everything_exe: &str) -> bool {
     false
 }
 
+/// `es.exe` 查询的硬超时。
+///
+/// # 数值依据
+///
+/// 模块文档记录的实测：`es.exe -version`（纯启动，无查询）= 121~135ms。
+/// 3 秒是 20 倍余量 —— 覆盖「Everything 刚启动索引还没热」的慢路径，
+/// 又远小于用户能忍受的热键无响应时间。
+///
+/// 超过这个值不是「再等等就好」，是「引擎快假死了」：这条调用链跑在主循环里，
+/// 卡住会让**所有热键失效**。
+pub const ES_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(3000);
+
+/// 轮询子进程退出的间隔。
+///
+/// 20ms 是折中：比 `es.exe` 正常耗时（~130ms）小一个量级，
+/// 最多多等 20ms；又不至于空转烧 CPU。
+const POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(20);
+
+/// 启动子进程并在超时内等它结束；超时则 kill 掉。
+///
+/// # 为什么不用 `Command::output()`
+///
+/// `output()` 阻塞到子进程退出，没有超时。这条调用链最终跑在引擎主循环里
+/// （`invoke_action` → `main.rs` 主循环，无 `thread::spawn`），
+/// `es.exe` 一旦卡住，主循环停转 —— 所有热键失效，用户只能杀进程。
+///
+/// # 返回
+///
+/// * `Ok(Some(Output))` —— 进程在超时内正常结束
+/// * `Ok(None)` —— 超时，进程已被 kill
+/// * `Err(io::Error)` —— 进程根本没起来
+///
+/// # 为什么必须 kill 而不是直接返回
+///
+/// 不 kill 会留下孤儿 `es.exe`。虽然它最终会自己退出，
+/// 但插件可能反复触发查询，几十个僵尸进程会拖慢整机。
+fn run_with_timeout(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+) -> std::io::Result<Option<std::process::Output>> {
+    use std::io::Read;
+    use std::time::Instant;
+
+    let mut child = cmd.spawn()?;
+
+    // 🔴 必须**立刻**起读线程，不能等子进程退出再读。
+    //
+    // # 上一版错在哪
+    //
+    // 上一版在 `try_wait` 返回 `Some` 之后才 `read_to_end`。看似合理，实际是死锁：
+    // Windows 管道缓冲区约 64 KiB，子进程输出超过它就会**阻塞在写上**，
+    // 永远不退出 ⇒ `try_wait` 永远返回 `None` ⇒ 我们判定超时并 kill。
+    // 结果是「结果多的时候反而报超时」—— `run_with_timeout_handles_large_output`
+    // 就是这样红的（给了 20 秒仍在写管道上卡死）。
+    //
+    // 正确做法：spawn 之后立刻把 stdout/stderr 交给独立线程读完，
+    // 主线程只管轮询退出状态。这样管道永远有人消费，不会堵。
+    //
+    // 用 `Option` 而不是直接 move：超时分支也要 join 它们（否则线程泄漏），
+    // 而那个分支在循环里，直接 move 会触发「循环内重复 move」编译错误。
+    let mut stdout_handle = child.stdout.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let mut stderr_handle = child.stderr.take().map(|mut s| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = s.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let start = Instant::now();
+    loop {
+        match child.try_wait()? {
+            Some(status) => {
+                // 进程已退出；join 读线程取回缓冲。
+                let stdout = stdout_handle
+                    .take()
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                let stderr = stderr_handle
+                    .take()
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                return Ok(Some(std::process::Output {
+                    status,
+                    stdout,
+                    stderr,
+                }));
+            }
+            None => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait(); // 回收，避免僵尸
+                                          // 读线程会因管道关闭而自行结束。超时场景下内容无意义，
+                                          // 但必须 join —— 否则线程泄漏。
+                    if let Some(h) = stdout_handle.take() {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle.take() {
+                        let _ = h.join();
+                    }
+                    return Ok(None);
+                }
+                std::thread::sleep(POLL_INTERVAL);
+            }
+        }
+    }
+}
+
 /// 构造 `es.exe` 的参数表（纯函数，可单测）。
 ///
 /// # 🔴 为什么单独抽出来
@@ -386,9 +500,24 @@ pub fn query_es_sorted(
     //
     // 启动异常（找不到 exe）单独归为 `NotFound`：`Command::output` 失败
     // 说明进程根本没起来，与「起来了但退出码非 0」是两种故障。
-    let out = cmd
-        .output()
-        .map_err(|_| crate::esmessages::EsError::NotFound)?;
+    // 🔴 主循环阻塞防护：es.exe 卡住时必须能超时放弃。
+    //
+    // # 为什么不能直接用 cmd.output()
+    //
+    // `output()` 会一直等到子进程退出。而这条调用链最终跑在**主循环里**：
+    //   kf.everything.query → invoke_action（main.rs:2426，无 thread::spawn）→ 主循环
+    // es.exe 一旦不返回，主循环停转 —— 所有热键失效，用户只能杀进程。
+    //
+    // 真实会发生的场景：Everything 正在重建索引（百万文件可达数十秒）、
+    // 磁盘忙或机械盘休眠唤醒、es.exe 版本不兼容等 IPC 响应。
+    //
+    // 正常耗时实测 121~136ms（见模块文档），3 秒是 20 倍余量：
+    // 真卡住时宁可返回「超时」让插件走回落，也不能让引擎假死。
+    let out = match run_with_timeout(&mut cmd, ES_TIMEOUT) {
+        Ok(Some(o)) => o,
+        Ok(None) => return Err(crate::esmessages::EsError::Timeout),
+        Err(_) => return Err(crate::esmessages::EsError::NotFound),
+    };
     if let Some(err) = crate::esmessages::EsError::from_exit_code(out.status.code().unwrap_or(-1)) {
         return Err(err);
     }
@@ -714,6 +843,88 @@ mod tests {
     /// 顺序错了不会报错，只会搜不到东西：`normalize_query` 可能前置 `--`，
     /// es.exe 把 `--` 之后的一切当位置参数 —— 排在检索词后面的开关
     /// 会被当成要搜索的文字。
+    /// 🔴 超时必须真的杀掉子进程并返回 None，而不是一直等。
+    ///
+    /// 用一个必然超时的命令（ping 一个不存在的主机 / 长 sleep）验证。
+    /// 这条守护的是「主循环不会被 es.exe 卡死」——引擎假死的根因之一。
+    #[test]
+    #[cfg(windows)]
+    fn run_with_timeout_kills_long_running_child() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        // `ping -n 10 127.0.0.1` 约 9 秒；给 300ms 超时，必然触发 kill
+        let mut cmd = Command::new("ping");
+        cmd.args(["-n", "10", "127.0.0.1"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+        let start = Instant::now();
+        let r = run_with_timeout(&mut cmd, Duration::from_millis(300));
+        let elapsed = start.elapsed();
+
+        assert!(r.is_ok(), "启动应成功: {r:?}");
+        assert!(r.unwrap().is_none(), "超时应返回 None");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "必须在超时附近返回，不能等满 9 秒: {elapsed:?}"
+        );
+    }
+
+    /// 正常结束的子进程应返回 Some(Output)，且 stdout 内容完整。
+    ///
+    /// 负向对照：若实现把「任何结束」都当超时，这条会红。
+    #[test]
+    #[cfg(windows)]
+    fn run_with_timeout_returns_output_for_fast_child() {
+        use std::process::Command;
+        use std::time::Duration;
+
+        let mut cmd = Command::new("cmd");
+        cmd.args(["/c", "echo kf-timeout-probe"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+
+        let r = run_with_timeout(&mut cmd, Duration::from_secs(10));
+        let out = r.expect("启动应成功").expect("应正常结束，不该超时");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            text.contains("kf-timeout-probe"),
+            "stdout 应完整读到: {text:?}"
+        );
+    }
+
+    /// 大量输出时不能因为管道写满而死锁。
+    ///
+    /// Windows 管道缓冲区约 64 KiB。若实现只在进程退出后才读 stdout，
+    /// 输出超过缓冲区时子进程会阻塞在写上，双方互等 ⇒ 误判超时。
+    #[test]
+    #[cfg(windows)]
+    fn run_with_timeout_handles_large_output() {
+        use std::process::Command;
+        use std::time::Duration;
+
+        // 造 ~200 KiB 输出，远超 64 KiB 管道缓冲
+        let mut cmd = Command::new("cmd");
+        cmd.args([
+            "/c",
+            "for /L %i in (1,1,5000) do @echo 0123456789012345678901234567890123456789",
+        ])
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+
+        let r = run_with_timeout(&mut cmd, Duration::from_secs(20));
+        let out = r.expect("启动应成功").expect("大输出不该被误判为超时");
+        assert!(
+            out.stdout.len() > 64 * 1024,
+            "应读到超过管道缓冲的数据，实际 {} 字节",
+            out.stdout.len()
+        );
+    }
+
     #[test]
     fn query_is_always_the_last_argument() {
         let a = build_es_args(100, None, "-- -setup");
