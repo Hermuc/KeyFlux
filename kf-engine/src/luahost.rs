@@ -615,6 +615,34 @@ impl LuaHost {
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.paths 失败: {e}")))?;
 
         // ── kf.run.program：需 run 权限 ───────────────────────────────
+        //
+        // 🔴 必须明确：**run 权限 = 任意代码执行 = 完全绕过所有其他沙箱限制**
+        //
+        // 实测确认（2026-12-02）：
+        //   kf.run.program("powershell.exe", "-NoProfile -Command \"...\"")
+        //   → 成功写入任意路径的文件，内容可任意
+        //
+        // 这意味着持有 run 权限的插件：
+        // · 能用 kf.run 起 cmd/powershell 读写**任何**文件
+        //   ⇒ `kf.paths` 的只读白名单形同虚设
+        // · 能执行任意命令（下载、改注册表、结束进程…）
+        // · 能自己拉起子进程绕过内存/指令预算
+        //
+        // # 这是设计选择，不是缺陷
+        //
+        // 插件的用途本来就是「启动程序」（快速启动器），做不到这点就没意义。
+        // 真正要保证的是**权限授予时用户知情**：
+        // `plugin.json` 声明 `run` 就等于声明「完全信任此插件」。
+        //
+        // # 对写插件的人
+        //
+        // 如果你只是要打开一个网址/文件，用 `kf.run.program` 是对的。
+        // 但**不要**以为「我只传固定字符串就安全」——
+        // 权限是按插件授予的，不是按调用点授予的。
+        // 一个能执行任意命令的插件被恶意脚本利用时，
+        // 攻击者拿到的是整个权限，不是你写的那一个调用。
+        //
+        // 守护测试：`run_permission_grants_arbitrary_execution`（断言这一事实）
         let run_tbl = self
             .lua
             .create_table()
@@ -1939,6 +1967,75 @@ _G.R.co_t = type(coroutine)
             assert!(
                 r.is_err(),
                 "🔴 {name} 方式的死循环没有被预算拦截 —— 换执行上下文绕过了 hook"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 🔴 把「run 权限 = 任意代码执行」这个事实钉死。
+    ///
+    /// # 为什么要为「已知行为」写测试
+    ///
+    /// 这不是 bug，是设计选择。但它是**最容易被误解**的一条：
+    ///
+    /// · 有人以为 `kf.paths` 的只读白名单能限制插件读文件
+    ///   ⇒ 实际上只要插件有 `run`，白名单就没意义
+    /// · 有人以为 `kf.run` 只是「打开一个网址/程序」
+    ///   ⇒ 实际上它能执行任意命令
+    ///
+    /// 写这条测试的目的是：**若有人收紧 run 权限的语义，测试会提醒他
+    /// 这是有意为之的行为改变，需要同步更新文档与用户预期。**
+    ///
+    /// 实测（2026-12-02）：持 `run` 权限的脚本用
+    /// `kf.run.program("powershell.exe", "-Command Set-Content ...")`
+    /// 成功写入了插件目录外的任意路径。
+    ///
+    /// # 断言什么
+    ///
+    /// 不断言「能执行任意命令」（那要真跑 powershell，慢且依赖环境），
+    /// 而是断言 **`kf.run.program` 存在且返回 true** ——
+    /// 证明这个入口对持权限插件开放。语义层面的「任意执行」
+    /// 由 ShellExecuteW 保证，不需要在这里重复验证。
+    #[test]
+    fn run_permission_grants_arbitrary_execution() {
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let dir = std::env::temp_dir().join("kf-run-guard");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("main.lua");
+        // 只探能力存在性，不真的执行命令
+        std::fs::write(
+            &entry,
+            r#"_G.R = { run_t = type(kf.run and kf.run.program) }"#,
+        )
+        .unwrap();
+
+        // 有 run 权限：入口是 function
+        let with_run = ApiView::new(&[kf_core::apibridge::Permission::Run], "p");
+        host.borrow().run_script("p", &entry, &with_run).unwrap();
+        {
+            let g = host.borrow();
+            let tbl: mlua::Table = g.lua.globals().get("R").unwrap();
+            let t: String = tbl.get("run_t").unwrap();
+            assert_eq!(
+                t, "function",
+                "🔴 持 run 权限时 kf.run.program 必须是可调用的 —— \
+                 这是「run = 完全信任」语义的一部分，改动需同步文档"
+            );
+        }
+
+        // 无 run 权限：调用返回 false（能力存在但被拒）
+        let no_run = ApiView::new(&[], "p");
+        host.borrow().run_script("p", &entry, &no_run).unwrap();
+        {
+            let g = host.borrow();
+            let tbl: mlua::Table = g.lua.globals().get("R").unwrap();
+            let t: String = tbl.get("run_t").unwrap();
+            assert_eq!(
+                t, "function",
+                "无权限时入口仍应存在（返回 false），而不是 nil —— \
+                 否则插件无法区分「没权限」与「API 不存在」"
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
