@@ -136,7 +136,24 @@ impl Permission {
     ];
 }
 
-/// API 命名空间（`CONTRACTS §3.7`，8 组；`paths` 为 2026-12-02 新增）。
+/// API 命名空间（`CONTRACTS §3.7`，**7 组**；`paths` 为 2026-12-02 新增）。
+///
+/// # 🔴 这里曾写「8 组」，是错的
+///
+/// 2026-12-02 自查：枚举实际只有 7 个变体
+/// （Selection / Window / Run / Send / Config / Events / Paths）。
+///
+/// 文档也是 7：
+/// · `CONTRACTS.md:306` —— 「APIBridge **七**命名空间 L1 委托全部实现」
+/// · `CONTRACTS.md:1208` —— 「**7 项**；…`paths` 为新增的独立命名空间」
+///
+/// 「8」大概率来自把 `Permission`（7 项）与 `Namespace`（7 项）之外
+/// 又数了一遍 `clipboard` —— 但 `clipboard` 是 Permission 的变体，
+/// 映射到 Selection 命名空间，**不是**独立的 Namespace。
+/// 两个枚举都是 7 项，但成员不同：
+/// · Permission: Selection / Clipboard / Window / Run / Settings / Events / Paths
+/// · Namespace : Selection / Window / Run / Send / Config / Events / Paths
+/// 差别在 Clipboard↔Send、Settings↔Config 这两对。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Namespace {
     /// `selection.*` —— 选中文本与文件。
