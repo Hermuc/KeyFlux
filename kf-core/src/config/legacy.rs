@@ -494,6 +494,68 @@ impl LegacyConfig {
         Ok(cfg)
     }
 
+    /// 找出配置里「引擎不认识」的字段名。
+    ///
+    /// # 为什么需要这个
+    ///
+    /// 结构体**没有** `#[serde(deny_unknown_fields)]`（因为 `options` 里有一批
+    /// 只被设置面板使用的字段，引擎不该因它们报错）。代价是：
+    ///
+    /// 用户手改 `config.json` 时若把 `"mouse"` 写成 `"Mouse"` 或 `"mous"`，
+    /// serde 会当作「字段缺失」→ 用 `#[serde(default)]` 的默认值 →
+    /// **改动静默失效，零报错**。
+    ///
+    /// 实测（2026-12-02）：
+    /// ```text
+    /// {"options":{"Mouse":{...}}}  =>  Ok, fastSingle=110（默认值，用户改的被丢了）
+    /// {"options":{"mous":{...}}}   =>  Ok, fastSingle=110
+    /// ```
+    ///
+    /// 本函数把这类字段名收集起来，由调用方决定「警告」还是「忽略」。
+    /// 只检查**顶层**与 `options` 这一层 —— 深层（每个 keymap / 每个动作）
+    /// 的字段数量太多，逐个列出收益低、噪音大。
+    pub fn unknown_top_level_fields(&self) -> Vec<String> {
+        // 已知字段（与结构体定义保持同步；改动结构体时须同步这里）
+        const KNOWN_TOP: &[&str] = &["keymaps", "options", "fileGroups", "selectedAction"];
+        const KNOWN_OPTIONS: &[&str] = &[
+            "windowGroups",
+            "mouse",
+            "scroll",
+            "language",
+            "version",
+            "customMatchTypes",
+            // 以下只被设置面板使用，引擎不读但**合法**，不算未知
+            "hideMatrix",
+            "keyfluxVersion",
+            "commandInputSkin",
+            "pathVariables",
+            "startup",
+            "keyMapping",
+            "keyboardLayout",
+            "plugins",
+            "commandFont",
+        ];
+
+        let mut out = Vec::new();
+        let Some(obj) = self.raw.as_object() else {
+            return out;
+        };
+        for k in obj.keys() {
+            if !KNOWN_TOP.contains(&k.as_str()) {
+                out.push(k.clone());
+            }
+        }
+        if let Some(opts) = obj.get("options").and_then(|v| v.as_object()) {
+            for k in opts.keys() {
+                if !KNOWN_OPTIONS.contains(&k.as_str()) {
+                    out.push(format!("options.{k}"));
+                }
+            }
+        }
+        out.sort();
+        out
+    }
+
     /// 统计叶子字段总数（用于验收「613 字段」）。
     pub fn count_leaves(&self) -> usize {
         fn walk(v: &serde_json::Value) -> usize {
@@ -642,6 +704,51 @@ mod tests {
         assert!(
             cfg.abbr_mode_hotkeys().is_empty(),
             "enable=false 的模式不应产出任何命令"
+        );
+    }
+
+    /// 🔴 拼错的字段名必须能被检测出来 —— 否则用户改动静默失效。
+    ///
+    /// # 这条守护什么
+    ///
+    /// 结构体没有 `deny_unknown_fields`（`options` 里有设置面板专用字段，
+    /// 引擎不该因它们报错）。代价是拼写错误会被 serde 当作「字段缺失」，
+    /// 用默认值填充，**零报错**。
+    ///
+    /// 实测（2026-12-02）：
+    /// ```text
+    /// {"options":{"Mouse":{...}}}  =>  Ok, fastSingle=110（用户改的丢了）
+    /// {"options":{"mous":{...}}}   =>  Ok, fastSingle=110
+    /// ```
+    ///
+    /// `unknown_top_level_fields()` 把这些名字收集出来供调用方告警。
+    #[test]
+    fn misspelled_field_names_are_detected() {
+        // 大小写错
+        let bad_case = r#"{"keymaps":[],"options":{"Mouse":{"fastSingle":"110"}}}"#;
+        let cfg = LegacyConfig::from_json(bad_case).expect("大小写错不应导致解析失败");
+        let unknown = cfg.unknown_top_level_fields();
+        assert!(
+            unknown.contains(&"options.Mouse".to_string()),
+            "🔴 大小写错误的字段名必须被报告，实际: {unknown:?}"
+        );
+
+        // 拼写错
+        let typo = r#"{"keymaps":[],"options":{"mous":{"fastSingle":"110"}}}"#;
+        let cfg = LegacyConfig::from_json(typo).expect("拼写错不应导致解析失败");
+        let unknown = cfg.unknown_top_level_fields();
+        assert!(
+            unknown.contains(&"options.mous".to_string()),
+            "🔴 拼写错误的字段名必须被报告，实际: {unknown:?}"
+        );
+
+        // 正确的配置不应有误报
+        let good = r#"{"keymaps":[],"options":{"mouse":{"fastSingle":"110"},"startup":true}}"#;
+        let cfg = LegacyConfig::from_json(good).expect("正确配置应解析成功");
+        assert!(
+            cfg.unknown_top_level_fields().is_empty(),
+            "✅ 正确配置不应报未知字段，实际: {:?}",
+            cfg.unknown_top_level_fields()
         );
     }
 }

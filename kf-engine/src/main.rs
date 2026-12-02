@@ -1545,6 +1545,27 @@ fn load_config_or_exit(config_path: &str) -> LegacyConfig {
         cfg.keymaps.len(),
         cfg.count_leaves()
     );
+
+    // 🔴 未知字段告警（2026-12-02 自查发现）
+    //
+    // 结构体没有 `deny_unknown_fields`（options 里有设置面板专用字段，
+    // 引擎不该因它们报错），代价是用户手改配置时**拼错字段名会静默失效**：
+    // 把 "mouse" 写成 "Mouse"，serde 当作字段缺失 → 用默认值 → 零报错。
+    //
+    // 这里把不认识的字段名打出来。只警告不退出：
+    // 配置来自设置面板时字段一定合法；手改出错时至少有一条线索。
+    let unknown = cfg.unknown_top_level_fields();
+    if !unknown.is_empty() {
+        eprintln!(
+            "⚠ 配置里有 {} 个引擎不认识的字段（可能是拼写错误，改动静默失效）:",
+            unknown.len()
+        );
+        for f in &unknown {
+            eprintln!("    · {f}");
+        }
+        eprintln!("  （若这些是设置面板专用字段，可忽略本警告）");
+    }
+
     cfg
 }
 
