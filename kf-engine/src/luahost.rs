@@ -2160,6 +2160,65 @@ mod paths_whitelist_tests {
         assert!(r.is_ok(), "白名单内的真实文件必须能读: {hist:?} → {r:?}");
     }
 
+    /// 🔴 白名单条目的**结构**必须合规 —— 不依赖本机是否装了对应产品。
+    ///
+    /// # 这条测什么、**不**测什么
+    ///
+    /// ✅ 测：写法合规 —— 环境变量名、结尾分隔符、无绝对路径/盘符/上跳/连续分隔符。
+    ///    这些错法在**任何机器**上都能抓到，不依赖装了哪个产品。
+    ///
+    /// ❌ **不**测：目录名拼写是否正确。
+    ///
+    /// 实测确认（2026-12-02）：把 `PSReadLine` 改成 `PSReadLineX`，
+    /// 这条测试**通过** —— 因为 `PSReadLineX\\` 的结构完全合规。
+    ///
+    /// # 那么拼写错误靠什么抓
+    ///
+    /// 靠「用真实文件跑一遍」的测试（`reads_real_file_inside_whitelist` 等）。
+    /// 实测：把 PSReadLine 改错后，那两条**确实变红**。
+    ///
+    /// # 🔴 由此暴露的真实缺口
+    ///
+    /// 那类测试依赖**本机装了对应产品**。本机没有 Chrome，所以
+    /// `Google\\Chrome\\User Data\\` 这一条**零覆盖** ——
+    /// 它拼错时没有任何测试会红。
+    ///
+    /// 这个缺口无法用静态断言补上（除非把目录名写死成第二份真源，
+    /// 那样只会让两处一起错）。记录在此，供后续在装了 Chrome 的机器上补验。
+    #[test]
+    fn whitelist_entries_are_structurally_sound() {
+        assert!(!READ_WHITELIST.is_empty(), "白名单不能为空");
+
+        for (env_name, rel) in READ_WHITELIST {
+            // ① 环境变量名必须是我们认识的那两个
+            //
+            // 写错变量名（如 "LOCALAPPATA"）会让 std::env::var_os 返回 None，
+            // 而调用方多半是 `else { continue }` —— 静默跳过，永不生效。
+            assert!(
+                matches!(*env_name, "LOCALAPPDATA" | "APPDATA"),
+                "白名单用了不认识的环境变量 {env_name:?}（只允许 LOCALAPPDATA / APPDATA）"
+            );
+
+            // ② 相对路径必须以分隔符结尾
+            //
+            // 不以 `\\` 结尾会变成**前缀匹配**：`Code\\User` 会命中
+            // `Code\\Username_evil\\` —— 那是白名单逃逸。
+            assert!(
+                rel.ends_with('\\'),
+                "白名单相对路径 {rel:?} 必须以 \\\\ 结尾，否则会误匹配同前缀的其他目录"
+            );
+
+            // ③ 不允许绝对路径、盘符、上跳
+            assert!(
+                !rel.starts_with('\\') && !rel.contains(":") && !rel.contains(".."),
+                "白名单相对路径 {rel:?} 不能是绝对路径、含盘符或含 .."
+            );
+
+            // ④ 不允许空段（`A\\\\B` 这类双分隔符在不同 API 下行为不一致）
+            assert!(!rel.contains("\\\\"), "白名单相对路径 {rel:?} 含连续分隔符");
+        }
+    }
+
     /// 🔴 遍历**全部**白名单项，逐条验证「目录里任一真实文件都能读到」。
     ///
     /// # 为什么需要这条
