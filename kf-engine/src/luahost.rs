@@ -2034,6 +2034,69 @@ mod paths_whitelist_tests {
         assert!(r.is_ok(), "白名单内的真实文件必须能读: {hist:?} → {r:?}");
     }
 
+    /// 🔴 遍历**全部**白名单项，逐条验证「目录里任一真实文件都能读到」。
+    ///
+    /// # 为什么需要这条
+    ///
+    /// 上面 `reads_real_file_inside_whitelist` 只测 PSReadLine 一条。
+    /// 若另外三条前缀写错（少个分隔符、拼错目录名、环境变量用错），
+    /// 它照样绿 —— 而用户装了 Edge/Chrome/VSCode 时会拿到 nil 且查不出原因。
+    ///
+    /// # 为什么不是「目录存在就断言能读」
+    ///
+    /// 目录里的文件不保证都是文本（Edge 的 `*.pma` 是二进制指标文件），
+    /// 也不保证都小于 8 MiB。所以只在**存在可读文本文件时**才断言，
+    /// 否则跳过该项 —— 这条测试要验证的是「前缀匹配对」，不是「目录内容合规」。
+    #[test]
+    fn every_whitelist_entry_matches_its_real_files() {
+        let mut checked = 0;
+        for (env_name, rel) in READ_WHITELIST {
+            let Some(base) = std::env::var_os(env_name) else {
+                continue;
+            };
+            let dir = std::path::Path::new(&base).join(rel);
+            let Ok(rd) = std::fs::read_dir(&dir) else {
+                continue; // 该产品没装 —— 跳过，不算失败
+            };
+            // 找一个「文本、够小」的文件来试
+            let mut probed = false;
+            for entry in rd.flatten().take(20) {
+                let path = entry.path();
+                let Ok(meta) = entry.metadata() else { continue };
+                if !meta.is_file() || meta.len() == 0 || meta.len() > READ_MAX_BYTES {
+                    continue;
+                }
+                let bytes = match std::fs::read(&path) {
+                    Ok(b) => b,
+                    Err(_) => continue,
+                };
+                // 只看能严格解成 UTF-8 的，避免拿二进制文件误判
+                if std::str::from_utf8(&bytes).is_err() {
+                    continue;
+                }
+                let r = read_whitelisted_text(&path.to_string_lossy());
+                assert!(
+                    r.is_ok(),
+                    "白名单项 {env_name}/{rel} 内的真实文件必须能读: {path:?} → {r:?}"
+                );
+                probed = true;
+                checked += 1;
+                break;
+            }
+            if !probed {
+                // 目录在但没找到合适的文本文件 —— 记一笔便于排查，不算失败
+                eprintln!("  [skip] {env_name}/{rel}: 无可探测的文本文件");
+            }
+        }
+        // 🔴 用 2 而不是 1：本机至少有 Edge / PSReadLine / VSCode 三条可用，
+        // 只验证到 1 条说明探测逻辑退化了（比如全都 metadata 失败被 continue）。
+        // 不写死 3/4：CI 上未必装了这些产品，写死会让测试在别的机器上假红。
+        assert!(
+            checked >= 2,
+            "应至少真实验证 2 条白名单项（实际 {checked} 条）—— 只验证到 1 条说明探测逻辑退化"
+        );
+    }
+
     /// 🔴 Windows 路径大小写不敏感，白名单匹配也必须不敏感。
     ///
     /// 实测：`canonicalize` **保留原样大小写**，不会规范化成磁盘真实大小写
