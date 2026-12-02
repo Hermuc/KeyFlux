@@ -102,6 +102,32 @@ fn trim_trailing(s: &str) -> String {
     s.trim_end_matches([' ', '\t', '\r', '\n']).to_string()
 }
 
+/// 写入成功后是否应当清空收集内容。
+///
+/// # 🔴 为什么把它抽成独立函数
+///
+/// 早先这段判定内联在 `join_and_restart` 里，而那个函数要 HWND、会建窗口，
+/// 无法单测。当时写了个「在测试里重新定义一遍同样的逻辑」的测试 ——
+/// 那测的是**测试自己**，生产代码改错它照样绿。
+///
+/// 实测确认（2026-12-02）：把 `join_and_restart` 里的 `if saved` 改回
+/// `if true`（即恢复数据丢失缺陷），那个测试**仍然通过**。
+///
+/// 抽出来之后，测试调的是**真实函数**，改错就会红。
+///
+/// # 语义
+///
+/// - 没有内容可写（`joined_is_empty`）⇒ 视为成功（无事可做，不必保留空列表）
+/// - 有内容且写入成功 ⇒ 可以清空
+/// - 有内容但写入失败 ⇒ **绝不能清空**，否则用户攒的内容永久丢失
+fn should_clear_after_write(joined_is_empty: bool, write_ok: bool) -> bool {
+    if joined_is_empty {
+        true
+    } else {
+        write_ok
+    }
+}
+
 /// 把已收集的行拼起来（AHK 的 `join("`n", list*)`）。
 fn join_lines(lines: &[String]) -> String {
     lines.join("\n")
@@ -207,19 +233,25 @@ fn join_and_restart(hwnd: HWND) {
     // 这是数据丢失，比提示不准严重得多。
     //
     // 现在：写失败就保留内容、如实提示，用户可以重试。
-    let (count, saved) = {
+    let (count, empty, write_ok) = {
         let Ok(lines) = LINES.lock() else { return };
         let joined = join_lines(&lines);
-        let saved = if joined.is_empty() {
-            // 没有内容可写，视为「无事可做」而非失败
+        let empty = joined.is_empty();
+        // 空内容不必写剪贴板（写了也是空的，还会把用户原有剪贴板冲掉）。
+        let write_ok = if empty {
             true
         } else {
             write_clipboard_text(&joined)
         };
-        (lines.len(), saved)
+        (lines.len(), empty, write_ok)
     };
 
     // 只在写成功（或本来就没内容）时清空。
+    //
+    // 判定走 `should_clear_after_write`（独立函数，可单测）——
+    // 内联写法曾让测试无法覆盖真实逻辑（测试里重写一遍同样逻辑，
+    // 生产代码改错它照样绿）。
+    let saved = should_clear_after_write(empty, write_ok);
     if saved {
         if let Ok(mut lines) = LINES.lock() {
             lines.clear();
@@ -427,19 +459,19 @@ mod tests {
     /// 用一个纯函数表达这条不变量，避免测试依赖 Win32 环境。
     #[test]
     fn empty_content_counts_as_saved_but_write_failure_does_not() {
-        // 模拟 join_and_restart 里的判定：空内容 → 无需写入 → 视为成功
-        fn should_clear(joined_is_empty: bool, write_ok: bool) -> bool {
-            if joined_is_empty {
-                true
-            } else {
-                write_ok
-            }
-        }
-        assert!(should_clear(true, false), "空内容应视为成功（无事可做）");
-        assert!(should_clear(true, true), "空内容应视为成功");
-        assert!(should_clear(false, true), "写入成功才清空");
+        // 🔴 调的是**生产函数**，不是测试内部重写一遍的逻辑。
+        //
+        // 早先这测试里自己定义了 should_clear 再断言它 —— 那测的是测试自己。
+        // 实测：把 join_and_restart 的 `if saved` 改回 `if true`，
+        // 旧版本测试仍然通过。
         assert!(
-            !should_clear(false, false),
+            should_clear_after_write(true, false),
+            "空内容应视为成功（无事可做）"
+        );
+        assert!(should_clear_after_write(true, true), "空内容应视为成功");
+        assert!(should_clear_after_write(false, true), "写入成功才清空");
+        assert!(
+            !should_clear_after_write(false, false),
             "🔴 写入失败时必须保留内容，否则用户数据永久丢失"
         );
     }
