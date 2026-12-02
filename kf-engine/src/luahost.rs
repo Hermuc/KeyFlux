@@ -1202,6 +1202,22 @@ impl LuaHost {
         script_path: &std::path::Path,
         api: &ApiView,
     ) -> Result<LoadedPlugin, LuaError> {
+        // 🔴 单实例多插件：`_G` 的元表也必须**每次清空**（2026-12-02 实测发现）
+        //
+        // 插件 A 执行 `setmetatable(_G, {__index = ...})` 之后，
+        // 插件 B 里任何**未定义的全局变量**都会返回 A 的值 ——
+        // 实测确认：
+        //     A: setmetatable(_G, {__index = function() return "FROM_PLUGIN_A" end})
+        //     B: SOME_UNDEFINED_GLOBAL_XYZ  →  "FROM_PLUGIN_A"
+        //
+        // 这是**跨插件污染**，与「权限不泄漏」同一类问题：
+        // 单实例多插件靠「每次重建 kf 表」来隔离，但 `_G` 的元表不在重建范围内。
+        //
+        // 清成 nil 而不是拒绝 setmetatable：
+        // · 拒绝 setmetatable 会误伤插件对自己表的正常使用
+        // · 清空元表只影响「全局未定义变量」这一种用法，代价最小
+        let _ = self.lua.globals().set_metatable(None::<mlua::Table>);
+
         // 🔴 单实例多插件：能力表必须**按当前插件的权限重建**。
         //    只建一次会让先加载的插件决定后加载插件的权限 —— 静默越权。
         //    重建是幂等的（整体覆盖 kf 表），成本是一次表构造。
@@ -1734,6 +1750,58 @@ _G.R.require_t = type(require)
             "load 应保留（只吃字符串，不碰文件系统）"
         );
         assert_eq!(require_t, "function", "require 应保留（受限实现）");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 🔴 `_G` 元表必须每次清空 —— 否则插件间互相污染。
+    ///
+    /// # 这条守护什么
+    ///
+    /// 单实例多插件靠「每次 `run_script` 重建 `kf` 表」隔离权限，
+    /// 但 `_G` 的**元表**不在重建范围内。实测（2026-12-02）：
+    ///
+    /// ```text
+    /// 插件 A: setmetatable(_G, {__index = function() return "FROM_PLUGIN_A" end})
+    /// 插件 B: SOME_UNDEFINED_GLOBAL_XYZ  →  "FROM_PLUGIN_A"   ← 污染了
+    /// ```
+    ///
+    /// 后果：A 能让 B 的每个**拼写错误**的变量静默拿到一个非 nil 值，
+    /// B 的 `if x == nil then` 判断全部失效 —— 这类 bug 极难排查。
+    ///
+    /// # 为什么清元表而不是禁止 setmetatable
+    ///
+    /// 插件对自己创建的表用 setmetatable 是正常需求（OOP 写法）。
+    /// 只清 `_G` 这一处，代价最小、误伤最少。
+    #[test]
+    fn global_metatable_does_not_leak_between_plugins() {
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let dir = std::env::temp_dir().join("kf-meta-guard");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let a = dir.join("a.lua");
+        std::fs::write(
+            &a,
+            r#"setmetatable(_G, {__index = function() return "FROM_PLUGIN_A" end})"#,
+        )
+        .unwrap();
+        let b = dir.join("b.lua");
+        std::fs::write(&b, r#"_G.B_RESULT = tostring(SOME_UNDEFINED_GLOBAL_XYZ)"#).unwrap();
+
+        host.borrow()
+            .run_script("plugin_a", &a, &ApiView::new(&[], "plugin_a"))
+            .unwrap();
+        host.borrow()
+            .run_script("plugin_b", &b, &ApiView::new(&[], "plugin_b"))
+            .unwrap();
+
+        let g = host.borrow();
+        let res: String = g.lua.globals().get("B_RESULT").unwrap_or_default();
+        assert_eq!(
+            res, "nil",
+            "🔴 插件 A 污染了 _G 元表，插件 B 的未定义全局变成了 {res:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
