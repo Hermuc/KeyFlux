@@ -30,6 +30,30 @@
 
 ---
 
+## A2. 主循环阻塞（热键全失效）
+
+引擎的按键循环是**单线程**：`invoke_action`（`main.rs:2426`）与热键分发跑在
+`main()` 的主循环里，没有 `thread::spawn` 包裹。任何一次同步阻塞的
+子进程调用，都会让**所有热键停摆**，用户只能杀进程。
+
+| # | 症状 | 根因 | 防线 |
+|---|---|---|---|
+| A2-1 | 结果多时反而报「查询失败/超时」 | 在 `try_wait` 返回 `Some` 之后才 `read_to_end`。Windows 管道缓冲约 64 KiB，子进程输出超过它就**阻塞在写上**，永远不退出 ⇒ 轮询永远 `None` ⇒ 误判超时 | `esearch::run_with_timeout`：spawn 后**立刻**起读线程消费管道，主线程只轮询退出状态。守护测试 `run_with_timeout_handles_large_output` |
+| A2-2 | Everything 重建索引时引擎假死 | `query_es_sorted` 用 `cmd.output()`，无超时 | 同上，`ES_TIMEOUT` = 3s（正常实测 121~136ms，20 倍余量） |
+| A2-3 | 亮度调节时短暂无响应 | `brightness::run_pwsh` 起 `pwsh` 跑 WMI，**无超时**。pwsh 启动本身 300ms+，WMI 更久 | ⚠️ **尚未修**（见下方「已知未修」） |
+
+**判据**：主循环里的任何子进程调用都必须有超时。契约见
+[CONTRACTS.md](CONTRACTS.md) §「错误隔离 + 阻塞隔离」（回调 ≤50ms，长任务走子进程）。
+
+### 已知未修
+
+- `kf-engine/src/brightness.rs` 的 `run_pwsh`（`wmi_set` / `detect`）无超时。
+  调用链：`subcommands.rs:60` → 动作执行 → 主循环。
+- `kf.paths.read_text` 读 8 MiB 实测 44.57ms，接近可感知阈值；
+  若 AppData 被重定向到网络盘可能达数秒。需要异步化（接口变更），本轮未做。
+
+---
+
 ## B. 「假绿」判读
 
 本地全绿、CI 红（或反之），且原因与代码无关 —— 全部是**证据链**问题，不是实现问题。

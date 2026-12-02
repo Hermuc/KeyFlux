@@ -150,11 +150,17 @@ fn guess_plugin_es_paths(from: &Path) -> Vec<PathBuf> {
 pub fn is_everything_running() -> bool {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-    let Ok(out) = std::process::Command::new("tasklist")
-        .args(["/FI", "IMAGENAME eq Everything.exe", "/NH", "/FO", "CSV"])
+    let mut cmd = std::process::Command::new("tasklist");
+    cmd.args(["/FI", "IMAGENAME eq Everything.exe", "/NH", "/FO", "CSV"])
         .creation_flags(CREATE_NO_WINDOW)
-        .output()
-    else {
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    // 同样走 run_with_timeout：这条也在主循环里（kf.everything.ensure_running）。
+    // tasklist 正常 50ms 内返回，但系统负载高时可能卡住 —— 没有理由为它
+    // 留一个「无限等待」的口子。超时按 false（当作未运行）处理，
+    // 上层会尝试拉起，最坏结果是多启动一个已存在的进程（Everything 自己会去重）。
+    let Ok(Some(out)) = run_with_timeout(&mut cmd, ES_TIMEOUT) else {
         return false;
     };
     String::from_utf8_lossy(&out.stdout).contains("Everything.exe")
