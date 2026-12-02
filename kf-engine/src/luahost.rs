@@ -48,11 +48,28 @@ use kf_core::pluginmgr::PendingAction;
 
 /// 单次调用的指令数上限。
 ///
-/// # 这个数字怎么来的
+/// # 实测标定（2026-12-02）
 ///
-/// **初始值，未标定**。设计意图是「让正常脚本跑得完，让死循环在毫秒级被打断」。
-/// 主循环每轮 `sleep(5ms)`，所以单次动作应控制在个位数毫秒内。
-/// 实测标定留到有真实插件后（设计文档 M2 验收项）。
+/// | 场景 | 指令数 | 耗时 |
+/// |---|---|---|
+/// | 真实插件典型操作（200 条历史排序 + 取前 20） | 10,000 | 619 µs |
+/// | **本上限（死循环被拦截处）** | **2,000,000** | **18.5 ms** |
+///
+/// 余量 **200×** —— 足以容纳更重的真实场景（如遍历 1000 条 Everything 结果），
+/// 又能在失控脚本跑飞时于 18.5ms 内打断。
+///
+/// # 🔴 这里曾写「让死循环在毫秒级被打断」
+///
+/// 实测是 **18.5ms**，不是个位数毫秒。主循环 `sleep(5ms)` 一轮，
+/// 所以最坏情况是 **3.7 轮延迟**（约 18.5ms 的按键延迟）。
+///
+/// 这个延迟可接受（钩子线程不受影响，Lua 按设计不在钩子内），
+/// 但**不能声称「毫秒级」** —— 那是把 18.5 说成 1~2 的误导。
+///
+/// 若将来要收紧：先把上面的 10,000 基准换成**真实最重操作**的指令数，
+/// 再按 10~20× 余量定新值。别凭感觉改。
+///
+/// 守护测试：`default_budget_interrupts_in_bounded_time`
 pub const DEFAULT_MAX_INSTRUCTIONS: u64 = 2_000_000;
 
 /// 单实例内存上限（字节）。
@@ -1497,6 +1514,45 @@ mod tests {
         assert!(
             msg.contains("指令数超限"),
             "错误信息应指出超限，实际: {msg}"
+        );
+    }
+
+    /// 🔴 默认预算下，死循环必须在**有界时间**内被打断。
+    ///
+    /// # 这条守护什么
+    ///
+    /// `DEFAULT_MAX_INSTRUCTIONS = 2_000_000` 的注释写着实测 18.5ms。
+    /// 没有测试守着的话，这个值被人调大 10 倍（变成 185ms）也不会有人发现 ——
+    /// 直到用户抱怨「按热键偶尔卡一下」。
+    ///
+    /// # 为什么上界取 100ms 而不是 20ms
+    ///
+    /// 实测 18.5ms，但 CI 机器可能慢 2–3 倍，debug 构建还会更慢。
+    /// 100ms 是「用户明显能感觉到卡顿」的量级 ——
+    /// 越过它就说明预算失控，而不是机器慢。
+    ///
+    /// 这条**不**断言精确耗时（那会假红），只断言「没失控」。
+    #[test]
+    fn default_budget_interrupts_in_bounded_time() {
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let p = tmp_script(
+            "bounded.lua",
+            r#"kf.action("spin", function() local i = 0 while true do i = i + 1 end end)"#,
+        );
+        let api = ApiView::new(&[], "p");
+        let loaded = host.borrow().run_script("p", &p, &api).unwrap();
+        let mut actions = loaded.actions;
+
+        let t0 = std::time::Instant::now();
+        let r = (actions[0].run)();
+        let elapsed = t0.elapsed();
+
+        assert!(r.is_err(), "死循环必须被拦截");
+        assert!(
+            elapsed < std::time::Duration::from_millis(100),
+            "默认预算打断了死循环，但耗时 {elapsed:?} 超过 100ms —— \
+             预算可能被调大，或钩子计数器失效（注释标定值是 18.5ms）"
         );
     }
 
