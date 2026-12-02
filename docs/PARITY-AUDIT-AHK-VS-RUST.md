@@ -1,6 +1,30 @@
 # KeyFlux：AHK 旧版 ↔ Rust 重构版 一一对应核对报告
 
+> ## ⚠️ 这是一份**历史快照**，不是当前状态
+>
 > 生成于 2026-11-29。**只读审计，未改动任何源码、未构建、未部署。**
+>
+> **第一章「高危清单」的 11 条已全部修复**（2026-12-02 逐条复核）：
+>
+> | 条目 | 现状 | 复核证据 |
+> |---|---|---|
+> | T6-01 修饰键永久按下 | ✅ 已修 | `winexec.rs:2585` 有 `release_modifier`，8 处引用 |
+> | T4-02 鼠标双倍位移 | ✅ 已修 | `main.rs:2395` 移动类动作经 `hold_kind_of` 判定后跳过 ACTIONS 通道 |
+> | T9-01 LegacyAction 缺 actionId | ✅ 已修 | `app/messages.rs:142` 有 `action_id`；`generator/actions.rs:405` 生成 `PluginAction(pid, aid)` |
+> | SA-01 选中动作 4/11 | ✅ 已修 | `selectedaction.rs:483` 支持 open_url/open_path/magnet_download/open_bilibili |
+> | SA-02 路径不加引号 | ✅ 已修 | `selectedaction.rs:508` 过 `quote_if_space` |
+> | SA-03 `%selected%` 传空串 | ✅ 已修 | `selectedaction.rs:528` `substitute_selected` |
+> | HK-11 命令框不能输中文 | ✅ 已修 | `unlock_for_search` 4 处引用 |
+> | HK-16 提示窗浅青 | ✅ 已修 | `tipwin.rs:63` 统一用 `TIP_BACK_COLOR` |
+> | HK-26 动作 panic 静默死 | ✅ 已修 | `paniclog.rs:82` 有 `set_panic_hook` |
+> | HK-03 候选列表纯展示 | ✅ 已修 | `esession.rs:246-249` 有 `OpenSelected` / `Move(±1)` 的键映射 |
+> | ESE-02 seed 采集缺失 | ✅ 已修 | `esearchcmd.rs:603` `seed_from_selection` |
+>
+> **第二章的 191 条差异表同理** —— 它是审计当日的静态阅读结果，此后已修若干。
+> 引用本报告的任一条目前，**先到代码里核实**，别把它当现状。
+>
+> 保留这份报告的价值在于：它记录了「当时哪里不对、为什么不对」，
+> 而不是「现在哪里还不对」。
 > 判据：用户要求「**绝对的一一对应**」—— 找的是 MISSING / SEMANTIC / EXTRA / DEAD，不是「有没有实现」。
 > 与仓库已有的 `docs/GAP-AUDIT.md` 的分工：那份回答「Rust 有没有实现」，本报告回答「两边行为是否等价」。
 
