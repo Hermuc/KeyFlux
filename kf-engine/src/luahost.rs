@@ -221,7 +221,22 @@ impl LuaHost {
         // 沙箱：移除默认已加载的危险库。
         // 🔴 移除 package 会连带失去 require —— M2 阶段插件不跨文件 require，
         //    所以先接受；M3 会自行注入受限 require。
-        for name in ["os", "io", "package"] {
+        // 🔴 dofile / loadfile 必须一起移除（2026-12-02 实测发现遗漏）
+        //
+        // 它们能读取并执行**任意路径**的 Lua 文件，完全绕过 require 的
+        // 路径穿越防护（require 有 `..` / 盘符 / 绝对路径检查，这两个没有）。
+        //
+        // 实测（probe_dofile_escape）：
+        //   loadfile("C:\\Temp\\secret.lua")  → 成功，_G.STOLEN = "LEAKED"
+        //   dofile("C:\\Temp\\secret.lua")    → 成功
+        //
+        // 也就是说：移除了 os/io/package 之后，沙箱**仍然能被读任意文件**。
+        // 这对「kf.paths 只允许白名单」的设计是直接否定 ——
+        // 插件用 loadfile 就能读到白名单外的任何文本（只要目标是合法 Lua 语法，
+        // 或者用 load 包一层）。
+        //
+        // load（字符串）保留：它不碰文件系统，插件用它做动态代码是合理需求。
+        for name in ["os", "io", "package", "dofile", "loadfile"] {
             lua.globals()
                 .set(name, mlua::Value::Nil)
                 .map_err(|e| LuaError::Sandbox(format!("移除 {name} 失败: {e}")))?;
@@ -1660,6 +1675,66 @@ end)
             r.is_ok(),
             "1000 条结果（插件真实上限）不应触发内存超限，实际: {r:?}"
         );
+    }
+
+    /// 🔴 dofile / loadfile 必须不可用 —— 它们能读任意路径的 Lua 文件。
+    ///
+    /// # 这条守护什么
+    ///
+    /// 沙箱移除了 `os` / `io` / `package`，但**漏了 `dofile` 与 `loadfile`**
+    /// （2026-12-02 实测发现）。这两个函数直接读文件系统，没有 require 那套
+    /// 路径穿越检查 —— 实测能成功执行插件目录外的任意 `.lua`：
+    ///
+    /// ```text
+    /// loadfile("C:\Temp\secret.lua")()  → _G.STOLEN = "LEAKED"
+    /// dofile("C:\Temp\secret.lua")      → 同样成功
+    /// ```
+    ///
+    /// 这对 `kf.paths` 只允许白名单的设计是直接否定：
+    /// 插件用 loadfile 就能读到白名单外的文件内容
+    /// （只要目标是合法 Lua，或用 `load("return ...")` 包一层）。
+    ///
+    /// # 为什么保留 `load`
+    ///
+    /// `load` 只接受字符串，不碰文件系统 —— 插件用它做动态代码是合理需求，
+    /// 移除会误伤。这里只断言两个**读文件**的入口为 nil。
+    #[test]
+    fn dofile_and_loadfile_are_removed() {
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let dir = std::env::temp_dir().join("kf-dofile-guard");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("main.lua");
+        std::fs::write(
+            &entry,
+            r#"
+_G.R = {}
+_G.R.dofile_t = type(dofile)
+_G.R.loadfile_t = type(loadfile)
+_G.R.load_t = type(load)
+_G.R.require_t = type(require)
+"#,
+        )
+        .unwrap();
+
+        let api = ApiView::new(&[], "p");
+        host.borrow().run_script("p", &entry, &api).unwrap();
+        let g = host.borrow();
+        let tbl: mlua::Table = g.lua.globals().get("R").unwrap();
+        let dofile_t: String = tbl.get("dofile_t").unwrap();
+        let loadfile_t: String = tbl.get("loadfile_t").unwrap();
+        let load_t: String = tbl.get("load_t").unwrap();
+        let require_t: String = tbl.get("require_t").unwrap();
+
+        assert_eq!(dofile_t, "nil", "🔴 dofile 必须移除 —— 它能读任意路径");
+        assert_eq!(loadfile_t, "nil", "🔴 loadfile 必须移除 —— 它能读任意路径");
+        assert_eq!(
+            load_t, "function",
+            "load 应保留（只吃字符串，不碰文件系统）"
+        );
+        assert_eq!(require_t, "function", "require 应保留（受限实现）");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
