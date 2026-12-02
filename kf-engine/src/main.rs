@@ -3478,10 +3478,26 @@ fn main() {
             *last = Some(text);
             lua_tip_deadline = Some(std::time::Instant::now() + LUA_TIP_TTL);
         }
+        // 🔴 到期前先确认「当前显示的仍是我那条」。
+        //
+        // tip / tip_renderer 是**同一实例**，QuickSwitch 的跳转提示
+        // （main.rs:2932 fallback_tip、TipPair.show）也用它们。
+        // 若 QuickSwitch 在我的 TTL 内覆盖了提示，直接 hide 会把**它的**
+        // 提示也收掉 —— 那是别的功能正在显示的内容。
+        //
+        // 所以比对文本：只有当前文本等于我上次显示的那条，才由我负责隐藏。
         if let Some(deadline) = lua_tip_deadline {
             if std::time::Instant::now() >= deadline {
-                let action = tip.hide();
-                kf_core::inputtip::apply(&mut tip_renderer, &action, tip.text());
+                let mine = LAST_LUA_TIP
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if mine.as_deref() == Some(tip.text()) {
+                    let action = tip.hide();
+                    kf_core::inputtip::apply(&mut tip_renderer, &action, tip.text());
+                }
+                // 无论是否由我隐藏，TTL 都到此结束：
+                // 若已被别人覆盖，我这条的展示期已经过去了。
                 lua_tip_deadline = None;
                 // 清掉去重记录：下次同样的提示应该能再显示一次。
                 *LAST_LUA_TIP.lock().unwrap_or_else(|e| e.into_inner()) = None;
