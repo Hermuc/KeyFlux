@@ -221,6 +221,30 @@ impl LuaHost {
         // 沙箱：移除默认已加载的危险库。
         // 🔴 移除 package 会连带失去 require —— M2 阶段插件不跨文件 require，
         //    所以先接受；M3 会自行注入受限 require。
+        // 🔴 coroutine 必须移除（2026-12-02 实测发现预算绕过）
+        //
+        // `Lua::set_hook` 的 hook 是**按线程**设置的，而 `coroutine.create`
+        // 会新建一个 `lua_State`（新线程）—— 那个线程**没有 hook**。
+        //
+        // 实测：在协程里写 `while true do i = i + 1 end`，
+        // 预算设为 1000 指令，测试**跑过 60 秒仍未结束**，只能手动 kill。
+        //
+        // 也就是说：指令预算（`DEFAULT_MAX_INSTRUCTIONS`）对协程完全无效，
+        // 一个插件用 `coroutine` 就能让主循环永久卡死 ——
+        // 而这正是预算机制存在的**唯一目的**。
+        //
+        // # 代价
+        //
+        // 插件失去协程能力。但：
+        // · 当前两个插件（everything_search / quick_switch）都没用协程
+        // · 协程的价值在异步 IO，而沙箱本就没有 IO
+        // · 保留一个能绕过预算的入口，比失去协程严重得多
+        //
+        // 若将来真需要协程，正确做法是给每个新建的 thread 也装同一个 hook，
+        // 而不是放开这个口子。
+        //
+        // 守护测试：`coroutine_is_removed_so_budget_cannot_be_bypassed`
+        //
         // 🔴 dofile / loadfile 必须一起移除（2026-12-02 实测发现遗漏）
         //
         // 它们能读取并执行**任意路径**的 Lua 文件，完全绕过 require 的
@@ -236,7 +260,7 @@ impl LuaHost {
         // 或者用 load 包一层）。
         //
         // load（字符串）保留：它不碰文件系统，插件用它做动态代码是合理需求。
-        for name in ["os", "io", "package", "dofile", "loadfile"] {
+        for name in ["os", "io", "package", "dofile", "loadfile", "coroutine"] {
             lua.globals()
                 .set(name, mlua::Value::Nil)
                 .map_err(|e| LuaError::Sandbox(format!("移除 {name} 失败: {e}")))?;
@@ -1801,6 +1825,53 @@ _G.R.require_t = type(require)
         assert_eq!(
             res, "nil",
             "🔴 插件 A 污染了 _G 元表，插件 B 的未定义全局变成了 {res:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 🔴 `coroutine` 必须移除 —— 它能绕过指令预算。
+    ///
+    /// # 这条守护什么
+    ///
+    /// `Lua::set_hook` 的 hook 是**按线程**设置的，而 `coroutine.create`
+    /// 新建一个 `lua_State` —— 那个线程**没有 hook**。
+    ///
+    /// 实测（2026-12-02）：预算设 1000 指令，在协程里写
+    /// `while true do i = i + 1 end`，测试**跑过 60 秒仍未结束**，
+    /// 只能手动 kill 进程。
+    ///
+    /// 也就是说：一个插件用协程就能让主循环**永久卡死**，
+    /// 而指令预算存在的唯一目的就是防这个。
+    ///
+    /// # 为什么用「符号为 nil」而不是「跑死循环测超时」
+    ///
+    /// 后者一旦回归会让测试套件挂死（正是本轮踩到的坑）。
+    /// 断言符号不存在是确定性的，毫秒级完成。
+    #[test]
+    fn coroutine_is_removed_so_budget_cannot_be_bypassed() {
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let dir = std::env::temp_dir().join("kf-coroutine-guard");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let entry = dir.join("main.lua");
+        std::fs::write(
+            &entry,
+            r#"
+_G.R = {}
+_G.R.co_t = type(coroutine)
+"#,
+        )
+        .unwrap();
+
+        let api = ApiView::new(&[], "p");
+        host.borrow().run_script("p", &entry, &api).unwrap();
+        let g = host.borrow();
+        let tbl: mlua::Table = g.lua.globals().get("R").unwrap();
+        let co_t: String = tbl.get("co_t").unwrap();
+        assert_eq!(
+            co_t, "nil",
+            "🔴 coroutine 必须移除 —— 协程没有指令 hook，能绕过预算让主循环永久卡死"
         );
         let _ = std::fs::remove_dir_all(&dir);
     }
