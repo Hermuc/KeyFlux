@@ -1388,6 +1388,73 @@ mod tests {
 
     // ── M4 权限门控 ────────────────────────────────────────────────
 
+    /// `kf.clipboard.write` 在无 `selection` 权限时返回 false（不抛异常）。
+    ///
+    /// `Permission::Clipboard` 与 `Permission::Selection` 都映射到
+    /// `Namespace::Selection`（`apibridge.rs:95`），所以这里申请哪一个都能过。
+    /// 测试用 `Permission::Clipboard` —— 那是「写剪贴板」语义上的正确声明。
+    #[test]
+    fn clipboard_write_denied_without_permission() {
+        let p = tmp_script(
+            "cb_deny.lua",
+            r#"
+            _G.R_CB = kf.clipboard.write("hello")
+            "#,
+        );
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let api = ApiView::new(&[], "cb_deny");
+        host.borrow().run_script("cb_deny", &p, &api).unwrap();
+
+        let g = host.borrow();
+        assert!(
+            !g.lua.globals().get::<bool>("R_CB").unwrap(),
+            "无权限时 clipboard.write 必须返回 false"
+        );
+    }
+
+    /// `kf.clipboard.write` 有权限时返回 **真实结果**，而不是无条件 true。
+    ///
+    /// # 这条测试守护什么
+    ///
+    /// 早先的实现无条件 `Ok(true)`，于是剪贴板被别的程序占用时
+    /// （`OpenClipboard` 失败，输入法/剪贴板管理器常干这事），
+    /// 插件会把「没写进去」记成「已复制」，用户粘贴时才发现是旧内容。
+    ///
+    /// 这里**不断言一定成功** —— 剪贴板状态取决于运行环境，CI 上可能被占用。
+    /// 只断言「返回值是 bool」且「写成功时读回来确实是那段文字」。
+    #[test]
+    fn clipboard_write_returns_real_result() {
+        let p = tmp_script(
+            "cb_ok.lua",
+            r#"
+            -- 🔴 不能用 os.time()：沙箱移除了 os 库（见 sandbox_removes_os_io_package）。
+            --    这个测试第一版就踩了 —— 反而是沙箱生效的旁证。
+            local marker = "kf-clipboard-probe-fixed"
+            _G.R_CB = kf.clipboard.write(marker)
+            _G.R_MARKER = marker
+            "#,
+        );
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let api = ApiView::new(&[kf_core::apibridge::Permission::Clipboard], "cb_ok");
+        host.borrow().run_script("cb_ok", &p, &api).unwrap();
+
+        let g = host.borrow();
+        let ok: bool = g.lua.globals().get("R_CB").unwrap();
+        let marker: String = g.lua.globals().get("R_MARKER").unwrap();
+        if ok {
+            // 写成功 ⇒ 读回来必须是同一段文字（证明真的写进去了）
+            let back = crate::winexec::read_clipboard_text();
+            assert_eq!(
+                back.as_deref(),
+                Some(marker.as_str()),
+                "write 返回 true 时剪贴板内容必须与写入一致"
+            );
+        }
+        // ok == false 也合法（剪贴板被占用），此时不断言内容
+    }
+
     /// 🔴 核心验收：未申请权限时，能力调用被拒且不抛异常。
     ///
     /// 这条守护的是「静默越权」——判断错了不会崩，会让插件偷偷拿到
@@ -1683,11 +1750,25 @@ fn decode_text(bytes: &[u8]) -> String {
     if bytes.len() >= 3 && bytes[0] == 0xEF && bytes[1] == 0xBB && bytes[2] == 0xBF {
         return String::from_utf8_lossy(&bytes[3..]).into_owned();
     }
-    // 无 BOM：先严格 UTF-8，失败则有损
+    // 无 BOM：直接有损 UTF-8。
     //
-    // 不引第三方 GBK 解码库：多一个依赖只为一个兜底路径不划算，
-    // 而有损 UTF-8 对「读书签 JSON / 读历史文件」这个用途够用 ——
-    // 非法字节变 U+FFFD，JSON 结构仍在，只是个别字符损坏。
+    // # 为什么不用「先严格、失败再兜底」
+    //
+    // `from_utf8_lossy` 对**合法** UTF-8 返回原文，对非法字节替换为 U+FFFD ——
+    // 也就是说「严格失败再走有损」与「直接用有损」**结果完全相同**，
+    // 多一步严格检查不改变任何输出，只会让代码看起来更严谨。
+    //
+    // # 为什么不做 GBK 兜底
+    //
+    // 中文 Windows 上确实可能有 GBK 文件，但：
+    //   · 白名单里 4 个目录的数据格式都是 UTF-8：
+    //     Chromium `Bookmarks`（JSONSerializer 写出）、VSCode `settings.json`、
+    //     PSReadLine 历史（pwsh 7 写 UTF-8；5.1 写 UTF-16，已由上面的 BOM 分支覆盖）
+    //   · 真要支持 GBK 得引第三方 crate（`encoding_rs` 约 1.5 MB），
+    //     为一条**尚未被任何插件使用**的兜底路径不划算
+    //
+    // 若将来真有 GBK 需求，正确做法是引 `encoding_rs` 并在这里加分支，
+    // 而不是靠有损解码「勉强能读」—— 那会让用户看到一堆 U+FFFD 却查不出原因。
     String::from_utf8_lossy(bytes).into_owned()
 }
 
