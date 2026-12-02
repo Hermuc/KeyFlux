@@ -793,6 +793,21 @@ impl LuaHost {
         //
         // 查询与显示分开：同一批结果，插件可能只想拿前 3 条做别的事，
         // 也可能要原样丢给命令框。查询只给数据，显示由 kf.suggest 负责。
+        //
+        // # 🔴 返回两个值：`(rows, err_code)`
+        //
+        // ```lua
+        // local rows, err = kf.everything.query("foo", 50)
+        // if rows == nil then
+        //   if err == "everything-down" then kf.ui.tip("Everything 没在跑")
+        //   elseif err == "es-timeout" then kf.ui.tip("Everything 正忙，稍等")
+        //   end
+        // end
+        // ```
+        //
+        // 只返回 nil 时插件无法区分四种失败，只能笼统说「查询失败」——
+        // 而用户对「没装 Everything」「Everything 没跑」「Everything 正忙」
+        // 要做的事完全不同。错误码与 AHK 的 `ES_ERR_*` 常量逐字相同。
         let ev_tbl = self
             .lua
             .create_table()
@@ -813,7 +828,16 @@ impl LuaHost {
                     crate::hooklog::push(
                         "    · [lua deny] everything.query: 插件未申请 run 权限".to_string(),
                     );
-                    return Ok(mlua::Value::Nil);
+                    // 🔴 失败时返回 (nil, 错误码)，而不是只返回 nil。
+                    //
+                    // 插件原来只能看到 nil，无法区分「没权限 / 找不到 es.exe /
+                    // Everything 没跑 / 超时」—— 而这四件事用户要做的事完全不同。
+                    // 只返回 nil 时插件只能笼统说「查询失败」，用户不知道该等
+                    // 还是该去启动 Everything。
+                    return Ok(mlua::MultiValue::from(vec![
+                        mlua::Value::Nil,
+                        mlua::Value::String(lua.create_string("no-permission")?),
+                    ]));
                 }
                 // es.exe 解析统一走 resolve_plugin_es（与引擎侧同一套回落顺序）。
                 // 🔴 插件自带的 es.exe 必须从 **config 目录** 推，不能从 Everything 路径推。
@@ -835,7 +859,10 @@ impl LuaHost {
                         "    · [lua err] everything.query: 找不到 es.exe（config 目录={:?}）",
                         ev_settings.parent()
                     ));
-                    return Ok(mlua::Value::Nil);
+                    return Ok(mlua::MultiValue::from(vec![
+                        mlua::Value::Nil,
+                        mlua::Value::String(lua.create_string("es-not-found")?),
+                    ]));
                 };
                 let limit = limit.unwrap_or(kf_core::esession::MAX_RESULTS);
 
@@ -844,15 +871,19 @@ impl LuaHost {
                 //    is_folder 决定打开方式（资源管理器 vs 默认程序）。
                 match kf_core::esearch::query_es(&es, &query, limit) {
                     Ok(rows) => {
-                        let t = lua.create_table()?;
+                        let tbl = lua.create_table()?;
                         for (i, (name, path, is_folder)) in rows.iter().enumerate() {
                             let row = lua.create_table()?;
                             row.set("name", name.as_str())?;
                             row.set("path", path.as_str())?;
                             row.set("is_folder", *is_folder)?;
-                            t.set(i + 1, row)?;
+                            tbl.set(i + 1, row)?;
                         }
-                        Ok(mlua::Value::Table(t))
+                        // 成功：第二个返回值为 nil
+                        Ok(mlua::MultiValue::from(vec![
+                            mlua::Value::Table(tbl),
+                            mlua::Value::Nil,
+                        ]))
                     }
                     Err(e) => {
                         // EsError 没有实现 Display，用 Debug。
@@ -860,7 +891,12 @@ impl LuaHost {
                             "    · [lua err] everything.query({query:?}): {e:?}（es={}）",
                             es.display()
                         ));
-                        Ok(mlua::Value::Nil)
+                        // 第二个返回值是 `EsError::code()`，与 AHK 的 ES_ERR_*
+                        // 常量逐字相同（"everything-down" / "es-timeout" / …）。
+                        Ok(mlua::MultiValue::from(vec![
+                            mlua::Value::Nil,
+                            mlua::Value::String(lua.create_string(e.code())?),
+                        ]))
                     }
                 }
             })

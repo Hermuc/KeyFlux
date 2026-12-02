@@ -107,13 +107,28 @@ function M.refresh(query)
   -- 查询前确保 Everything 活着。
   M.ensure_everything()
 
-  local rows = kf.everything.query(query, M.MAX_RESULTS)
+  -- 🔴 取两个返回值：(rows, err)。
+  --
+  -- 只取 rows 也能跑（Lua 丢弃多余返回值），但那样失败时只有一句
+  -- 「查询失败」—— 用户不知道该等还是该去启动 Everything。
+  -- err 与 AHK 的 ES_ERR_* 常量逐字相同。
+  local rows, err = kf.everything.query(query, M.MAX_RESULTS)
   if rows == nil then
     -- 第一次查询可能因为 Everything 刚启动还没连上 IPC 而失败。
     -- 重试一次，仍失败才放弃。
-    rows = kf.everything.query(query, M.MAX_RESULTS)
+    rows, err = kf.everything.query(query, M.MAX_RESULTS)
     if rows == nil then
-      kf.log("查询失败: " .. query)
+      kf.log(("查询失败(%s): %s"):format(err or "unknown", query))
+      -- 按错误码给不同提示：用户要做的事不一样。
+      if err == "everything-down" then
+        kf.ui.tip("Everything 没在运行，已尝试拉起")
+      elseif err == "es-timeout" then
+        kf.ui.tip("Everything 正忙（多半在重建索引），稍后再试")
+      elseif err == "es-not-found" then
+        kf.ui.tip("找不到 es.exe，请检查 Everything 是否安装")
+      elseif err == "no-permission" then
+        kf.ui.tip("插件缺少 run 权限")
+      end
       return 0
     end
   end
