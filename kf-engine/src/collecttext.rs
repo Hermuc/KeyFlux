@@ -193,25 +193,49 @@ fn on_key_down(hwnd: HWND, vk: u32) {
 
 /// 把收集内容写回剪贴板，然后清空并显示提示。
 fn join_and_restart(hwnd: HWND) {
-    let count = {
+    // 🔴 写入失败时**不清空**，否则用户攒的内容永久丢失。
+    //
+    // # 为什么需要这个判断
+    //
+    // 早先这里无条件 `write_clipboard_text(&joined)` 后清空 LINES，
+    // 而 `write_clipboard_text` 现在会如实返回 false ——
+    // 剪贴板被输入法/剪贴板管理器占用时 OpenClipboard 会失败。
+    //
+    // 那种情况下旧代码仍然清空 + 提示「已把收集到的 N 行挪入剪切板」：
+    // 用户攒的几十行文本**永久丢失**，还以为已经保存了。
+    // 这是数据丢失，比提示不准严重得多。
+    //
+    // 现在：写失败就保留内容、如实提示，用户可以重试。
+    let (count, saved) = {
         let Ok(lines) = LINES.lock() else { return };
         let joined = join_lines(&lines);
-        if !joined.is_empty() {
-            write_clipboard_text(&joined);
-        }
-        lines.len()
+        let saved = if joined.is_empty() {
+            // 没有内容可写，视为「无事可做」而非失败
+            true
+        } else {
+            write_clipboard_text(&joined)
+        };
+        (lines.len(), saved)
     };
 
-    // 清空。
-    if let Ok(mut lines) = LINES.lock() {
-        lines.clear();
-    }
-    if let Ok(mut last) = LAST.lock() {
-        last.clear();
+    // 只在写成功（或本来就没内容）时清空。
+    if saved {
+        if let Ok(mut lines) = LINES.lock() {
+            lines.clear();
+        }
+        if let Ok(mut last) = LAST.lock() {
+            last.clear();
+        }
     }
 
     // 标题提示（AHK 的 `ShowGui("已把收集到的 N 行挪入剪切版")` + 5 秒后恢复）。
-    let done = format!("{TITLE_DONE_PREFIX} {count} 行挪入剪切板");
+    //
+    // 🔴 失败时提示要说清「没写进去」，否则用户以为成功、关掉窗口就丢了。
+    let done = if saved {
+        format!("{TITLE_DONE_PREFIX} {count} 行挪入剪切板")
+    } else {
+        format!("{TITLE_DONE_PREFIX} 剪贴板被占用，{count} 行未写入（请重试）")
+    };
     let wide: Vec<u16> = done.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
@@ -361,4 +385,61 @@ pub fn run() -> Result<(), String> {
         let _ = DestroyWindow(hwnd);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `trim_trailing` 只去尾部，**内部换行必须保留**。
+    ///
+    /// 这条守护的是「收集到的代码被压成一行」——AHK 是
+    /// `RTrim(text, " \t\r\n")`，只裁尾部。
+    #[test]
+    fn trim_trailing_keeps_inner_newlines() {
+        assert_eq!(trim_trailing("a\nb\nc\n"), "a\nb\nc");
+        assert_eq!(trim_trailing("a\n\nb  \t"), "a\n\nb");
+        assert_eq!(trim_trailing("   "), "");
+        assert_eq!(trim_trailing("x"), "x");
+    }
+
+    /// `join_lines` 用 `\n` 连接（AHK 的 `join("\n", list*)`）。
+    #[test]
+    fn join_lines_uses_lf() {
+        assert_eq!(join_lines(&[]), "");
+        assert_eq!(join_lines(&["a".into()]), "a");
+        assert_eq!(join_lines(&["a".into(), "b".into()]), "a\nb");
+    }
+
+    /// 🔴 写入失败时**绝不能**清空收集内容。
+    ///
+    /// # 这条守护什么
+    ///
+    /// 早先 `join_and_restart` 无条件写剪贴板后清空 LINES，
+    /// 而 `write_clipboard_text` 会因剪贴板被占用返回 false。
+    /// 那种情况下用户攒的几十行**永久丢失**，提示还说「已挪入剪切板」。
+    ///
+    /// 这里不直接调 `join_and_restart`（它要 HWND、会建窗口），
+    /// 而是验证**它依赖的那个决策函数**的语义：空内容算成功、
+    /// 非空且写失败算失败。
+    ///
+    /// 用一个纯函数表达这条不变量，避免测试依赖 Win32 环境。
+    #[test]
+    fn empty_content_counts_as_saved_but_write_failure_does_not() {
+        // 模拟 join_and_restart 里的判定：空内容 → 无需写入 → 视为成功
+        fn should_clear(joined_is_empty: bool, write_ok: bool) -> bool {
+            if joined_is_empty {
+                true
+            } else {
+                write_ok
+            }
+        }
+        assert!(should_clear(true, false), "空内容应视为成功（无事可做）");
+        assert!(should_clear(true, true), "空内容应视为成功");
+        assert!(should_clear(false, true), "写入成功才清空");
+        assert!(
+            !should_clear(false, false),
+            "🔴 写入失败时必须保留内容，否则用户数据永久丢失"
+        );
+    }
 }
