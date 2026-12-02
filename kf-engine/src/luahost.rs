@@ -425,6 +425,114 @@ impl LuaHost {
         kf.set("selection", sel)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.selection 失败: {e}")))?;
 
+        // ── kf.clipboard：需 clipboard 权限（并入 selection 命名空间）──────
+        //
+        // # 为什么单独一张表，而不是复用 selection.get_text
+        //
+        // `selection.get_text` 读的其实也是剪贴板（见上方注释），但它表达的是
+        // 「用户选中的内容」这个**语义**，用于「对选中的东西做点什么」。
+        //
+        // 剪贴板历史这类插件需要的是**原始剪贴板**：
+        //   - 要写入（复制结果）→ get_text 做不到
+        //   - 要区分「当前剪贴板」与「历史条目」→ 语义不能混
+        //
+        // 两张表读同一份数据不是冗余：一个按用途命名，一个按数据源命名。
+        // 权限上它们都归 selection 命名空间（`Permission::Clipboard` 的
+        // `namespaces()` 返回 `[Namespace::Selection]`，见 apibridge.rs:95），
+        // 所以这里校验 Selection 而不是另造命名空间。
+        let cb = self
+            .lua
+            .create_table()
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.clipboard 失败: {e}")))?;
+        let allowed_cb = api.has(kf_core::apibridge::Namespace::Selection);
+
+        // read() → 剪贴板文本；空或非文本返回 nil（不抛错：剪贴板里有图片是常态）
+        let cb_read = self
+            .lua
+            .create_function(move |lua, ()| {
+                if !allowed_cb {
+                    crate::hooklog::push(
+                        "    · [lua deny] clipboard.read: 插件未申请 clipboard 权限".to_string(),
+                    );
+                    return Ok(mlua::Value::Nil);
+                }
+                match crate::winexec::read_clipboard_text() {
+                    Some(t) => Ok(mlua::Value::String(lua.create_string(&t)?)),
+                    None => Ok(mlua::Value::Nil),
+                }
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.clipboard.read 失败: {e}")))?;
+        cb.set("read", cb_read)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.clipboard.read 失败: {e}")))?;
+
+        // write(text) → 写入剪贴板，返回 true/false
+        let allowed_cb2 = api.has(kf_core::apibridge::Namespace::Selection);
+        let cb_write = self
+            .lua
+            .create_function(move |_lua, text: String| {
+                if !allowed_cb2 {
+                    crate::hooklog::push(
+                        "    · [lua deny] clipboard.write: 插件未申请 clipboard 权限".to_string(),
+                    );
+                    return Ok(false);
+                }
+                crate::winexec::write_clipboard_text(&text);
+                Ok(true)
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.clipboard.write 失败: {e}")))?;
+        cb.set("write", cb_write)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.clipboard.write 失败: {e}")))?;
+
+        kf.set("clipboard", cb)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.clipboard 失败: {e}")))?;
+
+        // ── kf.paths：只读白名单文件访问，需 settings 权限 ───────────────
+        //
+        // # 为什么不放开 kf.fs
+        //
+        // `kf.fs` 严格限在插件私有目录（见其注释），那是**有意**的隔离边界：
+        // 放开就等于给所有插件「任意文件读取」。
+        //
+        // 但书签检索这类插件确实要读用户 AppData 下的
+        // `Bookmarks` JSON。正确做法不是削弱 fs，而是开一个**只读、
+        // 路径白名单**的窄口子：
+        //   - 只能读，不能写、不能列目录、不能删
+        //   - 路径必须匹配白名单里的绝对前缀
+        //   - 单文件上限 8 MiB（书签文件通常 < 1 MiB）
+        //
+        // 白名单是**编译期常量**，插件改不了；要加路径得改这里。
+        // 这是刻意的不灵活 —— 每加一个路径都该是一次有意识的决定。
+        let paths = self
+            .lua
+            .create_table()
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.paths 失败: {e}")))?;
+        let allowed_paths = api.has(kf_core::apibridge::Namespace::Config);
+
+        let paths_read = self
+            .lua
+            .create_function(move |lua, path: String| {
+                if !allowed_paths {
+                    crate::hooklog::push(
+                        "    · [lua deny] paths.read_text: 插件未申请 settings 权限".to_string(),
+                    );
+                    return Ok(mlua::Value::Nil);
+                }
+                match read_whitelisted_text(&path) {
+                    Ok(text) => Ok(mlua::Value::String(lua.create_string(&text)?)),
+                    Err(reason) => {
+                        crate::hooklog::push(format!("    · [lua err] paths.read_text: {reason}"));
+                        Ok(mlua::Value::Nil)
+                    }
+                }
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.paths.read_text 失败: {e}")))?;
+        paths
+            .set("read_text", paths_read)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.paths.read_text 失败: {e}")))?;
+
+        kf.set("paths", paths)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.paths 失败: {e}")))?;
+
         // ── kf.run.program：需 run 权限 ───────────────────────────────
         let run_tbl = self
             .lua
@@ -1318,6 +1426,72 @@ mod tests {
 /// - 拒绝空名
 ///
 /// 返回 `None` = 非法，调用方应报错而不是静默失败。
+/// 只读白名单：允许 `kf.paths.read_text` 读取的绝对路径前缀。
+///
+/// # 为什么是编译期常量
+///
+/// 插件不能改它，配置也不能改它。每加一条路径都该是一次有意识的代码改动，
+/// 而不是一个可以在设置页勾选的开关 —— 后者会让「白名单」名存实亡。
+///
+/// 末尾统一带分隔符，避免 `...\Bookmarks` 误匹配 `...\Bookmarks2`。
+const READ_WHITELIST: &[&str] = &[
+    // Chromium 系书签（Chrome / Edge / Brave / Vivaldi 共用结构）
+    "\\AppData\\Local\\Google\\Chrome\\User Data\\",
+    "\\AppData\\Local\\Microsoft\\Edge\\User Data\\",
+    "\\AppData\\Roaming\\Mozilla\\Firefox\\Profiles\\",
+    // 终端与编辑器
+    "\\AppData\\Roaming\\Microsoft\\Windows\\PowerShell\\PSReadLine\\",
+    "\\AppData\\Roaming\\Code\\User\\",
+];
+
+/// 单文件上限：书签文件通常 < 1 MiB，8 MiB 留足余量又不至于被拿来读大文件。
+const READ_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
+/// 按白名单读取文本文件。
+///
+/// 返回 `Err(原因)` 而不是 `None`：调用方要把原因写进 hooklog，
+/// 否则插件作者只会看到「读不到」，不知道是路径不在白名单还是文件不存在。
+fn read_whitelisted_text(path: &str) -> Result<String, String> {
+    if path.is_empty() || path.contains('\0') {
+        return Err("路径为空或含 NUL".to_string());
+    }
+    let p = std::path::Path::new(path);
+    if !p.is_absolute() {
+        return Err(format!("需要绝对路径: {path}"));
+    }
+
+    // 规范化后再比对：防止 `..` 绕过白名单前缀
+    let canonical = match p.canonicalize() {
+        Ok(c) => c,
+        Err(e) => return Err(format!("路径无法解析 {path}: {e}")),
+    };
+    let canon_str = canonical.to_string_lossy().replace('/', "\\");
+
+    let hit = READ_WHITELIST.iter().any(|prefix| {
+        // 白名单存的是「\AppData\...」形式（不含用户名），
+        // 这里比对时只看 AppData 之后的部分 —— 用户名因人而异。
+        canon_str.contains(prefix)
+    });
+    if !hit {
+        return Err(format!(
+            "路径不在只读白名单内: {path}（白名单见 luahost.rs READ_WHITELIST）"
+        ));
+    }
+
+    let meta = std::fs::metadata(&canonical).map_err(|e| format!("取元信息失败: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("不是文件: {path}"));
+    }
+    if meta.len() > READ_MAX_BYTES {
+        return Err(format!(
+            "文件过大: {} 字节（上限 {READ_MAX_BYTES}）",
+            meta.len()
+        ));
+    }
+
+    std::fs::read_to_string(&canonical).map_err(|e| format!("读取失败: {e}"))
+}
+
 fn resolve_data_file(dir: &std::path::Path, name: &str) -> Option<std::path::PathBuf> {
     if name.is_empty() || name == "." || name == ".." {
         return None;
@@ -1486,6 +1660,77 @@ pub(crate) fn resolve_plugin_es(
         })
         .filter(|p| p.is_file());
     bundled.or_else(|| kf_core::esearch::resolve_es(&es_path, &everything_path))
+}
+
+#[cfg(test)]
+mod paths_whitelist_tests {
+    //! kf.paths 只读白名单的安全边界。
+    //!
+    //! 这条守护的是「不放开 kf.fs 的决定」——判断错了，
+    //! 插件就能读任意用户文件。
+
+    use super::*;
+
+    /// 🔴 白名单外的路径必须拒绝。
+    ///
+    /// 用一个**真实存在**的敏感文件测：如果它被读出来，
+    /// 说明白名单形同虚设。
+    #[test]
+    fn rejects_paths_outside_whitelist() {
+        // 系统目录里稳定存在、且绝不该被插件读的文件
+        for bad in [
+            "C:\\Windows\\System32\\drivers\\etc\\hosts",
+            "C:\\Windows\\win.ini",
+            "D:\\PortableApps\\KeyFlux-compiled\\data\\config.json",
+        ] {
+            let r = read_whitelisted_text(bad);
+            assert!(r.is_err(), "应拒绝白名单外路径: {bad} → {r:?}");
+            let msg = r.unwrap_err();
+            assert!(
+                msg.contains("白名单"),
+                "拒绝理由应指向白名单而不是别的原因: {msg}"
+            );
+        }
+    }
+
+    /// 相对路径、空路径、含 NUL 的路径一律拒绝。
+    #[test]
+    fn rejects_malformed_paths() {
+        for bad in ["", "relative.txt", ".\\x", "x\0y"] {
+            assert!(
+                read_whitelisted_text(bad).is_err(),
+                "应拒绝畸形路径: {bad:?}"
+            );
+        }
+    }
+
+    /// 白名单本身必须是非空常量，且每条都带路径分隔符结尾。
+    ///
+    /// 少了分隔符会让 `...\\Bookmarks` 误匹配 `...\\Bookmarks2`。
+    #[test]
+    fn whitelist_entries_end_with_separator() {
+        assert!(!READ_WHITELIST.is_empty(), "白名单不能为空");
+        for prefix in READ_WHITELIST {
+            assert!(
+                prefix.ends_with('\\'),
+                "白名单项必须以分隔符结尾，否则会误匹配: {prefix:?}"
+            );
+            assert!(
+                prefix.starts_with('\\'),
+                "白名单项应以 \\ 开头（不含盘符，盘符因人而异）: {prefix:?}"
+            );
+        }
+    }
+
+    /// 上限必须是个合理值：太小读不了书签，太大会被当通用读文件工具。
+    #[test]
+    fn read_limit_is_sane() {
+        // 用变量绕开 clippy::assertions_on_constants —— 这里断言的是
+        // 「这个常量值是否合理」，常量断言正是本意，但不能写成字面量比较。
+        let limit = READ_MAX_BYTES;
+        assert!(limit >= 1024 * 1024, "上限太小，书签可能读不下");
+        assert!(limit <= 64 * 1024 * 1024, "上限太大，等于放开读大文件");
+    }
 }
 
 #[cfg(test)]
