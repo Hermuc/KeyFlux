@@ -2144,6 +2144,8 @@ fn main() {
     // 惰性建窗：构造时不创建任何窗口，首次 show 才建。
     let mut tip = kf_core::inputtip::TipState::new();
     let mut tip_renderer = tipwin::WinTipRenderer::with_defaults();
+    // Lua 提示的到期时间（None = 当前没有 Lua 提示在显示）。
+    let mut lua_tip_deadline: Option<std::time::Instant> = None;
     // 🔴 T4-07：鼠标模式的跟随提示窗。
     //
     // 与上面那个**是两套独立实例**：命令框那个显示用户键入的内容，
@@ -3454,8 +3456,19 @@ fn main() {
         // （esession.rs:277 只在检索词**变了**时返回 Refresh），
         // 失败信息相同却会重绘 N 次。输入 10 个字符 = 10 次无谓重绘。
         //
-        // 用一个 static 记住上次显示的文本，相同就跳过。
-        // 注意：只有「成功显示过」才记录，否则失败后会永远跳过。
+        // 🔴 自动隐藏：这个提示窗**没有别的代码会 hide 它**。
+        //
+        // 历史教训（见本文件 2985 行注释）：早先每输入一个字母就无条件 show_tip，
+        // 「跟随鼠标的窗口挂在屏幕上、也没人收」，用户实测反馈
+        // 「天蓝色列表什么鬼，AHK 版根本没有」。
+        //
+        // 我给 Lua 提示接上 show_tip 时差点重演：on_query 每变一个字符触发一次，
+        // 提示显示后没人收 —— 用户输完屏幕上永久挂着一句「Everything 正忙」，
+        // 比不显示更糟（会以为程序卡住）。
+        //
+        // 所以：显示后记一个到期时间，超时自动 hide。
+        // 5 秒是折中：够看清一句话，又不至于挡视线。
+        const LUA_TIP_TTL: Duration = Duration::from_secs(5);
         for text in crate::tiptqueue::take() {
             let mut last = LAST_LUA_TIP.lock().unwrap_or_else(|e| e.into_inner());
             if last.as_deref() == Some(text.as_str()) {
@@ -3463,6 +3476,16 @@ fn main() {
             }
             tipflow::show_tip(&mut tip, &mut tip_renderer, &text, false);
             *last = Some(text);
+            lua_tip_deadline = Some(std::time::Instant::now() + LUA_TIP_TTL);
+        }
+        if let Some(deadline) = lua_tip_deadline {
+            if std::time::Instant::now() >= deadline {
+                let action = tip.hide();
+                kf_core::inputtip::apply(&mut tip_renderer, &action, tip.text());
+                lua_tip_deadline = None;
+                // 清掉去重记录：下次同样的提示应该能再显示一次。
+                *LAST_LUA_TIP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+            }
         }
         std::thread::sleep(Duration::from_millis(5));
     }
