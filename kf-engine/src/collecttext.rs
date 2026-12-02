@@ -424,16 +424,40 @@ pub fn run() -> Result<(), String> {
 mod tests {
     use super::*;
 
-    /// `trim_trailing` 只去尾部，**内部换行必须保留**。
+    /// `trim_trailing` 只去尾部，**内部换行与前导空白都必须保留**。
     ///
-    /// 这条守护的是「收集到的代码被压成一行」——AHK 是
-    /// `RTrim(text, " \t\r\n")`，只裁尾部。
+    /// 这条守护的是「收集到的代码被压成一行 / 缩进丢失」——
+    /// AHK 是 `RTrim(text, " \t\r\n")`，只裁尾部。
+    ///
+    /// # 🔴 为什么必须有「前导空白」用例（2026-12-02 负向对照发现）
+    ///
+    /// 早先四个用例的两端**都只有空白**，于是 `trim()`（两头都裁）
+    /// 与 `trim_end_matches`（只裁尾）**结果完全相同** ——
+    /// 实测：把实现换成 `s.trim()`，这条测试**仍然通过**。
+    ///
+    /// 补上 `"  a\nb"` 这类用例后，`trim()` 会把前导两空格吃掉，
+    /// 断言立即失败。收集模式的核心用途就是**攒代码片段**，
+    /// 缩进被删是真实可见的破坏。
     #[test]
     fn trim_trailing_keeps_inner_newlines() {
         assert_eq!(trim_trailing("a\nb\nc\n"), "a\nb\nc");
         assert_eq!(trim_trailing("a\n\nb  \t"), "a\n\nb");
         assert_eq!(trim_trailing("   "), "");
         assert_eq!(trim_trailing("x"), "x");
+
+        // 🔴 前导空白必须保留（缩进）。这一条是 trim() 与
+        //    trim_end_matches() 唯一能区分开的地方。
+        assert_eq!(
+            trim_trailing("    fn main() {\n        body\n    }"),
+            "    fn main() {\n        body\n    }",
+            "前导缩进必须原样保留 —— 收集模式的主要用途就是攒代码"
+        );
+        assert_eq!(
+            trim_trailing("  a\nb  \n"),
+            "  a\nb",
+            "前导空格保留、尾部空白裁掉"
+        );
+        assert_eq!(trim_trailing("\ta\n"), "\ta", "前导制表符保留");
     }
 
     /// `join_lines` 用 `\n` 连接（AHK 的 `join("\n", list*)`）。
