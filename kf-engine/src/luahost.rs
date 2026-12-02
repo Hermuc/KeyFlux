@@ -424,7 +424,10 @@ impl LuaHost {
             .lua
             .create_function(move |_lua, ()| {
                 if !allowed_sel {
-                    println!("    · [lua deny] selection.get_text: 插件未申请 selection 权限");
+                    crate::hooklog::push(
+                        "    · [lua deny] selection.get_text: 插件未申请 selection 权限"
+                            .to_string(),
+                    );
                     return Ok(mlua::Value::Nil);
                 }
                 match crate::winexec::read_clipboard_text() {
@@ -565,13 +568,17 @@ impl LuaHost {
             .lua
             .create_function(move |_lua, (target, args): (String, Option<String>)| {
                 if !allowed_run {
-                    println!("    · [lua deny] run.program: 插件未申请 run 权限");
+                    crate::hooklog::push(
+                        "    · [lua deny] run.program: 插件未申请 run 权限".to_string(),
+                    );
                     return Ok(false);
                 }
                 match crate::winexec::shell_execute(&target, args.as_deref()) {
                     Ok(()) => Ok(true),
                     Err(e) => {
-                        println!("    · [lua err] run.program({target}) 失败: {e}");
+                        crate::hooklog::push(format!(
+                            "    · [lua err] run.program({target}) 失败: {e}"
+                        ));
                         Ok(false)
                     }
                 }
@@ -595,7 +602,9 @@ impl LuaHost {
             .lua
             .create_function(move |_lua, keys: String| {
                 if !allowed_send {
-                    println!("    · [lua deny] send.keys: 插件未申请 run 权限");
+                    crate::hooklog::push(
+                        "    · [lua deny] send.keys: 插件未申请 run 权限".to_string(),
+                    );
                     return Ok(false);
                 }
                 queue.borrow_mut().push(keys);
@@ -624,7 +633,9 @@ impl LuaHost {
             .lua
             .create_function(move |_lua, key: String| {
                 if !allowed_cfg {
-                    println!("    · [lua deny] config.get: 插件未申请 settings 权限");
+                    crate::hooklog::push(
+                        "    · [lua deny] config.get: 插件未申请 settings 权限".to_string(),
+                    );
                     return Ok(mlua::Value::Nil);
                 }
                 let full_key = format!("{pid}:{key}");
@@ -659,7 +670,10 @@ impl LuaHost {
             .lua
             .create_function(move |_lua, ()| {
                 if !allowed_win {
-                    println!("    · [lua deny] window.is_file_dialog: 插件未申请 window 权限");
+                    crate::hooklog::push(
+                        "    · [lua deny] window.is_file_dialog: 插件未申请 window 权限"
+                            .to_string(),
+                    );
                     return Ok(false);
                 }
                 Ok(crate::pluginhost::current_file_dialog().is_some())
@@ -674,7 +688,9 @@ impl LuaHost {
             .lua
             .create_function(move |_lua, path: String| {
                 if !allowed_win2 {
-                    println!("    · [lua deny] window.jump_to: 插件未申请 window 权限");
+                    crate::hooklog::push(
+                        "    · [lua deny] window.jump_to: 插件未申请 window 权限".to_string(),
+                    );
                     return Ok(false);
                 }
                 let Some(hwnd) = crate::pluginhost::current_file_dialog() else {
@@ -683,7 +699,9 @@ impl LuaHost {
                 match crate::dialoginspector::jump_to(hwnd, &path) {
                     Ok(()) => Ok(true),
                     Err(e) => {
-                        println!("    · [lua err] window.jump_to({path}) 失败: {e:?}");
+                        crate::hooklog::push(format!(
+                            "    · [lua err] window.jump_to({path}) 失败: {e:?}"
+                        ));
                         Ok(false)
                     }
                 }
@@ -1017,7 +1035,7 @@ impl LuaHost {
                     match crate::commandbox::post_results(&payload) {
                         Ok(()) => Ok(true),
                         Err(e) => {
-                            println!("    · [lua err] suggest.show: {e}");
+                            crate::hooklog::push(format!("    · [lua err] suggest.show: {e}"));
                             Ok(false)
                         }
                     }
