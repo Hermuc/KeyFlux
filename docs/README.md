@@ -33,6 +33,8 @@
 | [design-ime-guard.md](./design-ime-guard.md) | 命令框的输入法守卫：何时锁 IME、何时放开 |
 | [design-text-feature-registry.md](./design-text-feature-registry.md) | 内置文本特征注册表，「plain 排除集」为何这样派生 |
 | [ACTION-LIBRARY-DESIGN.md](./ACTION-LIBRARY-DESIGN.md) | 动作库设计：动作类型、参数模型与面板呈现 |
+| [DESIGN-LUA-PLUGIN.md](./DESIGN-LUA-PLUGIN.md) | Lua 插件系统设计：能力层、沙箱、生命周期 |
+| [HANDOFF-LUA-PLUGIN.md](./HANDOFF-LUA-PLUGIN.md) | Lua 插件交接背景：为什么这样做、踩过哪些坑 |
 
 ## 4. 各模块就地面文档
 
@@ -73,14 +75,18 @@
 | [readme.md](../readme.md) | 中文主页：功能、快捷键、安装 |
 | [readme.en.md](../readme.en.md) | 英文版 |
 
-## 8. 审计与清理记录
+## 8. 技术债与审计记录
 
-一次性分析产出，回答「当时查了什么、结论是什么」，不随代码同步维护。
+| 文档 | 状态 | 一句话 |
+|---|---|---|
+| [TECH-DEBT.md](./TECH-DEBT.md) | **权威** | **技术债台账**：已知未解决的问题、影响、现状证据。改相关模块前先查这里有没有待办 |
+| [GAP-AUDIT.md](./GAP-AUDIT.md) | 决策 | 全项目缺口审计：按严重性分级列出「写了没接 / 行为不符 / 死代码」及其证据 |
+| [DEAD-CODE-CLEANUP.md](./DEAD-CODE-CLEANUP.md) | 决策 | 死代码清理清单、判定证据与未决项（含为什么某些"死代码"必须保留） |
+| [PARITY-AUDIT-AHK-VS-RUST.md](./PARITY-AUDIT-AHK-VS-RUST.md) | 决策 | AHK↔Rust 全量对照审计的**问题清单**（T9-02 等编号在此定义，代码注释会引用） |
+| [parity-audit/](./parity-audit/) | 决策 | 上述审计的 5 篇分册：hotkey-system / abbr-input / actions / plugins / ui-build |
 
-| 文档 | 一句话 |
-|---|---|
-| [GAP-AUDIT.md](./GAP-AUDIT.md) | 全项目缺口审计：按严重性分级列出「写了没接 / 行为不符 / 死代码」及其证据 |
-| [DEAD-CODE-CLEANUP.md](./DEAD-CODE-CLEANUP.md) | 死代码清理清单、判定证据与未决项（含为什么某些"死代码"必须保留） |
+> 历史流水（逐文件对照表、三轮复刻核对全文）已于 2026-12-03 合并进 TECH-DEBT.md 后删除，
+> 只保留仍未解决的项与已闭环项的证据。需要原文时用 `git log --diff-filter=D -- docs/` 找回。
 
 ---
 

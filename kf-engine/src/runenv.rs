@@ -151,8 +151,8 @@ impl RunEnv for RealRunEnv {
         // 那个巧合一旦破了（改 WorkDir、或从别处手动启动），26 个动作会一起坏掉，
         // 报错只有「ShellExecute 失败 code 2」。
         //
-        // 裸文件名那一类则从来没有工作过：`ShellExecuteW` 会搜 PATH，但
-        // `App Paths` 那一级完全缺失。
+        // 四级顺序照抄 AHK（`programpath.rs` 顶部有完整说明）：
+        // ① 工作目录 ② 绝对路径 ③ PATH ④ App Paths 注册表。
         let resolved =
             kf_core::programpath::resolve_with(target, &super::pathresolve::WinPathResolver::new());
         if resolved.is_resolved() && resolved.path != target {
