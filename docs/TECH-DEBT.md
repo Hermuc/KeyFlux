@@ -11,27 +11,34 @@
 
 | ID | 问题 | 影响 | 现状证据 |
 |---|---|---|---|
-| TD-01 | `Monitor.ahk` 色彩校准未移植：对比度、Gamma Ramp、RGB Drive/Gain（12 个方法）、显示区尺寸位置（4 个方法） | **当前用户不可见** —— 生产配置对这些能力的引用为 0。但将来要加「调对比度」这类热键时无从接 | `kf-engine/src/brightness.rs` 只覆盖亮度读写；全仓搜 `SetDeviceGammaRamp` 零命中 |
-| TD-02 | `type7` 三个函数未实现：`changeTextStyle` / `WrapSelectedText` / `PasteToPrograms` | **不构成缺口** —— 生产 `config.json` 中这三个名字出现 0 次，是 AHK 侧死代码，无配置入口能触达 | `kf-core/src` 搜三名字零命中；生产配置实测各 0 次 |
-| TD-03 | `type7` 的 `InsertSpaceBetweenZHAndEn` 有实现但生产未使用 | 同上，无用户可见影响 | `kf-core/src/selection.rs` 有实现；生产配置 0 次 |
-
-> TD-02 / TD-03 严格说不是「债」而是「**有意的未移植**」。
-> 保留记录是为了下次审计不再把它们当新缺口重报 —— 2026-11-30 那次就重复报过一次。
+| TD-01 | `Monitor.ahk` 色彩校准未移植：对比度、Gamma Ramp、RGB Drive/Gain（12 个方法）、显示区尺寸位置（4 个方法） | **当前用户不可见** —— 生产配置对这些能力的引用为 0（实测搜 `对比度`/`gamma`/`RGB`/`校准` 均 0 次）。但将来要加「调对比度」这类热键时无从接 | `kf-engine/src/brightness.rs` 只覆盖亮度读写；全仓搜 `SetDeviceGammaRamp` 零命中 |
 
 ---
 
-## 2. 已解决（留档，避免重复排查）
+## 2. 有意的未移植（不是债，不需要处理）
+
+记录在这里的唯一目的：**下次审计不要再把它们当新缺口重报**。
+2026-11-30 那次就重复报过一次。
+
+| ID | 内容 | 为什么不处理 |
+|---|---|---|
+| TD-N1 | `type7` 三个函数未实现：`changeTextStyle` / `WrapSelectedText` / `PasteToPrograms` | 生产 `config.json` 中这三个名字出现 **0 次**，是 AHK 侧死代码，无配置入口能触达。`kf-core/src` 搜三名字零命中 |
+| TD-N2 | `type7` 的 `InsertSpaceBetweenZHAndEn` 有实现但生产未使用 | 同上，生产配置 0 次。实现保留是因为 valueID 29 会调它 |
+
+---
+
+## 3. 已解决（留档，避免重复排查）
 
 | ID | 问题 | 解决方式 | 证据 |
 |---|---|---|---|
 | TD-S1 | `CompleteProgramPath` 四级路径补全曾缺第 ③（PATH）与第 ④（App Paths 注册表）级 | 新增 `kf-engine/src/programpath.rs`，四级顺序照抄 AHK；`runenv.rs` 改为调用它 | `programpath.rs` 含 `ProgramSource::AppPaths` 与对应测试 |
 | TD-S2 | `DialogInspector` 跳转时缺 `SendText` 后的 80ms 等待 —— 会在路径未输完时发 Enter，落到错误目录 | 补 `sleep_ms(80)`，注释标注来源 `DialogInspector.ahk:187` | `dialoginspector.rs:547`；`CONTRACTS.md` DI-01 已登记 |
 | TD-S3 | 提示窗位置不夹紧，鼠标贴屏幕右下角时窗口跑出屏幕 | `place_near` 夹紧到屏幕内 | `CONTRACTS.md` ST-05 已登记 |
-| TD-S4 | 亮度切显示器用取模循环，AHK 是到头就停 | `next_monitor` / `prev_monitor` 改为取模循环 | `CONTRACTS.md:1111` HK-23 已登记 |
+| TD-S4 | 亮度切显示器：**AHK 原实现有越界 bug** —— `currentIndex` 从 1 起、`monCount` 是数量，当 `currentIndex == monCount`（已在最后一个）时条件仍成立，索引变成 `monCount + 1` 读越界元素。且到头就停，用户以为按键坏了 | 改为取模循环：索引恒在 `[0, count)` 内，两个键能遍历全部显示器。**这是有意不照抄**，不是遗漏 | `kf-core/src/brightness.rs` 的 `next_monitor`/`prev_monitor` 文档写明理由；`CONTRACTS.md:1111` HK-23 已登记 |
 
 ---
 
-## 3. 方法论教训
+## 4. 方法论教训
 
 来自 `REPLICATION-AUDIT-2026-11-30.md` 的 §0，值得保留：
 

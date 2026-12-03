@@ -112,7 +112,7 @@
 |---|---|
 | `doc/poc-archive/`（22 篇 + 3 个 PoC 源码） | 迁移 2026-10-06 完成退役；进度流水已被 CONTRACTS/CHANGELOG 覆盖 |
 | `doc/与原版的差异.md` | 停更于 2026-09-10 |
-| `docs/baseline/BEHAVIOR_CHECKLIST.md` | 重构期人工核对清单，已完成使命 |
+| `docs/baseline/`（`BEHAVIOR_CHECKLIST.md` + `MyKeymap.ahk.snapshot`） | 前者是重构期人工核对清单，已完成使命；后者是 AHK 时代入口脚本快照，全仓零引用、构建与 parity 均不使用。目录已整体移除 |
 | `command-input/doc/REWRITE.md` | 作者自标 v1 口径，描述已失真 |
 
 恢复：`git revert 568dc0f`，或 `git checkout c44ddb1 -- doc/poc-archive/`。
