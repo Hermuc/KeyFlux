@@ -164,18 +164,50 @@ pub static REQUEST_EXIT: std::sync::atomic::AtomicBool = std::sync::atomic::Atom
 pub struct RealEngineHost;
 
 impl kf_core::enginehost::EngineHost for RealEngineHost {
+    /// 暂停 / 恢复热键。
+    ///
+    /// # 🔴 必须同时改托盘图标（2026-12-03）
+    ///
+    /// 此前这里只翻 `SUSPENDED` 原子量，**不换托盘图标** ——
+    /// 用热键 `!+'` 暂停时，用户看不出任何变化（引擎是 GUI 子系统，
+    /// `println!` 那行根本看不到）。用户报「希望暂停时托盘图标变灰」。
+    ///
+    /// 托盘菜单那条路径（`main.rs` 的 `TrayCommand::TogglePause`）早就会换，
+    /// 两条路径因此**行为不一致**：菜单暂停图标变灰，热键暂停不变。
+    ///
+    /// 现在两条都走这里：状态 + 图标一起改，不会再漂移。
+    ///
+    /// # 为什么还留着 `SUSPENDED`
+    ///
+    /// 它与 `tray::PAUSED` 是**两个不同语义**：
+    ///
+    /// | 状态 | 语义 | 谁读 |
+    /// |---|---|---|
+    /// | `SUSPENDED` | 热键逻辑挂起（只放行免疫动作） | 钩子里的 `is_suspended()` |
+    /// | `tray::PAUSED` | 托盘 UI 状态（勾选 + 提示文字） | 托盘菜单 |
+    ///
+    /// 托盘菜单暂停时还会把 `INTERCEPT` 置 false（整个钩子放行），
+    /// 热键暂停则保留拦截、只放行免疫动作 —— 两者降级程度不同，
+    /// 但**用户可见效果都是「热键失效」**，所以图标应当一致。
     fn toggle_suspend(&mut self) -> bool {
         use std::sync::atomic::Ordering;
         let now = !SUSPENDED.load(Ordering::SeqCst);
         SUSPENDED.store(now, Ordering::SeqCst);
-        println!(
+
+        // 图标与提示文字跟着走，让状态看得见。
+        crate::tray::set_paused(now);
+        if !crate::tray::set_icon_by_file(if now { "logo2.ico" } else { "logo.ico" }) {
+            crate::hooklog::push("  ! 托盘图标切换失败（图标文件缺失？）".to_string());
+        }
+
+        crate::hooklog::push(format!(
             "  {} KeyFlux",
             if now {
                 "⏸ 已挂起"
             } else {
                 "▶ 已恢复"
             }
-        );
+        ));
         now
     }
 

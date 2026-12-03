@@ -2493,9 +2493,18 @@ fn main() {
                 } else {
                     run_action_by_id(&action_id, &cfg)
                 };
+                // 🔴 必须走 hooklog::push，不能用 println!（2026-12-03）
+                //
+                // release 构建是 windows 子系统（无控制台），`println!` 无处可去，
+                // **不会进日志文件**。用户排查「热键没反应」时日志里只有按键记录，
+                // 看不到「到底执行了没有」—— 我这次就因此误判成「动作从未执行」，
+                // 白白多排查了几轮。
+                //
+                // `hooklog::push` 由主循环取出后同时 `println!` 与 `log.push`，
+                // 两处都有，release 下也能落盘。
                 match outcome {
-                    Ok(()) => println!("  ▶ 执行 [{action_id}] 完成"),
-                    Err(e) => println!("  ✗ 执行 [{action_id}] 失败: {e}"),
+                    Ok(()) => crate::hooklog::push(format!("  ▶ 执行 [{action_id}] 完成")),
+                    Err(e) => crate::hooklog::push(format!("  ✗ 执行 [{action_id}] 失败: {e}")),
                 }
                 // 🔴 T4-07：执行器在鼠标移动后置了「要显示提示窗」的标志，
                 // 在这里真正显示 —— 渲染器只有主循环持有。
@@ -2894,28 +2903,30 @@ fn main() {
         while let Ok(cmd) = tray_rx.try_recv() {
             match cmd {
                 tray::TrayCommand::TogglePause => {
-                    let now_paused = !tray::PAUSED.load(Ordering::Relaxed);
-                    tray::set_paused(now_paused);
-                    // 暂停 = 让钩子原样放行（不拦截），热键暂时失效但打字正常
+                    // 🔴 统一走 `toggle_suspend`，不要再自己拼一遍（2026-12-03）
+                    //
+                    // 这里原先独立实现：翻 `tray::PAUSED` + `INTERCEPT` + 换图标。
+                    // 而热键 `!+'` 走的是 `hosts::RealEngineHost::toggle_suspend`，
+                    // 只翻 `SUSPENDED` **不换图标** —— 两条路径行为不一致：
+                    // 菜单暂停图标变灰，热键暂停毫无视觉反馈（用户报的正是这个）。
+                    //
+                    // 现在两边都调 `toggle_suspend`：状态与图标在**一处**改，
+                    // 不可能再漂移。
+                    //
+                    // `INTERCEPT` 额外置 false 是托盘菜单特有的降级：
+                    // 让钩子完全放行（连模式判断都不做），比热键暂停更彻底。
+                    // 保留这个差异，但图标/提示文字交给 `toggle_suspend`。
+                    use kf_core::enginehost::EngineHost as _;
+                    let now_paused = hosts::RealEngineHost.toggle_suspend();
                     win_impl::INTERCEPT.store(!now_paused, Ordering::SeqCst);
-                    // 🔴 HK-20（2026-11-29 审计）：暂停态换图标，让状态**看得见**。
-                    //
-                    // AHK `Functions.ahk:101` 暂停时 `TraySetIcon("./bin/icons/logo2.ico")`，
-                    // `:105` 恢复时换回 `logo.ico`。
-                    //
-                    // 没有这个，用户按了暂停只看到一行控制台输出 —— 而引擎是 GUI 子系统，
-                    // 那行输出根本看不到。托盘图标是唯一的视觉反馈。
-                    if !tray::set_icon_by_file(if now_paused { "logo2.ico" } else { "logo.ico" }) {
-                        crate::hooklog::push("  ! 托盘图标切换失败（图标文件缺失？）".to_string());
-                    }
-                    println!(
+                    crate::hooklog::push(format!(
                         "  -> {}",
                         if now_paused {
                             "已暂停（热键失效，打字正常）"
                         } else {
                             "已恢复"
                         }
-                    );
+                    ));
                 }
                 tray::TrayCommand::Reload => {
                     println!("  -> 托盘请求重新加载");
