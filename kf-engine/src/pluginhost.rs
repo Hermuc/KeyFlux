@@ -822,6 +822,11 @@ pub fn load_all(
 ) -> LoadReport {
     let mut report = LoadReport::default();
 
+    // 🔴 重新加载前清空检索词回调 —— 否则插件被删除/改名后，
+    //    它的回调仍留在表里，触发时会调到一个已失效的 RegistryKey。
+    //    见 luahost::clear_query_callbacks 的文档。
+    crate::luahost::clear_query_callbacks();
+
     let entries = match std::fs::read_dir(plugins_dir) {
         Ok(e) => e,
         Err(e) => {
@@ -1538,5 +1543,80 @@ mod lua_port_tests {
         assert_eq!(report.loaded.len(), 1, "插件应加载: {report:?}");
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+    // ═══════════════════════════════════════════════════════════
+    // 真实插件目录的端到端加载（动态扫描，不硬编码插件名）
+    // ═══════════════════════════════════════════════════════════
+
+    /// 仓库里 `plugins/examples/*` 的路径。
+    const REAL_PLUGINS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "\\..\\plugins\\examples");
+
+    /// 列出所有含 `plugin.json` 的子目录名（升序）。
+    fn real_plugin_ids() -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(REAL_PLUGINS_DIR) else {
+            return Vec::new();
+        };
+        let mut ids: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter(|e| e.path().join("plugin.json").is_file())
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    /// 🔴 每个真实插件都必须能被引擎加载并注册动作 —— **动态扫描，不硬编码**。
+    ///
+    /// # 为什么必须是动态的
+    ///
+    /// `luahost.rs` 的 `real_plugin_scripts_load_in_sandbox` 用 `include_str!` 硬编码了
+    /// 两个插件的文件名。新增插件**不会**被它覆盖 —— 这正是 2026-12-03
+    /// `sync-plugin-mirror` 硬编码 ID 的同类问题：新加的东西没人守。
+    ///
+    /// 本测试扫描目录，新增插件自动纳入覆盖，不需要改测试代码。
+    ///
+    /// # 为什么放在这里而不是 `tests/`
+    ///
+    /// `kf-engine` 是 bin-only crate（无 `lib.rs`），集成测试引用不到内部模块。
+    /// 加 `lib.rs` 会改动 crate 结构，超出本任务范围。
+    #[test]
+    fn every_real_plugin_loads_and_registers() {
+        let root = std::path::PathBuf::from(REAL_PLUGINS_DIR);
+        if !root.is_dir() {
+            eprintln!("跳过：读不到 {REAL_PLUGINS_DIR}");
+            return;
+        }
+        let ids = real_plugin_ids();
+        assert!(!ids.is_empty(), "plugins/examples 下应至少有一个插件");
+
+        let mut mgr = PluginManager::new();
+        let mut host = EnginePluginHost::new().with_plugins_dir(root.clone());
+        let mut bus = EventBus::new();
+
+        let report = load_all(&root, &mut mgr, &mut host, &mut bus);
+
+        // 每个插件都必须出现在 loaded 里。
+        for id in &ids {
+            assert!(
+                report.loaded.iter().any(|l| l == id),
+                "插件 {id} 未能加载。failed = {:?}",
+                report.failed
+            );
+        }
+        assert!(
+            report.failed.is_empty(),
+            "不该有加载失败：{:?}",
+            report.failed
+        );
+
+        // 每个插件都必须至少注册一个动作。
+        for id in &ids {
+            assert!(
+                report.actions.iter().any(|(pid, _)| pid == id),
+                "插件 {id} 没有注册任何动作。actions = {:?}",
+                report.actions
+            );
+        }
     }
 }

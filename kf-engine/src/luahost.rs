@@ -1182,13 +1182,17 @@ impl LuaHost {
         // 当前实现：回调在**主循环**里执行（不是钩子回调里），
         // 因为 `esearch_poll` 由主循环每轮调用一次。这个边界是安全的，
         // 但 130ms 的查询仍会拖慢一轮主循环 —— 插件应自己控制频率。
+        // 🔴 闭包要捕获 plugin_id，才能按插件分别登记回调。
+        //    多 agent 并行时两个插件都注册 on_query 必须**都生效**，
+        //    不能后者覆盖前者（原实现是全局单槽，后者静默吃掉前者）。
+        let on_query_pid = api.plugin_id().to_string();
         let on_query = self
             .lua
-            .create_function(|lua, f: mlua::Function| {
+            .create_function(move |lua, f: mlua::Function| {
                 let reg: mlua::RegistryKey = lua.create_registry_value(f)?;
-                // 🔴 捕获**注册时**的 kf 表 —— 见 QUERY_CALLBACK 的文档。
+                // 🔴 捕获**注册时**的 kf 表 —— 见 QUERY_CALLBACKS 的文档。
                 let kf_tbl: mlua::Table = lua.globals().get("kf")?;
-                crate::luahost::set_query_callback(reg, kf_tbl);
+                crate::luahost::set_query_callback(&on_query_pid, reg, kf_tbl);
                 Ok(())
             })
             .map_err(|e| LuaError::Sandbox(format!("创建 kf.suggest.on_query 失败: {e}")))?;
@@ -3405,15 +3409,43 @@ thread_local! {
     /// 实测症状（2026-12-01）：候选列表不显示，日志刷
     /// 「查询跳过：Everything 通道: 无」—— 因为 `kf.config.get("everythingPath")`
     /// 被 quick_switch 的闭包执行，读 `quick_switch:everythingPath` = nil。
-    static QUERY_CALLBACK: std::cell::RefCell<Option<(mlua::RegistryKey, mlua::Table)>> =
-        const { std::cell::RefCell::new(None) };
+    static QUERY_CALLBACKS: std::cell::RefCell<Vec<(String, mlua::RegistryKey, mlua::Table)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// 注册检索词变化回调（覆盖旧的）。
-pub(crate) fn set_query_callback(key: mlua::RegistryKey, kf: mlua::Table) {
-    QUERY_CALLBACK.with(|c| {
-        *c.borrow_mut() = Some((key, kf));
+/// 注册检索词变化回调（**按插件 ID 去重**，不同插件互不覆盖）。
+///
+/// # 🔴 为什么是「按插件 ID」而不是「全局单槽」
+///
+/// 原来是 `Option<(key, kf)>` 单槽，注释写着「覆盖旧的」——
+/// 这意味着**两个插件都注册 on_query 时，只有后加载的那个生效**。
+///
+/// 对多 agent 并行开发的直接影响：
+///   agent A 写插件甲（用 on_query 做实时候选），
+///   agent B 写插件乙（也用 on_query），
+///   两者都加载后，**甲的回调静默消失**，用户看不到甲的候选。
+///   而两边的单测、集成测试全绿 —— 因为测试里只有一个插件注册。
+///
+/// 改成 `Vec<(plugin_id, key, kf)>` 后：
+///   · 同一插件重复注册 → 替换自己那条（语义与「覆盖旧的」一致）
+///   · 不同插件注册     → 各自保留，全部触发
+///
+/// 顺序按注册先后，输出稳定。
+pub(crate) fn set_query_callback(plugin_id: &str, key: mlua::RegistryKey, kf: mlua::Table) {
+    QUERY_CALLBACKS.with(|c| {
+        let mut v = c.borrow_mut();
+        // 先移除同名的（同一插件重新注册 = 替换自己）
+        v.retain(|(id, _, _)| id != plugin_id);
+        v.push((plugin_id.to_string(), key, kf));
     });
+}
+
+/// 清空全部回调（`load_all` 重新加载前调用）。
+///
+/// 不清理的话，插件被删除后它的回调仍留在表里，
+/// 触发时会调到一个已失效的 RegistryKey。
+pub(crate) fn clear_query_callbacks() {
+    QUERY_CALLBACKS.with(|c| c.borrow_mut().clear());
 }
 
 /// 触发检索词变化回调。没有注册就什么也不做。
@@ -3423,55 +3455,79 @@ pub(crate) fn set_query_callback(key: mlua::RegistryKey, kf: mlua::Table) {
 pub fn fire_query_callback(text: &str) -> Option<String> {
     let host = current()?;
     let host = host.borrow();
-    QUERY_CALLBACK.with(|c| {
-        let g = c.borrow();
-        let (key, kf_tbl) = g.as_ref()?;
 
-        // 🔴 必须把全局 kf 临时换成**注册者**的，否则回调读到别人的配置。
-        //
-        // # 实测症状（2026-12-01）
-        //
-        // 用户在搜索模式输入字符，候选列表不显示，日志刷：
-        //     查询跳过：Everything 通道: 无（请检查 everythingPath / esPath 设置）
-        //
-        // 但启动时同一段 probe 明明成功打出了 `Everything 通道: gui（...）`。
-        //
-        // # 根因
-        //
-        // 引擎是**单 Lua 实例 + 每插件一个 _ENV**。`run_script` 会把 _ENV
-        // 切成当前插件的，加载完不还原 —— 于是「最后一次 run_script 的插件」
-        // 决定了 _ENV 是谁。
-        //
-        // 加载顺序是 everything_search → quick_switch，所以回调触发时
-        // _ENV 属于 quick_switch：`kf.config.get("everythingPath")` 读的是
-        // **quick_switch 的配置**（没有这个键）⇒ 空 ⇒ 通道判定为「无」。
-        //
-        // # 修法
-        //
-        // 注册时连 _ENV 一起存（见 set_query_callback），触发时切回去，
-        // 调用完还原。这样回调看到的 `kf` 一定是它注册时那个插件的。
+    // 收集所有回调（按注册顺序）。
+    //
+    // 🔴 遍历期间不能持有 borrow，因为回调里可能再次注册/查询 ——
+    //    先把 (id, key, kf) 拷出来，再逐个调。
+    // 把整个 Vec 取出来（take），避免 clone —— RegistryKey 不实现 Clone。
+    // 取完后表是空的；本轮结束后再放回去。
+    let callbacks: Vec<(String, mlua::RegistryKey, mlua::Table)> =
+        QUERY_CALLBACKS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    if callbacks.is_empty() {
+        return None;
+    }
+
+    // 🔴 每个回调都必须看到**它注册时**那个 kf 表。
+    //
+    // # 实测症状（2026-12-01）
+    //
+    // 用户在搜索模式输入字符，候选列表不显示，日志刷：
+    //     查询跳过：Everything 通道: 无（请检查 everythingPath / esPath 设置）
+    //
+    // 但启动时同一段 probe 明明成功打出了 `Everything 通道: gui（...）`。
+    //
+    // # 根因
+    //
+    // `install_kf_api` 每次 run_script 都**重建全局 kf**，后加载插件会覆盖
+    // 先加载插件的 `kf.config.get` 闭包（它捕获了自己的 plugin_id）。
+    // 回调触发时若用全局 kf，读的是**最后加载插件**的配置。
+    //
+    // # 修法
+    //
+    // 注册时连 kf 表一起存（见 set_query_callback），触发时逐个切回去，
+    // 调用完还原。这样每个回调看到的 `kf` 都是它自己那个插件的。
+    let mut errors: Vec<String> = Vec::new();
+    for (id, key, kf_tbl) in &callbacks {
         let prev: mlua::Value = match host.lua.globals().get("kf") {
             Ok(v) => v,
-            Err(e) => return Some(format!("读 kf 失败: {e}")),
+            Err(e) => {
+                errors.push(format!("[{id}] 读 kf 失败: {e}"));
+                continue;
+            }
         };
         if let Err(e) = host.lua.globals().set("kf", kf_tbl.clone()) {
-            return Some(format!("切 kf 失败: {e}"));
+            errors.push(format!("[{id}] 切 kf 失败: {e}"));
+            continue;
         }
 
         let f: mlua::Function = match host.lua.registry_value(key) {
             Ok(f) => f,
-            Err(e) => return Some(format!("取回调失败: {e}")),
+            Err(e) => {
+                errors.push(format!("[{id}] 取回调失败: {e}"));
+                let _ = host.lua.globals().set("kf", prev);
+                continue;
+            }
         };
         let r = f.call::<()>(text.to_string());
 
         // 还原：不还原会让后续所有 Lua 代码都用这个插件的配置表。
         let _ = host.lua.globals().set("kf", prev);
 
-        match r {
-            Ok(()) => None,
-            Err(e) => Some(format!("{e}")),
+        if let Err(e) = r {
+            errors.push(format!("[{id}] {e}"));
         }
-    })
+    }
+
+    // 🔴 一个插件失败不影响其他插件 —— 全部跑完再汇总。
+    // 放回表里（take 出来的要归还，否则下一轮触发就没有回调了）。
+    QUERY_CALLBACKS.with(|c| *c.borrow_mut() = callbacks);
+
+    if errors.is_empty() {
+        None
+    } else {
+        Some(errors.join("; "))
+    }
 }
 
 #[cfg(test)]
@@ -3583,5 +3639,105 @@ mod on_query_tests {
         let g = host.borrow();
         let seen: String = g.lua_handle().globals().get("SEEN").unwrap();
         assert_eq!(seen, "A", "回调应看到注册者的 kf 表，实际看到 {seen}");
+    }
+    /// 🔴 多个插件各自注册 on_query，**必须都生效**（不能后者覆盖前者）。
+    ///
+    /// # 守的是什么
+    ///
+    /// 原实现 `QUERY_CALLBACK: Option<(key, kf)>` 是全局单槽，
+    /// `set_query_callback` 直接覆盖 —— 注释写着「覆盖旧的」。
+    ///
+    /// 对多 agent 并行开发的直接影响：
+    ///   agent A 写插件甲（on_query 做实时候选），
+    ///   agent B 写插件乙（也 on_query），
+    ///   两者都加载后**甲的回调静默消失**，用户看不到甲的候选。
+    ///   而各自的单测全绿 —— 因为测试里只有一个插件注册。
+    ///
+    /// 改成 Vec 后两个回调都会触发。这条测试盯住这个行为。
+    #[test]
+    fn two_plugins_both_receive_query_callback() {
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        clear_query_callbacks();
+
+        // 插件 A：回调里给自己的标记 +1
+        let pa = super::tests::tmp_script(
+            "multi_a.lua",
+            r#"
+            _G.CALLS_A = 0
+            kf.suggest.on_query(function(text)
+                _G.CALLS_A = (_G.CALLS_A or 0) + 1
+            end)
+            "#,
+        );
+        host.borrow()
+            .run_script("multi_a", &pa, &ApiView::new(&[], "multi_a"))
+            .unwrap();
+
+        // 插件 B：同样注册，用自己的计数器
+        let pb = super::tests::tmp_script(
+            "multi_b.lua",
+            r#"
+            _G.CALLS_B = 0
+            kf.suggest.on_query(function(text)
+                _G.CALLS_B = (_G.CALLS_B or 0) + 1
+            end)
+            "#,
+        );
+        host.borrow()
+            .run_script("multi_b", &pb, &ApiView::new(&[], "multi_b"))
+            .unwrap();
+
+        // 触发一次 —— 两个插件都该收到。
+        let err = fire_query_callback("hello");
+        assert!(err.is_none(), "不该有错误：{err:?}");
+
+        let a: i64 = host.borrow().lua.globals().get("CALLS_A").unwrap_or(0);
+        let b: i64 = host.borrow().lua.globals().get("CALLS_B").unwrap_or(0);
+        assert_eq!(a, 1, "插件 A 的回调必须被调用（原单槽实现会漏掉它）");
+        assert_eq!(b, 1, "插件 B 的回调必须被调用");
+
+        clear_query_callbacks();
+    }
+
+    /// 同一插件重复注册 → 只保留最后一次（语义与「覆盖旧的」一致）。
+    #[test]
+    fn same_plugin_reregister_replaces_its_own_callback() {
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        clear_query_callbacks();
+
+        // 第一次注册：计数到 FIRST
+        let p1 = super::tests::tmp_script(
+            "same_v1.lua",
+            r#"
+            _G.FIRST = 0
+            kf.suggest.on_query(function() _G.FIRST = (_G.FIRST or 0) + 1 end)
+            "#,
+        );
+        host.borrow()
+            .run_script("same", &p1, &ApiView::new(&[], "same"))
+            .unwrap();
+
+        // 第二次注册（同 id）：计数到 SECOND
+        let p2 = super::tests::tmp_script(
+            "same_v2.lua",
+            r#"
+            _G.SECOND = 0
+            kf.suggest.on_query(function() _G.SECOND = (_G.SECOND or 0) + 1 end)
+            "#,
+        );
+        host.borrow()
+            .run_script("same", &p2, &ApiView::new(&[], "same"))
+            .unwrap();
+
+        fire_query_callback("x");
+
+        let first: i64 = host.borrow().lua.globals().get("FIRST").unwrap_or(0);
+        let second: i64 = host.borrow().lua.globals().get("SECOND").unwrap_or(0);
+        assert_eq!(first, 0, "旧回调不该再被调用（被自己替换了）");
+        assert_eq!(second, 1, "新回调必须生效");
+
+        clear_query_callbacks();
     }
 }
