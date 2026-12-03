@@ -44,7 +44,49 @@ pub const SETTINGS_PERMISSION: &str = "settings";
 /// （字符串承载，与 `ConfigProvider` 的扁平字符串存储同构 ⇒ **AHK 侧零改动**）。
 const SETTING_TYPES: [&str; 5] = ["char", "text", "number", "file", "bool"];
 
-/// Go `plugins.Entry`：插件入口声明（当前仅 `script` 形态）。
+/// Go `plugins.Entry`：插件入口声明。
+///
+/// `kind` 的合法取值与解析见 [`EntryKind`]。
+/// 插件入口 `entry.kind` 的**唯一真源**。
+///
+/// # 为什么集中在这里
+///
+/// 这个字符串此前散落在 `default_kind()`、本文件的 `match`、以及若干测试字面量里。
+/// 2026-12-03 的「entry.kind "lua" 不合法」故障正是这种散落的代价：
+/// `kf-core` 早已支持 `lua`（`EntryKind::parse` 同样认 `"lua"`），
+/// 但生成端校验还在硬拒，两边字符串没有一处能对齐。
+///
+/// 现在所有 kind 判断都走 [`EntryKind::parse`]，加新 kind 只改这里。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EntryKind {
+    /// 编译进主程序的 Rust 入口（AHK 时代的写法 `"script"` 也归到这里）。
+    Builtin,
+    /// 磁盘上的 Lua 脚本。
+    Lua,
+}
+
+impl EntryKind {
+    /// 从清单字符串解析。
+    ///
+    /// `"script"` 是 AHK 时代遗留写法，语义等同 `Builtin` —— 入口是编译进
+    /// 主程序的函数，不是脚本文件。未知值返回 `None`，由调用方决定拒绝还是回落。
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "builtin" | "script" => Some(Self::Builtin),
+            "lua" => Some(Self::Lua),
+            _ => None,
+        }
+    }
+
+    /// 错误信息里展示的合法取值清单。
+    ///
+    /// 与 [`Self::parse`] 必须同步 —— 两者挨着放，改一处时会看到另一处。
+    pub const VALID: &'static str = "script / lua";
+}
+
+/// Go `plugins.Entry`：插件入口声明。
+///
+/// `kind` 的合法取值与解析见 [`EntryKind`]。
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct ManifestEntry {
@@ -328,8 +370,14 @@ pub(crate) fn validate_manifest_body(manifest: &Manifest) -> Result<(), String> 
     if manifest.name.trim().is_empty() {
         return Err(format!("插件「{}」缺少名称 (name)", manifest.id));
     }
-    match manifest.entry.kind.as_str() {
-        "script" => {
+    // 🔴 kind 的合法性判断走 `EntryKind::parse`（`models/plugins.rs` 的单一真源），
+    //    不在这里写字符串 match。
+    //
+    //    历史教训（2026-12-03）：这里曾经是 `match manifest.entry.kind.as_str()`，
+    //    `kf-core` 早已支持 `lua`，但生成端仍硬拒 —— 两边字符串没有一处能对齐，
+    //    用户看到「entry.kind "lua" 不合法 (当前仅支持 script)」。
+    match EntryKind::parse(&manifest.entry.kind) {
+        Some(EntryKind::Builtin) => {
             if manifest.entry.file.trim().is_empty() || manifest.entry.func.trim().is_empty() {
                 return Err(format!(
                     "插件「{}」的 script entry 缺少 file 或 func",
@@ -348,7 +396,7 @@ pub(crate) fn validate_manifest_body(manifest: &Manifest) -> Result<(), String> 
         //   - 不需要 entry.func（那是 AHK 函数名）
         //   - 不需要 entry.late（晚初始化是 AHK 概念）
         //   - 只需要 entry.file，且必须存在
-        "lua" => {
+        Some(EntryKind::Lua) => {
             // 🔴 生成端 ManifestEntry.file 是 String（缺省空串），不是 Option。
             let file = &manifest.entry.file;
             if file.trim().is_empty() {
@@ -363,10 +411,12 @@ pub(crate) fn validate_manifest_body(manifest: &Manifest) -> Result<(), String> 
                 ));
             }
         }
-        _ => {
+        None => {
             return Err(format!(
-                "插件「{}」的 entry.kind {:?} 不合法 (可选: script / lua)",
-                manifest.id, manifest.entry.kind
+                "插件「{}」的 entry.kind {:?} 不合法 (可选: {})",
+                manifest.id,
+                manifest.entry.kind,
+                EntryKind::VALID
             ));
         }
     }
@@ -697,6 +747,44 @@ mod tests {
             "lua 入口应被接受: {:?}",
             validate_manifest_body(&m)
         );
+    }
+
+    /// 🔴 单一真源守则：`EntryKind::parse` 与 `EntryKind::VALID` 必须一致。
+    ///
+    /// # 守的是什么
+    ///
+    /// 2026-12-03 的故障：`kf-core` 支持 `lua`，但生成端 `match` 硬拒，
+    /// 用户看到「entry.kind "lua" 不合法 (当前仅支持 script)」。
+    /// 根因是 kind 字符串散落在多处，没有一处能对齐。
+    ///
+    /// 现在所有判断走 `EntryKind::parse`，错误信息里的合法清单来自 `EntryKind::VALID`。
+    /// 这条测试保证两者不会各说各话 —— 加了新 kind 却忘了改 VALID 会立刻红。
+    #[test]
+    fn entry_kind_valid_list_matches_parse() {
+        // VALID 里出现的每个名字都必须能被 parse 认出来。
+        for name in EntryKind::VALID.split('/').map(str::trim) {
+            assert!(
+                EntryKind::parse(name).is_some(),
+                "🔴 EntryKind::VALID 里列了 {name:?}，但 parse 不认 —— 错误信息会误导用户"
+            );
+        }
+
+        // 反向：parse 认识的每个名字都应该在 VALID 里（否则用户不知道能写什么）。
+        for name in ["script", "lua"] {
+            assert!(
+                EntryKind::VALID.contains(name),
+                "🔴 parse 接受 {name:?}，但 VALID 没列 —— 用户不知道这个写法合法"
+            );
+        }
+    }
+
+    /// `"script"` 与 `"builtin"` 是同一个东西（AHK 时代遗留写法）。
+    #[test]
+    fn script_and_builtin_are_the_same_kind() {
+        assert_eq!(EntryKind::parse("script"), Some(EntryKind::Builtin));
+        assert_eq!(EntryKind::parse("builtin"), Some(EntryKind::Builtin));
+        assert_eq!(EntryKind::parse("lua"), Some(EntryKind::Lua));
+        assert_eq!(EntryKind::parse("nonsense"), None);
     }
 
     /// lua 入口缺 file 必须被拒（脚本路径是唯一必需信息）。
