@@ -110,6 +110,144 @@ pub fn run(args: &[String]) -> i32 {
     0
 }
 
+// ═══════════════════════════════════════════════════════════════
+// 合法插件目录枚举（P0）
+// ═══════════════════════════════════════════════════════════════
+
+/// 插件 ID 的合法性规则 —— 与 `config-ui-reactor/src/generator/plugins.rs` 的
+/// `ids::lower_ident(id, Some(32))` 保持一致：`^[a-z][a-z0-9_]{0,31}$`。
+///
+/// # 为什么要有单一真源
+///
+/// 2026-12-03 实测：`make sync-plugin-mirror` 曾把两个插件 ID 硬编码在 Makefile 里，
+/// 而 `check-plugins-mirror` 是 `diff` 全目录比对 ⇒ 新增第三个插件后 check 报红，
+/// 但修复命令不处理它，反报 "mirror still out of sync" —— 死锁，无路可走。
+///
+/// 现在两侧共用本函数，口径不可能再分叉。
+pub fn is_valid_plugin_id(name: &str) -> bool {
+    let bytes = name.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    // 首字符必须是 a-z（不接受大写、数字、下划线）。
+    if !bytes[0].is_ascii_lowercase() {
+        return false;
+    }
+    // 其余只允许 a-z 0-9 _。
+    bytes[1..]
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+/// 枚举 `root` 下的**合法插件目录名**（升序）。
+///
+/// 判据（三条全满足）：
+///   1. 是目录
+///   2. 目录内含 `plugin.json`（无清单的不是插件，可能是 `bin/` 之类）
+///   3. 目录名满足 [`is_valid_plugin_id`]
+///
+/// # 为什么不看 `plugin.json` 里的 `id` 字段
+///
+/// 目录名才是磁盘上的真实标识 —— 镜像同步、robocopy 目标路径都按目录名走。
+/// 清单里的 `id` 由加载期校验，与本函数无关。
+///
+/// 返回升序，令输出稳定（目录遍历顺序不保证）。
+pub fn list_plugin_dirs(root: &std::path::Path) -> Vec<String> {
+    let Ok(entries) = fs::read_dir(root) else {
+        return Vec::new();
+    };
+    let mut ids: Vec<String> = entries
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter(|e| e.path().join("plugin.json").is_file())
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter(|name| is_valid_plugin_id(name))
+        .collect();
+    ids.sort();
+    ids
+}
+
+// ── CLI：枚举合法插件目录 ─────────────────────────────────────
+
+/// `devtools list-plugin-dirs [<root>]` —— 每行一个合法插件目录名（升序）。
+///
+/// 供 `make sync-plugin-mirror` 消费：Makefile 不再硬编码任何 ID。
+/// 默认 root = `plugins/examples`（相对仓库根）。
+pub fn run_list(args: &[String]) -> i32 {
+    let root = match args.first() {
+        Some(p) => PathBuf::from(p),
+        None => repo_root().join("plugins/examples"),
+    };
+    if !root.is_dir() {
+        eprintln!("[FAIL] plugin root not found: {}", root.display());
+        return 1;
+    }
+    let ids = list_plugin_dirs(&root);
+    if ids.is_empty() {
+        eprintln!("[FAIL] no valid plugin under {}", root.display());
+        return 1;
+    }
+    for id in &ids {
+        println!("{id}");
+    }
+    0
+}
+
+// ── CLI：校验镜像是否一致 ─────────────────────────────────────
+
+/// `devtools check-plugin-mirror [<src> <dst>]` —— 校验 `dst` 与 `src` 的**合法插件目录**一致。
+///
+/// # 与 `diff -rq` 的区别
+///
+/// `diff` 比对整个目录树，会把「无 plugin.json 的目录」「ID 非法的目录」也算作差异，
+/// 于是 sync（只同步合法插件）之后 check 仍然报红 —— 口径不一致。
+/// 本函数只比对 [`list_plugin_dirs`] 的结果，与 sync 完全同源。
+///
+/// 退出码：0 = 一致；1 = 有差异（逐条打印）。
+pub fn run_check(args: &[String]) -> i32 {
+    let repo = repo_root();
+    let src = args
+        .first()
+        .map_or_else(|| repo.join("plugins/examples"), PathBuf::from);
+    let dst = args
+        .get(1)
+        .map_or_else(|| repo.join("data/plugins"), PathBuf::from);
+
+    if !src.is_dir() {
+        eprintln!("[FAIL] source not found: {}", src.display());
+        return 1;
+    }
+    if !dst.is_dir() {
+        eprintln!("[FAIL] target not found: {}", dst.display());
+        return 1;
+    }
+
+    let want = list_plugin_dirs(&src);
+    let got = list_plugin_dirs(&dst);
+
+    let mut bad = 0usize;
+    for id in &want {
+        if !got.contains(id) {
+            eprintln!("  missing in target: {id}");
+            bad += 1;
+        }
+    }
+    for id in &got {
+        if !want.contains(id) {
+            eprintln!("  extra in target: {id}");
+            bad += 1;
+        }
+    }
+
+    if bad > 0 {
+        eprintln!("[FAIL] plugin mirror drift ({bad} difference(s))");
+        eprintln!("  fix: make sync-plugin-mirror");
+        return 1;
+    }
+    println!("[ok] plugin mirror in sync ({} plugin(s))", want.len());
+    0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -125,5 +263,110 @@ mod tests {
         assert!(robocopy_ok(0));
         assert!(robocopy_ok(7));
         assert!(!robocopy_ok(8));
+    }
+    // ── P1：合法插件目录枚举的回归测试 ───────────────────────────
+
+    /// 建一个临时插件根目录，按 `specs` 造子目录。
+    ///
+    /// `specs` 每项：`(目录名, 是否写 plugin.json)`。
+    fn tmp_root(tag: &str, specs: &[(&str, bool)]) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!("kf-plugin-probe-{tag}"));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        for (name, with_manifest) in specs {
+            let d = root.join(name);
+            fs::create_dir_all(&d).unwrap();
+            if *with_manifest {
+                fs::write(d.join("plugin.json"), "{}").unwrap();
+            }
+        }
+        root
+    }
+
+    /// 三条判据的正反例 —— 与 `plugins.rs:358` 的 ID 规则对齐。
+    #[test]
+    fn plugin_id_rule_matches_generator() {
+        for ok in ["a", "abc", "a1", "a_b", "quick_switch", "everything_search"] {
+            assert!(is_valid_plugin_id(ok), "应合法: {ok}");
+        }
+        // 反例：大写开头、数字开头、下划线开头、含连字符/点/空格、空、超长。
+        for bad in ["BadName", "1abc", "_probe", "a-b", "a.b", "a b", ""] {
+            assert!(!is_valid_plugin_id(bad), "应非法: {bad:?}");
+        }
+        // 32 字符是上限（含），33 超限。
+        assert!(is_valid_plugin_id(&"a".repeat(32)));
+        assert!(!is_valid_plugin_id(&"a".repeat(33)));
+    }
+
+    /// 🔴 核心回归：新增插件必须被枚举到，非插件目录必须被跳过。
+    ///
+    /// 这直接守住 2026-12-03 的死锁：硬编码 ID 时，新增的插件永远不被 sync 处理。
+    #[test]
+    fn lists_only_valid_plugin_dirs() {
+        let root = tmp_root(
+            "mixed",
+            &[
+                ("alpha", true),       // 合法插件
+                ("beta_two", true),    // 合法插件（带下划线）
+                ("nomanifest", false), // 无 plugin.json → 跳过
+                ("BadName", true),     // 大写开头 → 跳过
+                ("_probe", true),      // 下划线开头 → 跳过
+                ("has-dash", true),    // 含连字符 → 跳过
+            ],
+        );
+        let got = list_plugin_dirs(&root);
+        assert_eq!(got, vec!["alpha", "beta_two"], "只应枚举合法插件，且升序");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 空目录（零个子目录）→ 返回空，不 panic。
+    #[test]
+    fn empty_root_yields_empty_list() {
+        let root = tmp_root("empty", &[]);
+        assert!(list_plugin_dirs(&root).is_empty());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 根目录不存在 → 返回空，不 panic。
+    #[test]
+    fn missing_root_yields_empty_list() {
+        let ghost = std::env::temp_dir().join("kf-plugin-probe-does-not-exist");
+        let _ = fs::remove_dir_all(&ghost);
+        assert!(list_plugin_dirs(&ghost).is_empty());
+    }
+
+    /// 嵌套目录：只认**第一层**子目录，不递归。
+    ///
+    /// 理由：插件目录是扁平的（`data/plugins/<id>/`），递归会把插件内部的
+    /// `lua/`、`bin/` 误当成插件。
+    #[test]
+    fn does_not_recurse_into_nested_dirs() {
+        let root = tmp_root("nested", &[("outer", true)]);
+        // 在 outer 内部再造一个「看起来像插件」的目录
+        let inner = root.join("outer").join("inner");
+        fs::create_dir_all(&inner).unwrap();
+        fs::write(inner.join("plugin.json"), "{}").unwrap();
+
+        assert_eq!(list_plugin_dirs(&root), vec!["outer"], "不该递归到 inner");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// 新增一个插件后，枚举结果必须包含它 —— 这就是死锁的回归点。
+    #[test]
+    fn adding_a_plugin_is_picked_up() {
+        let root = tmp_root("grow", &[("first", true)]);
+        assert_eq!(list_plugin_dirs(&root), vec!["first"]);
+
+        // 模拟「第二个 agent 新增了一个插件」
+        let d = root.join("second");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("plugin.json"), "{}").unwrap();
+
+        assert_eq!(
+            list_plugin_dirs(&root),
+            vec!["first", "second"],
+            "新增插件必须被枚举到，否则 sync 永远漏掉它（2026-12-03 死锁）"
+        );
+        let _ = fs::remove_dir_all(&root);
     }
 }

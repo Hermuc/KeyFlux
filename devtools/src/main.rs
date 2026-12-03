@@ -24,7 +24,7 @@ mod verify_deploy;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: devtools <patch-command-input|lint-ident|texttype-conformance|lint-ahk-style|check-vendor-hashes|verify-deploy|check-upstream-reactor|check-freshness|check-deps|sync-plugins> [args...]";
+const USAGE: &str = "usage: devtools <patch-command-input|lint-ident|texttype-conformance|lint-ahk-style|check-vendor-hashes|verify-deploy|check-upstream-reactor|check-freshness|check-deps|sync-plugins|list-plugin-dirs|check-plugin-mirror> [args...]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -43,6 +43,8 @@ fn main() -> ExitCode {
         "check-freshness" => check_freshness::run(rest),
         "check-deps" => check_deps::run(rest),
         "sync-plugins" => sync_plugins::run(rest),
+        "list-plugin-dirs" => sync_plugins::run_list(rest),
+        "check-plugin-mirror" => sync_plugins::run_check(rest),
         _ => {
             eprintln!("{USAGE}");
             2

@@ -200,8 +200,11 @@ check-texttypes:
 #     会把检出写成 CRLF），逐字节比较会把纯行尾差异报成漂移 ⇒ 假红淹没真信号。
 #   ⚠ 未做「整树去重」：去重前须先让 release.yml 从 examples 补齐 data/plugins，否则发布包会丢插件。
 check-plugins-mirror:
-	@diff -rq --strip-trailing-cr plugins/examples data/plugins >/dev/null 2>&1 || (echo "[FAIL] bundled plugin mirror drift (plugins/examples != data/plugins):"; diff -ru --strip-trailing-cr plugins/examples data/plugins; echo "  fix: make sync-plugin-mirror   (examples 是唯一手改点)"; exit 1)
-	@echo "[ok] bundled plugin mirror in sync"
+	@# 🔴 判据与 sync-plugin-mirror **同源**：都走 devtools 的 list_plugin_dirs。
+	@#   此前是 `diff -rq plugins/examples data/plugins` 全目录比对，会把「无 plugin.json
+	@#   的目录」「ID 非法的目录」也算差异 ⇒ sync 只同步合法插件，check 仍报红，口径分叉。
+	@#   详见 devtools/src/sync_plugins.rs 的 list_plugin_dirs 文档。
+	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- check-plugin-mirror'
 
 # check-vendor: 第三方随包内容「勿改」hash 门禁 (多维度优化报告 #13)。
 #   守护 Monitor.ahk / AHK 运行时 / 小工具 / windows-reactor fork —— 防止好人误"修正"上游
@@ -238,10 +241,17 @@ check-vendor-patch:
 #   /MIR 是有意的：官方插件目录就该是 examples 的精确镜像。
 #   ⚠ 载荷里的 `$` 必须写成 make 的 `$$`（否则被 make 当变量吃掉，2026-10-08 实测踩到）。
 sync-plugin-mirror:
-	@pwsh -NoProfile -Command 'foreach($$id in @("everything_search","quick_switch")){ $$s=Join-Path "plugins/examples" $$id; $$d=Join-Path "data/plugins" $$id; if(!(Test-Path $$s)){Write-Error ("[FAIL] missing " + $$s); exit 1}; robocopy $$s $$d /MIR /NFL /NDL /NJH /NJS | Out-Null; if($$LASTEXITCODE -ge 8){Write-Error ("[FAIL] robocopy " + $$id + " exit " + $$LASTEXITCODE); exit 1}; Write-Host ("[ok] " + $$id + " -> data/plugins") }'
-	@diff -rq --strip-trailing-cr plugins/examples data/plugins >/dev/null || (echo "[FAIL] mirror still out of sync after sync"; exit 1)
-	@echo "[ok] plugin mirror synced (examples -> data/plugins)"
-
+	@# 🔴 插件 ID 由 devtools 动态枚举，**Makefile 里不写死任何 ID**。
+	@#
+	@#   历史问题（2026-12-03 实测）：此处曾硬编码 @("everything_search","quick_switch")，
+	@#   而 check-plugins-mirror 是 diff 全目录比对 ⇒ 新增第三个插件后 check 报红，
+	@#   但本条修复命令不处理它，反报 "mirror still out of sync" —— 死锁，无路可走。
+	@#
+	@#   枚举规则（含 plugin.json + ID 合法）在 devtools/src/sync_plugins.rs 的
+	@#   list_plugin_dirs，与 check 目标同源，口径不可能再分叉。
+	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; $$ids = @(cargo run --quiet --release --manifest-path devtools/Cargo.toml -- list-plugin-dirs 2>&1); if ($$LASTEXITCODE -ne 0) { Write-Error "[FAIL] list-plugin-dirs failed"; exit 1 }; foreach ($$id in $$ids) { $$id = $$id.Trim(); if (-not $$id) { continue }; $$s = Join-Path "plugins/examples" $$id; $$d = Join-Path "data/plugins" $$id; robocopy $$s $$d /MIR /NFL /NDL /NJH /NJS | Out-Null; if ($$LASTEXITCODE -ge 8) { Write-Error ("[FAIL] robocopy " + $$id + " exit " + $$LASTEXITCODE); exit 1 }; Write-Host ("[ok] " + $$id + " -> data/plugins") }'
+	@# 同步后再用同一判据复核一遍 —— 防止 robocopy 静默失败。
+	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- check-plugin-mirror'
 # # deploy-panel: guarded manual deploy of the settings panel (probe-marker gate +
 # cargo-gates single source + staging + prod hash gate + relaunch). Replaces the
 # error-prone hand-rolled chain; -SkipGates skips fmt/clippy/test but never the marker gate.
