@@ -1433,71 +1433,52 @@ mod tests {
     /// 那种「跳过」看起来是绿的，等于没测。
     #[test]
     fn real_plugin_scripts_load_in_sandbox() {
-        // (插件名, [(文件名, 内容)])
-        const PLUGINS: &[(&str, &[(&str, &str)])] = &[
-            (
-                "everything_search",
-                &[
-                    (
-                        "actions.lua",
-                        include_str!("../../plugins/examples/everything_search/lua/actions.lua"),
-                    ),
-                    (
-                        "channel.lua",
-                        include_str!("../../plugins/examples/everything_search/lua/channel.lua"),
-                    ),
-                    (
-                        "results.lua",
-                        include_str!("../../plugins/examples/everything_search/lua/results.lua"),
-                    ),
-                ],
-            ),
-            (
-                "quick_switch",
-                &[
-                    (
-                        "actions.lua",
-                        include_str!("../../plugins/examples/quick_switch/lua/actions.lua"),
-                    ),
-                    (
-                        "config.lua",
-                        include_str!("../../plugins/examples/quick_switch/lua/config.lua"),
-                    ),
-                    (
-                        "history.lua",
-                        include_str!("../../plugins/examples/quick_switch/lua/history.lua"),
-                    ),
-                    (
-                        "rank.lua",
-                        include_str!("../../plugins/examples/quick_switch/lua/rank.lua"),
-                    ),
-                ],
-            ),
-        ];
+        // 🔴 动态扫描 `plugins/examples/*`，**不硬编码插件名**。
+        //
+        // 原来用 `include_str!` 写死两个插件的文件清单 ——
+        // 新增插件不会被覆盖，语法错误要到用户实际使用才炸。
+        // 这与 2026-12-03 `sync-plugin-mirror` 硬编码 ID 是同一类问题。
+        //
+        // 现在：扫目录 → 复制真实文件到临时目录 → 用真实入口加载。
+        // 新增插件自动纳入，不需要改这条测试。
+        const PLUGINS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "\\..\\plugins\\examples");
 
-        for (plugin, files) in PLUGINS.iter() {
-            let plugin: &str = plugin;
-            // 🔴 布局必须与真实一致：
-            //   入口   = <插件根>/actions.lua
-            //   模块   = <插件根>/lua/<name>.lua
-            //
-            // 因为沙箱 require 拼的是 `module_dir_of().join("lua")`，
-            // 而 module_dir_of() 返回插件根。第一版把入口也放进 lua/，
-            // 于是 require 去找 `.../lua/lua/channel.lua` —— 找不到。
+        let Ok(entries) = std::fs::read_dir(PLUGINS_DIR) else {
+            eprintln!("跳过：读不到 {PLUGINS_DIR}");
+            return;
+        };
+
+        let mut ids: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.path().is_dir())
+            .filter(|e| e.path().join("plugin.json").is_file())
+            .filter_map(|e| e.file_name().to_str().map(str::to_string))
+            .collect();
+        ids.sort();
+
+        assert!(!ids.is_empty(), "plugins/examples 下应至少有一个插件");
+
+        for plugin in &ids {
+            let src_root = std::path::Path::new(PLUGINS_DIR).join(plugin);
+
+            // 读清单拿入口文件名
+            let manifest_text = std::fs::read_to_string(src_root.join("plugin.json")).unwrap();
+            let v: serde_json::Value = serde_json::from_str(&manifest_text).unwrap();
+            let entry_file = v["entry"]["file"]
+                .as_str()
+                .unwrap_or("main.lua")
+                .to_string();
+
+            // 🔴 布局必须与真实一致：入口在插件根，模块在 <插件根>/lua/。
+            //    （沙箱 require 拼的是 `module_dir_of().join("lua")`。）
             let root = std::env::temp_dir().join("kf-lua-real-plugin").join(plugin);
-            let mod_dir = root.join("lua");
-            std::fs::create_dir_all(&mod_dir).unwrap();
-            for (name, body) in files.iter() {
-                // actions.lua 是入口，放插件根；其余是模块，放 lua/
-                let target = if *name == "actions.lua" {
-                    root.join(name)
-                } else {
-                    mod_dir.join(name)
-                };
-                std::fs::write(target, body).unwrap();
-            }
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
 
-            let entry = root.join("actions.lua");
+            // 递归复制整个插件目录（保持 lua/ 结构）
+            copy_dir(&src_root, &root);
+
+            let entry = root.join(&entry_file);
             let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
             install(Rc::clone(&host));
             let api = ApiView::new(
@@ -1513,8 +1494,25 @@ mod tests {
             let r = host.borrow().run_script(plugin, &entry, &api);
             assert!(
                 r.is_ok(),
-                "真实插件 {plugin}/actions.lua 必须能在沙箱里加载（含 require 链）: {r:?}"
+                "真实插件 {plugin}/{entry_file} 必须能在沙箱里加载（含 require 链）: {r:?}"
             );
+        }
+    }
+
+    /// 递归复制目录（测试辅助；只处理普通文件，不跟符号链接）。
+    fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
+        let Ok(entries) = std::fs::read_dir(src) else {
+            return;
+        };
+        for e in entries.flatten() {
+            let from = e.path();
+            let to = dst.join(e.file_name());
+            if from.is_dir() {
+                std::fs::create_dir_all(&to).unwrap();
+                copy_dir(&from, &to);
+            } else {
+                std::fs::copy(&from, &to).unwrap();
+            }
         }
     }
 

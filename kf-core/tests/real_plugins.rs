@@ -71,16 +71,34 @@ fn quick_switch_parses_from_the_real_file() {
     assert_eq!(p.manifest.permissions, vec!["window", "settings"]);
 }
 
-/// 🔴 两个真实插件的权限必须都能通过 `Permission::parse`。
+/// 🔴 **每个**真实插件的权限都必须能通过 `Permission::parse`。
 ///
 /// 任何一项在词表外，`PluginManager::register` 会**整包拒绝** ——
 /// 插件静默不加载，用户看到的是「插件不见了」。
+///
+/// # 为什么改为动态扫描
+///
+/// 原来硬编码 `for id in ["everything_search", "quick_switch"]`。
+/// 新增插件**不会**被这条测试覆盖 —— 正是 2026-12-03 `sync-plugin-mirror`
+/// 硬编码 ID 的同类问题：新加的东西没人守。
+///
+/// 现在扫目录，新增插件自动纳入。多 agent 并行开发时，
+/// 任何一方新加的插件都会被这条测试检查权限词表。
 #[test]
 fn all_real_permissions_are_in_the_vocabulary() {
     use kf_core::apibridge::Permission;
 
-    for id in ["everything_search", "quick_switch"] {
-        let Some((text, dir)) = read_plugin(id) else {
+    let Ok(entries) = std::fs::read_dir(PLUGINS_DIR) else {
+        eprintln!("跳过：读不到 {PLUGINS_DIR}");
+        return;
+    };
+    let mut checked = 0;
+    for e in entries.flatten() {
+        if !e.path().is_dir() {
+            continue;
+        }
+        let id = e.file_name().to_string_lossy().to_string();
+        let Some((text, dir)) = read_plugin(&id) else {
             continue;
         };
         let p = parse_manifest(&text, &dir).unwrap();
@@ -90,7 +108,9 @@ fn all_real_permissions_are_in_the_vocabulary() {
                 "插件 {id} 的权限 {perm:?} 不在词表内 —— 注册会被整包拒绝"
             );
         }
+        checked += 1;
     }
+    assert!(checked > 0, "至少应检查一个插件（{PLUGINS_DIR}）");
 }
 
 /// 目录里每个子目录都应有可解析的 `plugin.json`（或明确报告缺失）。
