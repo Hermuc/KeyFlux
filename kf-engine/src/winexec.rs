@@ -3383,73 +3383,42 @@ impl Executor for WinExecutor {
                     GetKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
                     KEYEVENTF_KEYUP, VIRTUAL_KEY,
                 };
-                const VK_CAPITAL: u16 = 0x14;
-                const VK_LCONTROL: u16 = 0xA2;
-                const VK_LMENU: u16 = 0xA4;
-                const VK_MENU: i32 = 0x12;
                 if !self.allow_input {
                     return Err(ExecError::Platform(
                         "input injection disabled (set KF_ALLOW_INPUT=1 to enable)".into(),
                     ));
                 }
 
-                let key = |vk: u16, flags| INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: VIRTUAL_KEY(vk),
-                            wScan: 0,
-                            dwFlags: flags,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                };
-
-                let mut inputs = Vec::new();
-
-                // ── Alt 特判（AHK `type9_keyflux.ahk:157-161`，T9-02）
+                // 读「此刻 Alt 是否按着」，交给纯函数决定序列。
                 //
-                // AHK 原文：
-                // ```ahk
-                // ToggleCapslock() {
-                //   if GetKeyState("Alt", "P")
-                //     send("{blind}{LCtrl}{LAlt Up}")
-                //   send("{blind}{CapsLock}")
-                // }
-                // ```
+                // 这里用 `GetKeyState` 而非 `is_key_down` 位图：本函数跑在**主循环
+                // 线程**（`arx` 由主循环消费，见 `main.rs` 的动作队列），不是钩子
+                // 线程，`GetKeyState` 可用。同文件的 `release_lctrl_if_down`
+                // 也在主循环用同样的调用，有先例。
                 //
-                // 按住 Alt 时先「用 LCtrl 顶替 Alt」：系统会把 `Alt+CapsLock`
-                // 当成 Alt 组合键吃掉，CapsLock 不生效。松开 Alt、按一下 LCtrl
-                // 让系统认为 Alt 组合已结束，再发 CapsLock 才有效。
-                //
+                // 高位（符号位）置位 = 当前按下。
                 // SAFETY: GetKeyState 无入参风险。
-                let alt_down = unsafe { GetKeyState(VK_MENU) } < 0; // 高位 = 按下
-                if alt_down {
-                    inputs.push(key(VK_LCONTROL, Default::default()));
-                    inputs.push(key(VK_LCONTROL, KEYEVENTF_KEYUP));
-                    inputs.push(key(VK_LMENU, KEYEVENTF_KEYUP));
-                }
+                let alt_down = unsafe { GetKeyState(VK_MENU) } < 0;
 
-                // ── 只发一次 CapsLock（照抄 AHK）
-                //
-                // 🔴 这里曾经是 `let times = if on { 2 } else { 1 }` ——
-                //    先读 `GetKeyState(VK_CAPITAL) & 1`，开着就按**两次**。
-                //
-                //    那是错的，症状正好是用户报的「能开不能关」：
-                //
-                //    | 当前状态 | times | 结果 |
-                //    |---|---|---|
-                //    | 关 | 1 | 开 ✅ |
-                //    | 开 | 2 | 关→开 ⇒ **还是开** ❌ |
-                //
-                //    CapsLock 每次按键翻转一次，连按两次等于没按。
-                //
-                //    AHK 原版**不读状态、只发一次**（`send("{blind}{CapsLock}")`），
-                //    由系统自己翻转。所以「读状态再决定次数」这个思路从一开始就不对 ——
-                //    不是次数算错，是不该读状态。
-                inputs.push(key(VK_CAPITAL, Default::default()));
-                inputs.push(key(VK_CAPITAL, KEYEVENTF_KEYUP));
+                let inputs: Vec<INPUT> = capslock_plan(alt_down)
+                    .into_iter()
+                    .map(|(vk, down)| INPUT {
+                        r#type: INPUT_KEYBOARD,
+                        Anonymous: INPUT_0 {
+                            ki: KEYBDINPUT {
+                                wVk: VIRTUAL_KEY(vk),
+                                wScan: 0,
+                                dwFlags: if down {
+                                    Default::default()
+                                } else {
+                                    KEYEVENTF_KEYUP
+                                },
+                                time: 0,
+                                dwExtraInfo: 0,
+                            },
+                        },
+                    })
+                    .collect();
 
                 let _guard = InjectGuard::enter();
                 // SAFETY: inputs 是有效切片。
@@ -3600,6 +3569,80 @@ pub(crate) fn tap_vk(vk: u16) -> Result<(), ExecError> {
 ///
 /// AHK 的 `Send("{LCtrl Up}")` 对应的就是这个键。
 pub(crate) const VK_LCONTROL: u16 = 0xA2;
+
+/// `VK_CAPITAL` —— CapsLock 键。
+const VK_CAPITAL: u16 = 0x14;
+
+/// `VK_LMENU` —— 左 Alt。
+const VK_LMENU: u16 = 0xA4;
+
+/// `VK_MENU` —— 通用 Alt（`GetKeyState` 用它查「Alt 是否按着」）。
+const VK_MENU: i32 = 0x12;
+
+/// 「切换 CapsLock 大小写」要发送的按键序列（纯逻辑，不碰 Win32）。
+///
+/// # 为什么抽成独立函数
+///
+/// 原先这段序列构造写在 `keyflux()` 的 `K::ToggleCapslock` 分支里，
+/// 测试只能**grep 源码字符串**来断言 —— 那验证的是「代码长什么样」，
+/// 不是「行为是什么」：改个变量名会误报，注释里出现同字面量也会误报
+/// （实测踩过），而逻辑真错了只要字符串还在就**漏报**。
+///
+/// 抽出来后测试直接断言返回的序列，与写法无关。
+///
+/// # 参数
+///
+/// `alt_down` —— 调用方传入「此刻 Alt 是否按着」（由 `GetKeyState` 读，
+/// 本函数不自己读，才能被测）。
+///
+/// # 返回
+///
+/// `(虚拟键码, 是否抬起)` 序列，按发送顺序排列。
+///
+/// # 🔴 CapsLock 只发一次
+///
+/// 这是本函数唯一的不变量，也是「能开不能关」那个 bug 的根：
+/// CapsLock 每次按键翻转一次，连按两次等于没按。
+///
+/// 历史实现曾按 `GetKeyState(VK_CAPITAL) & 1` 决定发 1 次还是 2 次：
+///
+/// | 当前状态 | 次数 | 结果 |
+/// |---|---|---|
+/// | 关 | 1 | 开 ✅ |
+/// | 开 | 2 | 关→开 ⇒ **还是开** ❌ |
+///
+/// AHK 原版（`type9_keyflux.ahk:157-161`）**不读状态、只发一次**，
+/// 由系统自己翻转。所以这里也不读状态。
+///
+/// # Alt 特判
+///
+/// AHK 原文：
+/// ```ahk
+/// ToggleCapslock() {
+///   if GetKeyState("Alt", "P")
+///     send("{blind}{LCtrl}{LAlt Up}")
+///   send("{blind}{CapsLock}")
+/// }
+/// ```
+///
+/// 按住 Alt 时先松开 Alt 再发 CapsLock。
+///
+/// ⚠️ 「不这么做的话系统会把 Alt+CapsLock 当组合键吃掉」这个说法来自
+/// `docs/PARITY-AUDIT-AHK-VS-RUST.md` 的 T9-02 条目，是**文档推断，
+/// 未在本机实测**。这里照抄 AHK 行为是为了对齐，不是因为验证过其必要性。
+fn capslock_plan(alt_down: bool) -> Vec<(u16, bool)> {
+    let mut plan = Vec::with_capacity(5);
+    if alt_down {
+        // 「用 LCtrl 顶替 Alt」：按下并松开 LCtrl，再松开左 Alt。
+        plan.push((VK_LCONTROL, true));
+        plan.push((VK_LCONTROL, false));
+        plan.push((VK_LMENU, false));
+    }
+    // 🔴 恰好一次按下 + 一次抬起。不要加循环、不要读状态。
+    plan.push((VK_CAPITAL, true));
+    plan.push((VK_CAPITAL, false));
+    plan
+}
 
 /// 若左 Ctrl 处于按下状态，补一个抬起事件（HK-07 第二条）。
 ///
@@ -4157,96 +4200,82 @@ mod tests {
         );
     }
 
-    /// CapsLock 每次按键翻转一次 —— 所以**只能发一次**。
+    /// CapsLock 必须**恰好发一次**按下 + 一次抬起 —— 与 Alt 是否按下无关。
     ///
-    /// # 🔴 这条守的是「能开不能关」（2026-12-03 用户报）
+    /// # 这条守的是「能开不能关」（2026-12-03 用户报）
     ///
-    /// 原实现先读 `GetKeyState(VK_CAPITAL) & 1`，开着就按**两次**：
+    /// 历史实现按 `GetKeyState(VK_CAPITAL) & 1` 决定发 1 次还是 2 次：
     ///
-    /// | 当前状态 | times | 结果 |
+    /// | 当前状态 | 次数 | 结果 |
     /// |---|---|---|
     /// | 关 | 1 | 开 ✅ |
     /// | 开 | 2 | 关→开 ⇒ **还是开** ❌ |
     ///
-    /// 用户看到的就是「第一次能切大写，再按切不回小写」。
+    /// # 为什么断言序列而不是 grep 源码
     ///
-    /// AHK 原版（`type9_keyflux.ahk:157-161`）不读状态、只发一次，
-    /// 由系统自己翻转。这条测试锁住「不读状态」这个语义。
+    /// 上一版是静态搜源码字符串。那验证的是「代码长什么样」，不是「行为是什么」：
+    /// 改个变量名会误报，注释里出现同字面量也会误报（实测踩过），
+    /// 而逻辑真错了只要字符串还在就**漏报**。
     ///
-    /// # 怎么测
-    ///
-    /// 不能真注入（会动用户键盘）。改为**静态检查**实现：
-    /// ToggleCapslock 分支里不允许出现 `GetKeyState(VK_CAPITAL)` 与 `times`。
-    /// 一旦有人把「读状态决定次数」写回来，这条立刻红。
+    /// 现在断言 `capslock_plan` 返回的序列 —— 与写法完全无关。
     #[test]
     fn toggle_capslock_injects_exactly_once() {
-        // include_str! 读到的就是本文件；用 concat! 拆开检测串，
-        // 否则检测串本身会被匹配到（AGENTS.md 记录过这个坑）。
-        let src = include_str!("winexec.rs");
+        for alt_down in [false, true] {
+            let plan = capslock_plan(alt_down);
 
-        // 定位 ToggleCapslock 分支的范围：从 `K::ToggleCapslock =>` 到
-        // 下一个 `} // 8 个动作` 注释。
-        let start = src
-            .find(concat!("K::Toggle", "Capslock =>"))
-            .expect("找不到 ToggleCapslock 分支");
-        let tail = &src[start..];
-        let end = tail
-            .find(concat!("8 个动作", "已全部覆盖"))
-            .expect("找不到 ToggleCapslock 分支的结尾注释");
-        let body = &tail[..end];
+            let downs = plan
+                .iter()
+                .filter(|(vk, d)| *vk == VK_CAPITAL && *d)
+                .count();
+            let ups = plan
+                .iter()
+                .filter(|(vk, d)| *vk == VK_CAPITAL && !*d)
+                .count();
 
-        // 🔴 先剥掉注释再检查 —— 否则「解释旧实现」的那段注释本身会被匹配到。
-        //    实测踩过：注释里写了 `GetKeyState(VK_CAPITAL)` 作为反面教材，
-        //    测试当场报红，但真实代码里已经没有这个调用了。
-        //    静态检查必须先只看代码。
-        let code: String = body
-            .lines()
-            .map(|l| match l.find("//") {
-                Some(i) => &l[..i],
-                None => l,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+            assert_eq!(
+                downs, 1,
+                "🔴 alt_down={alt_down}：CapsLock 应恰好按下 1 次，实际 {downs} 次（计划 {plan:?}）"
+            );
+            assert_eq!(
+                ups, 1,
+                "🔴 alt_down={alt_down}：CapsLock 应恰好抬起 1 次，实际 {ups} 次（计划 {plan:?}）"
+            );
+        }
+    }
 
-        // ① 不允许读 CapsLock 状态
-        assert!(
-            !code.contains(concat!("GetKeyState(VK_", "CAPITAL")),
-            "🔴 ToggleCapslock 不应读 CapsLock 状态：\n\
-             系统每次按键自己翻转，读状态再决定次数会得到\n\
-             「关→开 ✅ / 开→关→开 ❌」—— 用户看到的是「能开不能关」。\n\
-             照 AHK 原版：只发一次，不读状态。"
-        );
-
-        // ② 不允许出现 times 变量（旧实现的痕迹）
-        assert!(
-            !code.contains(concat!("let ", "times")),
-            "🔴 ToggleCapslock 不应有 times 变量 —— 那意味着又回到「按 N 次」的老路"
-        );
-
-        // ③ 必须恰好发一次 CapsLock 的 down + up
-        let caps_downs = body
-            .matches(concat!("key(VK_", "CAPITAL, Default::default())"))
-            .count();
-        let caps_ups = body
-            .matches(concat!("key(VK_", "CAPITAL, KEYEVENTF_KEYUP)"))
-            .count();
+    /// 不按 Alt 时只发 CapsLock 两个事件，不夹带任何修饰键。
+    #[test]
+    fn capslock_plan_without_alt_is_just_two_events() {
         assert_eq!(
-            caps_downs, 1,
-            "🔴 应恰好发 1 次 CapsLock 按下，实际 {caps_downs} 次"
+            capslock_plan(false),
+            vec![(VK_CAPITAL, true), (VK_CAPITAL, false)],
+            "不按 Alt 时只应有 CapsLock down+up"
         );
+    }
+
+    /// 按住 Alt 时先「用 LCtrl 顶替 Alt」，再发 CapsLock（照抄 AHK）。
+    #[test]
+    fn capslock_plan_with_alt_replaces_alt_first() {
+        let plan = capslock_plan(true);
         assert_eq!(
-            caps_ups, 1,
-            "🔴 应恰好发 1 次 CapsLock 抬起，实际 {caps_ups} 次"
+            plan,
+            vec![
+                (VK_LCONTROL, true),
+                (VK_LCONTROL, false),
+                (VK_LMENU, false),
+                (VK_CAPITAL, true),
+                (VK_CAPITAL, false),
+            ],
+            "按住 Alt 时应先松开 Alt 再切 CapsLock"
         );
 
-        // ④ Alt 特判必须在（T9-02）
-        assert!(
-            code.contains(concat!("VK_", "MENU")),
-            "🔴 缺 Alt 特判：按住 Alt 时 CapsLock 会被系统当 Alt 组合键吃掉"
+        // CapsLock 必须在最后两个位置 —— 修饰键处理完才发。
+        let n = plan.len();
+        assert_eq!(
+            plan[n - 2],
+            (VK_CAPITAL, true),
+            "CapsLock down 应在倒数第二位"
         );
-        assert!(
-            code.contains(concat!("VK_", "LCONTROL")),
-            "🔴 缺 Alt 特判的 LCtrl 顶替"
-        );
+        assert_eq!(plan[n - 1], (VK_CAPITAL, false), "CapsLock up 应在最后一位");
     }
 }
