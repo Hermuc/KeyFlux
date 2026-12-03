@@ -166,7 +166,7 @@ mod win_impl {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::System::SystemInformation::GetTickCount64;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+        VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, DispatchMessageW, PeekMessageW, SetWindowsHookExW, TranslateMessage,
@@ -855,15 +855,67 @@ mod win_impl {
         unsafe { GetTickCount64() }
     }
 
+    /// 当前修饰键状态。
+    ///
+    /// # 🔴 必须读 `KEY_DOWN_BITS` 位图，不能用 `GetAsyncKeyState`（2026-12-03 修复）
+    ///
+    /// 这里原先用 `GetAsyncKeyState` 查 Shift/Ctrl/Alt/Win。**实测失效**：
+    ///
+    /// `GetAsyncKeyState` 的返回值与**调用线程的输入队列状态**有关。
+    /// 本函数在**钩子线程**上被调用（`kb_proc` 里 `decide_with_window` 的入参），
+    /// 而钩子线程不接收键盘输入（它只处理钩子回调）⇒ 读出来**恒为 false**。
+    ///
+    /// 这正是本文件 `is_key_down`（1038 行）与 `KEY_DOWN_BITS`（195 行）两处
+    /// 早已记录的同一个坑 —— 那两处当时只修了「键是否按着」，
+    /// **修饰键这条路径漏了**。
+    ///
+    /// # 用户可见后果
+    ///
+    /// 设置面板「自定义热键」里配的三条全部无效：
+    ///
+    /// | 配置热键 | 需要 | 实际读到 | 结果 |
+    /// |---|---|---|---|
+    /// | `!'`（Alt+'） | alt=true | alt=false | 永不匹配 |
+    /// | `!+'`（Alt+Shift+'） | alt+shift | 全 false | 永不匹配 |
+    /// | `#+F23`（Win+Shift+F23） | win+shift | 全 false | 永不匹配 |
+    ///
+    /// 而日志里能看到这些键的 DOWN/UP 事件 —— 键收到了，只是修饰符判定错，
+    /// 所以既不吞键也不执行，用户感知为「按了没反应」。
+    ///
+    /// # 为什么位图是权威
+    ///
+    /// `WH_KEYBOARD_LL` **一定**会收到每个键的 Down/Up，钩子回调里的
+    /// `set_key_down` 把它们记进位图。这是唯一不依赖线程、不依赖时序的来源。
     pub fn current_mods() -> Mods {
-        unsafe {
-            let down = |vk: i32| (GetAsyncKeyState(vk) as u16 & 0x8000) != 0;
-            Mods {
-                shift: down(VK_SHIFT.0 as i32),
-                ctrl: down(VK_CONTROL.0 as i32),
-                alt: down(VK_MENU.0 as i32),
-                win: down(VK_LWIN.0 as i32) || down(VK_RWIN.0 as i32),
-            }
+        // 🔴 必须同时查「通用码」与「左右专用码」（2026-12-03 生产日志实测）
+        //
+        // `WH_KEYBOARD_LL` 的 `KBDLLHOOKSTRUCT.vkCode` 送来的是**硬件原始码**，
+        // 修饰键是左右分开的专用码，不是 VK_SHIFT/VK_CONTROL/VK_MENU 这些通用码：
+        //
+        // | 键 | 通用码 | 钩子实际送来 |
+        // |---|---|---|
+        // | 左 Shift | 0x10 | **0xA0** |
+        // | 右 Shift | 0x10 | **0xA1** |
+        // | 左 Ctrl  | 0x11 | **0xA2** |
+        // | 右 Ctrl  | 0x11 | **0xA3** |
+        // | 左 Alt   | 0x12 | **0xA4** |
+        // | 右 Alt   | 0x12 | **0xA5** |
+        //
+        // 实测证据（`kf-engine.log`，用户按 Alt 时）：
+        // ```text
+        // [   14930ms] DOWN vk=0xA4 mods=----
+        // [   15036ms] DOWN vk=0xDE mods=----
+        // ```
+        // 只查 0x12 时 `is_key_down(0x12)` 恒为 false ⇒ `alt` 恒为 false
+        // ⇒ 所有带 Alt 的热键（`!'`、`!+'`）永不匹配 ⇒ 用户按了没反应。
+        //
+        // 通用码也要查：某些注入路径（`SendInput` 不带 `KEYEVENTF_SCANCODE`）
+        // 送来的是通用码。两者都查才是完整的。
+        Mods {
+            shift: is_key_down(0xA0) || is_key_down(0xA1) || is_key_down(VK_SHIFT.0),
+            ctrl: is_key_down(0xA2) || is_key_down(0xA3) || is_key_down(VK_CONTROL.0),
+            alt: is_key_down(0xA4) || is_key_down(0xA5) || is_key_down(VK_MENU.0),
+            win: is_key_down(VK_LWIN.0) || is_key_down(VK_RWIN.0),
         }
     }
 
@@ -5049,6 +5101,145 @@ mod tests {
                 !main_loop.contains(needle),
                 "主循环里出现了 {name}：主循环与钩子同线程，同样会互等。",
             );
+        }
+    }
+
+    #[cfg(test)]
+    mod current_mods_tests {
+        //! 修饰键状态必须来自 `KEY_DOWN_BITS` 位图，不能来自 `GetAsyncKeyState`。
+        //!
+        //! # 这条守护什么（2026-12-03）
+        //!
+        //! 用户报「设置面板里配的自定义热键全部失效」。根因：
+        //! `current_mods()` 用 `GetAsyncKeyState` 读修饰键，而它在**钩子线程**
+        //! 上被调用 —— 该线程不接收键盘输入，读出来恒为 false。
+        //!
+        //! 同一个文件里 `is_key_down`（1038 行）与 `KEY_DOWN_BITS`（195 行）
+        //! 早就记录过这个坑并修好了「键是否按着」，**修饰键那条路径漏了**。
+        //!
+        //! 后果：`!'` 需要 alt=true 却读到 false ⇒ 永不匹配 ⇒ 按了没反应。
+        //!
+        //! # 为什么能测
+        //!
+        //! `KEY_DOWN_BITS` 是进程内位图，测试可以直接 `set_key_down` 造状态，
+        //! 不依赖真实键盘。若实现改回 `GetAsyncKeyState`，测试会读到全 false 而红。
+
+        use super::*;
+
+        /// 修饰键状态必须用**钩子实际送来的 vk** 置位后能读出来。
+        ///
+        /// # 🔴 这条测试的 vk 值来自生产日志，不是 VK_* 通用码
+        ///
+        /// 上一版用 `0x10/0x11/0x12`（VK_SHIFT/VK_CONTROL/VK_MENU）造状态，
+        /// 结果**假绿**：测试全绿，生产环境完全不工作。原因：
+        ///
+        /// `WH_KEYBOARD_LL` 的 `KBDLLHOOKSTRUCT.vkCode` 送的是硬件原始码，
+        /// 左右修饰键各有一个专用码，**不是**通用码。日志实测（`kf-engine.log`）：
+        ///
+        /// ```text
+        /// [   14930ms] DOWN vk=0xA4 mods=----   ← 左 Alt 是 0xA4，不是 0x12
+        /// [   15036ms] DOWN vk=0xDE mods=----
+        /// ```
+        ///
+        /// 这版测试**必须**用 0xA0/0xA1/0xA2/0xA3/0xA4/0xA5 这些真实值。
+        /// 用通用码写的测试测的是测试自己，抓不到生产缺陷。
+        ///
+        /// # 为什么写在同一个测试里
+        ///
+        /// `KEY_DOWN_BITS` 是进程级全局位图。拆成多个测试会并行跑、
+        /// 互相改同一张位图 —— 实测就是这样假红的：
+        /// `🔴 没有任何修饰键按下时应全为 false，实际 Mods { shift: true, alt: true }`。
+        #[test]
+        fn current_mods_reads_the_key_down_bitmap() {
+            // (vk, 名字) —— vk 全部来自生产日志实测值
+            const SIDE_MODS: [(u16, &str); 6] = [
+                (0xA0, "左 Shift"),
+                (0xA1, "右 Shift"),
+                (0xA2, "左 Ctrl"),
+                (0xA3, "右 Ctrl"),
+                (0xA4, "左 Alt"),
+                (0xA5, "右 Alt"),
+            ];
+            const ALL: [u16; 11] = [
+                0xA0, 0xA1, 0xA2, 0xA3, 0xA4, 0xA5, 0x10, 0x11, 0x12, 0x5B, 0x5C,
+            ];
+            let clear = || {
+                for vk in ALL {
+                    win_impl::set_key_down(vk, false);
+                }
+            };
+
+            // ① 空状态下全 false
+            clear();
+            let m = win_impl::current_mods();
+            assert!(
+                !m.shift && !m.ctrl && !m.alt && !m.win,
+                "🔴 没有修饰键按下时应全为 false，实际 {m:?}"
+            );
+
+            // ② 逐个用**真实 vk** 置位 → 对应字段必须变 true
+            for (vk, name) in SIDE_MODS {
+                clear();
+                win_impl::set_key_down(vk, true);
+                let m = win_impl::current_mods();
+                let hit = match vk {
+                    0xA0 | 0xA1 => m.shift,
+                    0xA2 | 0xA3 => m.ctrl,
+                    _ => m.alt, // 0xA4 / 0xA5
+                };
+                assert!(
+                    hit,
+                    "🔴 vk=0x{vk:02X}（{name}）置位后 current_mods 应反映出来，实际 {m:?}。\n  这个 vk 来自生产日志实测；断言失败说明实现没查左右专用码"
+                );
+                win_impl::set_key_down(vk, false);
+                let m2 = win_impl::current_mods();
+                assert!(
+                    !m2.shift && !m2.ctrl && !m2.alt && !m2.win,
+                    "🔴 vk=0x{vk:02X}（{name}）复位后应全为 false，实际 {m2:?}"
+                );
+            }
+
+            // ③ 通用码也要支持（某些注入路径送通用码）
+            for (vk, name, kind) in [
+                (0x10u16, "VK_SHIFT", 0u8),
+                (0x11, "VK_CONTROL", 1),
+                (0x12, "VK_MENU", 2),
+            ] {
+                clear();
+                win_impl::set_key_down(vk, true);
+                let m = win_impl::current_mods();
+                let hit = match kind {
+                    0 => m.shift,
+                    1 => m.ctrl,
+                    _ => m.alt,
+                };
+                assert!(
+                    hit,
+                    "🔴 通用码 vk=0x{vk:02X}（{name}）也应能读出，实际 {m:?}"
+                );
+            }
+
+            // ④ 组合：左 Alt + 左 Shift（`!+'` 依赖这个）
+            clear();
+            win_impl::set_key_down(0xA4, true);
+            win_impl::set_key_down(0xA0, true);
+            let m = win_impl::current_mods();
+            assert!(
+                m.alt && m.shift && !m.ctrl && !m.win,
+                "🔴 左Alt+左Shift 应只报这两个，实际 {m:?}"
+            );
+
+            // ⑤ Win 组合（`#+F23` 依赖这个）
+            clear();
+            win_impl::set_key_down(0x5B, true);
+            win_impl::set_key_down(0xA0, true);
+            let m = win_impl::current_mods();
+            assert!(
+                m.win && m.shift && !m.alt && !m.ctrl,
+                "🔴 左Win+左Shift 应只报这两个，实际 {m:?}"
+            );
+
+            clear();
         }
     }
 }
