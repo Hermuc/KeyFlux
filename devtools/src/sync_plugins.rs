@@ -160,11 +160,45 @@ pub fn list_plugin_dirs(root: &std::path::Path) -> Vec<String> {
         .flatten()
         .filter(|e| e.path().is_dir())
         .filter(|e| e.path().join("plugin.json").is_file())
+        // 🔴 目录名与 manifest.id 必须一致 —— 引擎按 manifest.id 拼脚本路径，
+        //    不一致时插件静默失败。镜像同步也跳过它，让问题在源头暴露。
+        .filter(|e| dir_matches_manifest_id(&e.path()).is_ok())
         .filter_map(|e| e.file_name().to_str().map(str::to_string))
         .filter(|name| is_valid_plugin_id(name))
         .collect();
     ids.sort();
     ids
+}
+
+/// 目录名与 `plugin.json` 的 `id` 是否一致。
+///
+/// # 为什么要检查
+///
+/// 引擎的 `run_entry` 用 `plugins_dir.join(manifest.id).join(entry.file)`
+/// 拼脚本路径。两者不一致时路径指向不存在的目录 ⇒ 插件静默失败。
+///
+/// 设置面板（`config-ui-reactor` 的 `read_manifest`）早已校验这条；
+/// 引擎侧 2026-12-04 才补上。镜像同步若不同步校验，会把一个
+/// **引擎加载不了的目录**复制过去，让问题在更晚的阶段才暴露。
+pub fn dir_matches_manifest_id(dir: &std::path::Path) -> Result<(), String> {
+    let dir_name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let manifest_path = dir.join("plugin.json");
+    let Ok(text) = fs::read_to_string(&manifest_path) else {
+        return Err(format!("读不到 {}", manifest_path.display()));
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return Err("plugin.json 不是合法 JSON".to_string());
+    };
+    let Some(id) = v.get("id").and_then(|x| x.as_str()) else {
+        return Err("plugin.json 缺少 id".to_string());
+    };
+    if id != dir_name {
+        return Err(format!("目录名 {dir_name:?} 与 manifest id {id:?} 不一致"));
+    }
+    Ok(())
 }
 
 // ── CLI：枚举合法插件目录 ─────────────────────────────────────
@@ -277,7 +311,9 @@ mod tests {
             let d = root.join(name);
             fs::create_dir_all(&d).unwrap();
             if *with_manifest {
-                fs::write(d.join("plugin.json"), "{}").unwrap();
+                // 🔴 plugin.json 必须写**与目录名一致**的 id ——
+                //    list_plugin_dirs 会校验一致性（见 dir_matches_manifest_id）。
+                fs::write(d.join("plugin.json"), format!(r#"{{"id":"{name}"}}"#)).unwrap();
             }
         }
         root
@@ -345,7 +381,7 @@ mod tests {
         // 在 outer 内部再造一个「看起来像插件」的目录
         let inner = root.join("outer").join("inner");
         fs::create_dir_all(&inner).unwrap();
-        fs::write(inner.join("plugin.json"), "{}").unwrap();
+        fs::write(inner.join("plugin.json"), r#"{"id":"inner"}"#).unwrap();
 
         assert_eq!(list_plugin_dirs(&root), vec!["outer"], "不该递归到 inner");
         let _ = fs::remove_dir_all(&root);
@@ -360,13 +396,47 @@ mod tests {
         // 模拟「第二个 agent 新增了一个插件」
         let d = root.join("second");
         fs::create_dir_all(&d).unwrap();
-        fs::write(d.join("plugin.json"), "{}").unwrap();
+        fs::write(d.join("plugin.json"), r#"{"id":"second"}"#).unwrap();
 
         assert_eq!(
             list_plugin_dirs(&root),
             vec!["first", "second"],
             "新增插件必须被枚举到，否则 sync 永远漏掉它（2026-12-03 死锁）"
         );
+        let _ = fs::remove_dir_all(&root);
+    }
+    /// 目录名与 manifest.id 不一致 ⇒ 不算合法插件。
+    ///
+    /// # 守的是什么
+    ///
+    /// 引擎 `run_entry` 用 `plugins_dir.join(manifest.id).join(entry.file)`
+    /// 拼脚本路径。目录名与 id 不一致时路径指向不存在的目录 ⇒ 插件静默失败。
+    ///
+    /// 实测（2026-12-04）：目录 `dirname_probe/` + id `different_id`：
+    ///   failed = [("different_id", "入口执行失败")]
+    ///
+    /// 多 agent 并行开发时最容易踩：一人写目录名、一人写 id，各自都「看起来对」。
+    #[test]
+    fn dir_name_must_match_manifest_id() {
+        let root = tmp_root("idmatch", &[]);
+
+        // 一致：合法
+        let ok = root.join("good_plugin");
+        fs::create_dir_all(&ok).unwrap();
+        fs::write(ok.join("plugin.json"), r#"{"id":"good_plugin"}"#).unwrap();
+        assert!(dir_matches_manifest_id(&ok).is_ok(), "一致时应通过");
+
+        // 不一致：拒绝
+        let bad = root.join("wrong_dir");
+        fs::create_dir_all(&bad).unwrap();
+        fs::write(bad.join("plugin.json"), r#"{"id":"different_id"}"#).unwrap();
+        let e = dir_matches_manifest_id(&bad).unwrap_err();
+        assert!(e.contains("不一致"), "错误应说明不一致：{e}");
+
+        // 枚举时跳过不一致的
+        let ids = list_plugin_dirs(&root);
+        assert_eq!(ids, vec!["good_plugin"], "不一致的目录应被跳过");
+
         let _ = fs::remove_dir_all(&root);
     }
 }

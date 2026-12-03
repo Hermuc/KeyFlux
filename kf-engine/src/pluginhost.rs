@@ -876,6 +876,36 @@ pub fn load_all(
 
         let id = parsed.manifest.id.clone();
 
+        // 🔴 目录名必须与 manifest.id 一致 —— 否则 Lua 入口找不到脚本。
+        //
+        // # 为什么必须校验
+        //
+        // `run_entry` 用 `plugins_dir.join(api.plugin_id()).join(entry.file)`
+        // 拼脚本路径，而 `api.plugin_id()` 来自 **manifest.id**（不是目录名）。
+        // 两者不一致时路径指向一个不存在的目录 ⇒ 插件静默失败，
+        // 用户只看到「插件没生效」，日志里只有一句「入口执行失败」。
+        //
+        // 实测（2026-12-04）：目录 `dirname_probe/` + manifest id `different_id`：
+        //   failed = [("different_id", "入口执行失败")]
+        //
+        // # 与设置面板同口径
+        //
+        // `config-ui-reactor/src/generator/plugins.rs` 的 `read_manifest`
+        // 早已校验这条（:500）。引擎侧缺这条 ⇒ 面板报错但引擎照常加载，
+        // 两边行为分叉。多 agent 并行开发时最容易踩：一人写目录名、
+        // 一人写 id，各自都「看起来对」。
+        let dir_name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if id != dir_name {
+            report.failed.push((
+                id.clone(),
+                format!("目录名 {dir_name:?} 与 manifest id {id:?} 不一致"),
+            ));
+            continue;
+        }
+
         // 注册（严格权限校验在这里发生）
         if !mgr.register(parsed.manifest, host, bus) {
             report

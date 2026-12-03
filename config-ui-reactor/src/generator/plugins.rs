@@ -568,10 +568,24 @@ mod tests {
             "示例插件应无错误: {:?}",
             catalog.errors
         );
-        assert_eq!(catalog.plugins.len(), 2);
-        // ID 字典序: everything_search 在前
-        let plugin = &catalog.plugins[0];
-        assert_eq!(plugin.id, "everything_search");
+        // 🔴 不写死插件数量 —— 新增插件（多 agent 并行开发）不该让这条测试变红。
+        //    改为：至少两个随包插件 + 按 ID 字典序 + 逐个字段正确。
+        assert!(
+            catalog.plugins.len() >= 2,
+            "至少应有 everything_search 与 quick_switch，实际 {}",
+            catalog.plugins.len()
+        );
+        // 排序稳定：ID 字典序
+        let ids: Vec<&str> = catalog.plugins.iter().map(|p| p.id.as_str()).collect();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        assert_eq!(ids, sorted, "插件应按 ID 字典序");
+
+        let plugin = catalog
+            .plugins
+            .iter()
+            .find(|p| p.id == "everything_search")
+            .expect("everything_search 必须在目录里");
         // 2026-12-01: 两个随包插件已全面转 Lua（plugin.json entry.kind = "lua"），
         // AHK 源码已删。断言随之更新 —— 它们不再参与 AHK 生成。
         assert_eq!(plugin.entry.kind, "lua");
@@ -587,8 +601,14 @@ mod tests {
             .collect();
         assert_eq!(keys, ["triggerKey", "everythingPath", "esPath"]);
         // 内置 ID 经目录加载放行（导入路径仍拒绝冒名，见 validate_manifest 拆分）
-        let builtin = &catalog.plugins[1];
-        assert_eq!(builtin.id, "quick_switch");
+        //
+        // 🔴 按 ID 查找，不用下标 —— 新增插件（多 agent 并行开发）会插进字典序中间，
+        //    `plugins[1]` 就不再是 quick_switch。
+        let builtin = catalog
+            .plugins
+            .iter()
+            .find(|p| p.id == "quick_switch")
+            .expect("quick_switch 必须在目录里");
         // 2026-12-01: 转 Lua 后没有 func 字段（那是 AHK 入口函数名）。
         assert_eq!(builtin.entry.kind, "lua");
         assert_eq!(builtin.entry.file, "main.lua");
