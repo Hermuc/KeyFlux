@@ -1,0 +1,440 @@
+//! 翻译窗口的绘制层（GDI 自绘）。
+//!
+//! 只负责画：背景、顶部图标、原文卡、语言栏、译文卡、滚动条。
+//! 不处理消息、不持有窗口句柄。
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Gdi::{
+    CLEARTYPE_QUALITY,
+    CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, IntersectClipRect,
+    RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode, SetTextColor, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_RIGHT,
+    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, HDC, HFONT, OUT_DEFAULT_PRECIS,
+    PS_SOLID, TRANSPARENT,
+};
+
+use crate::translatewin::layout::{max_scroll, rects, text_view_height};
+use crate::translatewin::model::Ui;
+use crate::gdi::fill_rect;
+use crate::translatewin::theme::Theme;
+
+fn rgb(color: u32) -> windows::Win32::Foundation::COLORREF {
+    windows::Win32::Foundation::COLORREF(color)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GDI 绘制 helper：参数就是坐标与颜色"
+)]
+unsafe fn round_rect(hdc: HDC, l: i32, t: i32, r: i32, b: i32, radius: i32, bg: u32, border: u32) {
+    let brush = CreateSolidBrush(rgb(bg));
+    let pen = CreatePen(PS_SOLID, 1, rgb(border));
+    let old_b = SelectObject(hdc, brush.into());
+    let old_p = SelectObject(hdc, pen.into());
+    let _ = RoundRect(hdc, l, t, r, b, radius, radius);
+    let _ = SelectObject(hdc, old_b);
+    let _ = SelectObject(hdc, old_p);
+    let _ = DeleteObject(brush.into());
+    let _ = DeleteObject(pen.into());
+}
+
+unsafe fn make_font(size: i32, weight: i32, face: &str) -> HFONT {
+    let name: Vec<u16> = face.encode_utf16().chain(std::iter::once(0)).collect();
+    CreateFontW(
+        -size,
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        // 🔴 必须是 CLEARTYPE_QUALITY，不能是 PROOF_QUALITY。
+        //    PROOF_QUALITY 关掉抗锯齿（它优先「字形保真」而非屏幕清晰度），
+        //    中文小字号下笔画会显得毛糙、和 pluginpanel 窗口（CLEARTYPE_QUALITY）
+        //    一眼看出不是同一套字体 —— 用户实测反馈「字体不一致」。
+        //    与 pluginpanel.rs:92 保持一致。
+        CLEARTYPE_QUALITY,
+        u32::from(DEFAULT_PITCH.0) | u32::from(FF_DONTCARE.0),
+        PCWSTR(name.as_ptr()),
+    )
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GDI 绘制 helper：参数就是坐标与颜色"
+)]
+unsafe fn draw_text(
+    hdc: HDC,
+    text: &str,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+    color: u32,
+    flags: DRAW_TEXT_FORMAT,
+) {
+    SetTextColor(hdc, rgb(color));
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    let mut rc = RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    };
+    let _ = DrawTextW(hdc, &mut wide, &mut rc, flags);
+}
+
+unsafe fn icon(hdc: HDC, ch: &str, r: &RECT, color: u32, size: i32, hovered: bool, th: &Theme) {
+    if hovered {
+        round_rect(hdc, r.left, r.top, r.right, r.bottom, 8, th.hover, th.hover);
+    }
+    let f = make_font(size, 400, "Segoe MDL2 Assets");
+    let old = SelectObject(hdc, f.into());
+    draw_text(
+        hdc,
+        ch,
+        r.left,
+        r.top,
+        r.right - r.left,
+        r.bottom - r.top,
+        color,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+    let _ = SelectObject(hdc, old);
+    let _ = DeleteObject(f.into());
+}
+
+fn copied(ui: &Ui) -> bool {
+    ui.copied_until
+        .map(|t| t > std::time::Instant::now())
+        .unwrap_or(false)
+}
+
+/// 复制反馈文案：成功「已复制」，失败「复制失败」，无反馈时 None。
+///
+/// 旧实现无论 write_clipboard_text 成败都显示「已复制」——剪贴板被别的
+/// 进程占用时写失败，用户会以为复制成功、粘贴出来还是旧内容。
+fn copied_label(ui: &Ui) -> Option<&'static str> {
+    if copied(ui) {
+        Some(if ui.copied_ok { "已复制" } else { "复制失败" })
+    } else {
+        None
+    }
+}
+
+fn main_label(ui: &Ui) -> &'static str {
+    if ui.retranslating {
+        "翻译中…"
+    } else if let Some(label) = copied_label(ui) {
+        label
+    } else if ui.retranslate.is_some() {
+        "重新翻译"
+    } else {
+        "复制译文"
+    }
+}
+
+/// 绘制整个窗口。
+pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
+    let th = crate::translatewin::theme::of(ui.dark);
+    let r = rects(w, h);
+
+    fill_rect(hdc, 0, 0, w, h, th.bg);
+    SetBkMode(hdc, TRANSPARENT);
+
+    // 顶部：图钉 / 主题 / 关闭
+    icon(
+        hdc,
+        if ui.pinned { "\u{E77A}" } else { "\u{E718}" },
+        &r.pin,
+        th.muted,
+        15,
+        ui.hot == crate::translatewin::layout::Hit::Pin,
+        th,
+    );
+    icon(
+        hdc,
+        if ui.dark { "\u{E706}" } else { "\u{E708}" },
+        &r.theme,
+        th.muted,
+        15,
+        ui.hot == crate::translatewin::layout::Hit::Theme,
+        th,
+    );
+    icon(
+        hdc,
+        "\u{E711}",
+        &r.close,
+        th.muted,
+        14,
+        ui.hot == crate::translatewin::layout::Hit::Close,
+        th,
+    );
+
+    // 原文卡
+    round_rect(
+        hdc,
+        r.src_card.left,
+        r.src_card.top,
+        r.src_card.right,
+        r.src_card.bottom,
+        10,
+        th.card,
+        th.border,
+    );
+    let f_body = make_font(16, 400, "Microsoft YaHei UI");
+    let old = SelectObject(hdc, f_body.into());
+    draw_text(
+        hdc,
+        &ui.original,
+        r.src_card.left + 16,
+        r.src_card.top + 14,
+        w - 2 * r.src_card.left - 16,
+        74,
+        th.text,
+        DT_LEFT | DT_WORDBREAK,
+    );
+    let _ = SelectObject(hdc, old);
+    let _ = DeleteObject(f_body.into());
+
+    let f_small = make_font(12, 400, "Microsoft YaHei UI");
+    let old_small = SelectObject(hdc, f_small.into());
+    icon(
+        hdc,
+        "\u{E8C8}",
+        &r.copy_src,
+        th.muted,
+        14,
+        ui.hot == crate::translatewin::layout::Hit::CopySrc,
+        th,
+    );
+    draw_text(
+        hdc,
+        "复制",
+        r.copy_src.right + 4,
+        r.copy_src.top,
+        40,
+        28,
+        th.muted,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    round_rect(
+        hdc,
+        r.chip.left,
+        r.chip.top,
+        r.chip.right,
+        r.chip.bottom,
+        12,
+        th.chip,
+        th.chip,
+    );
+    draw_text(
+        hdc,
+        "英语",
+        r.chip.left,
+        r.chip.top,
+        r.chip.right - r.chip.left,
+        r.chip.bottom - r.chip.top,
+        th.muted,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    round_rect(
+        hdc,
+        r.copy_main.left,
+        r.copy_main.top,
+        r.copy_main.right,
+        r.copy_main.bottom,
+        8,
+        th.accent,
+        th.accent,
+    );
+    draw_text(
+        hdc,
+        main_label(ui),
+        r.copy_main.left,
+        r.copy_main.top,
+        r.copy_main.right - r.copy_main.left,
+        r.copy_main.bottom - r.copy_main.top,
+        th.accent_text,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+    let _ = SelectObject(hdc, old_small);
+
+    // 语言栏
+    round_rect(
+        hdc,
+        r.lang.left,
+        r.lang.top,
+        r.lang.right,
+        r.lang.bottom,
+        8,
+        th.card2,
+        th.border,
+    );
+    let f_body2 = make_font(13, 400, "Microsoft YaHei UI");
+    let old_body2 = SelectObject(hdc, f_body2.into());
+    draw_text(
+        hdc,
+        "自动检测",
+        r.lang.left + 16,
+        r.lang.top,
+        120,
+        r.lang.bottom - r.lang.top,
+        th.text,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+    );
+    draw_text(
+        hdc,
+        "⇄",
+        r.lang.left,
+        r.lang.top,
+        r.lang.right - r.lang.left,
+        r.lang.bottom - r.lang.top,
+        th.muted,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
+    );
+    draw_text(
+        hdc,
+        "简体中文",
+        r.lang.right - 16 - 120,
+        r.lang.top,
+        120,
+        r.lang.bottom - r.lang.top,
+        th.text,
+        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    // 译文卡
+    round_rect(
+        hdc,
+        r.dst_card.left,
+        r.dst_card.top,
+        r.dst_card.right,
+        r.dst_card.bottom,
+        10,
+        th.card,
+        th.border,
+    );
+    let mut head = ui.provider.clone();
+    head.push_str(" 翻译");
+    draw_text(
+        hdc,
+        &head,
+        r.dst_card.left + 16,
+        r.dst_card.top + 12,
+        200,
+        22,
+        th.muted,
+        DT_LEFT | DT_SINGLELINE,
+    );
+    draw_text(
+        hdc,
+        "●",
+        r.dst_card.left + 6,
+        r.dst_card.top + 12,
+        12,
+        22,
+        th.accent,
+        DT_LEFT | DT_SINGLELINE,
+    );
+
+    // 译文（支持滚动 + 裁剪）
+    let text_w = w - 2 * r.dst_card.left - 32;
+    let f_tr = make_font(19, 400, "Microsoft YaHei UI");
+    let old_tr = SelectObject(hdc, f_tr.into());
+    let mut measure: Vec<u16> = ui.translated.encode_utf16().collect();
+    let mut mr = RECT {
+        left: 0,
+        top: 0,
+        right: text_w,
+        bottom: 0,
+    };
+    let _ = DrawTextW(hdc, &mut measure, &mut mr, DT_CALCRECT | DT_WORDBREAK);
+    let text_h = mr.bottom - mr.top;
+    let view_h = text_view_height(&r);
+    let max = max_scroll(text_h, view_h);
+    // 回写给滚轮处理用（滚轮时算不出文本高度，只能沿用这次绘制的上界）。
+    ui.last_max_scroll.set(max);
+    let scroll = ui.scroll.clamp(0, max);
+
+    let saved = SaveDC(hdc);
+    let _ = IntersectClipRect(
+        hdc,
+        r.dst_card.left + 12,
+        r.dst_card.top + 40,
+        r.dst_card.right - 12,
+        r.dst_card.bottom - 52,
+    );
+    draw_text(
+        hdc,
+        &ui.translated,
+        r.dst_card.left + 16,
+        r.dst_card.top + 42 - scroll,
+        text_w,
+        text_h + 8,
+        th.text,
+        DT_LEFT | DT_WORDBREAK,
+    );
+    let _ = RestoreDC(hdc, saved);
+
+    if max > 0 {
+        let track_top = r.dst_card.top + 44;
+        let track_h = view_h;
+        let thumb_h = (track_h * view_h / text_h.max(1)).max(24);
+        let thumb_y = track_top + (track_h - thumb_h) * scroll / max;
+        round_rect(
+            hdc,
+            r.dst_card.right - 9,
+            track_top,
+            r.dst_card.right - 5,
+            track_top + track_h,
+            3,
+            th.card2,
+            th.card2,
+        );
+        round_rect(
+            hdc,
+            r.dst_card.right - 9,
+            thumb_y,
+            r.dst_card.right - 5,
+            thumb_y + thumb_h,
+            3,
+            th.muted,
+            th.muted,
+        );
+    }
+
+    icon(
+        hdc,
+        "\u{E8C8}",
+        &r.copy_dst,
+        th.muted,
+        14,
+        ui.hot == crate::translatewin::layout::Hit::CopyDst,
+        th,
+    );
+    draw_text(
+        hdc,
+        copied_label(ui).unwrap_or("复制译文"),
+        r.copy_dst.right + 4,
+        r.copy_dst.top,
+        80,
+        28,
+        th.muted,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    let _ = SelectObject(hdc, old_tr);
+    let _ = DeleteObject(f_tr.into());
+    let _ = SelectObject(hdc, old_body2);
+    let _ = DeleteObject(f_body2.into());
+    let _ = DeleteObject(f_small.into());
+}
+

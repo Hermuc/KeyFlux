@@ -1566,5 +1566,61 @@
   "2602": {
     "zh": "未找到引擎日志：{0}",
     "en": "Engine log not found: {0}"
+  },
+  "2610": {
+    "zh": "划词翻译",
+    "en": "Selection translation"
+  },
+  "2611": {
+    "zh": "翻译服务",
+    "en": "Provider"
+  },
+  "2612": {
+    "zh": "百度 AppID",
+    "en": "Baidu AppID"
+  },
+  "2613": {
+    "zh": "百度密钥",
+    "en": "Baidu key"
+  },
+  "2614": {
+    "zh": "彩云 Token",
+    "en": "Caiyun token"
+  },
+  "2615": {
+    "zh": "有道 AppKey",
+    "en": "Youdao AppKey"
+  },
+  "2616": {
+    "zh": "有道 AppSecret",
+    "en": "Youdao AppSecret"
+  },
+  "2617": {
+    "zh": "单次最大字符数",
+    "en": "Max characters per request"
+  },
+  "2618": {
+    "zh": "超时（毫秒）",
+    "en": "Timeout (ms)"
+  },
+  "2619": {
+    "zh": "选中非中文文本按 RShift 即可翻译；密钥只保存在本机 config.json",
+    "en": "Select non-Chinese text and press RShift to translate. Keys are stored only in the local config.json"
+  },
+  "2620": {
+    "zh": "AI 接口地址（Base URL，含 /v1）",
+    "en": "AI base URL (include /v1)"
+  },
+  "2621": {
+    "zh": "AI API Key",
+    "en": "AI API key"
+  },
+  "2622": {
+    "zh": "AI 模型名",
+    "en": "AI model"
+  },
+  "2623": {
+    "zh": "AI 翻译走 OpenAI 兼容接口：OpenAI / DeepSeek / 通义 / 月之暗面等均可，填 Base URL + Key + 模型名",
+    "en": "AI translation uses an OpenAI-compatible API (OpenAI / DeepSeek / Qwen / Moonshot...): base URL + key + model"
   }
 }

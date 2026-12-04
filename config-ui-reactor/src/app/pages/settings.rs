@@ -103,6 +103,15 @@ impl Shell {
         ));
         sections.push((
             sections.len(),
+            self.section(
+                context,
+                "translate",
+                "2610",
+                Self::settings_section_translate,
+            ),
+        ));
+        sections.push((
+            sections.len(),
             self.section(context, "pathvars", "907", Self::settings_section_path_vars),
         ));
 
@@ -565,6 +574,136 @@ impl Shell {
                 i18n::t("2507"),
                 context.message(Message::Opt(OptEdit::FontReset)),
             ),
+        ))
+    }
+
+    /// 2610 划词翻译：服务选择 + 三家凭据 + AI + 上限/超时。
+    ///
+    /// 三家凭据全列出来（不按 provider 隐藏）：切换服务时不用来回切页，
+    /// 而且用户通常只填一家，其余留空即可。
+    #[expect(
+        clippy::too_many_lines,
+        reason = "设置分区把 8 个字段平铺展示；拆成子函数反而看不清页面顺序"
+    )]
+    fn settings_section_translate(&self, context: &mut ViewContext<Self>) -> View {
+        let t = self
+            .config
+            .as_ref()
+            .and_then(|config| config.selected_action.translate.as_ref());
+        let provider = t.map(|x| x.provider.clone()).unwrap_or_default();
+        let max_chars = t
+            .map(|x| x.max_chars)
+            .filter(|v| *v > 0)
+            .unwrap_or(5000)
+            .to_string();
+        let timeout_ms = t
+            .map(|x| x.timeout_ms)
+            .filter(|v| *v > 0)
+            .unwrap_or(8000)
+            .to_string();
+        let baidu_appid = t.map(|x| x.baidu.appid.clone()).unwrap_or_default();
+        let baidu_key = t.map(|x| x.baidu.key.clone()).unwrap_or_default();
+        let caiyun_token = t.map(|x| x.caiyun.token.clone()).unwrap_or_default();
+        let youdao_key = t.map(|x| x.youdao.app_key.clone()).unwrap_or_default();
+        let youdao_secret = t.map(|x| x.youdao.app_secret.clone()).unwrap_or_default();
+        let ai_base_url = t.map(|x| x.openai.base_url.clone()).unwrap_or_default();
+        let ai_api_key = t.map(|x| x.openai.api_key.clone()).unwrap_or_default();
+        let ai_model = t.map(|x| x.openai.model.clone()).unwrap_or_default();
+
+        let providers = vec![
+            "百度".to_string(),
+            "彩云".to_string(),
+            "有道".to_string(),
+            "AI 翻译（OpenAI 兼容）".to_string(),
+        ];
+        let index = match provider.as_str() {
+            "caiyun" => 1,
+            "youdao" => 2,
+            "openai" => 3,
+            _ => 0,
+        };
+
+        StackPanel::new().children((
+            settings_view::combo_row(
+                i18n::t("2611"),
+                &providers,
+                index,
+                context.callback(|value: Option<usize>| {
+                    Message::Opt(OptEdit::TranslateProvider(value.unwrap_or(0)))
+                }),
+            ),
+            settings_view::text_field(
+                i18n::t("2612"),
+                &baidu_appid,
+                context.callback(|value: String| {
+                    Message::Opt(OptEdit::TranslateField(0, value))
+                }),
+            ),
+            settings_view::text_field(
+                i18n::t("2613"),
+                &baidu_key,
+                context.callback(|value: String| {
+                    Message::Opt(OptEdit::TranslateField(1, value))
+                }),
+            ),
+            settings_view::text_field(
+                i18n::t("2614"),
+                &caiyun_token,
+                context.callback(|value: String| {
+                    Message::Opt(OptEdit::TranslateField(2, value))
+                }),
+            ),
+            settings_view::text_field(
+                i18n::t("2615"),
+                &youdao_key,
+                context.callback(|value: String| {
+                    Message::Opt(OptEdit::TranslateField(3, value))
+                }),
+            ),
+            settings_view::text_field(
+                i18n::t("2616"),
+                &youdao_secret,
+                context.callback(|value: String| {
+                    Message::Opt(OptEdit::TranslateField(4, value))
+                }),
+            ),
+            settings_view::text_field(
+                i18n::t("2617"),
+                &max_chars,
+                context.callback(|value: String| {
+                    Message::Opt(OptEdit::TranslateMaxChars(value))
+                }),
+            ),
+            settings_view::text_field(
+                i18n::t("2618"),
+                &timeout_ms,
+                context.callback(|value: String| {
+                    Message::Opt(OptEdit::TranslateTimeout(value))
+                }),
+            ),
+            settings_view::text_field(
+                i18n::t("2620"),
+                &ai_base_url,
+                context.callback(|value: String| {
+                    Message::Opt(OptEdit::TranslateField(5, value))
+                }),
+            ),
+            settings_view::text_field(
+                i18n::t("2621"),
+                &ai_api_key,
+                context.callback(|value: String| {
+                    Message::Opt(OptEdit::TranslateField(6, value))
+                }),
+            ),
+            settings_view::text_field(
+                i18n::t("2622"),
+                &ai_model,
+                context.callback(|value: String| {
+                    Message::Opt(OptEdit::TranslateField(7, value))
+                }),
+            ),
+            settings_view::hint_row(i18n::t("2623")),
+            settings_view::hint_row(i18n::t("2619")),
         ))
     }
 

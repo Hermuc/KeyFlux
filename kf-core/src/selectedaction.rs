@@ -379,6 +379,36 @@ pub trait ActionHost: crate::sahandlers::HandlerHost {
     /// 对应 AHK 的 `Run(Trim(content))` —— AHK 的 `Run` 对 `http(s)/ftp` 会自动
     /// 调用默认浏览器（`Execute.ahk:22-23` 的注释明确记录了这一点）。
     fn open_url(&mut self, url: &str) -> Result<(), String>;
+
+    /// 发起一次翻译（**异步语义**：宿主负责在后台完成后把译文显示给用户）。
+    ///
+    /// # 为什么返回 () 而不是译文
+    ///
+    /// 翻译要走网络（数百毫秒到数秒），而本函数在**主循环**里被调用 ——
+    /// 同步等译文会卡住键盘。宿主实现应 spawn 线程并立即返回 Ok；
+    /// 译文由宿主投递到提示队列（tiptqueue），主循环下一轮显示。
+    ///
+    /// 默认实现返回错误：不是所有宿主都能翻译（测试里的假宿主）。
+    fn translate_selection(&mut self, _text: &str) -> Result<(), String> {
+        Err("当前宿主不支持翻译".to_string())
+    }
+
+    /// 转发一个**插件动作**（`plugin:<插件>:<动作>`）。
+    ///
+    /// # 为什么需要它
+    ///
+    /// 选中动作的 `execute` 是一张**内置行为表**（open_url / open_path /
+    /// magnet_download / open_bilibili / translate），它**不经过**
+    /// `run_action_by_id` —— 而后者才有 `plugin:` 分支。
+    /// 结果就是：热键能调插件，选中动作不能。
+    ///
+    /// 加这个方法把两条路接上：behavior 写 `plugin:xxx:yyy` 时，
+    /// 由宿主把它转发给插件执行器。
+    ///
+    /// 默认实现返回错误：测试里的假宿主没有插件系统。
+    fn run_plugin_action(&mut self, _plugin_id: &str, _action_id: &str) -> Result<(), String> {
+        Err("当前宿主不支持插件动作".to_string())
+    }
 }
 
 /// 一次执行的结果。
@@ -531,6 +561,35 @@ pub fn execute<H: ActionHost>(rule: &Rule, content: &str, host: &mut H) -> Execu
                 Err(e) => Executed::Failed(e),
             }
         }
+        // 划词翻译：只翻「非中文」。
+        //
+        // 中文 / 纯数字符号 ⇒ 静默返回 Done（用户要求：中文不弹窗）。
+        // 判定的细节见 langdetect 模块（假名优先，避免日文被误判成中文）。
+        "translate" => {
+            if !crate::langdetect::needs_translation_to_zh(trimmed) {
+                return Executed::Done;
+            }
+            match host.translate_selection(trimmed) {
+                Ok(()) => Executed::Done,
+                Err(e) => Executed::Failed(e),
+            }
+        }
+        // 插件动作：`plugin:<插件>:<动作>`
+        //
+        // 🔴 必须在 `other` 之前：否则会被当成未知动作。
+        //    解析失败要报**格式错**而不是「未知动作」—— 两者对用户的意义不同
+        //    （前者是配置写错，后者是插件没加载），与 run_action_by_id 的取舍一致。
+        other if crate::pluginaction::is_plugin_action(other) => {
+            match crate::pluginaction::parse(other) {
+                Some(p) => match host.run_plugin_action(p.plugin_id, p.action_id) {
+                    Ok(()) => Executed::Done,
+                    Err(e) => Executed::Failed(e),
+                },
+                None => Executed::Failed(format!(
+                    "插件动作 id 格式错: {other}（应为 plugin:<插件>:<动作>）"
+                )),
+            }
+        }
         other => Executed::UnknownAction(other.to_string()),
     }
 }
@@ -558,9 +617,52 @@ mod tests {
 
     // ---- 执行分派（用假宿主，不碰真实系统）----
 
+    /// 🔴 选中动作必须能调插件动作（`plugin:<插件>:<动作>`）。
+    ///
+    /// 这是「划词翻译做成插件」的入口判据：选中动作走本模块的 execute，
+    /// 不走 main.rs 的 run_action_by_id —— 后者才有 plugin: 分支。
+    #[test]
+    fn plugin_behavior_is_forwarded_to_host() {
+        let m = mapping("textType", "text", &["plugin:translate:translate"]);
+        let rules = expand_rules(&[m]);
+        let mut host = FakeHost::default();
+        let out = execute(&rules[0], "hello", &mut host);
+        assert_eq!(out, Executed::Done, "插件动作应被转发并成功");
+        assert_eq!(
+            host.plugin_calls,
+            vec![("translate".to_string(), "translate".to_string())],
+            "应原样转发 plugin_id 与 action_id"
+        );
+    }
+
+    /// 格式错要报「格式错」，不能报「未知动作」——
+    /// 前者是配置写错，后者是插件没加载，对用户意义完全不同。
+    #[test]
+    fn malformed_plugin_behavior_reports_format_error() {
+        let m = mapping("textType", "text", &["plugin::translate"]);
+        let rules = expand_rules(&[m]);
+        let mut host = FakeHost::default();
+        let out = execute(&rules[0], "hello", &mut host);
+        match out {
+            Executed::Failed(e) => assert!(e.contains("格式错"), "应报格式错，实际: {e}"),
+            other => panic!("应 Failed，实际 {other:?}"),
+        }
+    }
+
+    /// 宿主不支持插件（默认实现）时要如实失败，不能谎报 Done。
+    #[test]
+    fn plugin_behavior_fails_when_host_has_no_plugins() {
+        let m = mapping("textType", "text", &["plugin:x:y"]);
+        let rules = expand_rules(&[m]);
+        let mut host = NoPluginHost::default();
+        let out = execute(&rules[0], "hello", &mut host);
+        assert!(matches!(out, Executed::Failed(_)), "不支持时应 Failed");
+    }
+
     /// 假宿主：记录被调用的动作，不真的执行。
     #[derive(Default)]
     struct FakeHost {
+        plugin_calls: Vec<(String, String)>,
         urls: Vec<String>,
         runs: Vec<(String, Option<String>)>,
         reg_writes: Vec<(String, String, String)>,
@@ -601,6 +703,43 @@ mod tests {
             self.urls.push(url.to_string());
             Ok(())
         }
+        fn run_plugin_action(&mut self, plugin_id: &str, action_id: &str) -> Result<(), String> {
+            self.plugin_calls
+                .push((plugin_id.to_string(), action_id.to_string()));
+            Ok(())
+        }
+    }
+
+    /// 不覆盖 run_plugin_action 的宿主 —— 用默认实现（返回错误）。
+    #[derive(Default)]
+    struct NoPluginHost(FakeHost);
+
+    impl crate::sahandlers::HandlerHost for NoPluginHost {
+        fn read_registry_string(&mut self, k: &str, v: Option<&str>) -> Option<String> {
+            self.0.read_registry_string(k, v)
+        }
+        fn write_registry_string(&mut self, k: &str, v: &str, val: &str) -> Result<(), String> {
+            self.0.write_registry_string(k, v, val)
+        }
+        fn process_exists(&mut self, n: &str) -> bool {
+            self.0.process_exists(n)
+        }
+        fn close_process_and_wait(&mut self, n: &str, ms: u64) -> bool {
+            self.0.close_process_and_wait(n, ms)
+        }
+        fn run(&mut self, cmd: &str, wd: Option<&str>) -> Result<(), String> {
+            self.0.run(cmd, wd)
+        }
+        fn write_text_file(&mut self, p: &str, c: &str) -> Result<(), String> {
+            self.0.write_text_file(p, c)
+        }
+    }
+
+    impl ActionHost for NoPluginHost {
+        fn open_url(&mut self, url: &str) -> Result<(), String> {
+            self.0.open_url(url)
+        }
+        // 刻意不实现 run_plugin_action —— 用默认的错误实现
     }
 
     fn rule(action: &str, action_value: &str) -> Rule {

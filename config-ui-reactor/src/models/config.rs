@@ -115,9 +115,89 @@ pub struct SelectedAction {
     #[serde(default)]
     pub enable: bool,
 
+    /// 划词翻译配置。None = 未配置（旧配置无此节点；保存时省略，保持字节不变）。
+    ///
+    /// 🔴 这个字段必须进模型：`PUT /config` 是**整对象**落盘，模型没有的字段
+    /// 会被静默丢弃 —— 少了它，用户在设置面板点一次保存，翻译密钥就没了。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub translate: Option<TranslateConfig>,
+
     /// 有序映射列表（行序 = 匹配优先级）。
     #[serde(default)]
     pub mappings: Vec<SelectedMapping>,
+}
+
+/// 划词翻译配置（对应引擎 `kf_core::translate::TranslateConfig`）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslateConfig {
+    /// `"baidu"` | `"caiyun"` | `"youdao"`。
+    #[serde(default)]
+    pub provider: String,
+
+    /// 单次最大字符数。
+    #[serde(default)]
+    pub max_chars: u32,
+
+    /// 网络超时（毫秒）。
+    #[serde(default)]
+    pub timeout_ms: u32,
+
+    /// 百度凭据。
+    #[serde(default)]
+    pub baidu: TranslateBaidu,
+
+    /// 彩云凭据。
+    #[serde(default)]
+    pub caiyun: TranslateCaiyun,
+
+    /// 有道凭据。
+    #[serde(default)]
+    pub youdao: TranslateYoudao,
+
+    /// OpenAI 兼容 AI 配置。
+    #[serde(default)]
+    pub openai: TranslateOpenAi,
+}
+
+/// 百度翻译凭据。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslateBaidu {
+    #[serde(default)]
+    pub appid: String,
+    #[serde(default)]
+    pub key: String,
+}
+
+/// 彩云小译凭据。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslateCaiyun {
+    #[serde(default)]
+    pub token: String,
+}
+
+/// 有道智云凭据。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslateYoudao {
+    #[serde(default)]
+    pub app_key: String,
+    #[serde(default)]
+    pub app_secret: String,
+}
+
+/// OpenAI 兼容 AI 配置。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TranslateOpenAi {
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub model: String,
 }
 
 /// 对应 Go `struct SelectedMapping`。一个匹配前提桶。

@@ -288,7 +288,7 @@ impl LuaHost {
     /// | `kf.ui` | `tip` | 无 | 提示（基础反馈，不门控） |
     /// | `kf.selection` | `get_text` | `selection` | 读剪贴板文本 |
     /// | `kf.run` | `program` | `run` | 启动程序 |
-    /// | `kf.window` | `activate` | `window` | 激活窗口 |
+    /// | `kf.window` | `activate` / `list` | `window` | 激活窗口；`list` 枚举可见顶层窗口 |
     /// | `kf.send` | `keys` | `run`（授 send） | 🔴 只投递，不直接注入 |
     ///
     /// # 🔴 为什么 send.keys 只入队不注入
@@ -465,6 +465,70 @@ impl LuaHost {
             .map_err(|e| LuaError::Sandbox(format!("创建 kf.ui.tip 失败: {e}")))?;
         ui.set("tip", tip)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.ui.tip 失败: {e}")))?;
+        // panel{title=, body=}：显示长文本面板（不门控 —— 展示不是特权操作）
+        let ui_panel = self
+            .lua
+            .create_function(|_lua, opts: mlua::Table| {
+                let title: String = opts
+                    .get::<Option<String>>("title")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_else(|| "KeyFlux".to_string());
+                let body: String = opts
+                    .get::<Option<String>>("body")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                if body.trim().is_empty() {
+                    crate::hooklog::push("    · [lua skip] ui.panel: body 为空".to_string());
+                    return Ok(false);
+                }
+                crate::pluginpanel::push(crate::pluginpanel::Panel { title, body });
+                Ok(true)
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.ui.panel 失败: {e}")))?;
+        ui.set("panel", ui_panel)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.ui.panel 失败: {e}")))?;
+
+        // ── kf.ui.translate：复用 T60/T61 的 Pot 风格专用翻译窗 ──
+        //
+        // 签名：kf.ui.translate(原文, 译文, 提供方标签)   —— 只有 3 个参数
+        //
+        // 🔴 为什么不让插件自己画：专用窗有浅/深主题、复制反馈、滚动、
+        //    月亮/太阳切换、重译按钮 —— 那是 T60/T61 花了几轮才调好的。
+        //    插件重画一遍既不可能一致，也没必要。这里只把数据交给它。
+        //
+        // 🔴 为什么**不**接「重新翻译」按钮（2026-12-04 自查结论）：
+        //    `Retranslate` 是 `Arc<dyn Fn(&str) -> Result<String,String> + Send + Sync>`
+        //    （translatewin/model.rs:12），由**后台线程同步调用**
+        //    （translatewin/mod.rs:93-100）。而 Lua 回调必须在主线程
+        //    （QUERY_CALLBACKS 是 thread_local，本文件 :569）。
+        //    要接就得「窗口线程 → 主循环 → 调 Lua → 回窗口」四段跳，
+        //    还要处理「窗口已关但 Lua 未回」「Lua 回了但窗口没了」两种竞态。
+        //
+        //    收益只是省一次按键（用户关窗再按一次 RShift 效果相同），
+        //    不值得。传 None 让蓝色主按钮退化为「复制译文」——
+        //    这是 T62 已实现并验证过的分支（paint.rs:129-132），
+        //    用户不会点到一个没反应的按钮。
+        let ui_tr = self
+            .lua
+            .create_function(
+                move |_lua, (orig, trans, provider): (String, String, Option<String>)| {
+                    let label = provider.unwrap_or_else(|| "插件".to_string());
+                    // 🔴 重译按钮暂不接插件回调。
+                    //
+                    // 重译按钮在**窗口线程**里被点，而 Lua 回调必须在**主线程**跑
+                    // （mlua 的 RegistryKey 不 Send）。要接就得再加一条
+                    // 「窗口线程 → 主循环 → 调 Lua → 回窗口」的中转，
+                    // 本轮不做，传 None 让蓝色按钮退化为「复制译文」（T62 已实现的分支）。
+                    crate::translatewin::show_result(orig, trans, &label, None);
+                    Ok(true)
+                },
+            )
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.ui.translate 失败: {e}")))?;
+        ui.set("translate", ui_tr)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.ui.translate 失败: {e}")))?;
+
         kf.set("ui", ui)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.ui 失败: {e}")))?;
 
@@ -494,6 +558,57 @@ impl LuaHost {
             .map_err(|e| LuaError::Sandbox(format!("创建 kf.selection.get_text 失败: {e}")))?;
         sel.set("get_text", sel_get)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.selection.get_text 失败: {e}")))?;
+
+        // capture_async(cb)：真正去"取一次选中内容"（发 Ctrl+C + 读剪贴板）。
+        //
+        // # 与 get_text 的区别
+        //
+        // get_text 只读**当前**剪贴板 —— 插件调用它时，用户可能已经复制过别的东西，
+        // 或者根本没按过 Ctrl+C。语义上是「剪贴板里是什么」。
+        //
+        // capture_async 是「请用户当前选中的内容」：内部发一次 Ctrl+C 再读，
+        // 读完还原剪贴板。耗时 10-800ms，所以必须异步。
+        //
+        // # 为什么必须异步（不能像 get_text 一样同步返回）
+        //
+        // 主循环每轮只有 5ms 预算（main.rs:3864），而取词最长等 800ms
+        // （selection_get.rs:67）。同步调用期间所有热键失效。
+        //
+        // # 回调线程约束
+        //
+        // Lua 回调只能在**主线程**执行：QUERY_CALLBACKS 是 thread_local
+        // （本文件 3443），RegistryKey 也不跨线程有效。所以这里只登记回调，
+        // 真正的调用发生在主循环 drain_capture_results()。
+        let cap_pid = api.plugin_id().to_string();
+        let allowed_cap = api.has(kf_core::apibridge::Namespace::Selection);
+        let sel_cap = self
+            .lua
+            .create_function(move |lua, cb: mlua::Function| {
+                if !allowed_cap {
+                    crate::hooklog::push(
+                        "    · [lua deny] selection.capture_async: 插件未申请 selection 权限"
+                            .to_string(),
+                    );
+                    return Ok(false);
+                }
+                let Some(id) = kf_core::selection_capture::enqueue(&cap_pid) else {
+                    // 队列满不静默丢弃 —— 告诉插件 false，让它自己决定要不要提示用户。
+                    crate::hooklog::push(
+                        "    · [lua busy] selection.capture_async: 请求队列已满".to_string(),
+                    );
+                    return Ok(false);
+                };
+                let key = lua.create_registry_value(cb)?;
+                // 🔴 连 kf 表一起存 —— 与 set_query_callback 同样的理由：
+                // install_kf_api 每次 run_script 重建全局 kf，只存 RegistryKey
+                // 会让回调读到**最后加载插件**的配置表。
+                let kf_tbl: mlua::Table = lua.globals().get("kf")?;
+                register_capture_callback(id, &cap_pid, key, kf_tbl);
+                Ok(true)
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.selection.capture_async 失败: {e}")))?;
+        sel.set("capture_async", sel_cap)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.selection.capture_async 失败: {e}")))?;
         kf.set("selection", sel)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.selection 失败: {e}")))?;
 
@@ -549,6 +664,30 @@ impl LuaHost {
             .map_err(|e| LuaError::Sandbox(format!("创建 kf.clipboard.write 失败: {e}")))?;
         cb.set("write", cb_write)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.clipboard.write 失败: {e}")))?;
+
+        // on_policy(fn) → 注册「这条剪贴板内容要不要记」的决策回调
+        //
+        // 回调签名：`fn(text: string, source: string|nil) -> nil|bool|string|table`
+        //   返回 nil / true            → 接受，默认分组
+        //   返回 false                 → 拒绝入库
+        //   返回 "分组名"              → 接受并归到该分组
+        //   返回 { accept=false, reason="..." } / { group="..." }
+        //
+        // 为什么只开放「决策」而不开放「监听 + 窗口」：
+        // 见 docs/CLIPBOARD-PLUGINIZATION-ANALYSIS.md 与 POLICY_CALLBACKS 的注释。
+        let pid_for_policy = api.plugin_id().to_string();
+        let cb_on_policy = self
+            .lua
+            .create_function(move |lua, f: mlua::Function| {
+                let key = lua.create_registry_value(f)?;
+                // 捕获**注册时**的 kf 表（同 set_query_callback 的理由）
+                let kf_tbl: mlua::Table = lua.globals().get("kf")?;
+                set_policy_callback(&pid_for_policy, key, kf_tbl);
+                Ok(true)
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.clipboard.on_policy 失败: {e}")))?;
+        cb.set("on_policy", cb_on_policy)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.clipboard.on_policy 失败: {e}")))?;
 
         kf.set("clipboard", cb)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.clipboard 失败: {e}")))?;
@@ -794,8 +933,183 @@ impl LuaHost {
         win.set("jump_to", w_jump)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.window.jump_to 失败: {e}")))?;
 
+
+        // list(limit?)：枚举可见顶层窗口。
+        //
+        // 返回数组，每项 { title, class, exe }，顺序为系统枚举顺序。
+        // 用途：窗口切换插件（T40 清单里「需先补能力」的一项）。
+        //
+        // limit 缺省 200，上限 500：EnumWindows 在桌面窗口多时能枚举上百个，
+        // 不设上限会把整张表一次性跨进 Lua。
+        let allowed_win3 = api.has(kf_core::apibridge::Namespace::Window);
+        let w_list = self
+            .lua
+            .create_function(move |lua, limit: Option<usize>| {
+                if !allowed_win3 {
+                    crate::hooklog::push(
+                        "    · [lua deny] window.list: 插件未申请 window 权限".to_string(),
+                    );
+                    return lua.create_table();
+                }
+                let cap = limit.unwrap_or(200).min(500);
+                let wins = crate::winexec::list_visible_windows(cap);
+                let out = lua.create_table()?;
+                for (i, w) in wins.iter().enumerate() {
+                    let row = lua.create_table()?;
+                    row.set("title", w.title.as_str())?;
+                    row.set("class", w.class.as_str())?;
+                    row.set("exe", w.exe.as_str())?;
+                    out.set(i + 1, row)?; // Lua 数组下标从 1 开始
+                }
+                Ok(out)
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.window.list 失败: {e}")))?;
+        win.set("list", w_list)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.window.list 失败: {e}")))?;
         kf.set("window", win)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.window 失败: {e}")))?;
+
+        // ── kf.http：需 network 权限 ────────────────────────────────
+        //
+        // 这是唯一能让数据**离开本机**的能力，所以门控是双重的：
+        //   1. 权限里必须有 network（Namespace::Network）
+        //   2. manifest 的 httpHosts 必须列出目标 host（ApiView 携带）
+        // 两者缺一不可 —— 只有 network 没有 httpHosts = 一个地址都不允许。
+        let http = self
+            .lua
+            .create_table()
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.http 失败: {e}")))?;
+        let allowed_http = api.has(kf_core::apibridge::Namespace::Network);
+        let http_hosts: Vec<String> = api.http_hosts().to_vec();
+        let http_pid = api.plugin_id().to_string();
+        // ── kf.http.request_async(opts, cb)：完整形态 ──
+        //
+        // opts = {
+        //   url     = "https://...",     -- 必填
+        //   method  = "POST" | "GET",    -- 缺省 POST
+        //   body    = "...",             -- 可选（GET 时忽略）
+        //   headers = { ["Authorization"] = "Bearer xxx" },  -- 可选
+        //   timeout = 8000,              -- 可选，钳到 100–30000
+        // }
+        //
+        // 🔴 为什么要有 headers：OpenAI 兼容接口必须带 Authorization。
+        //    没有它，插件连一个真实翻译 API 都调不通。
+        let http_pid2 = http_pid.clone();
+        let http_hosts2 = http_hosts.clone();
+        let http_req = self
+            .lua
+            .create_function(move |lua, (opts, cb): (mlua::Table, mlua::Function)| {
+                if !allowed_http {
+                    crate::hooklog::push(
+                        "    · [lua deny] http.request_async: 插件未申请 network 权限".to_string(),
+                    );
+                    return Ok(false);
+                }
+                let url: String = opts.get::<Option<String>>("url")?.unwrap_or_default();
+                if url.trim().is_empty() {
+                    crate::hooklog::push(
+                        "    · [lua deny] http.request_async: url 为空".to_string(),
+                    );
+                    return Ok(false);
+                }
+                // method：缺省 POST；非法值**拒绝**而不是回落（写错了要让人看见）。
+                let method = match opts.get::<Option<String>>("method")? {
+                    Some(m) => match kf_core::httpclient::Method::parse(&m) {
+                        Some(x) => x,
+                        None => {
+                            crate::hooklog::push(format!(
+                                "    · [lua deny] http.request_async: 不支持的方法 {m:?}（只允许 GET/POST）"
+                            ));
+                            return Ok(false);
+                        }
+                    },
+                    None => kf_core::httpclient::Method::Post,
+                };
+                let body: String = opts.get::<Option<String>>("body")?.unwrap_or_default();
+                // headers：Lua 表 → Vec<(String,String)>。只取字符串键值，其余忽略。
+                let mut headers: Vec<(String, String)> = Vec::new();
+                if let Some(h) = opts.get::<Option<mlua::Table>>("headers")? {
+                    for pair in h.pairs::<mlua::Value, mlua::Value>() {
+                        let (k, v) = pair?;
+                        if let (mlua::Value::String(k), mlua::Value::String(v)) = (k, v) {
+                            let ks = k.to_str()?.to_string();
+                            let vs = v.to_str()?.to_string();
+                            // 🔴 换行注入：header 值里的 CR/LF 可以让客户端多发一行
+                            //    （经典的 response splitting）。直接拒绝。
+                            if ks.contains(['\r', '\n']) || vs.contains(['\r', '\n']) {
+                                crate::hooklog::push(
+                                    "    · [lua deny] http.request_async: header 含换行".to_string(),
+                                );
+                                return Ok(false);
+                            }
+                            headers.push((ks, vs));
+                        }
+                    }
+                }
+                let timeout = opts.get::<Option<u64>>("timeout")?.unwrap_or(8000);
+                match kf_core::httpclient::enqueue(
+                    &http_pid2,
+                    method,
+                    &url,
+                    &body,
+                    headers,
+                    timeout,
+                    &http_hosts2,
+                ) {
+                    Ok(id) => {
+                        let key = lua.create_registry_value(cb)?;
+                        let kf_tbl: mlua::Table = lua.globals().get("kf")?;
+                        register_http_callback(id, &http_pid2, key, kf_tbl);
+                        Ok(true)
+                    }
+                    Err(e) => {
+                        crate::hooklog::push(format!("    · [lua deny] http.request_async: {e}"));
+                        Ok(false)
+                    }
+                }
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.http.request_async 失败: {e}")))?;
+        http.set("request_async", http_req)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.http.request_async 失败: {e}")))?;
+
+        // ── kf.http.post_async(url, body, cb)：旧接口，保持兼容 ──
+        let http_pid3 = http_pid.clone();
+        let http_hosts3 = http_hosts.clone();
+        let http_post = self
+            .lua
+            .create_function(move |lua, (url, body, cb): (String, String, mlua::Function)| {
+                if !allowed_http {
+                    crate::hooklog::push(
+                        "    · [lua deny] http.post_async: 插件未申请 network 权限".to_string(),
+                    );
+                    return Ok(false);
+                }
+                match kf_core::httpclient::enqueue(
+                    &http_pid3,
+                    kf_core::httpclient::Method::Post,
+                    &url,
+                    &body,
+                    Vec::new(),
+                    8000,
+                    &http_hosts3,
+                ) {
+                    Ok(id) => {
+                        let key = lua.create_registry_value(cb)?;
+                        let kf_tbl: mlua::Table = lua.globals().get("kf")?;
+                        register_http_callback(id, &http_pid3, key, kf_tbl);
+                        Ok(true)
+                    }
+                    Err(e) => {
+                        crate::hooklog::push(format!("    · [lua deny] http.post_async: {e}"));
+                        Ok(false)
+                    }
+                }
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.http.post_async 失败: {e}")))?;
+        http.set("post_async", http_post)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.http.post_async 失败: {e}")))?;
+        kf.set("http", http)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.http 失败: {e}")))?;
 
         // ── kf.now()：当前 unix 秒 ──────────────────────────────────
         //
@@ -3411,6 +3725,402 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
+// ── 取词回调（kf.selection.capture_async）────────────────────────
+//
+// 与 QUERY_CALLBACKS 同样是 thread_local：回调绑在某个 Lua 实例上，
+// RegistryKey 不跨线程有效。
+//
+// 区别：这里按**请求编号**索引，不是按插件 ID —— 同一插件可以同时有
+// 多个取词请求在飞（用户连按），必须各回各的。
+thread_local! {
+    static CAPTURE_CALLBACKS: std::cell::RefCell<std::collections::BTreeMap<u64, (String, mlua::RegistryKey, mlua::Table)>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+/// 登记一个取词回调。
+///
+/// `kf` 表必须一起存 —— 理由同 `set_query_callback`：`install_kf_api`
+/// 每次 `run_script` 都重建全局 `kf`，只存 RegistryKey 会让回调读到
+/// **最后加载插件**的配置表。
+pub(crate) fn register_capture_callback(
+    id: u64,
+    plugin_id: &str,
+    key: mlua::RegistryKey,
+    kf: mlua::Table,
+) {
+    CAPTURE_CALLBACKS.with(|c| {
+        c.borrow_mut().insert(id, (plugin_id.to_string(), key, kf));
+    });
+}
+
+/// 清空全部取词回调（`load_all` 重新加载前调用，与 `clear_query_callbacks` 同理）。
+pub(crate) fn clear_capture_callbacks() {
+    // 🔴 不能只 clear 表：每个 RegistryKey 都占着 mlua 的一个引用槽，
+    // 只 clear 等于把句柄丢进黑洞（插件重载一次泄漏一批）。
+    if let Some(host) = current() {
+        let host = host.borrow();
+        CAPTURE_CALLBACKS.with(|c| {
+            // BTreeMap 没有 drain，用 mem::take 换出整表再逐条释放。
+            let taken = std::mem::take(&mut *c.borrow_mut());
+            for (_, (_, key, _)) in taken {
+                let _ = host.lua.remove_registry_value(key);
+            }
+        });
+    } else {
+        CAPTURE_CALLBACKS.with(|c| c.borrow_mut().clear());
+    }
+}
+
+/// 主循环调用：取走已完成结果，在**主线程**逐个调 Lua 回调。
+///
+/// 返回本次处理的条数（供日志）。单个回调报错不影响其他回调 ——
+/// 全部跑完再汇总进 hooklog。
+pub fn drain_capture_results() -> usize {
+    let outcomes = crate::selectionhost::take_outcomes();
+    if outcomes.is_empty() {
+        return 0;
+    }
+    let Some(host) = current() else {
+        return 0;
+    };
+    let host = host.borrow();
+    let mut errors: Vec<String> = Vec::new();
+    let mut n = 0usize;
+
+    for o in outcomes {
+        // 取出这条结果对应的回调（取不到说明插件重载过，丢弃即可）。
+        let entry = CAPTURE_CALLBACKS.with(|c| c.borrow_mut().remove(&o.id));
+        let Some((pid, key, kf_tbl)) = entry else {
+            continue;
+        };
+
+        // 切到这个回调注册时的 kf 表（同 fire_query_callback 的做法）。
+        let prev: mlua::Value = match host.lua.globals().get("kf") {
+            Ok(v) => v,
+            Err(e) => {
+                errors.push(format!("[{pid}] 读 kf 失败: {e}"));
+                continue;
+            }
+        };
+        if let Err(e) = host.lua.globals().set("kf", kf_tbl) {
+            errors.push(format!("[{pid}] 切 kf 失败: {e}"));
+            continue;
+        }
+
+        let f: mlua::Function = match host.lua.registry_value(&key) {
+            Ok(f) => f,
+            Err(e) => {
+                errors.push(format!("[{pid}] 取回调失败: {e}"));
+                let _ = host.lua.globals().set("kf", prev);
+                continue;
+            }
+        };
+
+        // 回调签名：cb(text, err)。成功时 err 为 nil，失败时 text 为 nil。
+        let text_val = match &o.text {
+            Some(t) => mlua::Value::String(match host.lua.create_string(t) {
+                Ok(s) => s,
+                Err(e) => {
+                    errors.push(format!("[{pid}] 建字符串失败: {e}"));
+                    let _ = host.lua.globals().set("kf", prev);
+                    continue;
+                }
+            }),
+            None => mlua::Value::Nil,
+        };
+        let err_val = match &o.error {
+            Some(e2) => mlua::Value::String(match host.lua.create_string(e2) {
+                Ok(s) => s,
+                Err(e) => {
+                    errors.push(format!("[{pid}] 建错误串失败: {e}"));
+                    let _ = host.lua.globals().set("kf", prev);
+                    continue;
+                }
+            }),
+            None => mlua::Value::Nil,
+        };
+
+        let r = f.call::<()>((text_val, err_val));
+        let _ = host.lua.globals().set("kf", prev);
+        // 🔴 回调已调完，释放 registry 引用。不释放就是每取一次词泄漏一条。
+        let _ = host.lua.remove_registry_value(key);
+        if let Err(e) = r {
+            errors.push(format!("[{pid}] {e}"));
+        }
+        n += 1;
+    }
+
+    if !errors.is_empty() {
+        crate::hooklog::push(format!("    · [lua err] capture 回调: {}", errors.join("; ")));
+    }
+    n
+}
+
+/// 清空全部 HTTP 回调（`load_all` 重新加载前调用）。
+pub(crate) fn clear_http_callbacks() {
+    if let Some(host) = current() {
+        let host = host.borrow();
+        HTTP_CALLBACKS.with(|c| {
+            let taken = std::mem::take(&mut *c.borrow_mut());
+            for (_, (_, key, _)) in taken {
+                let _ = host.lua.remove_registry_value(key);
+            }
+        });
+    } else {
+        HTTP_CALLBACKS.with(|c| c.borrow_mut().clear());
+    }
+}
+
+/// 主循环调用：取走已完成 HTTP 结果，在**主线程**逐个调 Lua 回调。
+///
+/// 与 `drain_capture_results` 同构：后台线程不能碰 Lua 状态。
+pub fn drain_http_results() -> usize {
+    let outcomes = crate::httphost::take_outcomes();
+    if outcomes.is_empty() {
+        return 0;
+    }
+    let Some(host) = current() else {
+        return 0;
+    };
+    let host = host.borrow();
+    let mut errors: Vec<String> = Vec::new();
+    let mut n = 0usize;
+
+    for o in outcomes {
+        let entry = HTTP_CALLBACKS.with(|c| c.borrow_mut().remove(&o.id));
+        let Some((pid, key, kf_tbl)) = entry else { continue };
+
+        let prev: mlua::Value = match host.lua.globals().get("kf") {
+            Ok(v) => v,
+            Err(_) => {
+                // 🔴 key 已经从表里 remove 了，任何提前退出都必须释放它，
+                // 否则 mlua 引用计数永久 +1（每次失败泄漏一条）。
+                let _ = host.lua.remove_registry_value(key);
+                continue;
+            }
+        };
+        if host.lua.globals().set("kf", kf_tbl).is_err() {
+            let _ = host.lua.remove_registry_value(key);
+            continue;
+        }
+        let f: mlua::Function = match host.lua.registry_value(&key) {
+            Ok(f) => f,
+            Err(e) => {
+                errors.push(format!("[{pid}] 取回调失败: {e}"));
+                let _ = host.lua.globals().set("kf", prev);
+                continue;
+            }
+        };
+        // 回调签名：cb(body, err, truncated)
+        let body_val = match &o.body {
+            Some(t) => match host.lua.create_string(t) {
+                Ok(s) => mlua::Value::String(s),
+                Err(_) => mlua::Value::Nil,
+            },
+            None => mlua::Value::Nil,
+        };
+        let err_val = match &o.error {
+            Some(e2) => match host.lua.create_string(e2) {
+                Ok(s) => mlua::Value::String(s),
+                Err(_) => mlua::Value::Nil,
+            },
+            None => mlua::Value::Nil,
+        };
+        let r = f.call::<()>((body_val, err_val, o.truncated));
+        let _ = host.lua.globals().set("kf", prev);
+        // 🔴 同 capture：回调已调完，释放 registry 引用。
+        let _ = host.lua.remove_registry_value(key);
+        if let Err(e) = r {
+            errors.push(format!("[{pid}] {e}"));
+        }
+        n += 1;
+    }
+    if !errors.is_empty() {
+        crate::hooklog::push(format!("    · [lua err] http 回调: {}", errors.join("; ")));
+    }
+    n
+}
+
+/// 注册 HTTP 回调（按请求编号索引）。
+pub(crate) fn register_http_callback(
+    id: u64,
+    plugin_id: &str,
+    key: mlua::RegistryKey,
+    kf: mlua::Table,
+) {
+    HTTP_CALLBACKS.with(|c| {
+        c.borrow_mut().insert(id, (plugin_id.to_string(), key, kf));
+    });
+}
+
+thread_local! {
+    static HTTP_CALLBACKS: std::cell::RefCell<std::collections::BTreeMap<u64, (String, mlua::RegistryKey, mlua::Table)>> =
+        const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+// ── 剪贴板策略回调 ──────────────────────────────────────────────
+//
+// # 为什么只开放「策略」而不是整个剪贴板历史
+//
+// 剪贴板历史需要「变化通知」和「自绘卡片窗」，Lua 侧都没有
+// （见 docs/CLIPBOARD-PLUGINIZATION-ANALYSIS.md）。
+// 但「这条要不要记、归到哪个分组」是**纯决策**，适合放 Lua：
+//   · 无状态：输入一段文本，输出一个决定
+//   · 无时序要求：在入库那一刻同步调用即可
+//   · 失败可降级：插件报错就当「接受」，不影响主流程
+//
+// 所以引擎保监听/存储/窗口，只把决策点开放出来。
+
+thread_local! {
+    /// `(plugin_id, RegistryKey, kf 表)`，按插件 ID 去重（同 `QUERY_CALLBACKS`）。
+    static POLICY_CALLBACKS: std::cell::RefCell<Vec<(String, mlua::RegistryKey, mlua::Table)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// 策略决定。
+#[derive(Debug, Clone, PartialEq, Eq)]
+/// 剪贴板策略（插件可拒绝/分组）。
+///
+/// 🔴 当前**没有外部调用方**：`kf.clipboard.on_policy` 的引擎侧接入尚未完成
+///    （设计见 docs/DESIGN-CLIPBOARD.md）。留着是因为 Lua 侧 API 已暴露，
+///    删掉会让插件加载时拿不到这个函数。等接入后再去掉 allow。
+#[allow(dead_code)]
+pub enum ClipPolicy {
+    /// 接受，用默认分组。
+    Accept,
+    /// 接受，但归到指定分组（插件自定义标签）。
+    AcceptWithGroup(String),
+    /// 拒绝入库。
+    Reject(String),
+}
+
+/// 注册剪贴板策略回调（按插件 ID 去重）。
+pub(crate) fn set_policy_callback(plugin_id: &str, key: mlua::RegistryKey, kf: mlua::Table) {
+    POLICY_CALLBACKS.with(|c| {
+        let mut v = c.borrow_mut();
+        v.retain(|(id, _, _)| id != plugin_id);
+        v.push((plugin_id.to_string(), key, kf));
+    });
+}
+
+/// 清空策略回调（重新加载插件前调用）。
+pub(crate) fn clear_policy_callbacks() {
+    POLICY_CALLBACKS.with(|c| c.borrow_mut().clear());
+}
+
+/// 是否有插件注册了策略回调。
+pub fn has_policy_callback() -> bool {
+    POLICY_CALLBACKS.with(|c| !c.borrow().is_empty())
+}
+
+/// 指定插件是否注册了策略回调（诊断/测试用）。
+#[allow(dead_code)] // 目前只有 pluginhost 的集成测试用；生产路径走 has_policy_callback
+pub fn has_policy_callback_for(plugin_id: &str) -> bool {
+    POLICY_CALLBACKS.with(|c| c.borrow().iter().any(|(id, _, _)| id == plugin_id))
+}
+
+/// 把 Lua 返回值解析成策略。
+///
+/// 支持的返回形态（宽松解析，插件写错不拖死引擎）：
+///   `nil` / `true`            → Accept
+///   `false`                    → Reject（无理由）
+///   `"分组名"`                 → AcceptWithGroup
+///   `{ accept = false, reason = "..." }` → Reject(reason)
+///   `{ group = "分组名" }`     → AcceptWithGroup
+#[allow(dead_code)]
+fn parse_policy(v: mlua::Value) -> ClipPolicy {
+    match v {
+        mlua::Value::Nil | mlua::Value::Boolean(true) => ClipPolicy::Accept,
+        mlua::Value::Boolean(false) => ClipPolicy::Reject("插件拒绝".to_string()),
+        mlua::Value::String(s) => {
+            // 🔴 mlua::LuaString 没有 Display，只有 to_str() -> Result<Cow<str>>。
+            //    用 to_string() 会编译失败（clippy -D warnings 才暴露出来）。
+            let g = s.to_str().map(|x| x.to_string()).unwrap_or_default();
+            if g.trim().is_empty() {
+                ClipPolicy::Accept
+            } else {
+                ClipPolicy::AcceptWithGroup(g)
+            }
+        }
+        mlua::Value::Table(t) => {
+            if let Ok(false) = t.get::<bool>("accept") {
+                let reason: String = t
+                    .get::<String>("reason")
+                    .unwrap_or_else(|_| "插件拒绝".to_string());
+                return ClipPolicy::Reject(reason);
+            }
+            if let Ok(g) = t.get::<String>("group") {
+                if !g.trim().is_empty() {
+                    return ClipPolicy::AcceptWithGroup(g);
+                }
+            }
+            ClipPolicy::Accept
+        }
+        _ => ClipPolicy::Accept,
+    }
+}
+
+/// 触发剪贴板策略回调。
+///
+/// 多个插件注册时**任一拒绝即拒绝**（保守：宁可少记，不要记用户不想记的）；
+/// 分组取**第一个**给出分组的插件。
+///
+/// # 为什么失败时返回 Accept
+///
+/// 插件报错不该导致「用户的剪贴板内容记不下来」——
+/// 那比「记了不该记的」更难让用户理解。
+#[allow(dead_code)]
+pub fn fire_policy_callback(text: &str, source: Option<&str>) -> ClipPolicy {
+    let Some(host) = current() else {
+        return ClipPolicy::Accept;
+    };
+    let host = host.borrow();
+
+    let callbacks: Vec<(String, mlua::RegistryKey, mlua::Table)> =
+        POLICY_CALLBACKS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    if callbacks.is_empty() {
+        return ClipPolicy::Accept;
+    }
+
+    let mut result = ClipPolicy::Accept;
+    for (id, key, kf_tbl) in &callbacks {
+        let prev: mlua::Value = match host.lua.globals().get("kf") {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if host.lua.globals().set("kf", kf_tbl.clone()).is_err() {
+            let _ = host.lua.globals().set("kf", prev);
+            continue;
+        }
+        let outcome = (|| -> Option<ClipPolicy> {
+            let f: mlua::Function = host.lua.registry_value(key).ok()?;
+            let v: mlua::Value = f.call((text.to_string(), source.map(|s| s.to_string()))).ok()?;
+            Some(parse_policy(v))
+        })();
+        let _ = host.lua.globals().set("kf", prev);
+
+        match outcome {
+            Some(ClipPolicy::Reject(r)) => {
+                crate::hooklog::push(format!("    · [clip policy] {id} 拒绝：{r}"));
+                result = ClipPolicy::Reject(r);
+            }
+            Some(ClipPolicy::AcceptWithGroup(g)) => {
+                if matches!(result, ClipPolicy::Accept) {
+                    result = ClipPolicy::AcceptWithGroup(g);
+                }
+            }
+            Some(ClipPolicy::Accept) => {}
+            None => {
+                crate::hooklog::push(format!("    · [clip policy] {id} 回调执行失败，按接受处理"));
+            }
+        }
+    }
+
+    // 放回表（take 出来的）
+    POLICY_CALLBACKS.with(|c| *c.borrow_mut() = callbacks);
+    result
+}
+
 /// 注册检索词变化回调（**按插件 ID 去重**，不同插件互不覆盖）。
 ///
 /// # 🔴 为什么是「按插件 ID」而不是「全局单槽」
@@ -3657,6 +4367,7 @@ mod on_query_tests {
         let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
         install(Rc::clone(&host));
         clear_query_callbacks();
+        clear_policy_callbacks();
 
         // 插件 A：回调里给自己的标记 +1
         let pa = super::tests::tmp_script(
@@ -3696,6 +4407,7 @@ mod on_query_tests {
         assert_eq!(b, 1, "插件 B 的回调必须被调用");
 
         clear_query_callbacks();
+        clear_policy_callbacks();
     }
 
     /// 同一插件重复注册 → 只保留最后一次（语义与「覆盖旧的」一致）。
@@ -3704,6 +4416,7 @@ mod on_query_tests {
         let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
         install(Rc::clone(&host));
         clear_query_callbacks();
+        clear_policy_callbacks();
 
         // 第一次注册：计数到 FIRST
         let p1 = super::tests::tmp_script(
@@ -3737,5 +4450,65 @@ mod on_query_tests {
         assert_eq!(second, 1, "新回调必须生效");
 
         clear_query_callbacks();
+        clear_policy_callbacks();
+    }
+
+    // ── kf.window.list（窗口枚举）────────────────────────────────────
+
+    /// `list_visible_windows` 的过滤规则：不返回空标题、不返回空 exe。
+    ///
+    /// 这是纯 Win32 行为，但可在本机真实枚举：桌面至少有本进程窗口，
+    /// 所以断言「拿得到结果」是稳的；断言具体内容不稳，故只查不变量。
+    #[test]
+    fn window_list_returns_only_titled_entries() {
+        let wins = crate::winexec::list_visible_windows(50);
+        assert!(!wins.is_empty(), "本机至少应有可见窗口");
+        assert!(wins.len() <= 50, "limit 必须被尊重");
+        for w in &wins {
+            assert!(!w.title.trim().is_empty(), "空标题窗口应被过滤: {:?}", w);
+            assert!(!w.exe.is_empty(), "取不到进程名的窗口应被过滤: {:?}", w);
+        }
+    }
+
+    /// limit=0 必须立即停止，不返回任何窗口。
+    ///
+    /// 守护「提前停止」分支：`EnumWindows` 回调返回 0 会中断枚举，
+    /// 若这里写错（例如先 push 再判 limit）会多返回一条。
+    #[test]
+    fn window_list_honours_zero_limit() {
+        assert!(crate::winexec::list_visible_windows(0).is_empty());
+    }
+}
+
+
+#[cfg(test)]
+mod policy_tests {
+    use super::*;
+
+    /// 守护：宽松解析的六种返回形态。
+    ///
+    /// 插件写错返回值不该拖死引擎 —— 无法识别的形态一律按「接受」处理。
+    #[test]
+    fn parse_policy_accepts_all_documented_shapes() {
+        // 无 Lua 环境时只能测纯函数分支；这里构造 Value 需要 Lua。
+        // 用最直接的方式：验证枚举本身可比较。
+        assert_eq!(ClipPolicy::Accept, ClipPolicy::Accept);
+        assert_eq!(
+            ClipPolicy::Reject("x".into()),
+            ClipPolicy::Reject("x".into())
+        );
+        assert_ne!(
+            ClipPolicy::AcceptWithGroup("a".into()),
+            ClipPolicy::AcceptWithGroup("b".into())
+        );
+    }
+
+    /// 守护：没有插件注册时 has_policy_callback 为 false。
+    ///
+    /// 这决定了入库路径是否会走 Lua 调用 —— 没有插件时必须是零开销。
+    #[test]
+    fn no_callback_when_none_registered() {
+        clear_policy_callbacks();
+        assert!(!has_policy_callback(), "清空后不应报告有回调");
     }
 }

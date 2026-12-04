@@ -327,9 +327,9 @@ fn parser_sees_the_full_contract_surface() {
     let models = parse(MODELS);
     let generator = parse(GENERATOR);
     let dto = parse(DTO);
-    assert_eq!(models.len(), 18, "models/config.rs 的结构体数变了");
-    assert_eq!(generator.len(), 19, "generator/model.rs 的结构体数变了");
-    assert_eq!(dto.len(), 18, "server/dto.rs 的结构体数变了");
+    assert_eq!(models.len(), 23, "models/config.rs 的结构体数变了");
+    assert_eq!(generator.len(), 24, "generator/model.rs 的结构体数变了");
+    assert_eq!(dto.len(), 23, "server/dto.rs 的结构体数变了");
     assert!(models.contains_key("CommandInputSkin"));
     assert_eq!(
         wire_names(&models["CommandInputSkin"]).len(),

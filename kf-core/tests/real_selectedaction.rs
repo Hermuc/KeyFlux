@@ -44,21 +44,28 @@ fn load_selected_action() -> Option<serde_json::Value> {
 }
 
 #[test]
-fn production_config_parses_into_four_rules() {
+fn production_config_parses_all_rules() {
     let Some(sa) = load_selected_action() else {
         return;
     };
     let mappings = parse_mappings(&sa);
-    assert_eq!(mappings.len(), 4, "生产配置有 4 个 mapping");
+    // 原有 4 条 + 新增的 plain→translate 兜底（2026-12-04 划词翻译）
+    assert_eq!(mappings.len(), 5, "生产配置有 5 个 mapping");
 
     let rules = expand_rules(&mappings);
-    assert_eq!(rules.len(), 4, "每组 1 条 entry ⇒ 4 条规则");
+    assert_eq!(rules.len(), 5, "每组 1 条 entry ⇒ 5 条规则");
 
     // 逐条核对 behavior（顺序 = 配置顺序 = 匹配优先级）
     let behaviors: Vec<&str> = rules.iter().map(|r| r.action.as_str()).collect();
     assert_eq!(
         behaviors,
-        vec!["open_url", "open_path", "magnet_download", "open_bilibili"]
+        vec![
+            "open_url",
+            "open_path",
+            "magnet_download",
+            "open_bilibili",
+            "translate"
+        ]
     );
 }
 
@@ -107,11 +114,11 @@ fn production_rules_dispatch_on_real_looking_content() {
         other => panic!("应为直接执行，实际 {other:?}"),
     }
 
-    // 普通文本 → 无匹配
-    assert_eq!(
-        decide(&rules, SelectionKind::Text, "just some words"),
-        Decision::NoMatch
-    );
+    // 普通文本 → 兜底的 translate（2026-12-04 起）
+    match decide(&rules, SelectionKind::Text, "just some words") {
+        Decision::Run(r) => assert_eq!(r.action, "translate"),
+        other => panic!("普通文本应走 translate，实际 {other:?}"),
+    }
 }
 
 #[test]

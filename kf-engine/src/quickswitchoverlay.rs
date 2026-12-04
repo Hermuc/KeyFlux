@@ -168,6 +168,47 @@ impl OverlayWindow {
         });
     }
 
+    /// 覆盖浮层行数，让面板高度对齐**实际条数**。
+    ///
+    /// # 为什么需要（2026-12-04 实测）
+    ///
+    /// `show` 内部按 `spec.rows`（默认 8）算高度，不看 `rows.len()`。
+    /// 剪贴板历史只有 3 条时，面板会留出一半空白——截图里非常明显。
+    /// quick_switch 不用它是因为那边恒为 8 条候选；剪贴板条数是变的。
+    ///
+    /// 同时把 `rows_compact` 设成同值：空间不足时不该再缩，否则高度会跳。
+    #[allow(dead_code)]
+    pub fn set_rows(&mut self, rows: i32) {
+        let n = rows.max(1);
+        self.spec.rows = n;
+        self.spec.rows_compact = n;
+    }
+
+    /// 设置高亮行（键盘导航用）。
+    ///
+    /// # 为什么需要（2026-12-04）
+    ///
+    /// `HOVER` 原本只由 `WM_MOUSEMOVE` 更新。剪贴板选择器要用 ↑↓ 键移动，
+    /// 没有这个方法就只能「键盘选了但看不出选了哪一行」。
+    ///
+    /// 越界值会被忽略而不是 panic —— 列表长度可能在高亮设置之后变化。
+    #[allow(dead_code)]
+    pub fn set_hover(&mut self, row: Option<usize>) {
+        let Some(hwnd) = self.hwnd else {
+            return;
+        };
+        let count = ROWS.lock().map(|r| r.len()).unwrap_or(0);
+        let row = row.filter(|r| *r < count);
+        if let Ok(mut h) = HOVER.lock() {
+            if *h != row {
+                *h = row;
+                let _ = unsafe {
+                    windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false)
+                };
+            }
+        }
+    }
+
     /// 显示浮层：给定对话框矩形、候选列表、工作区。
     ///
     /// 返回算出的面板矩形（调用方可用于日志）。

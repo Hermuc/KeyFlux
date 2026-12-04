@@ -434,6 +434,14 @@ pub enum OptEdit {
     GroupCondition(usize, usize),
     GroupAdd,
     GroupRemove(usize),
+    /// 划词翻译：服务下标（0 百度 / 1 彩云 / 2 有道）。
+    TranslateProvider(usize),
+    /// 划词翻译：字段下标（0 百度 appid / 1 百度 key / 2 彩云 token / 3 有道 AppKey / 4 有道 AppSecret）。
+    TranslateField(usize, String),
+    /// 划词翻译：单次最大字符数。
+    TranslateMaxChars(String),
+    /// 划词翻译：超时毫秒。
+    TranslateTimeout(String),
 }
 
 /// 「添加映射」弹窗草稿（复刻 `AddMappingVm` + `BehaviorPickVm`：类型下拉 + 勾选序）。

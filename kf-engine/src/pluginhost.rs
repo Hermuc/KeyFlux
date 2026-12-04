@@ -826,6 +826,10 @@ pub fn load_all(
     //    它的回调仍留在表里，触发时会调到一个已失效的 RegistryKey。
     //    见 luahost::clear_query_callbacks 的文档。
     crate::luahost::clear_query_callbacks();
+    crate::luahost::clear_policy_callbacks();
+    // 取词回调同理：插件重载后旧 RegistryKey 失效，不清会让 drain 调到野指针。
+    crate::luahost::clear_capture_callbacks();
+    crate::luahost::clear_http_callbacks();
 
     let entries = match std::fs::read_dir(plugins_dir) {
         Ok(e) => e,
@@ -1640,11 +1644,25 @@ mod lua_port_tests {
             report.failed
         );
 
-        // 每个插件都必须至少注册一个动作。
+        // 每个插件都必须至少「贡献了点什么」。
+        //
+        // # 🔴 为什么不是「必须注册动作」
+        //
+        // 原断言要求每个插件都有 `kf.action`。但 2026-12-04 加入
+        // `clip_policy`（策略层插件）后它失败了 —— 那个插件只注册
+        // `kf.clipboard.on_policy` 回调，**本来就不该有动作**：
+        // 它不产生候选、不在命令框里出现，只在剪贴板入库时被调用。
+        //
+        // 「有动作」是**命令框类插件**的特征，不是所有插件的必要条件。
+        // 正确的断言是「插件加载成功且没有静默什么都不做」——
+        // 前者已由上面的 loaded 检查覆盖，这里只排除「注册了 0 个动作
+        // 且 0 个回调」的完全空插件。
         for id in &ids {
+            let has_action = report.actions.iter().any(|(pid, _)| pid == id);
+            let has_policy = crate::luahost::has_policy_callback_for(id);
             assert!(
-                report.actions.iter().any(|(pid, _)| pid == id),
-                "插件 {id} 没有注册任何动作。actions = {:?}",
+                has_action || has_policy,
+                "插件 {id} 既没注册动作也没注册回调，等于加载后什么都不做。actions = {:?}",
                 report.actions
             );
         }

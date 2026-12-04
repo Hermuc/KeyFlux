@@ -11,16 +11,26 @@
 use kf_core::sahandlers::HandlerHost;
 use kf_core::samenu::MenuSurface;
 use kf_core::selectedaction::ActionHost;
+use kf_core::translate::TranslateConfig;
 
 /// 真实的 Win32 宿主。
 ///
-/// 无状态 —— 所有操作都是「调一次 API 就完」，不需要缓存。
+/// 除 ShellExecute/注册表/进程这些「一次调用就完」的能力外，还持有划词翻译
+/// 的配置；翻译实际走后台线程，见 [`ActionHost::translate_selection`] 的实现。
 #[derive(Debug, Default)]
-pub struct WinActionHost;
+pub struct WinActionHost {
+    /// 翻译配置。None = 未配置（translate 动作会明确报错，而不是静默）。
+    translate_cfg: Option<TranslateConfig>,
+}
 
 impl WinActionHost {
     pub fn new() -> Self {
-        Self
+        Self::default()
+    }
+
+    /// 带翻译配置的宿主（生产路径由 main.rs 用 selectedAction.translate 构造）。
+    pub fn with_translate(translate_cfg: Option<TranslateConfig>) -> Self {
+        Self { translate_cfg }
     }
 }
 
@@ -93,6 +103,62 @@ impl ActionHost for WinActionHost {
     /// 「有没有工作目录」。分开命名是为了让调用点意图可读。
     fn open_url(&mut self, url: &str) -> Result<(), String> {
         crate::winexec::shell_execute(url, None)
+    }
+
+    /// 转发插件动作到主循环的插件执行器。
+    ///
+    /// # 为什么走通道而不是直接调用
+    ///
+    /// `plugin_mgr` 活在主循环作用域里，这里拿不到（与 `run_action_by_id`
+    /// 的 `PLUGIN_CALL` 同一个理由）。所以只发请求，由主循环下一轮执行。
+    ///
+    /// 🔴 这是**异步**的：返回 Ok 只代表请求已排队，不代表动作执行成功。
+    ///    真正的失败会走 `plugin_error` 事件 + 日志。
+    fn run_plugin_action(&mut self, plugin_id: &str, action_id: &str) -> Result<(), String> {
+        crate::pluginchan::send(plugin_id, action_id)
+    }
+
+    /// 划词翻译：后台线程执行，译文投递到提示队列。
+    ///
+    /// # 为什么这里不返回译文
+    ///
+    /// 调用方 `run_selected_action_with` 跑在主循环里（main.rs:2475），
+    /// 同步等一次 HTTP 会卡住键盘。tiptqueue 是 Mutex 队列
+    /// （tiptqueue.rs:33），后台线程可以安全 push；主循环下一轮用
+    /// TipState 贴鼠标显示。
+    fn translate_selection(&mut self, text: &str) -> Result<(), String> {
+        let Some(cfg) = self.translate_cfg.clone() else {
+            // 屏幕提示 + 日志双写：只有日志的话，用户在桌面看不到任何反馈。
+            crate::tiptqueue::push(
+                "翻译未配置：请在 设置 → 划词翻译 里填写翻译服务密钥".to_string(),
+            );
+            return Err(
+                "翻译未配置（config.json 的 selectedAction.translate 缺少密钥）".to_string(),
+            );
+        };
+        let text = text.to_string();
+        std::thread::spawn(move || {
+            match crate::translatehost::translate_blocking(&cfg, &text) {
+                // 成功：开一个真正的翻译结果窗口（原文/译文/复制/重译）。
+                Ok(zh) => {
+                    let retranslate_cfg = cfg.clone();
+                    let retranslate: Option<crate::translatewin::Retranslate> =
+                        Some(std::sync::Arc::new(move |source: &str| {
+                            crate::translatehost::translate_blocking(&retranslate_cfg, source)
+                                .map_err(|e| e.to_string())
+                        }));
+                    crate::translatewin::show_result(
+                        text,
+                        zh,
+                        crate::translatewin::provider_label(cfg.provider.as_str()),
+                        retranslate,
+                    );
+                }
+                // 失败：短提示条（错误信息不适合占一个大窗口）。
+                Err(e) => crate::tiptqueue::push(format!("翻译失败：{e}")),
+            }
+        });
+        Ok(())
     }
 }
 

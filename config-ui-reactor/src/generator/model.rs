@@ -251,7 +251,61 @@ pub struct WindowGroup {
 pub struct SelectedAction {
     pub hotkey: String,
     pub enable: bool,
+    /// 划词翻译配置。None = 未配置；省略该键，旧配置文件保存后字节不变。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translate: Option<TranslateConfig>,
     pub mappings: Vec<SelectedMapping>,
+}
+
+/// 划词翻译配置（与 `models::TranslateConfig` 同 wire 契约）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranslateConfig {
+    pub provider: String,
+    #[serde(rename = "maxChars")]
+    pub max_chars: u32,
+    #[serde(rename = "timeoutMs")]
+    pub timeout_ms: u32,
+    pub baidu: TranslateBaidu,
+    pub caiyun: TranslateCaiyun,
+    pub youdao: TranslateYoudao,
+    pub openai: TranslateOpenAi,
+}
+
+/// 百度翻译凭据。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranslateBaidu {
+    pub appid: String,
+    pub key: String,
+}
+
+/// 彩云小译凭据。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranslateCaiyun {
+    pub token: String,
+}
+
+/// 有道智云凭据。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranslateYoudao {
+    #[serde(rename = "appKey")]
+    pub app_key: String,
+    #[serde(rename = "appSecret")]
+    pub app_secret: String,
+}
+
+/// OpenAI 兼容 AI 配置。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranslateOpenAi {
+    #[serde(rename = "baseUrl")]
+    pub base_url: String,
+    #[serde(rename = "apiKey")]
+    pub api_key: String,
+    pub model: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

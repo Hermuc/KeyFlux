@@ -56,7 +56,61 @@ pub struct ConfigDto {
 pub struct SelectedActionDto {
     pub hotkey: String,
     pub enable: bool,
+    /// 划词翻译配置。DTO 也要有：PUT /config 走 DTOToConfig，少了它就丢密钥。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub translate: Option<TranslateConfigDto>,
     pub mappings: Vec<SelectedMappingDto>,
+}
+
+/// 划词翻译配置（DTO）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranslateConfigDto {
+    pub provider: String,
+    #[serde(rename = "maxChars")]
+    pub max_chars: u32,
+    #[serde(rename = "timeoutMs")]
+    pub timeout_ms: u32,
+    pub baidu: TranslateBaiduDto,
+    pub caiyun: TranslateCaiyunDto,
+    pub youdao: TranslateYoudaoDto,
+    pub openai: TranslateOpenAiDto,
+}
+
+/// 百度翻译凭据（DTO）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranslateBaiduDto {
+    pub appid: String,
+    pub key: String,
+}
+
+/// 彩云小译凭据（DTO）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranslateCaiyunDto {
+    pub token: String,
+}
+
+/// 有道智云凭据（DTO）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranslateYoudaoDto {
+    #[serde(rename = "appKey")]
+    pub app_key: String,
+    #[serde(rename = "appSecret")]
+    pub app_secret: String,
+}
+
+/// OpenAI 兼容 AI 配置（DTO）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TranslateOpenAiDto {
+    #[serde(rename = "baseUrl")]
+    pub base_url: String,
+    #[serde(rename = "apiKey")]
+    pub api_key: String,
+    pub model: String,
 }
 
 /// Go `SelectedMappingDTO`：entries 空恒 `[]`。
@@ -491,7 +545,58 @@ fn selected_action_to_dto(sa: Option<&m::SelectedAction>) -> SelectedActionDto {
     SelectedActionDto {
         hotkey: sa.hotkey.clone(),
         enable: sa.enable,
+        translate: sa.translate.as_ref().map(translate_to_dto),
         mappings: sa.mappings.iter().map(selected_mapping_to_dto).collect(),
+    }
+}
+
+/// 模型 → DTO：划词翻译。
+fn translate_to_dto(t: &m::TranslateConfig) -> TranslateConfigDto {
+    TranslateConfigDto {
+        provider: t.provider.clone(),
+        max_chars: t.max_chars,
+        timeout_ms: t.timeout_ms,
+        baidu: TranslateBaiduDto {
+            appid: t.baidu.appid.clone(),
+            key: t.baidu.key.clone(),
+        },
+        caiyun: TranslateCaiyunDto {
+            token: t.caiyun.token.clone(),
+        },
+        youdao: TranslateYoudaoDto {
+            app_key: t.youdao.app_key.clone(),
+            app_secret: t.youdao.app_secret.clone(),
+        },
+        openai: TranslateOpenAiDto {
+            base_url: t.openai.base_url.clone(),
+            api_key: t.openai.api_key.clone(),
+            model: t.openai.model.clone(),
+        },
+    }
+}
+
+/// DTO → 模型：划词翻译。
+fn dto_to_translate(t: &TranslateConfigDto) -> m::TranslateConfig {
+    m::TranslateConfig {
+        provider: t.provider.clone(),
+        max_chars: t.max_chars,
+        timeout_ms: t.timeout_ms,
+        baidu: m::TranslateBaidu {
+            appid: t.baidu.appid.clone(),
+            key: t.baidu.key.clone(),
+        },
+        caiyun: m::TranslateCaiyun {
+            token: t.caiyun.token.clone(),
+        },
+        youdao: m::TranslateYoudao {
+            app_key: t.youdao.app_key.clone(),
+            app_secret: t.youdao.app_secret.clone(),
+        },
+        openai: m::TranslateOpenAi {
+            base_url: t.openai.base_url.clone(),
+            api_key: t.openai.api_key.clone(),
+            model: t.openai.model.clone(),
+        },
     }
 }
 
@@ -702,6 +807,7 @@ fn dto_to_selected_action(sa: &SelectedActionDto) -> m::SelectedAction {
     m::SelectedAction {
         hotkey: sa.hotkey.clone(),
         enable: sa.enable,
+        translate: sa.translate.as_ref().map(dto_to_translate),
         mappings: sa
             .mappings
             .iter()
@@ -887,6 +993,55 @@ mod tests {
         );
     }
 
+    /// 划词翻译配置必须穿过 DTO 往返（PUT /config → DTOToConfig → 落盘）。
+    ///
+    /// 少了这条，设置面板保存一次就把密钥丢掉 —— 这正是 models/mod.rs 头注警告的
+    /// 「模型不认识的字段被静默剥掉」。
+    #[test]
+    fn translate_payload_survives_dto_roundtrip() {
+        let dto = ConfigDto {
+            selected_action: SelectedActionDto {
+                hotkey: "RShift".into(),
+                enable: true,
+                translate: Some(TranslateConfigDto {
+                    provider: "caiyun".into(),
+                    max_chars: 3000,
+                    timeout_ms: 5000,
+                    baidu: TranslateBaiduDto {
+                        appid: "appid".into(),
+                        key: "bkey".into(),
+                    },
+                    caiyun: TranslateCaiyunDto { token: "tk".into() },
+                    youdao: TranslateYoudaoDto {
+                        app_key: "ak".into(),
+                        app_secret: "as".into(),
+                    },
+                    ..Default::default()
+                }),
+                mappings: vec![],
+            },
+            ..Default::default()
+        };
+        let config = dto_to_config(&dto);
+        let t = config
+            .selected_action
+            .as_ref()
+            .unwrap()
+            .translate
+            .as_ref()
+            .unwrap();
+        assert_eq!(t.provider, "caiyun");
+        assert_eq!(t.caiyun.token, "tk");
+        assert_eq!(t.baidu.appid, "appid");
+        assert_eq!(t.youdao.app_secret, "as");
+        // 反向：落盘模型 → DTO 仍带全部字段
+        let back = config_to_dto(&config);
+        let t2 = back.selected_action.translate.as_ref().unwrap();
+        assert_eq!(t2.max_chars, 3000);
+        assert_eq!(t2.timeout_ms, 5000);
+        assert_eq!(t2.caiyun.token, "tk");
+    }
+
     /// 转义器对已转义序列（`\"`）与 U+2028/2029 的处理。
     #[test]
     fn html_escape_keeps_quote_escapes_and_handles_line_separators() {
@@ -915,6 +1070,7 @@ mod tests {
         config.selected_action = Some(m::SelectedAction {
             hotkey: "^!s".into(),
             enable: true,
+            translate: None,
             mappings: vec![m::SelectedMapping {
                 match_type: "textType".into(),
                 match_value: "url".into(),

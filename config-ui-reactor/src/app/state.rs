@@ -364,6 +364,10 @@ impl Shell {
             | OptEdit::GroupCondition(..)
             | OptEdit::GroupAdd
             | OptEdit::GroupRemove(..) => self.apply_opt_groups(edit),
+            OptEdit::TranslateProvider(..)
+            | OptEdit::TranslateField(..)
+            | OptEdit::TranslateMaxChars(..)
+            | OptEdit::TranslateTimeout(..) => self.apply_opt_translate(edit),
             OptEdit::HideMatrix(..) | OptEdit::Language(..) => self.apply_opt_global(edit),
         }
     }
@@ -642,6 +646,47 @@ impl Shell {
                     .collect();
                 if let Some(&index) = keep.get(row) {
                     config.options.window_groups.remove(index);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// 选项编辑：划词翻译（服务选择 / 五家凭据 / 上限 / 超时）。
+    ///
+    /// 首次编辑时才创建 `selectedAction.translate`（旧配置没有这个节点，
+    /// 不编辑就不落盘，保持原文件字节不变）。
+    fn apply_opt_translate(&mut self, edit: OptEdit) {
+        let Some(config) = self.config.as_mut() else {
+            return;
+        };
+        let translate = config
+            .selected_action
+            .translate
+            .get_or_insert_with(Default::default);
+        match edit {
+            OptEdit::TranslateProvider(index) => {
+                translate.provider = ["baidu", "caiyun", "youdao"][index.min(2)].to_string();
+            }
+            OptEdit::TranslateField(index, value) => match index {
+                0 => translate.baidu.appid = value,
+                1 => translate.baidu.key = value,
+                2 => translate.caiyun.token = value,
+                3 => translate.youdao.app_key = value,
+                4 => translate.youdao.app_secret = value,
+                5 => translate.openai.base_url = value,
+                6 => translate.openai.api_key = value,
+                7 => translate.openai.model = value,
+                _ => {}
+            },
+            OptEdit::TranslateMaxChars(value) => {
+                if let Ok(parsed) = value.trim().parse::<u32>() {
+                    translate.max_chars = parsed;
+                }
+            }
+            OptEdit::TranslateTimeout(value) => {
+                if let Ok(parsed) = value.trim().parse::<u32>() {
+                    translate.timeout_ms = parsed;
                 }
             }
             _ => {}

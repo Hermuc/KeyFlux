@@ -1,0 +1,465 @@
+//! 翻译结果窗口：Pot 风格的自绘卡片窗口。
+//!
+//! # 模块划分（低耦合、可单独测试）
+//!
+//! | 模块 | 职责 |
+//! |---|---|
+//! | theme | 深/浅配色、系统主题探测（不依赖窗口） |
+//! | layout | 布局矩形与命中测试（纯函数，可单测） |
+//! | model | 单窗口状态 Ui |
+//! | paint | GDI 绘制（只读 Ui） |
+//! | 本文件 | 窗口类、消息循环、事件分发 |
+//!
+//! # 多窗口
+//!
+//! 每个窗口一份 Box<Ui>，指针存进 GWLP_USERDATA；不再用全局单例，
+//! 同时打开多个翻译窗口也不会互相串内容。
+
+mod layout;
+mod model;
+mod paint;
+pub(crate) mod theme;
+
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use windows::core::PCWSTR;
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
+    EndPaint, InvalidateRect, SelectObject, PAINTSTRUCT, SRCCOPY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
+    GetMessageW, GetWindowLongPtrW, GetWindowRect, KillTimer, LoadCursorW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SetTimer, SetWindowLongPtrW,
+    SetWindowPos, ShowWindow, TranslateMessage, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW,
+    GWLP_USERDATA, HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MINMAXINFO, MSG,
+    SWP_NOMOVE, SWP_NOSIZE, SW_SHOW, WINDOW_STYLE, WM_APP, WM_CLOSE, WM_DESTROY, WM_GETMINMAXINFO,
+    WM_CHAR, WM_IME_CHAR, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
+    WM_PAINT, WM_SYSCHAR, WM_TIMER, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+};
+
+const CLASS_NAME: &str = "KeyFlux_TranslateWindow";
+const WIN_W: i32 = 640;
+const WIN_H: i32 = 560;
+const TOP_H: i32 = 44;
+const WM_RETRANSLATED: u32 = WM_APP + 1;
+
+/// 重新翻译回调（对外类型别名，避免调用方依赖 model 模块）。
+pub type Retranslate = model::Retranslate;
+
+unsafe fn ui_ptr(hwnd: HWND) -> *mut model::Ui {
+    GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut model::Ui
+}
+
+fn xy(lparam: LPARAM) -> (i32, i32) {
+    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    (x, y)
+}
+
+/// 复制到剪贴板，并按真实结果给出反馈。
+///
+/// 旧实现无条件显示「已复制」——写剪贴板可能失败（被别的进程占用时
+/// `OpenClipboard` 会失败），那样用户会以为复制成功、粘贴出来是旧内容。
+unsafe fn copy_text(hwnd: HWND, ui: &mut model::Ui, text: &str) {
+    let ok = crate::winexec::write_clipboard_text(text);
+    ui.copied_ok = ok;
+    ui.copied_until = Some(Instant::now() + Duration::from_millis(900));
+    let _ = SetTimer(Some(hwnd), 1, 200, None);
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
+unsafe fn start_retranslate(hwnd: HWND, ui: &mut model::Ui) {
+    let Some(callback) = ui.retranslate.clone() else {
+        return;
+    };
+    if ui.retranslating {
+        return;
+    }
+    ui.retranslating = true;
+    let original = ui.original.clone();
+    let pending = Arc::clone(&ui.pending);
+    let hwnd_raw = hwnd.0 as isize;
+    std::thread::spawn(move || {
+        let result = callback(&original);
+        if let Ok(mut slot) = pending.lock() {
+            *slot = Some(result);
+        }
+        let target = HWND(hwnd_raw as *mut std::ffi::c_void);
+        let _ = PostMessageW(Some(target), WM_RETRANSLATED, WPARAM(0), LPARAM(0));
+    });
+    let _ = InvalidateRect(Some(hwnd), None, false);
+}
+
+unsafe fn paint_window(hwnd: HWND, ui: &model::Ui) {
+    let mut ps = PAINTSTRUCT::default();
+    let hdc = BeginPaint(hwnd, &mut ps);
+    let mut rc = RECT::default();
+    let _ = GetClientRect(hwnd, &mut rc);
+    let mem = CreateCompatibleDC(Some(hdc));
+    let bmp = CreateCompatibleBitmap(hdc, rc.right.max(1), rc.bottom.max(1));
+    let old = SelectObject(mem, bmp.into());
+    paint::paint(mem, ui, rc.right, rc.bottom);
+    let _ = BitBlt(hdc, 0, 0, rc.right, rc.bottom, Some(mem), 0, 0, SRCCOPY);
+    let _ = SelectObject(mem, old);
+    let _ = DeleteObject(bmp.into());
+    let _ = DeleteDC(mem);
+    let _ = EndPaint(hwnd, &ps);
+}
+
+unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let ptr = ui_ptr(hwnd);
+    if ptr.is_null() {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    }
+    let ui = &mut *ptr;
+    match msg {
+        WM_PAINT => {
+            paint_window(hwnd, ui);
+            LRESULT(0)
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = xy(lparam);
+            let mut r = RECT::default();
+            let _ = GetClientRect(hwnd, &mut r);
+            let hit = layout::hit_test(&layout::rects(r.right, r.bottom), x, y);
+            if ui.hot != hit {
+                ui.hot = hit;
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            LRESULT(0)
+        }
+        WM_LBUTTONUP => {
+            let (x, y) = xy(lparam);
+            let mut r = RECT::default();
+            let _ = GetClientRect(hwnd, &mut r);
+            let hit = layout::hit_test(&layout::rects(r.right, r.bottom), x, y);
+            match hit {
+                layout::Hit::Close => {
+                    let _ = DestroyWindow(hwnd);
+                }
+                layout::Hit::Pin => {
+                    ui.pinned = !ui.pinned;
+                    let after = if ui.pinned {
+                        HWND_TOPMOST
+                    } else {
+                        HWND_NOTOPMOST
+                    };
+                    let _ = SetWindowPos(hwnd, Some(after), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                layout::Hit::Theme => {
+                    ui.dark = !ui.dark;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+                layout::Hit::CopySrc => {
+                    let text = ui.original.clone();
+                    copy_text(hwnd, ui, &text);
+                }
+                layout::Hit::CopyDst => {
+                    let text = ui.translated.clone();
+                    copy_text(hwnd, ui, &text);
+                }
+                layout::Hit::CopyMain => {
+                    if ui.retranslate.is_some() {
+                        start_retranslate(hwnd, ui);
+                    } else {
+                        let text = ui.translated.clone();
+                        copy_text(hwnd, ui, &text);
+                    }
+                }
+                layout::Hit::None => {}
+            }
+            LRESULT(0)
+        }
+        WM_MOUSEWHEEL => {
+            // 滚轮一格 = WHEEL_DELTA(120)；向上滚 delta 为正，偏移应减小。
+            // 夹紧交给 paint 用 max_scroll 计算的上界（这里只知道下界 0）。
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let steps = delta / 120;
+            let max = ui.last_max_scroll.get();
+            ui.scroll = (ui.scroll - steps * 48).clamp(0, max);
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
+        WM_TIMER => {
+            if ui
+                .copied_until
+                .map(|t| t <= Instant::now())
+                .unwrap_or(false)
+            {
+                ui.copied_until = None;
+                let _ = KillTimer(Some(hwnd), 1);
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
+        WM_RETRANSLATED => {
+            if let Ok(mut slot) = ui.pending.lock() {
+                if let Some(result) = slot.take() {
+                    match result {
+                        Ok(text) => {
+                            ui.translated = text;
+                            ui.scroll = 0;
+                        }
+                        Err(error) => {
+                            ui.translated = format!("翻译失败：{error}");
+                        }
+                    }
+                    ui.retranslating = false;
+                }
+            }
+            let _ = InvalidateRect(Some(hwnd), None, false);
+            LRESULT(0)
+        }
+        WM_KEYDOWN => {
+            if wparam.0 == 0x1B {
+                let _ = DestroyWindow(hwnd);
+            }
+            LRESULT(0)
+        }
+        // 无编辑控件的自绘窗口：吞掉字符消息，否则 DefWindowProc 会发出系统「叮」声。
+        // （这三个是常量，不能写成模式绑定，用值匹配）
+        m if m == WM_CHAR || m == WM_SYSCHAR || m == WM_IME_CHAR => LRESULT(0),
+        WM_NCHITTEST => {
+            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut wr = RECT::default();
+            let _ = GetWindowRect(hwnd, &mut wr);
+            let x = sx - wr.left;
+            let y = sy - wr.top;
+            let mut r = RECT::default();
+            let _ = GetClientRect(hwnd, &mut r);
+            let rs = layout::rects(r.right, r.bottom);
+            if y < TOP_H
+                && !layout::in_rect(&rs.pin, x, y)
+                && !layout::in_rect(&rs.theme, x, y)
+                && !layout::in_rect(&rs.close, x, y)
+            {
+                return LRESULT(HTCAPTION as isize);
+            }
+            LRESULT(HTCLIENT as isize)
+        }
+        WM_GETMINMAXINFO => {
+            let info = lparam.0 as *mut MINMAXINFO;
+            if !info.is_null() {
+                (*info).ptMinTrackSize.x = 480;
+                (*info).ptMinTrackSize.y = 420;
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            let _ = DestroyWindow(hwnd);
+            LRESULT(0)
+        }
+        WM_DESTROY => {
+            let _ = KillTimer(Some(hwnd), 1);
+            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            drop(Box::from_raw(ptr));
+            PostQuitMessage(0);
+            LRESULT(0)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+fn register_class() {
+    use std::sync::OnceLock;
+    static REG: OnceLock<()> = OnceLock::new();
+    REG.get_or_init(|| unsafe {
+        let name: Vec<u16> = CLASS_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW,
+            lpfnWndProc: Some(wndproc),
+            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
+            lpszClassName: PCWSTR(name.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+    });
+}
+
+
+/// 可靠地把窗口推到前台并取得键盘焦点。
+///
+/// # 为什么不能只调 SetForegroundWindow
+///
+/// Windows 有「前台激活锁」：非前台进程调用 SetForegroundWindow 会被
+/// 静默拒绝（返回 false，窗口只闪烁任务栏）。实测后果是窗口画出来了，
+/// 但键盘焦点还在原窗口，Esc 收不到、窗口关不掉。
+///
+/// 标准解法是 AttachThreadInput 把本线程挂到「当前前台窗口所属线程」的
+/// 输入队列上，此时系统认为我们是前台线程，SetForegroundWindow 才会生效；
+/// 设置完立刻 Detach，避免共享输入队列带来的副作用。
+unsafe fn force_foreground(hwnd: HWND) {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow as SetFg,
+    };
+
+    let fg = GetForegroundWindow();
+    let mut fg_pid = 0u32;
+    let fg_tid = if fg.0.is_null() {
+        0
+    } else {
+        GetWindowThreadProcessId(fg, Some(&mut fg_pid))
+    };
+    let my_tid = GetCurrentThreadId();
+
+    let attached = fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, true).as_bool();
+    let _ = SetFg(hwnd);
+    let _ = SetFocus(Some(hwnd));
+    if attached {
+        let _ = AttachThreadInput(my_tid, fg_tid, false);
+    }
+}
+
+/// 把窗口放在鼠标附近，并夹紧到工作区。
+fn place_near(anchor: (i32, i32), w: i32, h: i32) -> (i32, i32) {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    };
+    let mut work = RECT::default();
+    unsafe {
+        let _ = SystemParametersInfoW(
+            SPI_GETWORKAREA,
+            0,
+            Some(&mut work as *mut _ as *mut std::ffi::c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        );
+    }
+    let (ax, ay) = anchor;
+    let mut x = ax + 16;
+    let mut y = ay + 16;
+    if x + w > work.right {
+        x = work.right - w - 8;
+    }
+    if y + h > work.bottom {
+        y = work.bottom - h - 8;
+    }
+    if x < work.left {
+        x = work.left + 8;
+    }
+    if y < work.top {
+        y = work.top + 8;
+    }
+    (x, y)
+}
+
+/// 显示一个 Pot 风格的翻译结果窗口（独立线程，立即返回）。
+///
+/// retranslate 为 None 时，蓝色主按钮退化为「复制译文」。
+pub fn show_result(
+    original: String,
+    translated: String,
+    provider_label: &str,
+    retranslate: Option<Retranslate>,
+) {
+    let ui = Box::new(model::Ui {
+        original,
+        translated,
+        provider: provider_label.to_string(),
+        dark: theme::system_prefers_dark(),
+        pinned: false,
+        hot: layout::Hit::None,
+        scroll: 0,
+        last_max_scroll: std::cell::Cell::new(0),
+        copied_until: None,
+        copied_ok: true,
+        retranslating: false,
+        retranslate,
+        pending: Arc::new(Mutex::new(None)),
+    });
+    std::thread::spawn(move || unsafe {
+        register_class();
+        let name: Vec<u16> = CLASS_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let title: Vec<u16> = "KeyFlux 翻译"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let (x, y) = place_near((pt.x, pt.y), WIN_W, WIN_H);
+        let raw = Box::into_raw(ui);
+        let hwnd = CreateWindowExW(
+            WS_EX_TOPMOST,
+            PCWSTR(name.as_ptr()),
+            PCWSTR(title.as_ptr()),
+            WINDOW_STYLE(WS_POPUP.0 | WS_VISIBLE.0),
+            x,
+            y,
+            WIN_W,
+            WIN_H,
+            None,
+            None,
+            None,
+            None,
+        );
+        let Ok(hwnd) = hwnd else {
+            drop(Box::from_raw(raw));
+            return;
+        };
+        if hwnd.0.is_null() {
+            drop(Box::from_raw(raw));
+            return;
+        }
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
+        // 圆角交给 DWM（见 dwmround.rs：区域裁剪与分层窗口都在
+        // 微软「永远不给圆角」的名单里）。
+        crate::dwmround::apply_round_corners(hwnd);
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        // 抢前台焦点：只调 SetForegroundWindow 在「前台锁」下会被静默拒绝，
+        // 导致 Esc 收不到（实测：窗口显示正常但 Esc 关不掉）。
+        // AttachThreadInput 临时并入当前前台线程的输入队列后再设焦点，
+        // 这是 Windows 下唯一稳定可行的做法。
+        force_foreground(hwnd);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE,
+        );
+        let mut msg = MSG::default();
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    });
+}
+
+/// 服务显示名（窗口标题用）。
+pub fn provider_label(provider: &str) -> &'static str {
+    match provider {
+        "baidu" => "百度",
+        "caiyun" => "彩云",
+        "youdao" => "有道",
+        "openai" => "AI",
+        _ => "翻译",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_labels_are_stable() {
+        assert_eq!(provider_label("baidu"), "百度");
+        assert_eq!(provider_label("caiyun"), "彩云");
+        assert_eq!(provider_label("youdao"), "有道");
+        assert_eq!(provider_label("openai"), "AI");
+        assert_eq!(provider_label("unknown"), "翻译");
+    }
+}

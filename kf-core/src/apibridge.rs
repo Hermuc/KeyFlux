@@ -77,6 +77,12 @@ pub enum Permission {
     /// 与 `Selection` **刻意分开**：两者都读用户数据，但敏感度差一个量级。
     /// 共用门控会让「我要读选中的文字」顺手拿到「我要读你的浏览记录」。
     Paths,
+    /// 对外网络请求。**对应 `network` 命名空间**。
+    ///
+    /// 🔴 这是唯一能让数据**离开本机**的权限，所以它单独成项、从零授予：
+    /// 光有它还不够 —— 插件还必须在 manifest 里列 `httpHosts`，
+    /// 运行时只允许访问那些 host（见 `httpclient::validate`）。
+    Network,
 }
 
 impl Permission {
@@ -90,6 +96,7 @@ impl Permission {
             "settings" => Some(Self::Settings),
             "events" => Some(Self::Events),
             "paths" => Some(Self::Paths),
+            "network" => Some(Self::Network),
             _ => None,
         }
     }
@@ -103,6 +110,7 @@ impl Permission {
             Self::Settings => "settings",
             Self::Events => "events",
             Self::Paths => "paths",
+            Self::Network => "network",
         }
     }
 
@@ -121,11 +129,12 @@ impl Permission {
             Self::Settings => &[Namespace::Config],
             Self::Events => &[Namespace::Events],
             Self::Paths => &[Namespace::Paths],
+            Self::Network => &[Namespace::Network],
         }
     }
 
-    /// 全部七种权限（`CONTRACTS §4` 词表；`paths` 为 2026-12-02 新增）。
-    pub const ALL: [Permission; 7] = [
+    /// 全部八种权限（`CONTRACTS §4` 词表；`paths` 为 2026-12-02 新增、`network` 为 2026-12-04 新增）。
+    pub const ALL: [Permission; 8] = [
         Self::Selection,
         Self::Clipboard,
         Self::Window,
@@ -133,10 +142,11 @@ impl Permission {
         Self::Settings,
         Self::Events,
         Self::Paths,
+        Self::Network,
     ];
 }
 
-/// API 命名空间（`CONTRACTS §3.7`，**7 组**；`paths` 为 2026-12-02 新增）。
+/// API 命名空间（`CONTRACTS §3.7`，**8 组**；`paths` 2026-12-02 新增、`network` 2026-12-04 新增）。
 ///
 /// # 🔴 这里曾写「8 组」，是错的
 ///
@@ -170,6 +180,8 @@ pub enum Namespace {
     Events,
     /// `paths.*` —— 只读白名单文件访问。
     Paths,
+    /// `http.*` —— 对外网络请求（host 白名单在 manifest 的 httpHosts）。
+    Network,
 }
 
 impl Namespace {
@@ -182,6 +194,7 @@ impl Namespace {
             Self::Config => "config",
             Self::Events => "events",
             Self::Paths => "paths",
+            Self::Network => "network",
         }
     }
 }
@@ -192,6 +205,11 @@ pub struct ApiView {
     granted: BTreeSet<Namespace>,
     permissions: Vec<Permission>,
     plugin_id: String,
+    /// HTTP host 白名单（来自 manifest 的 `httpHosts`）。
+    ///
+    /// 默认空 = **一个地址都不允许**（fail-closed）。用 `with_http_hosts`
+    /// 显式设置 —— 不给 `new` 加参数是为了不破坏既有调用点（测试有十几处）。
+    http_hosts: Vec<String>,
 }
 
 impl ApiView {
@@ -212,7 +230,19 @@ impl ApiView {
             granted,
             permissions: permissions.to_vec(),
             plugin_id: plugin_id.into(),
+            http_hosts: Vec::new(),
         }
+    }
+
+    /// 设置该插件允许访问的 HTTP host（来自 manifest 的 `httpHosts`）。
+    pub fn with_http_hosts(mut self, hosts: Vec<String>) -> Self {
+        self.http_hosts = hosts;
+        self
+    }
+
+    /// 允许访问的 HTTP host 列表。空 = 一个都不允许。
+    pub fn http_hosts(&self) -> &[String] {
+        &self.http_hosts
     }
 
     /// 从权限字符串列表构造（配置里的原始形态）。
@@ -300,12 +330,14 @@ mod tests {
 
     #[test]
     fn permission_vocabulary_matches_contracts() {
-        // CONTRACTS §4 词表：原 6 项，2026-12-02 加 `paths` 成 7 项。
+        // CONTRACTS §4 词表：原 6 项，2026-12-02 加 `paths` 成 7 项，
+        // 2026-12-04 加 `network` 成 8 项。
         //
         // 🔴 这条数字变更是有意的契约变更，不是笔误 —— 改它的人应当
         //    同时更新 CONTRACTS §4 与 apibridge 模块文档的映射表。
-        assert_eq!(Permission::ALL.len(), 7);
+        assert_eq!(Permission::ALL.len(), 8);
         assert!(Permission::ALL.contains(&Permission::Paths));
+        assert!(Permission::ALL.contains(&Permission::Network));
     }
 
     #[test]

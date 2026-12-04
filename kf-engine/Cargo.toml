@@ -12,6 +12,9 @@ publish = false
 [dependencies]
 kf-core = { path = "../kf-core" }
 serde_json = "1.0"
+# 划词翻译的 HTTP 客户端。与 config-ui-reactor 同版本、同 platform-verifier
+# （走系统证书库：内置 webpki-roots 在代理/企业根证书环境下会 UnknownIssuer）。
+ureq = { version = "3.4.2", features = ["platform-verifier"] }
 
 # Lua 插件运行时（设计文档 DESIGN-LUA-PLUGIN.md）。
 #   lua54   —— 5.4 而非 5.1/LuaJIT：mlua 对 5.4 支持最完整，且 5.1 的
@@ -25,6 +28,12 @@ mlua = { version = "0.12", features = ["lua54", "vendored"] }
 windows = { version = "=0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
+    # DWM：窗口圆角（DWMWA_WINDOW_CORNER_PREFERENCE）。
+    # 🔴 必须用 DWM 而不是 SetWindowRgn/WS_EX_LAYERED —— 微软文档明确这两类窗口
+    #    "cannot ever be rounded"（apply-rounded-corners，Windows apps 文档）。
+    "Win32_Graphics_Dwm",
+    # GDI+：剪贴板卡片的抗锯齿圆角（GDI 的 Region 是二值的，边缘有锯齿）
+    "Win32_Graphics_GdiPlus",
     "Win32_Media_Audio",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -46,6 +55,9 @@ windows = { version = "=0.62.2", features = [
   "Win32_Globalization",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    # 本地时区偏移（日界分组用）：GetTimeZoneInformation 在 System::Time 下。
+    # 只是打开已有依赖的 feature，不新增 crate。
+    "Win32_System_Time",
     # SetThreadDpiAwarenessContext：对齐 AHK 的 per-monitor DPI 感知（KeyFlux.ahk:35）
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",

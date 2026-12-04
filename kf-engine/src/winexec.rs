@@ -296,6 +296,18 @@ pub fn write_clipboard_text(text: &str) -> bool {
                 let _ = GlobalUnlock(h);
                 ok = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(h.0))).is_ok();
             }
+            // 🔴 失败路径必须自己释放 h，否则泄漏一块 GMEM 内存。
+            //
+            // SetClipboardData **成功**时系统接管这块内存，调用方不能再释放；
+            // 失败时所有权仍在我们手上。原实现两条失败路径都不释放：
+            //   - GlobalLock 返回 NULL（内存紧张/句柄无效）
+            //   - SetClipboardData 失败（剪贴板被别的程序抢走）
+            //
+            // 这类泄漏不会立刻显现，但剪贴板管理器是长期驻留进程，
+            // 反复「选中历史 → 粘贴」会累积。
+            if !ok {
+                let _ = windows::Win32::Foundation::GlobalFree(Some(h));
+            }
         }
         let _ = CloseClipboard();
         ok
@@ -905,6 +917,78 @@ pub fn desktop_path() -> String {
         windows::Win32::System::Com::CoTaskMemFree(Some(p.0 as *const _));
         s
     }
+}
+
+
+/// 枚举当前所有可见的顶层窗口。
+///
+/// # 为什么放在 winexec 而不是 luahost
+///
+/// 这里全是 Win32 调用（`EnumWindows`/`GetWindowTextW`/`OpenProcess`），
+/// 与 `foreground_window_info`、`process_exe_name` 同一层。luahost 只做
+/// 「Lua 值 ↔ Rust 值」的转换与权限判定，不直接碰 Win32 —— 这条分工让
+/// 窗口枚举能在本模块内被单元测试，也让 Lua 层保持薄。
+///
+/// # 过滤规则（与 `loop_related_windows` 保持一致）
+///
+/// - 只要 `IsWindowVisible` 为真的窗口（不可见窗口对「切换窗口」没有意义）
+/// - 跳过没有标题的窗口（大量隐藏的工具窗、IME 窗都有句柄但无标题）
+/// - 跳过 `exe` 为空的（进程已退出或权限不足，取不到进程名）
+/// - `limit` 是硬上限：`EnumWindows` 在桌面窗口多的机器上可能枚举上百个，
+///   全量跨进 Lua 会撑爆一次调用；超出直接截断，由调用方决定够不够用。
+pub fn list_visible_windows(limit: usize) -> Vec<kf_core::WindowInfo> {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::LPARAM as LP;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumWindows, GetClassNameW, GetWindowTextW, IsWindowVisible,
+    };
+
+    struct Ctx {
+        limit: usize,
+        list: Vec<kf_core::WindowInfo>,
+    }
+
+    unsafe extern "system" fn cb(w: HWND, lp: LP) -> BOOL {
+        // SAFETY: lp 指向 Ctx，生命周期覆盖 EnumWindows。
+        let ctx = unsafe { &mut *(lp.0 as *mut Ctx) };
+        if ctx.list.len() >= ctx.limit {
+            return BOOL(0); // 提前停止
+        }
+        // SAFETY: w 由系统提供。
+        if !unsafe { IsWindowVisible(w).as_bool() } {
+            return BOOL(1);
+        }
+
+        let mut buf = [0u16; 512];
+        // SAFETY: buf 足够大，返回值为写入字符数。
+        let n = unsafe { GetWindowTextW(w, &mut buf) };
+        let title = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+        if title.trim().is_empty() {
+            return BOOL(1);
+        }
+
+        let mut cbuf = [0u16; 256];
+        // SAFETY: 同上。
+        let cn = unsafe { GetClassNameW(w, &mut cbuf) };
+        let class = String::from_utf16_lossy(&cbuf[..cn.max(0) as usize]);
+
+        let exe = process_exe_name(w);
+        if exe.is_empty() {
+            return BOOL(1);
+        }
+        ctx.list.push(kf_core::WindowInfo { title, class, exe });
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        limit,
+        list: Vec::new(),
+    };
+    // SAFETY: 回调与上下文均在本栈帧内有效。
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.list
 }
 
 pub(crate) fn foreground_window_info() -> Option<kf_core::WindowInfo> {

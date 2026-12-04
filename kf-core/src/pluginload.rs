@@ -54,6 +54,12 @@ pub struct ParsedPlugin {
     pub entry_late: String,
     /// 插件目录的绝对路径。
     pub dir: String,
+    /// HTTP host 白名单（`plugin.json` 的 `httpHosts`）。
+    ///
+    /// 🔴 与 `permissions` 分开：`permissions` 里的 `network` 只是**开关**，
+    /// 真正允许访问哪些 host 由这个列表决定。两者缺一不可 ——
+    /// 只给 network 不给 httpHosts，等于允许访问任意地址。
+    pub http_hosts: Vec<String>,
 }
 
 /// 解析失败的原因。
@@ -122,6 +128,20 @@ pub fn parse_manifest(text: &str, dir: &str) -> Result<ParsedPlugin, ParseError>
         })
         .unwrap_or_default();
 
+    // httpHosts：与 permissions 同样保留原始字符串，由 httpclient 校验时精确匹配。
+    // 缺省为空 = 一个地址都不允许（fail-closed）。
+    let http_hosts: Vec<String> = v
+        .get("httpHosts")
+        .and_then(|x| x.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
     // 🔴 `kind` 映射：`"script"`（AHK 遗留）与 `"builtin"` 都归到 `Builtin`，
     //    `"lua"` 归到 `Lua`。未知值回落 `Builtin` 并保留原文在
     //    `ParsedPlugin.entry_kind` 里 —— 拒绝与否是调用方的事（解析层只如实翻译）。
@@ -136,11 +156,13 @@ pub fn parse_manifest(text: &str, dir: &str) -> Result<ParsedPlugin, ParseError>
                 file: entry_file.clone(),
             }),
             permissions,
+            http_hosts: http_hosts.clone(),
         },
         entry_kind,
         entry_file,
         entry_late,
         dir: dir.to_string(),
+        http_hosts,
     })
 }
 

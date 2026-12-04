@@ -1029,6 +1029,7 @@ mod tests {
         let mut sa = SelectedAction {
             hotkey: "  ".into(),
             enable: true,
+            translate: None,
             mappings: vec![],
         };
         assert_eq!(
@@ -1074,6 +1075,7 @@ mod tests {
         let sa = |match_type: &str, match_value: &str| SelectedAction {
             hotkey: "^!s".into(),
             enable: false,
+            translate: None,
             mappings: vec![SelectedMapping {
                 match_type: match_type.into(),
                 match_value: match_value.into(),
@@ -1114,6 +1116,7 @@ mod tests {
         let sa = SelectedAction {
             hotkey: "^!s".into(),
             enable: false,
+            translate: None,
             mappings: vec![
                 // 内置动作 + 空目录 ⇒ 跳过覆盖检查
                 SelectedMapping {
@@ -1151,6 +1154,7 @@ mod tests {
         let mut sa2 = SelectedAction {
             hotkey: "^!s".into(),
             enable: false,
+            translate: None,
             mappings: vec![SelectedMapping {
                 match_type: "textType".into(),
                 match_value: "type:netdisk".into(),
@@ -1362,6 +1366,7 @@ mod tests {
         let sa = SelectedAction {
             hotkey: "^!s".into(),
             enable: false,
+            translate: None,
             mappings: vec![SelectedMapping {
                 match_type: "textType".into(),
                 match_value: "url".into(),

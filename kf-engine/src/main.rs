@@ -74,6 +74,110 @@ mod boxlifecycle;
 mod brightness;
 mod brightnesspanel;
 mod clockutil;
+mod clipcmd;
+mod clipwin;
+mod clipwatch;
+
+/// 剪贴板历史：单条文本的字节上限。超过整条丢弃（不截断）。
+/// 照 `docs/DESIGN-CLIPBOARD.md` §4；64 KiB 约等于 2 万字中文。
+const CLIPBOARD_MAX_TEXT_BYTES: usize = 64 * 1024;
+
+/// 剪贴板历史的条数上限。超出的按 updated 从旧到新裁掉（置顶除外）。
+///
+/// 500 条的取值理由：JSONL 顺序扫描在 500 条时是毫秒级；
+/// 到 2000 条会开始有肉眼可感的卡顿（见 docs/DESIGN-CLIPBOARD.md §4.3）。
+const CLIPBOARD_MAX_ENTRIES: usize = 500;
+
+/// 剪贴板历史的保留天数。超过这个天数的条目在清理时删除（置顶除外）。
+const CLIPBOARD_RETENTION_DAYS: i64 = 30;
+
+/// 清理任务的检查间隔。
+///
+/// 为什么是 1 小时而不是「每次复制都查」：清理要遍历全部条目并可能重写文件，
+/// 放在热路径上会拖慢每一次复制。历史条目按天过期，1 小时的粒度完全够。
+const CLIPBOARD_CLEANUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// 文件膨胀检查的最小间隔。
+///
+/// 🔴 必须节流：主循环由 `pump_once` 驱动、**没有 sleep**（按键响应要求），
+/// 空闲时也可能每秒跑几百轮。`compact` 是整文件重写 + fsync，
+/// 不节流的话用户持续复制同一段文字时会反复重写磁盘。
+///
+/// 60 秒足够：`needs_compact` 的阈值是「行数 > 2×条数 且 > 64」，
+/// 正常使用一小时才勉强到，不会因为晚 60 秒而明显膨胀。
+const CLIPBOARD_COMPACT_CHECK_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(60);
+
+/// 剪贴板历史的可配置项。
+///
+/// # 为什么不改 `kf_core::config` 的强类型结构
+///
+/// 那是个被设置面板、生成器、校验器多处共用的模型，加字段要同步改
+/// `config-ui-reactor` 的一整套 DTO 与校验。而剪贴板历史只需要 4 个可选数字/布尔，
+/// **直接读 `config.json` 的 `clipboard` 段**更符合「低耦合」：
+/// 缺段、缺字段、类型不对一律回退默认值，不会让引擎启动失败。
+#[derive(Debug, Clone, Copy)]
+struct ClipConfig {
+    max_entries: usize,
+    retention_days: i64,
+    max_text_bytes: usize,
+    exclude_sensitive: bool,
+}
+
+impl Default for ClipConfig {
+    fn default() -> Self {
+        Self {
+            max_entries: CLIPBOARD_MAX_ENTRIES,
+            retention_days: CLIPBOARD_RETENTION_DAYS,
+            max_text_bytes: CLIPBOARD_MAX_TEXT_BYTES,
+            exclude_sensitive: true,
+        }
+    }
+}
+
+/// 从 `config.json` 读 `clipboard` 段。任何异常都回退默认值。
+fn read_clip_config(config_path: &str) -> ClipConfig {
+    let d = ClipConfig::default();
+    let Ok(text) = std::fs::read_to_string(config_path) else {
+        return d;
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return d;
+    };
+    let Some(c) = v.get("clipboard") else {
+        return d;
+    };
+    ClipConfig {
+        max_entries: c
+            .get("maxCount")
+            .and_then(|x| x.as_u64())
+            .map(|x| x as usize)
+            .filter(|x| *x > 0)
+            .unwrap_or(d.max_entries),
+        retention_days: c
+            .get("retentionDays")
+            .and_then(|x| x.as_i64())
+            .filter(|x| *x > 0)
+            .unwrap_or(d.retention_days),
+        max_text_bytes: c
+            .get("maxTextBytes")
+            .and_then(|x| x.as_u64())
+            .map(|x| x as usize)
+            .filter(|x| *x > 0)
+            .unwrap_or(d.max_text_bytes),
+        exclude_sensitive: c
+            .get("excludeSensitive")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(d.exclude_sensitive),
+    }
+}
+
+/// 剪贴板历史：批量 fsync 的间隔。
+///
+/// 200ms 是「断电最多丢几条」与「别把 writer 打满」的折中；
+/// 正常关机由 OS flush 保证，不受此值影响。
+const CLIPBOARD_SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
+
 mod collecttext;
 mod commandbox;
 mod dialoginspector;
@@ -97,7 +201,15 @@ mod sampleplay;
 mod searchbridge;
 mod selftest;
 mod subcommands;
+mod gdi;
+mod httphost;
+mod dwmround;
+mod pluginchan;
+mod pluginpanel;
+mod selectionhost;
 mod tiptqueue;
+mod translatehost;
+mod translatewin;
 
 pub mod abbrbox;
 mod runenv;
@@ -125,22 +237,6 @@ use kf_core::executor::Executor as _;
 /// 钩子回调只推 `char`（零阻塞），判定与执行在主循环里做 ——
 /// 与 `ACTIONS` 同款理由：回调阻塞会被系统卸载钩子。
 static SESSION_CHAR: OnceLock<Sender<char>> = OnceLock::new();
-
-/// 插件动作调用请求 `(plugin_id, action_id)`。
-///
-/// # 为什么走通道而不是直接调用
-///
-/// `run_action_by_id` 是自由函数，拿不到主循环里的 `plugin_mgr`。
-/// 而 `plugin_mgr` 不能全局化：它含 `Box<dyn FnMut>`，
-/// 既不 `Send` 也没有可用的静态生命周期。
-///
-/// 与 `SESSION_CHAR` 同款做法：动作线程发请求，主循环执行。
-///
-/// 🔴 为什么发完立即返回 `Ok(())` 而不是等结果：
-///    同步等待需要双向通道 + 超时，复杂度远超收益。
-///    插件动作失败会经 `record_error` 记日志并发 `plugin_error` 事件，
-///    用户看得到，不必让调用方等。
-static PLUGIN_CALL: OnceLock<Sender<(String, String)>> = OnceLock::new();
 
 /// 最近一次按键**抬起时的按下时长**（毫秒）。
 ///
@@ -1709,6 +1805,59 @@ fn main() {
         }
     }
 
+    // 剪贴板历史自检（独立子命令：不装钩子、不碰配置、不读写共享状态）。
+    //
+    // 🔴 与 `--panic-test` 同理，必须在**单实例保护之前**。
+    //    上面 1708-1713 那段注释已经记过一次教训：部署树里的 kf-engine 常驻，
+    //    `acquire_single_instance` 会直接 exit(4)，自检命令根本执行不到。
+    {
+        let early_args: Vec<String> = std::env::args().collect();
+        if let Some(cmd) = arg_value(&early_args, "--clip-test") {
+            let cfg = arg_value(&early_args, "--config").unwrap_or_else(|| {
+                let mut p = std::env::current_exe().unwrap_or_default();
+                p.pop();
+                p.push("data");
+                p.push("config.json");
+                p.to_string_lossy().into_owned()
+            });
+            let dir = std::path::Path::new(&cfg)
+                .parent()
+                .map(|p| p.join("clipboard"))
+                .unwrap_or_else(|| std::path::PathBuf::from("clipboard"));
+            std::process::exit(subcommands::run_clip_test(&cmd, &dir, &early_args, &cfg));
+        }
+
+        // 剪贴板历史选择器（独立进程）。
+        //
+        // 与 --clip-test 同理由：不装钩子、不读配置、不碰共享状态，
+        // 必须在单实例检查之前，否则主引擎常驻时永远起不来。
+        if early_args.iter().any(|a| a == "--clip-show") {
+            let cfg = arg_value(&early_args, "--config").unwrap_or_else(|| {
+                let mut p = std::env::current_exe().unwrap_or_default();
+                p.pop();
+                p.push("data");
+                p.push("config.json");
+                p.to_string_lossy().into_owned()
+            });
+            let dir = std::path::Path::new(&cfg)
+                .parent()
+                .map(|p| p.join("clipboard"))
+                .unwrap_or_else(|| std::path::PathBuf::from("clipboard"));
+            let store = match kf_core::clipboard_history::store::ClipStore::open(&dir) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("打开剪贴板历史失败: {e}");
+                    std::process::exit(1);
+                }
+            };
+            // 🔴 不能用 `--dry-run`：那是 WinExecutor 的既有开关，重名会串味。
+            let dry = early_args.iter().any(|a| a == "--clip-dry");
+            // 自动化测试用：只写剪贴板，不发 Ctrl+V（避免污染焦点窗口）。
+            let send_key = !early_args.iter().any(|a| a == "--clip-no-paste");
+            std::process::exit(clipcmd::run_selector(&store, dry, send_key));
+        }
+    }
+
     // 🔴 必须在做任何事之前：两个实例会互相踩踏钩子链（见 kf-core/HOOK-CHAIN.md）。
     //    句柄绑定到 `_instance_guard` 的生命周期，进程结束才释放。
     let mut instance_guard = match acquire_single_instance() {
@@ -2310,6 +2459,56 @@ fn main() {
     let mut qs_overlay = quickswitchoverlay::OverlayWindow::new();
     // 历史文件与 `goto` 动作同源（见 `pluginhost::history_path`）。
     let qs_history = pluginhost::quick_switch_history_path(&plugins_dir);
+
+    // ── 剪贴板历史（docs/DESIGN-CLIPBOARD.md）
+    //
+    // 数据目录与 plugins 同源：`<config 目录>/clipboard`。
+    // 🔴 不能放插件目录下：历史是用户资产，卸载/升级插件不该带走它
+    //    （pluginhost.rs:418-439 记着 quick_switch 迁移时丢历史的真实事故）。
+    let clipboard_dir = std::path::Path::new(&config_path)
+        .parent()
+        .map(|p| p.join("clipboard"))
+        .unwrap_or_else(|| std::path::PathBuf::from("clipboard"));
+    // 加载失败不阻断引擎启动：剪贴板历史是附加功能，坏一个文件不该让热键全废。
+    let clip_cfg = read_clip_config(&config_path);
+    // 🔴 必须走 hooklog::push 而不是 println!：release 是 windows 子系统（无控制台），
+    //    println! 无处可去、**不会进日志文件**（docs/pitfalls.md 记过这条）。
+    hooklog::push(format!(
+        "    · [clip] 配置 maxCount={} retentionDays={} maxTextBytes={} excludeSensitive={}",
+        clip_cfg.max_entries,
+        clip_cfg.retention_days,
+        clip_cfg.max_text_bytes,
+        clip_cfg.exclude_sensitive
+    ));
+    let mut clip_store = match kf_core::clipboard_history::store::ClipStore::open(&clipboard_dir) {
+        Ok(s) => {
+            hooklog::push(format!(
+                "    · [clip] 历史 {} 条（{}）",
+                s.len(),
+                clipboard_dir.display()
+            ));
+            Some(s)
+        }
+        Err(e) => {
+            eprintln!("  ✗ 剪贴板历史加载失败，本功能停用: {e}");
+            None
+        }
+    };
+    // 上一次 fsync 的时间（按批落盘，见 DESIGN-CLIPBOARD.md §2.2）。
+    let mut clip_last_sync = std::time::Instant::now();
+    // 上一次清理的时间。初值设成「很久以前」让启动后立刻跑一次，
+    // 把上次运行遗留的过期条目先清掉。
+    let mut clip_last_cleanup =
+        std::time::Instant::now() - CLIPBOARD_CLEANUP_INTERVAL;
+    // 上一次「文件膨胀检查」的时间。同样设成很久以前，启动后立刻查一次 ——
+    // 上次运行如果留下了一个膨胀的文件（比如崩溃前反复复制同一内容），
+    // 应当尽早收敛，而不是等 60 秒。
+    let mut clip_last_compact_check =
+        std::time::Instant::now() - CLIPBOARD_COMPACT_CHECK_INTERVAL;
+    // 🔴 启动时先把「当前剪贴板序号」记为已处理。
+    //    不这么做的话，引擎一启动就会把用户在启动**之前**复制的旧内容
+    //    当成一次新复制记进历史 —— 用户会看到一条凭空出现的记录。
+    clipwatch::prime();
     // `autoShow`：默认 true（`QuickSwitch.ahk:49`）。
     // 🔴 读不到就按默认 —— 浮层不显示是用户能立刻察觉的退化，
     //    而配置缺失/写错是偶发的；不该因此让整个功能静默关闭。
@@ -2336,8 +2535,7 @@ fn main() {
         .with_plugins_dir(plugins_dir.clone())
         .with_settings_path(settings_path.clone());
     // 插件动作调用通道：`run_action_by_id` 发请求，主循环执行。
-    let (pc_tx, pc_rx) = mpsc::channel::<(String, String)>();
-    let _ = PLUGIN_CALL.set(pc_tx);
+    let pc_rx = crate::pluginchan::init();
     {
         let report =
             pluginhost::load_all(&plugins_dir, &mut plugin_mgr, &mut plugin_host, &mut events);
@@ -2460,6 +2658,68 @@ fn main() {
         }
         // 先泵消息 —— 钩子必须靠消息泵才能持续收到回调
         win_impl::pump_once();
+
+        // ── 剪贴板历史：监听 → 过滤 → 入库
+        //
+        // 紧跟在 pump_once 之后：WM_CLIPBOARDUPDATE 由这次泵消息派发，
+        // 紧接着 poll 就能看到新序号，延迟 ≤ 一轮主循环。
+        if let Some(store) = clip_store.as_mut() {
+            if let Some(item) = clipwatch::poll_and_record(
+                store,
+                clip_cfg.max_text_bytes,
+                !clip_cfg.exclude_sensitive,
+            ) {
+                hooklog::push(format!("    · [clip] 记录 {} 字节（共 {} 条）", item.bytes, store.len()));
+            }
+            if clip_last_sync.elapsed() >= CLIPBOARD_SYNC_INTERVAL {
+                if let Err(e) = store.sync() {
+                    hooklog::push(format!("    · [clip] sync 失败: {e}"));
+                }
+                clip_last_sync = std::time::Instant::now();
+            }
+
+            // 🔴 文件膨胀检查：去重命中会追加一行（为了让 updated/count 落盘），
+            //    反复复制同一段文字会让文件无限增长。实测 60 次复制 → 60 行、逻辑 1 条。
+            //
+            //    光靠下面的「定期清理」不够：trim_to 在「条数没超限」时返回 0，
+            //    compact 因此不触发，文件永远不收敛。所以单独查一次。
+            // 加时间节流：主循环没有 sleep，不节流会反复重写文件。
+            if clip_last_compact_check.elapsed() >= CLIPBOARD_COMPACT_CHECK_INTERVAL {
+                clip_last_compact_check = std::time::Instant::now();
+                if store.needs_compact() {
+                    let rows_before = store.rows();
+                    match store.compact() {
+                        Ok(()) => hooklog::push(format!(
+                            "    · [clip] 压缩历史：{} 行 → {} 条",
+                            rows_before,
+                            store.len()
+                        )),
+                        Err(e) => hooklog::push(format!("    · [clip] 压缩失败: {e}")),
+                    }
+                }
+            }
+
+            // 定期清理：按保留天数 + 条数上限裁剪（置顶永不删）。
+            if clip_last_cleanup.elapsed() >= CLIPBOARD_CLEANUP_INTERVAL {
+                let cutoff = clipwatch::unix_now() - clip_cfg.retention_days * 86_400;
+                let expired = store.remove_older_than(cutoff);
+                let overflow = store.trim_to(clip_cfg.max_entries);
+                if expired + overflow > 0 {
+                    match store.compact() {
+                        Ok(()) => hooklog::push(format!(
+                            "    · [clip] 清理 {} 过期 + {} 超限，剩余 {} 条",
+                            expired,
+                            overflow,
+                            store.len()
+                        )),
+                        Err(e) => {
+                            hooklog::push(format!("    · [clip] 清理后压缩失败: {e}"))
+                        }
+                    }
+                }
+                clip_last_cleanup = std::time::Instant::now();
+            }
+        }
 
         // ── 执行钩子排队过来的动作
         //
@@ -3593,6 +3853,19 @@ fn main() {
         // 所以：显示后记一个到期时间，超时自动 hide。
         // 5 秒是折中：够看清一句话，又不至于挡视线。
         const LUA_TIP_TTL: Duration = Duration::from_secs(5);
+        // 取词：先把排队中的请求派发到后台线程，再取回已完成的结果调 Lua 回调。
+        //
+        // 🔴 顺序固定：先 pump 再 drain —— 同一轮里刚派发的请求不可能已经完成
+        //    （取词至少 10ms），所以 drain 拿到的一定是更早的结果。
+        //    反过来写会让新请求的结果延迟一轮。
+        let _ = crate::selectionhost::pump_requests();
+        let _ = crate::luahost::drain_capture_results();
+        let _ = crate::httphost::pump_requests();
+        let _ = crate::luahost::drain_http_results();
+        // 插件面板：取走排队的面板并开独立窗口显示。
+        for panel in crate::pluginpanel::take() {
+            crate::pluginpanel::show(panel);
+        }
         for text in crate::tiptqueue::take() {
             let mut last = LAST_LUA_TIP.lock().unwrap_or_else(|e| e.into_inner());
             if last.as_deref() == Some(text.as_str()) {
@@ -3758,23 +4031,27 @@ fn run_selected_action_with(cfg: &LegacyConfig, events: &mut EventBus) -> Result
         // 查了半天才发现是这里静默返回，而 execute 压根没被调用。
         //
         // 正确做法：返回一个**可区分的中性结果**，日志如实说「没有选中内容」。
-        Err(_) => {
-            println!("  · 选中动作：没有选中内容，跳过");
+        Err(e) => {
+            // 🔴 用 hooklog 而不是 println：release 是 windows 子系统，无控制台，
+            //    println 不落盘 —— 排查「按了没反应」时完全看不见这一行。
+            crate::hooklog::push(format!("  · 选中动作：取词失败，跳过（{e:?}）"));
             return Ok(());
         }
     };
     if selection.content.trim().is_empty() {
-        println!("  · 选中动作：选中内容为空，跳过");
+        crate::hooklog::push("  · 选中动作：选中内容为空，跳过".to_string());
         return Ok(());
     }
-    println!(
+    crate::hooklog::push(format!(
         "  · 选中动作：拿到 {} 字符，类型 {:?}",
         selection.content.chars().count(),
         selection.kind
-    );
+    ));
 
     let decision = kf_core::selectedaction::decide(&rules, selection.kind, &selection.content);
-    let mut host = actionhost::WinActionHost::new();
+    // 划词翻译的配置放在 selectedAction.translate 节点；未配置时 translate 动作会明确报错。
+    let translate_cfg = kf_core::translate::parse_config(&cfg.selected_action);
+    let mut host = actionhost::WinActionHost::with_translate(translate_cfg);
     match decision {
         kf_core::selectedaction::Decision::NoMatch => {
             // AHK 是 Tip("未识别的类型")，这里先打日志。
@@ -3849,11 +4126,7 @@ fn run_action_by_id(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
         let parsed = kf_core::pluginaction::parse(action_id).ok_or_else(|| {
             format!("插件动作 id 格式错: {action_id}（应为 plugin:<插件>:<动作>）")
         })?;
-        let tx = PLUGIN_CALL
-            .get()
-            .ok_or_else(|| "插件通道未初始化".to_string())?;
-        tx.send((parsed.plugin_id.to_string(), parsed.action_id.to_string()))
-            .map_err(|_| "插件通道已关闭".to_string())?;
+        crate::pluginchan::send(parsed.plugin_id, parsed.action_id)?;
         return Ok(());
     }
     // ── 缩写命令动作：`Command:<缩写>:<动作序号>`

@@ -280,6 +280,8 @@ pub struct PluginManifest {
     /// 🔴 保留原始形态而不是 `Vec<Permission>`：注册期要能对**词表外**的字符串报出
     /// 它本来的名字，解析成 `Permission` 就丢掉这个信息了。
     pub permissions: Vec<String>,
+    /// HTTP host 白名单（manifest 的 `httpHosts`）。空 = 一个地址都不允许。
+    pub http_hosts: Vec<String>,
 }
 
 impl PluginManifest {
@@ -289,7 +291,14 @@ impl PluginManifest {
             id: id.into(),
             entry: Some(PluginEntry::default()),
             permissions: Vec::new(),
+            http_hosts: Vec::new(),
         }
+    }
+
+    /// 设置 HTTP host 白名单。
+    pub fn with_http_hosts(mut self, hosts: Vec<String>) -> Self {
+        self.http_hosts = hosts;
+        self
     }
 
     /// 设置入口。
@@ -454,7 +463,8 @@ impl PluginManager {
             }
         }
 
-        let api = ApiView::new(&permissions, id.clone());
+        let api = ApiView::new(&permissions, id.clone())
+            .with_http_hosts(manifest.http_hosts.clone());
         self.plugins.insert(id.clone(), PluginRecord { entry, api });
 
         // 成功路径不写日志（见模块文档）。事件总线是观察层，发不出也不影响注册结果。
@@ -1313,8 +1323,8 @@ mod tests {
         // 字面量才能发现「登记环节漏了某一项」。
         assert_eq!(
             pm.get("all").unwrap().permissions().len(),
-            7,
-            "pluginmgr 应登记全部 7 项权限（含 2026-12-02 新增的 paths）"
+            8,
+            "pluginmgr 应登记全部 8 项权限（2026-12-02 加 paths、2026-12-04 加 network）"
         );
     }
 }

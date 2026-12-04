@@ -806,7 +806,7 @@ end)
 | `kf.run` | `program` | `run` | 启动程序 |
 | `kf.send` | `keys` | `run`（授 send） | 🔴 **只入队，不注入** |
 | `kf.config` | `get` | `settings` | 读插件配置 |
-| `kf.window` | `is_file_dialog` / `jump_to` | `window` | 文件对话框检测与跳转 |
+| `kf.window` | `is_file_dialog` / `jump_to` / `list` | `window` | 文件对话框检测与跳转；`list(limit?)` 枚举可见顶层窗口 `{title, class, exe}` |
 | `kf.fs` | `read_text` / `write_text` / `exists` | 无（限插件私有目录） | 插件数据目录读写 |
 | `kf.everything` | `query` / `ensure_running` | `run` | Everything 查询与拉起 |
 | `kf.paths` | `read_text` | `paths` | 只读白名单文件访问（书签等），路径按环境变量展开 |

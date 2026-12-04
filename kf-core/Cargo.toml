@@ -20,6 +20,9 @@ publish = false
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+# 翻译 provider 的签名算法：百度 MD5、有道 SHA256。两者都是纯 Rust、无 C 后端。
+md-5 = "0.10"
+sha2 = "0.10"
 
 # Win32 只在 Windows 上编译；非 Windows 平台用 trait mock 测试纯逻辑。
 [target.'cfg(windows)'.dependencies]
@@ -33,6 +36,8 @@ windows = { version = "=0.62.2", features = [
     "Win32_System_Memory",
     # 发 Ctrl+C（selection_platform.rs）需要 SendInput
     "Win32_UI_Input_KeyboardAndMouse",
+    # 剪贴板历史压缩的原子替换（clipboard_history/store.rs）：MoveFileExW
+    "Win32_Storage_FileSystem",
 ] }
 
 [profile.release]
