@@ -39,7 +39,7 @@
       "type": "bool",
       "label": "按来源应用分组",
       "labelEn": "Group by app",
-      "default": false,
+      "default": "false",
       "hint": "开启后历史列表按来源应用分组，而不是按日期。",
       "hintEn": "Group history by source app instead of by date."
     }

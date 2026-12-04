@@ -79,7 +79,13 @@ kf.clipboard.on_policy(function(text, source)
     end
 
     -- 3) 可选：按来源应用分组
-    if kf.config.get("groupByApp") == true and source and source ~= "" then
+    --
+    -- 🔴 必须比字面 "true"，不能写 `== true`：
+    --    settings 在磁盘/引擎里都是**字符串**（plugin.json 的 default 也是
+    --    "true"/"false" 字符串，见 quick_switch 的同款注释）。
+    --    写 `== true` 时布尔开关永远不生效（字符串 ≠ 布尔，恒 false），
+    --    而且不会报错，属于静默失效。
+    if kf.config.get("groupByApp") == "true" and source and source ~= "" then
         return { group = source }
     end
 
