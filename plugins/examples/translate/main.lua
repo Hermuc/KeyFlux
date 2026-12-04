@@ -72,9 +72,35 @@ end
 --    代理区不是合法 Unicode 标量），整个译文会因此丢失。
 --    实测：原文含 emoji 时译文全空。
 local function extract_content(resp)
-    if resp == nil then return nil end
-    local i = resp:find('"content"%s*:%s*"')
+    if resp == nil then return nil, "响应为空" end
+
+    -- 🔴 只认 `"content"`，不能匹配到 `"reasoning_content"`。
+    --
+    -- 推理型模型（magpie 网关转发的所有模型都是）会在 message 里同时给
+    -- `reasoning_content`（思维链）和 `content`（最终答案）。
+    -- `"reasoning_content":"...` 的结尾引号后面跟着冒号，而我们要找的是
+    -- `"content":"`，两者不冲突 —— 但**字段顺序不保证**，且一旦模型
+    -- 只给 reasoning 不给 content，就会把思维链当译文显示给用户。
+    --
+    -- 这里显式排除 reasoning_content 这个 key。
+    local NEEDLE = '"content"%s*:%s*"'
+    local PREFIX = '"reasoning_'   -- 11 字节
+    local i = resp:find(NEEDLE)
+    while i do
+        -- 命中位置往前 11 字节若是 "reasoning_，说明落在 reasoning_content 上，跳过
+        local before = resp:sub(math.max(1, i - #PREFIX), i - 1)
+        if before == PREFIX then
+            i = resp:find(NEEDLE, i + 1)
+        else
+            break
+        end
+    end
+
     if not i then
+        -- content 可能是 null（模型没给最终答案，只有思维链）
+        if resp:find('"content"%s*:%s*null') then
+            return nil, "模型只返回了思维链，没有给出译文（content 为 null）"
+        end
         -- 有些服务端把错误放在 message 里
         local e = resp:match('"message"%s*:%s*"([^"]*)"')
         if e then return nil, e end
