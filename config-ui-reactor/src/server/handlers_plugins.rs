@@ -79,6 +79,23 @@ pub(crate) struct WireSetting {
     /// Go `Setting.Multiline`（omitempty ⇒ false 省略；仅 type=text）。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub multiline: bool,
+    /// 仅 `select`：可选项列表（omitempty ⇒ 空列表省略）。
+    ///
+    /// 🔴 这里曾是漏项：`models::PluginSetting` 加了 `options`，但服务端走的是
+    /// 这个独立的 wire 结构，不补就会出现「type 是 select、options 却是空」
+    /// —— 面板渲染成文本框，且没有任何报错。
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<WireSettingOption>,
+}
+
+/// `select` 的一个选项（Go `plugins.SettingOption` 的 wire 投影）。
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
+#[serde(default)]
+pub(crate) struct WireSettingOption {
+    pub value: String,
+    pub label: String,
+    #[serde(rename = "labelEn", skip_serializing_if = "String::is_empty")]
+    pub label_en: String,
 }
 
 fn is_zero_i32(value: &i32) -> bool {
@@ -163,6 +180,15 @@ impl WireSetting {
             max: self.max,
             max_length: self.max_length,
             multiline: self.multiline,
+            options: self
+                .options
+                .iter()
+                .map(|o| gplugins::SettingOption {
+                    value: o.value.clone(),
+                    label: o.label.clone(),
+                    label_en: o.label_en.clone(),
+                })
+                .collect(),
         }
     }
 }
@@ -200,23 +226,12 @@ impl WireManifest {
                 late: self.entry.late.clone(),
             },
             permissions: self.permissions.clone().unwrap_or_default(),
+            // 复用 `WireSetting::to_generator`，不在这里手抄字段 ——
+            // 抄一份就多一处漏改点（`options` 就是这么漏掉的）。
             settings: self
                 .settings_or_empty()
                 .iter()
-                .map(|setting| gplugins::Setting {
-                    key: setting.key.clone(),
-                    kind: setting.kind.clone(),
-                    label: setting.label.clone(),
-                    label_en: setting.label_en.clone(),
-                    default: setting.default.clone(),
-                    filter: setting.filter.clone(),
-                    hint: setting.hint.clone(),
-                    hint_en: setting.hint_en.clone(),
-                    min: setting.min,
-                    max: setting.max,
-                    max_length: setting.max_length,
-                    multiline: setting.multiline,
-                })
+                .map(WireSetting::to_generator)
                 .collect(),
             provides: self.provides.as_ref().map(|provides| gplugins::Provides {
                 actions: provides

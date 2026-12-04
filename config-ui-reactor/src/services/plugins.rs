@@ -236,6 +236,41 @@ pub fn is_file(setting: &PluginSetting) -> bool {
 }
 
 /// 布尔项（渲染成开关，而非文本框）。
+/// `select` 且声明了至少一个选项。
+///
+/// 空 options 的 `select` **不算**选择器 —— 退回文本框，否则会渲染出一个
+/// 没有任何选项、无法操作也看不出问题的死控件。
+pub fn is_select(setting: &PluginSetting) -> bool {
+    setting.setting_type == "select" && !setting.options.is_empty()
+}
+
+/// 选择器的选项：`(落盘值, 显示文本)`。英文界面优先 `labelEn`。
+pub fn select_options(setting: &PluginSetting, english: bool) -> Vec<(String, String)> {
+    setting
+        .options
+        .iter()
+        .map(|o| {
+            let text = if english {
+                o.label_en.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| o.label.clone())
+            } else {
+                o.label.clone()
+            };
+            // 两个都空时至少显示值本身，免得出现空白选项
+            let text = if text.is_empty() { o.value.clone() } else { text };
+            (o.value.clone(), text)
+        })
+        .collect()
+}
+
+/// 值在不在选项里（不在则前端回落到第一项）。
+pub fn select_index(setting: &PluginSetting, value: &str) -> usize {
+    setting
+        .options
+        .iter()
+        .position(|o| o.value == value)
+        .unwrap_or(0)
+}
+
 pub fn is_bool(setting: &PluginSetting) -> bool {
     setting.setting_type == SETTING_BOOL
 }

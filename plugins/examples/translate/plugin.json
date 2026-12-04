@@ -62,10 +62,23 @@
     },
     {
       "key": "targetLang",
-      "type": "text",
+      "type": "select",
       "label": "目标语言",
       "labelEn": "Target language",
-      "default": "简体中文"
+      "default": "简体中文",
+      "hint": "译文输出到哪种语言。",
+      "hintEn": "Which language the translation is written in.",
+      "options": [
+        { "value": "简体中文", "label": "简体中文", "labelEn": "Simplified Chinese" },
+        { "value": "繁體中文", "label": "繁體中文", "labelEn": "Traditional Chinese" },
+        { "value": "English", "label": "English", "labelEn": "English" },
+        { "value": "日本語", "label": "日本語", "labelEn": "Japanese" },
+        { "value": "한국어", "label": "한국어", "labelEn": "Korean" },
+        { "value": "Français", "label": "Français", "labelEn": "French" },
+        { "value": "Deutsch", "label": "Deutsch", "labelEn": "German" },
+        { "value": "Español", "label": "Español", "labelEn": "Spanish" },
+        { "value": "Русский", "label": "Русский", "labelEn": "Russian" }
+      ]
     }
   ]
 }

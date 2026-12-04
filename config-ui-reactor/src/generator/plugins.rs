@@ -42,7 +42,11 @@ pub const SETTINGS_PERMISSION: &str = "settings";
 /// `options.quickSwitch` 是 4 个 bool + 4 个 int + 1 个字符串数组，而声明式设置此前
 /// 只有 `char/text/number/file` —— 表达不了"开关"。值域 = `"true"` / `"false"`
 /// （字符串承载，与 `ConfigProvider` 的扁平字符串存储同构 ⇒ **AHK 侧零改动**）。
-const SETTING_TYPES: [&str; 5] = ["char", "text", "number", "file", "bool"];
+///
+/// `select`（2026-12-05 新增）：**枚举选择**。原先把「目标语言」写成 `text`，
+/// 用户可任意输入，写错只会静默翻译成错误的语言。`select` 用清单里的
+/// `options` 约束值域，值仍是字符串（与扁平字符串存储同构 ⇒ AHK 侧零改动）。
+const SETTING_TYPES: [&str; 6] = ["char", "text", "number", "file", "bool", "select"];
 
 /// Go `plugins.Entry`：插件入口声明。
 ///
@@ -121,6 +125,19 @@ pub struct Setting {
     /// = quick_switch.excludedPrefixes；提案 §5 D2）。
     #[serde(rename = "multiline")]
     pub multiline: bool,
+    /// 仅 type=select：可选项列表。空列表时前端退回文本框。
+    #[serde(rename = "options")]
+    pub options: Vec<SettingOption>,
+}
+
+/// `select` 的一个选项（Go `plugins.SettingOption`）。
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct SettingOption {
+    pub value: String,
+    pub label: String,
+    #[serde(rename = "labelEn")]
+    pub label_en: String,
 }
 
 /// Go `plugins.ProvidedActionKindPlugin`：动作 kind 词表（当前仅 "plugin"）。
@@ -1040,11 +1057,33 @@ mod tests {
         assert!(error.contains("默认值不合法"), "{error}");
     }
 
-    /// 词表扩容后，`bool` 必须被 `SETTING_TYPES` 接纳（两端同步的机械闸门：
-    /// 这条挂了说明 Rust 加了 `bool` 而词表没加，或反之）。
+    /// 词表扩容后，`bool` / `select` 必须被 `SETTING_TYPES` 接纳
+    /// （两端同步的机械闸门：这条挂了说明加了类型而词表没加，或反之）。
     #[test]
-    fn bool_is_in_setting_types_vocabulary() {
+    fn bool_and_select_are_in_setting_types_vocabulary() {
         assert!(SETTING_TYPES.contains(&"bool"));
-        assert_eq!(SETTING_TYPES.len(), 5);
+        assert!(SETTING_TYPES.contains(&"select"));
+        assert_eq!(SETTING_TYPES.len(), 6);
+        // 不重复 —— 重复项会让「合法类型数」这类断言失去意义
+        let mut seen: Vec<&str> = SETTING_TYPES.to_vec();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), SETTING_TYPES.len(), "词表有重复项");
+    }
+
+    /// `select` 的 options 必须能往返序列化（面板与清单同一结构）。
+    #[test]
+    fn select_options_roundtrip() {
+        let raw = r#"{"key":"lang","type":"select","label":"语言","default":"zh",
+            "options":[{"value":"zh","label":"简体中文","labelEn":"Simplified Chinese"},
+                       {"value":"en","label":"English"}]}"#;
+        let setting: crate::models::PluginSetting = serde_json::from_str(raw).unwrap();
+        assert_eq!(setting.setting_type, "select");
+        assert_eq!(setting.options.len(), 2);
+        assert_eq!(setting.options[0].value, "zh");
+        assert_eq!(setting.options[0].label_en.as_deref(), Some("Simplified Chinese"));
+        assert_eq!(setting.options[1].label_en, None);
+        // 落盘值必须仍是字符串（与扁平字符串存储同构）
+        assert_eq!(setting.default.as_deref(), Some("zh"));
     }
 }

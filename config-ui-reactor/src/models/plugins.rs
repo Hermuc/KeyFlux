@@ -141,7 +141,8 @@ pub struct MarketPluginEntry {
 pub struct PluginSetting {
     #[serde(default)]
     pub key: String,
-    /// 编辑器类型：`char` / `text` / `number` / `file`（`type` 与 Rust 关键字冲突，显式重命名）。
+    /// 编辑器类型：`char` / `text` / `number` / `file` / `bool` / `select`
+    /// （`type` 与 Rust 关键字冲突，显式重命名）。
     #[serde(rename = "type", default = "default_setting_type")]
     pub setting_type: String,
     #[serde(default)]
@@ -169,6 +170,27 @@ pub struct PluginSetting {
     /// 仅 text：多行编辑器 + 换行分隔值（2026-10-02 P5）。
     #[serde(default)]
     pub multiline: bool,
+    /// 仅 select：可选项列表（按声明顺序渲染，值即落盘值）。
+    ///
+    /// 空列表时前端退回文本框 —— 免得插件写漏 options 就变成一个
+    /// 无法操作、也看不出问题的死控件。
+    #[serde(default)]
+    pub options: Vec<SettingOption>,
+}
+
+/// `select` 类型的一个选项。
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingOption {
+    /// 落盘值（插件用 `kf.config.get` 读到的就是它）。
+    #[serde(default)]
+    pub value: String,
+    /// 界面显示文本（中文）。
+    #[serde(default)]
+    pub label: String,
+    /// 界面显示文本（英文）；缺省回落 `label`。
+    #[serde(default)]
+    pub label_en: Option<String>,
 }
 
 fn default_setting_type() -> String {
