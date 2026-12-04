@@ -17,7 +17,7 @@ use windows::Win32::Graphics::Gdi::{
 use crate::translatewin::layout::{max_scroll, rects, text_view_height};
 use crate::translatewin::model::Ui;
 use crate::gdi::fill_rect;
-use crate::translatewin::theme::Theme;
+use crate::translatewin::theme::{Theme, sc};
 
 fn rgb(color: u32) -> windows::Win32::Foundation::COLORREF {
     windows::Win32::Foundation::COLORREF(color)
@@ -32,6 +32,8 @@ unsafe fn round_rect(hdc: HDC, l: i32, t: i32, r: i32, b: i32, radius: i32, bg: 
     let pen = CreatePen(PS_SOLID, 1, rgb(border));
     let old_b = SelectObject(hdc, brush.into());
     let old_p = SelectObject(hdc, pen.into());
+    // 圆角半径也是 96-DPI 设计值，必须一起缩放
+    let radius = sc(radius);
     let _ = RoundRect(hdc, l, t, r, b, radius, radius);
     let _ = SelectObject(hdc, old_b);
     let _ = SelectObject(hdc, old_p);
@@ -41,8 +43,11 @@ unsafe fn round_rect(hdc: HDC, l: i32, t: i32, r: i32, b: i32, radius: i32, bg: 
 
 unsafe fn make_font(size: i32, weight: i32, face: &str) -> HFONT {
     let name: Vec<u16> = face.encode_utf16().chain(std::iter::once(0)).collect();
+    // 🔴 `size` 是 96-DPI 设计值，必须缩放成物理像素再传给 GDI。
+    //    漏了这一步，PMv2 下 125% 的字会明显偏小（虽然不再糊）。
+    //    这里是**唯一**的字体创建入口，缩放放在这里就不会漏。
     CreateFontW(
-        -size,
+        -sc(size),
         0,
         0,
         0,
@@ -192,10 +197,10 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
     draw_text(
         hdc,
         &ui.original,
-        r.src_card.left + 16,
-        r.src_card.top + 14,
-        w - 2 * r.src_card.left - 16,
-        74,
+        r.src_card.left + sc(16),
+        r.src_card.top + sc(14),
+        w - 2 * r.src_card.left - sc(16),
+        sc(74),
         th.text,
         DT_LEFT | DT_WORDBREAK,
     );
@@ -216,10 +221,10 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
     draw_text(
         hdc,
         "复制",
-        r.copy_src.right + 4,
+        r.copy_src.right + sc(4),
         r.copy_src.top,
-        40,
-        28,
+        sc(40),
+        sc(28),
         th.muted,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
     );
@@ -283,9 +288,9 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
     draw_text(
         hdc,
         "自动检测",
-        r.lang.left + 16,
+        r.lang.left + sc(16),
         r.lang.top,
-        120,
+        sc(120),
         r.lang.bottom - r.lang.top,
         th.text,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -303,9 +308,9 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
     draw_text(
         hdc,
         "简体中文",
-        r.lang.right - 16 - 120,
+        r.lang.right - sc(16) - sc(120),
         r.lang.top,
-        120,
+        sc(120),
         r.lang.bottom - r.lang.top,
         th.text,
         DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
@@ -327,26 +332,26 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
     draw_text(
         hdc,
         &head,
-        r.dst_card.left + 16,
-        r.dst_card.top + 12,
-        200,
-        22,
+        r.dst_card.left + sc(16),
+        r.dst_card.top + sc(12),
+        sc(200),
+        sc(22),
         th.muted,
         DT_LEFT | DT_SINGLELINE,
     );
     draw_text(
         hdc,
         "●",
-        r.dst_card.left + 6,
-        r.dst_card.top + 12,
-        12,
-        22,
+        r.dst_card.left + sc(6),
+        r.dst_card.top + sc(12),
+        sc(12),
+        sc(22),
         th.accent,
         DT_LEFT | DT_SINGLELINE,
     );
 
     // 译文（支持滚动 + 裁剪）
-    let text_w = w - 2 * r.dst_card.left - 32;
+    let text_w = w - 2 * r.dst_card.left - sc(32);
     let f_tr = make_font(19, 400, "Microsoft YaHei UI");
     let old_tr = SelectObject(hdc, f_tr.into());
     let mut measure: Vec<u16> = ui.translated.encode_utf16().collect();
@@ -367,33 +372,33 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
     let saved = SaveDC(hdc);
     let _ = IntersectClipRect(
         hdc,
-        r.dst_card.left + 12,
-        r.dst_card.top + 40,
-        r.dst_card.right - 12,
-        r.dst_card.bottom - 52,
+        r.dst_card.left + sc(12),
+        r.dst_card.top + sc(40),
+        r.dst_card.right - sc(12),
+        r.dst_card.bottom - sc(52),
     );
     draw_text(
         hdc,
         &ui.translated,
-        r.dst_card.left + 16,
-        r.dst_card.top + 42 - scroll,
+        r.dst_card.left + sc(16),
+        r.dst_card.top + sc(42) - scroll,
         text_w,
-        text_h + 8,
+        text_h + sc(8),
         th.text,
         DT_LEFT | DT_WORDBREAK,
     );
     let _ = RestoreDC(hdc, saved);
 
     if max > 0 {
-        let track_top = r.dst_card.top + 44;
+        let track_top = r.dst_card.top + sc(44);
         let track_h = view_h;
-        let thumb_h = (track_h * view_h / text_h.max(1)).max(24);
+        let thumb_h = (track_h * view_h / text_h.max(1)).max(sc(24));
         let thumb_y = track_top + (track_h - thumb_h) * scroll / max;
         round_rect(
             hdc,
-            r.dst_card.right - 9,
+            r.dst_card.right - sc(9),
             track_top,
-            r.dst_card.right - 5,
+            r.dst_card.right - sc(5),
             track_top + track_h,
             3,
             th.card2,
@@ -401,9 +406,9 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
         );
         round_rect(
             hdc,
-            r.dst_card.right - 9,
+            r.dst_card.right - sc(9),
             thumb_y,
-            r.dst_card.right - 5,
+            r.dst_card.right - sc(5),
             thumb_y + thumb_h,
             3,
             th.muted,
@@ -423,10 +428,12 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
     draw_text(
         hdc,
         copied_label(ui).unwrap_or("复制译文"),
-        r.copy_dst.right + 4,
+        r.copy_dst.right + sc(4),
         r.copy_dst.top,
-        80,
-        28,
+        // 🔴 80/28 是 96-DPI 设计值；漏缩放时 125% 下字体 24px、
+        //    「复制译文」四字约 96px 宽 > 80px ⇒ 被裁成「复制译」。
+        sc(80),
+        sc(28),
         th.muted,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
     );

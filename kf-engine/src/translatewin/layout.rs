@@ -2,6 +2,8 @@
 
 use windows::Win32::Foundation::RECT;
 
+use crate::translatewin::theme::sc;
+
 /// 窗口内的全部可交互区域（客户区坐标）。
 #[derive(Clone, Copy)]
 pub struct Rects {
@@ -42,19 +44,21 @@ pub fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
 ///
 /// 纵向顺序：顶部工具条 44 → 原文卡 140 → 语言栏 34 → 译文卡（剩余）。
 pub fn rects(w: i32, h: i32) -> Rects {
-    let pad = 16;
-    let top = 44;
+    // 所有字面量都是 **96 DPI 设计值**，统一过 `sc()` 换算成物理像素。
+    // `w`/`h` 由调用方按真实 DPI 放大后传入（见 mod.rs 的 WIN_W/WIN_H 缩放）。
+    let pad = sc(16);
+    let top = sc(44);
     Rects {
-        pin: rect(10, 8, 38, 36),
-        theme: rect(w - 78, 8, w - 46, 36),
-        close: rect(w - 42, 8, w - 10, 36),
-        src_card: rect(pad, top, w - pad, top + 140),
-        copy_src: rect(pad + 12, top + 104, pad + 44, top + 132),
-        chip: rect(w - 196, top + 102, w - 130, top + 132),
-        copy_main: rect(w - 120, top + 100, w - pad - 12, top + 134),
-        lang: rect(pad, top + 152, w - pad, top + 186),
-        dst_card: rect(pad, top + 198, w - pad, h - 16),
-        copy_dst: rect(pad + 12, h - 50, pad + 44, h - 22),
+        pin: rect(sc(10), sc(8), sc(38), sc(36)),
+        theme: rect(w - sc(78), sc(8), w - sc(46), sc(36)),
+        close: rect(w - sc(42), sc(8), w - sc(10), sc(36)),
+        src_card: rect(pad, top, w - pad, top + sc(140)),
+        copy_src: rect(pad + sc(12), top + sc(104), pad + sc(44), top + sc(132)),
+        chip: rect(w - sc(196), top + sc(102), w - sc(130), top + sc(132)),
+        copy_main: rect(w - sc(120), top + sc(100), w - pad - sc(12), top + sc(134)),
+        lang: rect(pad, top + sc(152), w - pad, top + sc(186)),
+        dst_card: rect(pad, top + sc(198), w - pad, h - sc(16)),
+        copy_dst: rect(pad + sc(12), h - sc(50), pad + sc(44), h - sc(22)),
     }
 }
 
@@ -84,7 +88,7 @@ pub fn hit_test(r: &Rects, x: i32, y: i32) -> Hit {
 
 /// 译文区可视高度（去掉头部与底部工具行）。
 pub fn text_view_height(r: &Rects) -> i32 {
-    (r.dst_card.bottom - 52 - (r.dst_card.top + 42)).max(0)
+    (r.dst_card.bottom - sc(52) - (r.dst_card.top + sc(42))).max(0)
 }
 
 /// 最大滚动量。
@@ -125,6 +129,63 @@ mod tests {
     }
 
     /// 滚轮方向与夹紧（修复前 scroll 只 max(0)，向下滚过头后向上要「还债」）。
+    /// 改 DPI 的测试必须串行 —— `set_dpi` 是全局状态。
+    static DPI_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 96 DPI（100%）下，布局必须与加缩放前完全一致。
+    ///
+    /// 这是**回归护栏**：引入 DPI 缩放不能改变 100% 用户的观感。
+    #[test]
+    fn layout_at_96_dpi_is_unchanged() {
+        let _g = DPI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::translatewin::theme::set_dpi(96);
+        let r = rects(640, 560);
+        assert_eq!((r.pin.left, r.pin.top, r.pin.right, r.pin.bottom), (10, 8, 38, 36));
+        assert_eq!((r.src_card.left, r.src_card.top), (16, 44));
+        assert_eq!((r.lang.top, r.dst_card.top), (196, 242));
+        assert_eq!(r.dst_card.bottom, 544);
+    }
+
+    /// 125%（120 DPI）下，所有边距等比放大，且不越界。
+    ///
+    /// 用户显示器就是 125%：这条挂了说明缩放算错，窗口内容会被裁。
+    #[test]
+    fn layout_scales_at_125_percent() {
+        let _g = DPI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::translatewin::theme::set_dpi(120);
+        let (w, h) = (
+            crate::translatewin::theme::sc(640),
+            crate::translatewin::theme::sc(560),
+        );
+        assert_eq!((w, h), (800, 700), "640/560 在 125% 下应为 800/700");
+        let r = rects(w, h);
+        // 左内边距 16 → 20
+        assert_eq!(r.src_card.left, 20);
+        // 顶部 44 → 55
+        assert_eq!(r.src_card.top, 55);
+        // 底部留白 16 → 20，所以 dst_card.bottom = 700-20 = 680
+        assert_eq!(r.dst_card.bottom, 680);
+        // 关键不变量：所有矩形都在客户区内、且顺序不乱
+        assert!(r.src_card.bottom < r.lang.top);
+        assert!(r.lang.bottom < r.dst_card.top);
+        assert!(r.dst_card.bottom <= h);
+        assert!(r.close.right <= w);
+        crate::translatewin::theme::set_dpi(96);
+    }
+
+    /// 缩放后译文区可视高度必须为正（否则译文没地方显示）。
+    #[test]
+    fn text_view_height_positive_at_125_percent() {
+        let _g = DPI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::translatewin::theme::set_dpi(120);
+        let r = rects(
+            crate::translatewin::theme::sc(640),
+            crate::translatewin::theme::sc(560),
+        );
+        assert!(text_view_height(&r) > 100, "125% 下译文区仍是正的");
+        crate::translatewin::theme::set_dpi(96);
+    }
+
     #[test]
     fn wheel_scroll_is_clamped_both_ends() {
         let max = max_scroll(1000, 300);

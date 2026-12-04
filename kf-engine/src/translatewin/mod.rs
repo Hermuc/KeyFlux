@@ -25,6 +25,9 @@ use std::time::{Duration, Instant};
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForSystem, SetThreadDpiAwarenessContext,
+};
 use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, DeleteObject,
@@ -234,7 +237,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let mut r = RECT::default();
             let _ = GetClientRect(hwnd, &mut r);
             let rs = layout::rects(r.right, r.bottom);
-            if y < TOP_H
+            if y < crate::translatewin::theme::sc(TOP_H)
                 && !layout::in_rect(&rs.pin, x, y)
                 && !layout::in_rect(&rs.theme, x, y)
                 && !layout::in_rect(&rs.close, x, y)
@@ -377,6 +380,29 @@ pub fn show_result(
         pending: Arc::new(Mutex::new(None)),
     });
     std::thread::spawn(move || unsafe {
+        // 🔴🔴 这一段是「文字发糊」的根因修复，改动前必读：
+        //
+        // 引擎进程**没有** DPI 感知声明（没有 manifest，也没调
+        // SetProcessDpiAwarenessContext），所以进程默认是 DPI-UNAWARE。
+        // 在 125% 缩放下，Windows 会把本进程所有窗口的位图**整体拉伸**
+        // 到 125% —— 文字就是这一步糊掉的（不是字体质量问题）。
+        // 实测证据：GetProcessDpiAwareness(kf-engine) = 0 (UNAWARE)。
+        //
+        // 主线程在 apply_global_settings() 里调过 SetThreadDpiAwarenessContext，
+        // 但那个 API **只影响调用线程**；本窗口在独立线程创建，收不到。
+        //
+        // 所以必须在本线程、**创建任何窗口之前**设 DPI 感知，再按真实 DPI
+        // 缩放所有尺寸（否则 PMv2 下 640×560 变成物理像素，窗口会变小）。
+        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let dpi = GetDpiForSystem() as i32;
+        crate::translatewin::theme::set_dpi(dpi);
+        let win_w = crate::translatewin::theme::sc(WIN_W);
+        let win_h = crate::translatewin::theme::sc(WIN_H);
+        crate::hooklog::push(format!(
+            "    · [translate] dpi={dpi} win={win_w}x{win_h} awareness={:?}",
+            windows::Win32::UI::HiDpi::GetThreadDpiAwarenessContext()
+        ));
+
         register_class();
         let name: Vec<u16> = CLASS_NAME
             .encode_utf16()
@@ -388,7 +414,7 @@ pub fn show_result(
             .collect();
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
-        let (x, y) = place_near((pt.x, pt.y), WIN_W, WIN_H);
+        let (x, y) = place_near((pt.x, pt.y), win_w, win_h);
         let raw = Box::into_raw(ui);
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST,
@@ -397,8 +423,8 @@ pub fn show_result(
             WINDOW_STYLE(WS_POPUP.0 | WS_VISIBLE.0),
             x,
             y,
-            WIN_W,
-            WIN_H,
+            win_w,
+            win_h,
             None,
             None,
             None,
