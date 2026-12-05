@@ -929,7 +929,9 @@ impl GdiBackend {
         item: &Item,
         rect: RECT,
     ) {
-        let query = String::from_utf16_lossy(state.text);
+        // 🔴 优先用桥的实际查询词（0x40C 路径下可能被 Lua 插件改写），
+        //   回退到用户输入（0x406 引擎推送路径）。
+        let query = String::from_utf16_lossy(state.highlight_query.unwrap_or(state.text));
         let spans = crate::search::highlight::spans(&item.title, &query);
 
         // 无命中 → 走原路径(整串一次画, 保留省略号行为)。
@@ -978,7 +980,18 @@ impl GdiBackend {
         for (r, _) in &segs {
             total += Self::measure_segment(hdc, &chars[r.clone()], rect);
         }
-        if (total - whole_w).abs() > 2 {
+        // 🔴 分段路径**没有** DT_END_ELLIPSIS（LIST_SEGMENT_FORMAT 不带），
+        //    所以必须自己保证不溢出可用宽度 —— 否则长标题会一路画到面板右缘、
+        //    压到滚动条列上，省略号也没了（2026-12-05 审查实测：
+        //    rect.right=320 时分段路径最右墨迹到 601，溢出 281px）。
+        //
+        //    触发阈值：拉丁 >63 字符 或 中文 >31 字符（125% 下）——
+        //    长中文文件名很常见，所以这是**必现**回归而非偶发。
+        //
+        //    超出就回退整串绘制：那条路径带 DT_END_ELLIPSIS，行为与本功能
+        //    加入前完全一致。宁可长标题没有高亮，也不能把版面撑坏。
+        let avail_w = rect.right - rect.left;
+        if (total - whole_w).abs() > 2 || total > avail_w {
             // 静默回退: 内部保护, 不是用户可行动的故障。
             let mut r = rect;
             let mut u: Vec<u16> = item.title.encode_utf16().collect();

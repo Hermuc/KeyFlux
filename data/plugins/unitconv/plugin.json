@@ -10,7 +10,7 @@
     "kind": "lua",
     "file": "main.lua"
   },
-  "permissions": [],
+  "permissions": ["clipboard"],
   "actionKeywords": ["u"],
   "bundled": true,
   "settings": []

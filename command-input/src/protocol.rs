@@ -96,6 +96,21 @@ pub struct AppState {
     pub results: ResultsState,
     /// 搜索徽标 (2026-10-04): Some(字形编号) = 显示; 随会话存在 (0x401/0x402/0x403 清除)
     pub badge: Option<u32>,
+    /// 最近一次 0x40C 查询桥的**实际查询词**（UTF-16）。
+    ///
+    /// # 为什么不能直接用 `text` 高亮（2026-12-05 审查发现）
+    ///
+    /// `text` 是**用户输入**，而 0x40C 桥的查询词可能由 Lua 插件改写：
+    /// 插件可以调 `kf.everything.query_ipc("ext:lnk")`，把结果列表整个
+    /// 换成 .lnk 文件 —— 此时真正决定结果的是 `ext:lnk`，不是用户打的 `chrome`。
+    /// 拿 `text` 去高亮会标出一堆与本次查询无关的片段，而真正的查询条件
+    /// 一个都不亮。
+    ///
+    /// 排序侧本来就用 `req.text`（`wndproc.rs` 的 `on_ipc_query`），
+    /// 高亮侧必须用同一个口径，否则「为什么这条排前面」与「高亮了什么」对不上。
+    ///
+    /// `None` = 走 0x406（引擎推送）路径，那条路径的查询词就是用户输入。
+    pub bridge_query: Option<Vec<u16>>,
 }
 
 impl AppState {
@@ -109,6 +124,7 @@ impl AppState {
             fade_duration_secs,
             results: ResultsState::new(crate::config::LIST_MAX_ROWS),
             badge: None,
+            bridge_query: None,
         }
     }
 }

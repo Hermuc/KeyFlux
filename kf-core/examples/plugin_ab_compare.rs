@@ -86,6 +86,8 @@ pub fn dispatch_b(entry_fn: CEntryFn, api: &ApiView) -> Result<(), String> {
             Namespace::Paths => 64,
             // 2026-12-04 新增；同样顺延
             Namespace::Network => 128,
+            // 2026-12-05 从 Selection 拆出；同样顺延
+            Namespace::Clipboard => 256,
         };
         acc | bit
     });

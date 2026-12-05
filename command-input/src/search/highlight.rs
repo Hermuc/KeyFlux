@@ -32,17 +32,37 @@ pub struct Span {
 /// spans("config.json", "cfg")   → []            (不连续，不匹配)
 /// spans("测试文件.txt", "文件")   → [Span{2,4}]     (字符下标，不是字节)
 /// ```
+/// 🔴 Everything 按**空格分词 AND**（`ipc/query.rs` 的 `FLAG_IGNORE_*` + 分词），
+///   所以 `keyflux source` 会命中 `source-keyflux.txt`。
+///   本函数原本按整串精确匹配，这种情况返回空 —— 用户看到「搜到了却不亮」，
+///   而高亮的目的正是回答「为什么这条被搜到」（2026-12-05 审查发现）。
+///
+///   改成逐词匹配后合并区间。**仍未支持** Everything 的
+///   `FLAG_IGNORE_PUNCTUATION` / `FLAG_IGNORE_WHITESPACE`：
+///   `we-sync` 命中 `wesync`、`myconfig` 命中 `my.config.json` 这类
+///   「忽略标点/空白」的模糊匹配需要按字符逐位对齐，实现复杂度与
+///   错位风险都高（错位高亮比不高亮更糟），故留作已知限制。
 pub fn spans(text: &str, query: &str) -> Vec<Span> {
     let q = query.trim();
     if q.is_empty() || text.is_empty() {
         return Vec::new();
     }
+    let mut out: Vec<Span> = Vec::new();
+    for word in q.split_whitespace() {
+        out.extend(spans_one(text, word));
+    }
+    merge_overlapping(&mut out);
+    out
+}
+
+/// 单个词的精确子串匹配（不重叠）。
+fn spans_one(text: &str, word: &str) -> Vec<Span> {
     // 统一小写后按字符收集：这样下标天然是**字符**下标。
     // 注意 `to_lowercase` 可能改变字符数（如 İ → i̇），
     // 为保证下标与原文一致，这里只对 ASCII 做大小写折叠，
     // 非 ASCII 原样比较 —— 中文没有大小写，不受影响。
     let hay: Vec<char> = text.chars().map(fold_ascii).collect();
-    let needle: Vec<char> = q.chars().map(fold_ascii).collect();
+    let needle: Vec<char> = word.chars().map(fold_ascii).collect();
     if needle.is_empty() || needle.len() > hay.len() {
         return Vec::new();
     }
@@ -61,6 +81,30 @@ pub fn spans(text: &str, query: &str) -> Vec<Span> {
         }
     }
     out
+}
+
+/// 合并**重叠**的区间（多词匹配可能产生重叠）。
+///
+/// 🔴 只合并真正重叠（`s.start < last.end`），**相接不合并**：
+///   `aaaa` 配 `aa` 原本产出 `[0,2]` 与 `[2,4]` 两个区间，
+///   合并成 `[0,4]` 虽然视觉等价，但会破坏「同一词的多次出现各自成段」
+///   这条既有语义（且被 `multiple_occurrences_are_non_overlapping` 守护）。
+fn merge_overlapping(spans: &mut Vec<Span>) {
+    if spans.len() <= 1 {
+        return;
+    }
+    spans.sort_by_key(|s| s.start);
+    let mut merged: Vec<Span> = Vec::with_capacity(spans.len());
+    for s in spans.iter() {
+        if let Some(last) = merged.last_mut() {
+            if s.start < last.end {
+                last.end = last.end.max(s.end);
+                continue;
+            }
+        }
+        merged.push(*s);
+    }
+    *spans = merged;
 }
 
 /// 仅对 ASCII 字母做小写折叠，其余字符原样返回。
@@ -134,6 +178,29 @@ mod tests {
     #[test]
     fn query_is_trimmed() {
         assert_eq!(spans("abc", "  b  "), vec![Span { start: 1, end: 2 }]);
+    }
+
+    /// 🔴 空格分词 AND：Everything 命中 `source-keyflux.txt` 的两个词都要亮。
+    ///
+    /// `source` = 0..6，`keyflux` = 7..14 —— 中间隔着连字符（索引 6），
+    /// **不相接也不重叠**，所以保持两个区间（连字符不该被高亮）。
+    #[test]
+    fn multi_word_query_highlights_each_word() {
+        assert_eq!(
+            spans("source-keyflux.txt", "keyflux source"),
+            vec![Span { start: 0, end: 6 }, Span { start: 7, end: 14 }],
+            "两个词各自成段"
+        );
+    }
+
+    /// 不相接的多词保持各自区间。
+    #[test]
+    fn multi_word_query_keeps_disjoint_spans() {
+        assert_eq!(
+            spans("keyflux_and_source.txt", "keyflux source"),
+            vec![Span { start: 0, end: 7 }, Span { start: 12, end: 18 }],
+            "两段不相接，应各自保留"
+        );
     }
 
     /// 展开型小写（İ）不得让下标错位。

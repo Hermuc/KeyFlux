@@ -99,6 +99,7 @@ pub mod inputtip;
 pub mod keyrepeat;
 pub mod langdetect;
 pub mod mouse;
+pub mod noise;
 pub mod mousemove;
 pub mod mouserepeat;
 pub mod planexpand;

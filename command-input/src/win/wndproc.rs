@@ -83,6 +83,8 @@ macro_rules! frame_state {
             badge: $shell.state.badge,
             // 搜索模式 = 徽标在显 (插件 0x40A/0x40B 驱动; 见 render::FrameState 注释)
             search_mode: $shell.state.badge.is_some(),
+            // 高亮查询词：0x40C 桥路径用插件实际查询词，其余用用户输入。
+            highlight_query: $shell.state.bridge_query.as_deref(),
         }
     };
 }
@@ -454,6 +456,9 @@ fn on_results_data(shell: &mut Shell, hwnd: HWND, wparam: WPARAM, lparam: LPARAM
     if !sender.0.is_null() {
         shell.notify_target = sender;
     }
+    // 🔴 0x406 = 引擎推送路径：查询词就是用户输入，清掉桥记录，
+    //   否则高亮会拿上一轮 0x40C 的查询词去标这一轮的结果。
+    shell.state.bridge_query = None;
     let cmds = on_event(
         AppEvent::SetResults {
             items,
@@ -538,6 +543,11 @@ fn on_ipc_query(shell: &mut Shell, hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -
     } else {
         0
     };
+    // 🔴 记下桥的**实际查询词**供高亮用（2026-12-05 审查发现）：
+    //   排序已用 req.text，高亮若仍用 state.text（用户输入）会在
+    //   Lua 插件改写查询时错配 —— 见 AppState::bridge_query 的文档。
+    shell.state.bridge_query = Some(req.text.encode_utf16().collect());
+
     let cmds = on_event(
         AppEvent::SetResults {
             items,

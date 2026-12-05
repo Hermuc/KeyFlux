@@ -147,17 +147,34 @@ pub fn parse_manifest(text: &str, dir: &str) -> Result<ParsedPlugin, ParseError>
     // 校验口径与 pluginmgr::PluginManifest 的注释一致：**去空白、丢空串**。
     // 不做「必须单字符」之类的限制 —— 多字符前缀（`kill`、`todo`）合法，
     // 只是不能紧贴（见 `kf_core::query::parse`）。
-    let action_keywords: Vec<String> = v
-        .get("actionKeywords")
-        .and_then(|x| x.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|x| x.as_str())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-                .collect()
-        })
-        .unwrap_or_default();
+    //
+    // 🔴 非数组不能降级为空（2026-12-05 审查发现的 fail-open）：
+    //   原来 `as_array()` 失败就 `unwrap_or_default()` → 空列表 = **全局插件**。
+    //   于是 `"actionKeywords": "="`（单值写成字符串，最常见的笔误）
+    //   会让插件变成全局 provider：用户每敲一个字符都被调用，
+    //   延迟叠加，还与内置 Everything 查询抢候选框 —— 且**无任何日志**。
+    //
+    //   `permissions` 的降级方向是 fail-closed（权限变少），这里相反。
+    //   改成：字符串按**单个前缀**处理（符合笔误者的本意），
+    //   其它类型（数字/对象/null）才回落空列表 —— 缺失字段仍是全局。
+    let action_keywords: Vec<String> = match v.get("actionKeywords") {
+        Some(serde_json::Value::Array(a)) => a
+            .iter()
+            .filter_map(|x| x.as_str())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect(),
+        // 🔴 笔误容错：单值写成字符串时按一个前缀处理，不是变成全局。
+        Some(serde_json::Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Vec::new()
+            } else {
+                vec![t.to_string()]
+            }
+        }
+        _ => Vec::new(),
+    };
 
     // 🔴 `kind` 映射：`"script"`（AHK 遗留）与 `"builtin"` 都归到 `Builtin`，
     //    `"lua"` 归到 `Lua`。未知值回落 `Builtin` 并保留原文在
@@ -204,12 +221,36 @@ mod tests {
         assert_eq!(p.manifest.action_keywords, vec!["=", ">"]);
     }
 
-    /// 非数组 / 非字符串元素 → 安全降级为空列表（不 panic、不误判）。
+    /// 🔴 字符串按**单个前缀**处理，不是降级为全局（fail-open 修复）。
+    ///
+    /// 原来这里断言「降级为空」，而空 = 全局插件 —— 于是
+    /// `"actionKeywords": "="` 这种最常见的笔误会让插件每次输入都被调用。
     #[test]
-    fn bad_action_keywords_degrade_to_global() {
+    fn string_action_keywords_become_single_prefix() {
         let json = r#"{"id":"x","entry":{"func":"F"},"actionKeywords":"nope"}"#;
         let p = parse_manifest(json, "/x").unwrap();
-        assert!(p.manifest.action_keywords.is_empty());
+        assert_eq!(
+            p.manifest.action_keywords,
+            vec!["nope"],
+            "🔴 字符串前缀被降级成全局了 —— 笔误会让插件每次输入都被调用"
+        );
+    }
+
+    /// 空白字符串 / 其它类型才回落空列表（缺失字段也是空 = 全局）。
+    #[test]
+    fn blank_or_typed_action_keywords_degrade_to_global() {
+        for json in [
+            r#"{"id":"x","entry":{"func":"F"},"actionKeywords":"   "}"#,
+            r#"{"id":"x","entry":{"func":"F"},"actionKeywords":42}"#,
+            r#"{"id":"x","entry":{"func":"F"},"actionKeywords":null}"#,
+            r#"{"id":"x","entry":{"func":"F"}}"#,
+        ] {
+            let p = parse_manifest(json, "/x").unwrap();
+            assert!(
+                p.manifest.action_keywords.is_empty(),
+                "{json} 应回落为空（全局）"
+            );
+        }
     }
 
     /// 用**真实生产清单**的形态测（`everything_search`）。

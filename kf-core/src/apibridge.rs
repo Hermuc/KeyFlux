@@ -120,8 +120,9 @@ impl Permission {
     pub fn namespaces(self) -> &'static [Namespace] {
         match self {
             Self::Selection => &[Namespace::Selection],
-            // 🔴 clipboard 并入 selection，不产生独立命名空间
-            Self::Clipboard => &[Namespace::Selection],
+            // 🔴 2026-12-05 起 clipboard 有独立命名空间（原先并入 selection，
+            //    导致声明 selection 的插件拿到全部剪贴板历史读写权）。
+            Self::Clipboard => &[Namespace::Clipboard],
             Self::Window => &[Namespace::Window],
             // 🔴 run 一次授予两个
             Self::Run => &[Namespace::Run, Namespace::Send],
@@ -146,28 +147,27 @@ impl Permission {
     ];
 }
 
-/// API 命名空间（`CONTRACTS §3.7`，**8 组**；`paths` 2026-12-02 新增、`network` 2026-12-04 新增）。
+/// API 命名空间（`CONTRACTS §3.7`）。
 ///
-/// # 🔴 这里曾写「8 组」，是错的
+/// # 🔴 2026-12-05：`Clipboard` 从 `Selection` 里拆出来
 ///
-/// 2026-12-02 自查：枚举实际只有 7 个变体
-/// （Selection / Window / Run / Send / Config / Events / Paths）。
+/// 原实现把 `Permission::Clipboard` 也映射到 `Namespace::Selection`，
+/// 于是**声明 `selection` 的插件拿到了全部剪贴板历史**的读写权：
+/// 读全部历史（含密码/密钥）、删除、清空、置顶、模拟 Ctrl+V 粘贴。
+/// 而 `translate` 这种「只要划词翻译」的插件声明的正是 `selection`。
 ///
-/// 文档也是 7：
-/// · `CONTRACTS.md:306` —— 「APIBridge **七**命名空间 L1 委托全部实现」
-/// · `CONTRACTS.md:1208` —— 「**7 项**；…`paths` 为新增的独立命名空间」
+/// 拆分后：
+/// · `selection` = 读**当前选中**的内容（划词翻译、取词动作）
+/// · `clipboard` = 读写**剪贴板历史**（收录策略、历史浮层）
 ///
-/// 「8」大概率来自把 `Permission`（7 项）与 `Namespace`（7 项）之外
-/// 又数了一遍 `clipboard` —— 但 `clipboard` 是 Permission 的变体，
-/// 映射到 Selection 命名空间，**不是**独立的 Namespace。
-/// 两个枚举都是 7 项，但成员不同：
-/// · Permission: Selection / Clipboard / Window / Run / Settings / Events / Paths
-/// · Namespace : Selection / Window / Run / Send / Config / Events / Paths
-/// 差别在 Clipboard↔Send、Settings↔Config 这两对。
+/// 与 `Paths` 从 `Selection` 拆出来是同一类理由（见 `Permission::Paths`）：
+/// 「我要读选中的文字」不该顺手拿到「我要读你的浏览记录」。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Namespace {
     /// `selection.*` —— 选中文本与文件。
     Selection,
+    /// `clipboard.*` —— 剪贴板历史读写（2026-12-05 从 `Selection` 拆出）。
+    Clipboard,
     /// `window.*` —— 窗口操作。
     Window,
     /// `run.*` —— 运行程序。
@@ -188,6 +188,7 @@ impl Namespace {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Selection => "selection",
+            Self::Clipboard => "clipboard",
             Self::Window => "window",
             Self::Run => "run",
             Self::Send => "send",
@@ -354,12 +355,32 @@ mod tests {
         assert_eq!(Permission::parse("Selection"), None, "大小写敏感");
     }
 
+    /// 🔴 clipboard 有**独立**命名空间，且不再授予 selection（2026-12-05 拆分）。
+    ///
+    /// 拆分前 `Permission::Clipboard` 映射到 `Namespace::Selection`，
+    /// 于是声明 `selection` 的插件（如只做划词翻译的 `translate`）
+    /// 拿到了全部剪贴板历史的读写权 —— 读全部历史（含密码/密钥）、
+    /// 删除、清空、置顶、模拟粘贴。
+    ///
+    /// 这条测试钉住拆分后的边界：两个权限互不越界。
     #[test]
-    fn clipboard_maps_to_selection_namespace_not_its_own() {
-        // 🔴 映射表最不直观的一条：clipboard 不产生 clipboard 命名空间
-        assert_eq!(Permission::Clipboard.namespaces(), &[Namespace::Selection]);
-        let v = ApiView::new(&[Permission::Clipboard], "p1");
-        assert!(v.has(Namespace::Selection));
+    fn clipboard_and_selection_are_separate_namespaces() {
+        assert_eq!(Permission::Clipboard.namespaces(), &[Namespace::Clipboard]);
+        assert_eq!(Permission::Selection.namespaces(), &[Namespace::Selection]);
+
+        let clip = ApiView::new(&[Permission::Clipboard], "p1");
+        assert!(clip.has(Namespace::Clipboard));
+        assert!(
+            !clip.has(Namespace::Selection),
+            "🔴 clipboard 权限不该再拿到 selection（划词）能力"
+        );
+
+        let sel = ApiView::new(&[Permission::Selection], "p2");
+        assert!(sel.has(Namespace::Selection));
+        assert!(
+            !sel.has(Namespace::Clipboard),
+            "🔴 selection 权限不该拿到剪贴板历史读写权"
+        );
     }
 
     #[test]
@@ -446,8 +467,13 @@ mod tests {
 
     #[test]
     fn granted_set_has_no_duplicates() {
-        // clipboard + selection 都授予 selection，集合里只能有一份
+        // 拆分后两者映射到**不同**命名空间 ⇒ 集合里有两份（2026-12-05 之前是 1）。
         let v = ApiView::new(&[Permission::Selection, Permission::Clipboard], "p1");
-        assert_eq!(v.granted().len(), 1);
+        assert_eq!(v.granted().len(), 2);
+        assert!(v.has(Namespace::Selection) && v.has(Namespace::Clipboard));
+
+        // 同一权限重复申请仍然只有一份（BTreeSet 去重）。
+        let dup = ApiView::new(&[Permission::Run, Permission::Run], "p2");
+        assert_eq!(dup.granted().len(), 2, "run 授予 run+send 两个命名空间");
     }
 }

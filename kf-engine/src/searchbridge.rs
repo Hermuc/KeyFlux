@@ -60,12 +60,21 @@ pub const SEND_TIMEOUT_MS: u32 = 3500;
 pub struct Hit {
     /// 文件名（不含路径）。
     pub name: String,
-    /// **父目录**路径（不含文件名，不带尾反斜杠；卷根形如 `C:`）。
+    /// 命中项的路径。
     ///
-    /// ⚠️ 2026-12-05 修正：这里的文档原本写「完整路径」，与实现不符 ——
-    /// 镜像由 `command-input` 的 `encode_mirror` 写入，而那边的 `Hit.path`
-    /// 是 Everything 的 PATH 属性（父目录）。需要完整路径请自己拼
-    /// `format!("{}\\{}", path, name)`。
+    /// 🔴 2026-12-05 修正（审查发现）：本字段的文档两度写错 ——
+    /// 先写「完整路径」（与 command-input 侧不符），
+    /// 后改成「父目录」（与引擎侧自己也不符）。
+    ///
+    /// **实测事实**：
+    /// · es.exe 通道（`kf-core/src/esearch.rs`）用的是 `-full-path-and-name`，
+    ///   拿到的是**完整路径**；
+    /// · 0x40C 桥通道由 command-input 的 `encode_mirror` 写入，
+    ///   那侧写的是 `hit.full_path()`（`bridge.rs`），同样是**完整路径**。
+    ///
+    /// 所以消费者**不要**再拼 name —— 拼接会得到 `C:\dir\file.txt\file.txt`。
+    /// 引擎侧唯一消费者（`esearchcmd.rs` 的 `esearch_open_selected`）
+    /// 只取本字段不拼 name，行为是对的；按错误文档去「修正」反而会引入 bug。
     pub path: String,
     /// 是否是目录。
     pub is_folder: bool,

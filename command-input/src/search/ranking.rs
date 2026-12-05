@@ -58,16 +58,32 @@ fn score(hit: &Hit, query: &str) -> i64 {
         return 0;
     }
     let stem = stem_lower(&hit.name);
+    // 🔴 噪声判定**前置**（2026-12-05 审查发现的算术漏洞）：
+    //   原实现只在最后减一个固定的 W_NOISE(2500)，而 prefix(+1500) 与
+    //   run_count(≤2000) 是**可叠加**的 —— 1500 + 2000 = 3500 > 2500，
+    //   所以「噪声 prefix + 被打开过很多次」的条目仍能压过干净的 substr 命中。
+    //   实测 query=config 时 node_modules\x\config-loader.js(830) 排在
+    //   干净的 my-config.json(300) 之前，与「噪声整体沉底」的目标相悖。
+    //
+    //   改成：噪声条目**不享受** run_count 与 prefix/substr 加分，
+    //   只保留 exact —— 这样既堵住叠加漏洞，又维持既有设计：
+    //   用户真在 target 里找一个名字完全一致的文件（config.toml）时，
+    //   它仍可能排上来（见 exact_match_in_noise_still_can_win）。
+    let is_noise = noise::is_noise(&hit.path) || noise::is_noise_name(&hit.name);
     let mut s = 0i64;
 
-    s += i64::from(hit.run_count.min(RUN_CAP)) * W_RUN;
+    if !is_noise {
+        s += i64::from(hit.run_count.min(RUN_CAP)) * W_RUN;
+    }
 
     if stem == query {
         s += W_EXACT;
-    } else if stem.starts_with(query) {
-        s += W_PREFIX;
-    } else if stem.contains(query) {
-        s += W_SUBSTR;
+    } else if !is_noise {
+        if stem.starts_with(query) {
+            s += W_PREFIX;
+        } else if stem.contains(query) {
+            s += W_SUBSTR;
+        }
     }
 
     // 路径深度：`C:` (卷根) 深度 0，`C:\a\b` 深度 2。
@@ -79,8 +95,7 @@ fn score(hit: &Hit, query: &str) -> i64 {
     // 噪声目录重罚。两个判定都要：
     //   is_noise(path)       → 文件**在** target\debug 里面（如 .fingerprint\xxx）
     //   is_noise_name(name)  → 条目**本身**就是 .git / target / node_modules
-    // 放在最后，语义上「先按匹配质量排，再把噪声整体沉底」。
-    if noise::is_noise(&hit.path) || noise::is_noise_name(&hit.name) {
+    if is_noise {
         s -= W_NOISE;
     }
     s
@@ -249,6 +264,27 @@ mod tests {
         let clean = h("config.json", r"D:\app", false, 0);
         let hot_noise = h("config.json", r"D:\app\node_modules\x", false, 100);
         assert!(score(&clean, "config") > score(&hot_noise, "config"));
+    }
+
+    /// 🔴 噪声 prefix + 高频 run_count 不得压过干净的 substr 命中。
+    ///
+    /// # 修复的漏洞（2026-12-05 审查发现）
+    ///
+    /// 原实现只在最后减固定 W_NOISE(2500)，而 prefix(+1500) 与
+    /// run_count(≤2000) 可**叠加** = 3500 > 2500，于是
+    /// `node_modules\x\config-loader.js`（被打开 100 次）会排到
+    /// 干净的 `my-config.json` 之前 —— 与「噪声整体沉底」相悖。
+    ///
+    /// 上面的 `noise_penalty_beats_run_count` 只覆盖 **exact** 场景
+    /// （两边都 exact，比的是 3000 vs 3000-2500），所以这个缺口没被守住。
+    #[test]
+    fn noise_prefix_with_hot_run_count_still_sinks() {
+        let clean_substr = h("my-config.json", r"D:\app\src", false, 0);
+        let hot_noise_prefix = h("config-loader.js", r"D:\app\node_modules\x", false, 100);
+        assert!(
+            score(&clean_substr, "config") > score(&hot_noise_prefix, "config"),
+            "🔴 噪声 prefix + 高频 run_count 压过了干净 substr —— 叠加漏洞复发"
+        );
     }
 
     #[test]

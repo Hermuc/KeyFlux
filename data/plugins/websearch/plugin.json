@@ -11,7 +11,8 @@
     "file": "main.lua"
   },
   "permissions": [
-    "settings"
+    "settings",
+    "run"
   ],
   "actionKeywords": ["g"],
   "bundled": true,

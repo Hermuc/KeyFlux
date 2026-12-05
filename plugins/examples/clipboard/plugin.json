@@ -11,7 +11,7 @@
     "file": "main.lua"
   },
   "permissions": [
-    "selection",
+    "clipboard",
     "settings"
   ],
   "provides": {

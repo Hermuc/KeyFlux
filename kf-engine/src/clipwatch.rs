@@ -486,12 +486,30 @@ pub fn record(
     let now = unix_now();
     match store.upsert_with_source(&decision.snap.text, now, decision.snap.source.clone()) {
         Ok(outcome) => {
-            // 🔴 只有入库成功才推进序号。被拒绝（超长/敏感）或入库失败时
-            //    保持序号不变，下次轮询会重新尝试 —— 否则那份内容永久丢失。
             advance_seen(decision.snap.seq);
             Ok(outcome.item)
         }
-        Err(e) => Err(format!("{e}")),
+        Err(e) => {
+            // 🔴 失败也必须推进序号（2026-12-05 审查发现的忙等缺陷）。
+            //
+            //   原注释写的是「入库失败时保持序号不变，下次轮询重新尝试」，
+            //   但这条设计在**持久性失败**下会变成灾难：
+            //   磁盘满 / 目录被删 / 权限变更 / JSONL 写失败 —— 这些不是
+            //   「重试就好」的瞬时错误。于是主循环每 5ms 一轮都会：
+            //     · OpenClipboard 重读剪贴板（短暂锁住剪贴板，影响其他程序复制）
+            //     · 跑一遍 accept_check 密钥扫描
+            //     · fire_policy_callback 调 Lua 策略回调
+            //     · record 再失败一次 + 刷一条日志
+            //   每秒约 200 次，而主循环是**全机热键宿主**。
+            //
+            //   代价：这一条历史丢失。可接受 —— 写不进去的内容重试也写不进去，
+            //   而丢一条剪贴板历史远不如让全机热键变卡严重。
+            //
+            //   注意「被 accept_check 拒绝」（超长/敏感）走的是另一条路径，
+            //   那条有 LAST_REJECTED 冷却，不需要这里处理。
+            advance_seen(decision.snap.seq);
+            Err(format!("{e}"))
+        }
     }
 }
 

@@ -93,6 +93,22 @@ pub(crate) static ESEARCH_NEEDS_FOCUS: std::sync::atomic::AtomicBool =
 pub(crate) static ESEARCH_HITS: std::sync::Mutex<Vec<crate::searchbridge::Hit>> =
     std::sync::Mutex::new(Vec::new());
 
+/// 本轮结果是否由插件「认领」（exclusive）。
+///
+/// # 为什么需要它（2026-12-05 审查发现）
+///
+/// 认领只让 `esearch_poll` 跳过内置查询，但**在飞的**后台查询结果仍会晚到，
+/// 而 `esearch_drain_results` 原本无条件 `set_results` + `push` ——
+/// 插件刚 show 出来的候选会被上一轮的内置结果整个覆盖掉。
+///
+/// 同理 `Intent::Move` 原本无条件 `esearch_push_results()`，
+/// 认领状态下按 ↓ 会把内置结果推上去盖住插件候选。
+///
+/// 每轮 `esearch_poll` 开头由 `fire_query_callback` 重新判定，
+/// 所以这个标志始终代表「当前这一轮归谁」。
+static SUGGEST_CLAIMED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// 会话开始时调用：建/复位会话。
 pub(crate) fn esearch_begin() {
     let Some(ch) = crate::pluginhost::esearch_channel() else {
@@ -305,9 +321,20 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
     if crate::luahost::take_suggest_claimed() {
         // 插件已产出候选：本轮不走内置 Everything。
         // 检索词仍已由 on_query_synced 记下，用户继续打字会重新判定。
+        //
+        // 🔴 必须把**插件候选数**写进会话（2026-12-05 审查发现的功能缺陷）：
+        //   认领时内置查询根本没跑，result_count 还是上一轮的（全新会话是 0），
+        //   于是按 ↓ 时 move_selection 不动、鼠标点选被越界保护丢弃 ——
+        //   用户看到候选却既不能移动也不能点。
+        let n = crate::luahost::suggest_action_count();
+        if let Some(s) = g.as_mut() {
+            s.set_results(n);
+        }
+        SUGGEST_CLAIMED.store(true, std::sync::atomic::Ordering::Relaxed);
         drop(g);
         return;
     }
+    SUGGEST_CLAIMED.store(false, std::sync::atomic::Ordering::Relaxed);
 
     let query = s.query().to_string();
     drop(g);
@@ -389,6 +416,17 @@ pub(crate) fn esearch_drain_results() {
         while let Ok(hits) = rx.try_recv() {
             batches.push(hits);
         }
+    }
+
+    // 🔴 插件认领期间，**在飞的内置查询结果一律丢弃**（2026-12-05 审查发现）：
+    //   场景是「上一轮查询还在跑（桥 12ms / es.exe 130ms / 超时 3.5s）时
+    //   用户打了前缀触发插件认领」。旧结果晚到后如果照常 set_results + push，
+    //   就会把插件候选整个覆盖掉 —— 用户看到刚打出来的候选凭空消失。
+    //
+    //   认领标志在每轮 esearch_poll 开头由 fire_query_callback 重新判定，
+    //   所以这里读到 true 就说明「当前这一轮归插件所有」。
+    if SUGGEST_CLAIMED.load(std::sync::atomic::Ordering::Relaxed) {
+        return;
     }
 
     for hits in batches {
@@ -477,13 +515,25 @@ pub(crate) fn esearch_run_query(box_hwnd: HWND, query: &str) -> Vec<crate::searc
     match kf_core::esearch::query_es_sorted(es, query, kf_core::esession::MAX_RESULTS, es_sort) {
         Ok(rows) => {
             esearch_debug(&format!("es.exe {} 条", rows.len()));
-            rows.into_iter()
+            let mut hits: Vec<crate::searchbridge::Hit> = rows
+                .into_iter()
                 .map(|(name, path, is_folder)| crate::searchbridge::Hit {
                     name,
                     path,
                     is_folder,
                 })
-                .collect()
+                .collect();
+            // 🔴 回落通道必须自己沉底噪声（2026-12-05 审查发现）：
+            //   排序是显示层职责，命令框只对 0x40C 桥的结果做完整打分；
+            //   es.exe 的结果由引擎转成 Hit 后直接推给命令框，
+            //   命令框拿到的是**已定序**的 Item，不会再排 ——
+            //   于是这条通道里噪声惩罚完全失效，前排全是构建产物。
+            //
+            //   这里只做「噪声整体沉底」（稳定排序，噪声之间保持 es.exe 的原序），
+            //   不复刻 command-input 的完整打分（exact/prefix/substr/深度）——
+            //   那是显示层的口径，两端各自带测试，改动时同步。
+            hits.sort_by_key(|h| kf_core::noise::is_noise_hit(&h.path, &h.name));
+            hits
         }
         // 🔴 ESE-08 + ESE-18（2026-11-29 审计）：失败要**让用户看见**。
         //
@@ -704,7 +754,14 @@ pub(crate) fn handle_esearch_key(vk: u16) -> bool {
                     s.move_selection(delta);
                 }
             }
-            esearch_push_results();
+            // 🔴 认领状态下**不能**推内置结果（2026-12-05 审查发现）：
+            //   ESEARCH_HITS 里是上一轮内置查询的命中，推上去会盖住
+            //   插件本轮的候选 —— 用户按一下 ↓ 候选就整屏换成旧文件。
+            //   move_selection 仍要执行：认领时 result_count 已被设成
+            //   插件候选数（见 esearch_poll），移动边界是对的。
+            if !SUGGEST_CLAIMED.load(std::sync::atomic::Ordering::Relaxed) {
+                esearch_push_results();
+            }
             // 高亮同步给命令框（0x407）。
             let sel = ESEARCH_SESSION
                 .lock()
@@ -813,6 +870,18 @@ pub(crate) fn esearch_open_selected() {
             }
             let _ = crate::commandbox::hide();
         }
+        return;
+    }
+
+    // 🔴 认领状态下走到这里 = 该条候选**没有**自定义动作。
+    //   此时绝不能回落到 ESEARCH_HITS（2026-12-05 审查发现）：
+    //   那里面是**上一轮内置查询**的命中，与用户当前输入无关 ——
+    //   回车会打开一个与输入毫无关系的旧文件。
+    //
+    //   典型触发：先搜过文件（ESEARCH_HITS 有 50 条）→ 再打 =1+2 →
+    //   计算器认领并 show「3」，但该条没带 copy/open →
+    //   旧实现会把第 1 条旧文件当成选中项打开。
+    if SUGGEST_CLAIMED.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
 

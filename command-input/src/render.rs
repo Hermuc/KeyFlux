@@ -40,6 +40,11 @@ pub struct FrameState<'a> {
     /// 一律清除），推导比再维护一个布尔量更难出错。
     /// 后端只读这个 bool，不知道"徽标"为何物 ⇒ 视觉策略与消息语义解耦。
     pub search_mode: bool,
+    /// 匹配高亮用的查询词；`None` = 用 `text`（0x406 引擎推送路径）。
+    ///
+    /// 0x40C 桥路径下查询词可能被 Lua 插件改写，与用户输入不同 ——
+    /// 见 `AppState::bridge_query` 的文档。
+    pub highlight_query: Option<&'a [u16]>,
 }
 
 /// 后端错误 (R29: 壳弹原版格式错误框并立即终止, 不静默带病运行)。

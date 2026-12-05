@@ -850,6 +850,11 @@ pub fn load_all(
     // 取词回调同理：插件重载后旧 RegistryKey 失效，不清会让 drain 调到野指针。
     crate::luahost::clear_capture_callbacks();
     crate::luahost::clear_http_callbacks();
+    // 🔴 动作的 kf 表映射同理要清（见 LuaHost::clear_plugin_kf 的文档）。
+    //    Lua 实例是懒创建的：还没建过就无需清理。
+    if let Some(lua) = &host.lua {
+        lua.borrow().clear_plugin_kf();
+    }
 
     let entries = match std::fs::read_dir(plugins_dir) {
         Ok(e) => e,
@@ -941,11 +946,6 @@ pub fn load_all(
             continue;
         }
 
-        // 🔴 前缀关键字必须在 **load_entry 之前** 登记：
-        //    加载脚本时插件就会调用 `kf.suggest.on_query`，而
-        //    `set_query_callback` 要从这张表里查自己的前缀。
-        //    顺序反了 → 回调的前缀永远是空 → 插件被当成全局，前缀路由失效
-        //    （且不报错，是最难查的那种）。
         let action_keywords = parsed.manifest.action_keywords.clone();
 
         // 注册（严格权限校验在这里发生）
@@ -956,12 +956,22 @@ pub fn load_all(
             continue;
         }
 
-        // 登记前缀（必须在 load_entry 之前，见上）。
-        crate::luahost::set_plugin_action_keywords(&id, action_keywords);
-
         // 拉起入口
         let before = mgr.action_count();
         if mgr.load_entry(&id, host, bus) {
+            // 🔴 前缀关键字改到 **load_entry 成功之后** 登记
+            //    （2026-12-05 审查发现的死前缀缺陷）：
+            //    原实现在 load_entry 之前就登记，而入口失败时**不回滚**。
+            //    于是 `main.lua` 有语法错误的插件会留下一个「有前缀、
+            //    但没有任何回调认领它」的死前缀：用户打 `=` 时 parse 命中、
+            //    routed 为空、静默 return，内置 Everything 去搜字面串
+            //    `=1+2` → 空结果，且**没有任何提示**。
+            //
+            //    顺序现在无关了：`set_query_callback` 已改成**触发时现查**
+            //    前缀（见 luahost.rs 该函数注释），加载期不再需要它。
+            //    所以「必须在 load_entry 之前」这条旧约束已经过时。
+            crate::luahost::set_plugin_action_keywords(&id, action_keywords);
+
             // 记下这次新增了哪些动作 —— 从 manager 反查，不信入口自报
             let after = mgr.action_count();
             for aid in mgr.action_ids_for(&id) {
@@ -970,7 +980,9 @@ pub fn load_all(
             debug_assert!(after >= before);
             report.loaded.push(id);
         } else {
-            // 入口失败**不注销插件**（pluginmgr 的约定）：动作仍可用
+            // 入口失败**不注销插件**（pluginmgr 的约定）：动作仍可用。
+            // 但**不登记前缀** —— 没有回调认领的前缀只会把用户的输入
+            // 路由到一个空列表上（见上面的死前缀说明）。
             report.failed.push((id, "入口执行失败".to_string()));
         }
     }

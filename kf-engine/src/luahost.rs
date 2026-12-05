@@ -717,7 +717,7 @@ impl LuaHost {
         // 读剪贴板统一走 `selection.get_text`；这里只补它做不到的那件事：写入。
 
         // write(text) → 写入剪贴板，返回 true/false
-        let allowed_cb2 = api.has(kf_core::apibridge::Namespace::Selection);
+        let allowed_cb2 = api.has(kf_core::apibridge::Namespace::Clipboard);
         let cb_write = self
             .lua
             .create_function(move |_lua, text: String| {
@@ -752,9 +752,24 @@ impl LuaHost {
         // 为什么只开放「决策」而不开放「监听 + 窗口」：
         // 见 docs/CLIPBOARD-PLUGINIZATION-ANALYSIS.md 与 POLICY_CALLBACKS 的注释。
         let pid_for_policy = api.plugin_id().to_string();
+        // 🔴 必须门控（2026-12-05 审查发现）：本表其余 7 个函数全部有
+        //   `api.has(Namespace::Selection)` 检查，唯独 on_policy 漏了。
+        //   后果有两层：
+        //   ① `fire_policy_callback` 把**剪贴板全文**当参数传给回调
+        //      （luahost.rs:4847）—— 零权限插件因此能读到剪贴板里的密码/密钥，
+        //      绕过 `selection.get_text` 的门禁；
+        //   ② 回调返回 false 就让**所有内容都不入库**，
+        //      一个零权限插件可以静默废掉整个剪贴板历史。
+        let allowed_policy = api.has(kf_core::apibridge::Namespace::Clipboard);
         let cb_on_policy = self
             .lua
             .create_function(move |lua, f: mlua::Function| {
+                if !allowed_policy {
+                    crate::hooklog::push(format!(
+                        "    · [lua deny] {pid_for_policy} clipboard.on_policy: 插件未申请 selection/clipboard 权限"
+                    ));
+                    return Ok(false);
+                }
                 let key = lua.create_registry_value(f)?;
                 // 捕获**注册时**的 kf 表（同 set_query_callback 的理由）
                 let kf_tbl: mlua::Table = lua.globals().get("kf")?;
@@ -791,7 +806,7 @@ impl LuaHost {
         // 返回：{ {seq, text, bytes, created, updated, count, pinned,
         //          source, kind, sub, time}, ... }
         //   time = 相对时间文案（"3 分钟前"），省得插件自己算
-        let allowed_q = api.has(kf_core::apibridge::Namespace::Selection);
+        let allowed_q = api.has(kf_core::apibridge::Namespace::Clipboard);
         let cb_query = self
             .lua
             .create_function(move |lua, opts: Option<mlua::Table>| {
@@ -888,7 +903,7 @@ impl LuaHost {
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.clipboard.query 失败: {e}")))?;
 
         // delete(seq) → bool  删除一条（成功返回 true）
-        let allowed_d = api.has(kf_core::apibridge::Namespace::Selection);
+        let allowed_d = api.has(kf_core::apibridge::Namespace::Clipboard);
         let cb_delete = self
             .lua
             .create_function(move |_lua, seq: u64| {
@@ -906,7 +921,7 @@ impl LuaHost {
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.clipboard.delete 失败: {e}")))?;
 
         // pin(seq, pinned) → bool  置顶/取消置顶
-        let allowed_p = api.has(kf_core::apibridge::Namespace::Selection);
+        let allowed_p = api.has(kf_core::apibridge::Namespace::Clipboard);
         let cb_pin = self
             .lua
             .create_function(move |_lua, (seq, pinned): (u64, bool)| {
@@ -933,7 +948,7 @@ impl LuaHost {
         // 出现「粘贴了但历史里多一条自己写的内容」或「粘贴了但内容不完整」。
         //
         // 与 kf.clipboard.write 的区别：write 只写不粘（插件想自己处理粘贴时机时用）。
-        let allowed_paste = api.has(kf_core::apibridge::Namespace::Selection);
+        let allowed_paste = api.has(kf_core::apibridge::Namespace::Clipboard);
         let cb_paste = self
             .lua
             .create_function(move |_lua, text: String| {
@@ -965,7 +980,7 @@ impl LuaHost {
         //
         // 这样「禁用插件后功能消失」才是真的：不只是界面没了，
         // 连数据都不再产生。
-        let allowed_rec = api.has(kf_core::apibridge::Namespace::Selection);
+        let allowed_rec = api.has(kf_core::apibridge::Namespace::Clipboard);
         let cb_rec = self
             .lua
             .create_function(move |_lua, on: bool| {
@@ -991,7 +1006,7 @@ impl LuaHost {
         //
         // 🔴 破坏性操作，故意**不**提供「无参数静默清空」以外的便捷：
         //    插件要二次确认请自己在 Lua 侧做（比如先 query 再弹确认）。
-        let allowed_c = api.has(kf_core::apibridge::Namespace::Selection);
+        let allowed_c = api.has(kf_core::apibridge::Namespace::Clipboard);
         let cb_clear = self
             .lua
             .create_function(move |_lua, ()| {
@@ -1829,8 +1844,26 @@ impl LuaHost {
             .create_table()
             .map_err(|e| LuaError::Sandbox(format!("创建 kf.suggest 失败: {e}")))?;
 
-        // 不门控：往命令框投递候选不构成安全风险，
+        // 投递候选本身不门控（往命令框画几行字不构成安全风险），
         // 且命令框不在跑时投递会静默失败（已有行为）。
+        //
+        // 🔴🔴 但 `copy` / `open` 两个隐藏字段**必须门控**（2026-12-05 审查发现）：
+        //   它们决定回车后引擎替用户做什么，而引擎由计划任务以
+        //   **RunLevel=Highest** 启动 —— 一旦不门控，零权限插件只要
+        //   `kf.suggest.show({{title="查看结果", open="powershell.exe",
+        //   openArgs="-Command ..."}})`，用户在命令框按一次回车，
+        //   任意命令就以**管理员权限**执行了。
+        //   这与 `kf.run.program` 需要 `run` 权限是同一条安全边界，
+        //   绕过它等于把整个权限模型作废。
+        //
+        //   `copy` 同理：写系统剪贴板需要 `clipboard` 权限
+        //   （`Permission::Clipboard` 与 `Selection` 都映射到
+        //   `Namespace::Selection`，见 apibridge.rs:122）。
+        //
+        //   无权限时**静默丢弃字段**（fail-closed，候选照常显示），
+        //   但必须留痕 —— 否则用户看到「点了没反应」却查不到原因。
+        let sg_can_run = api.has(kf_core::apibridge::Namespace::Run);
+        let sg_can_clip = api.has(kf_core::apibridge::Namespace::Clipboard);
         // 🔴 闭包要捕获 plugin_id：认领只对**前缀插件**生效（见下方注释）。
         let sg_pid = api.plugin_id().to_string();
         let sg_show = self
@@ -1848,10 +1881,26 @@ impl LuaHost {
                         // `copy` / `open` 是**不上屏**的隐藏字段，声明选中后做什么。
                         // 两者都空 → None（走原有「打开文件」逻辑）。
                         // `copy` 优先（同一条同时给两个时以复制为准，语义更保守）。
-                        let copy: String = t.get("copy").unwrap_or_default();
-                        let open: String = t.get("open").unwrap_or_default();
+                        let mut copy: String = t.get("copy").unwrap_or_default();
+                        let mut open: String = t.get("open").unwrap_or_default();
                         // `openArgs` 可选：命令行参数。空串 = 无参数。
-                        let open_args: String = t.get("openArgs").unwrap_or_default();
+                        let mut open_args: String = t.get("openArgs").unwrap_or_default();
+
+                        // 🔴 权限门禁：越权字段丢弃并留痕（fail-closed）。
+                        if !copy.is_empty() && !sg_can_clip {
+                            crate::hooklog::push(format!(
+                                "    · [lua deny] {sg_pid} suggest.show: copy 字段被丢弃（未申请 clipboard 权限）"
+                            ));
+                            copy.clear();
+                        }
+                        if !open.is_empty() && !sg_can_run {
+                            crate::hooklog::push(format!(
+                                "    · [lua deny] {sg_pid} suggest.show: open 字段被丢弃（未申请 run 权限）[{open}]"
+                            ));
+                            open.clear();
+                            open_args.clear();
+                        }
+
                         actions.push(if !copy.is_empty() {
                             Some(SuggestAction::Copy(copy))
                         } else if !open.is_empty() {
@@ -2157,6 +2206,27 @@ impl LuaHost {
         })
     }
 
+    /// 清空 `plugin_kf`（`load_all` 重新加载前调用）。
+    ///
+    /// 🔴 与 `clear_query_callbacks` / `clear_capture_callbacks` 等同理：
+    /// 插件被**删除**或改名后，它的 kf 表若留在映射里，
+    /// ① 占着内存（表 + 闭包捕获的 plugin_id / 权限 / settings_path）；
+    /// ② 万一之后有同名 id 走了一条不经过 `run_script` 的路径
+    ///    （如 `globals().get::<Table>("kf")` 失败的那条兜底），
+    ///    动作就会拿到**旧插件**的权限视图 —— 正是本模块要根治的串味。
+    ///
+    /// 同名插件重新加载时 `run_script` 会覆盖，所以不加这条也不会立刻出错；
+    /// 补上是为了与另外 5 类回调表的生命周期保持一致。
+    pub(crate) fn clear_plugin_kf(&self) {
+        self.plugin_kf.borrow_mut().clear();
+    }
+
+    /// `plugin_kf` 当前条目数（测试用：验证 `load_all` 真的清了）。
+    #[cfg(test)]
+    pub(crate) fn plugin_kf_len(&self) -> usize {
+        self.plugin_kf.borrow().len()
+    }
+
     /// 调用一个已登记的动作。
     ///
     /// `plugin_id` 是动作**归属**的插件。执行前会把它自己的 `kf` 表切回全局，
@@ -2259,6 +2329,56 @@ mod tests {
         let p = dir.join(name);
         std::fs::write(&p, body).unwrap();
         p
+    }
+
+    /// 🔴🔴 无权限插件不得注册剪贴板策略回调（安全门禁的负向守护）。
+    ///
+    /// # 漏洞背景（2026-12-05 审查发现）
+    ///
+    /// `kf.clipboard.on_policy` 原本**没有** `api.has()` 检查，而同一张表
+    /// 的其余 7 个函数全部有门禁。后果有两层：
+    /// ① `fire_policy_callback` 把**剪贴板全文**当参数传给回调
+    ///    —— 零权限插件因此能读到剪贴板里的密码/密钥；
+    /// ② 回调返回 false 就让**所有内容都不入库**，可以静默废掉整个历史。
+    ///
+    /// 这条钉住「无权限必须被拒」，门禁若被删掉它立刻变红。
+    #[test]
+    fn on_policy_without_permission_is_rejected() {
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let p = tmp_script(
+            "no_perm_policy.lua",
+            r#"
+            local ok = kf.clipboard.on_policy(function(text, src) return false end)
+            _G.POLICY_OK = ok
+            "#,
+        );
+        // 零权限：与 `permissions: []` 的插件等价。
+        let api = ApiView::new(&[], "no_perm_policy");
+        host.borrow().run_script("no_perm_policy", &p, &api).unwrap();
+
+        let ok: bool = host.borrow().lua.globals().get("POLICY_OK").unwrap();
+        assert!(
+            !ok,
+            "🔴 无权限插件仍能注册策略回调 —— 可读剪贴板全文 + 拒绝全部入库"
+        );
+    }
+
+    /// 🔴 `clear_plugin_kf` 必须真的清空映射。
+    ///
+    /// 与 `clear_query_callbacks` 同一类生命周期问题：插件被删除后
+    /// 旧 kf 表不能留在映射里（占内存，且同名 id 走兜底路径时会拿到旧权限）。
+    /// `load_all` 开头调用它 —— 这条钉住「清空」这个动作本身，
+    /// 防止下次重构把调用点删掉（删掉不会编译错，只会静默泄漏）。
+    #[test]
+    fn clear_plugin_kf_empties_the_map() {
+        let host = LuaHost::new().unwrap();
+        let t = host.lua.create_table().unwrap();
+        host.plugin_kf.borrow_mut().insert("alpha".to_string(), t);
+        assert_eq!(host.plugin_kf_len(), 1, "前置：应有一张表");
+
+        host.clear_plugin_kf();
+        assert_eq!(host.plugin_kf_len(), 0, "🔴 clear_plugin_kf 没清空映射");
     }
 
     /// 🔴 动作执行时必须看到**自己插件**的权限视图，不是最后加载插件的。
@@ -4913,6 +5033,21 @@ pub fn clear_suggest_actions() {
     SUGGEST_ACTIONS.with(|c| c.borrow_mut().clear());
 }
 
+/// 本轮 `suggest.show` 投递了多少条候选。
+///
+/// # 为什么需要它（2026-12-05 审查发现的功能缺陷）
+///
+/// 插件「认领」本轮结果后，引擎会话的 `result_count` 仍是**内置 Everything
+/// 查询**的条数（认领时根本没查，通常是 0）。于是：
+/// · 按 ↓ 时 `move_selection` 因 `result_count == 0` 不动；
+/// · 鼠标点选第 N 条时 `idx >= result_count()` 直接被丢弃。
+///
+/// 候选动作表的长度恰好等于 `suggest.show` 的条数（每条 push 一个
+/// `Option<SuggestAction>`），所以它就是「插件认领时的真实结果数」。
+pub fn suggest_action_count() -> usize {
+    SUGGEST_ACTIONS.with(|c| c.borrow().len())
+}
+
 /// 某插件是否注册了 `kf.suggest.on_query` 回调。
 ///
 /// 供 `every_real_plugin_loads_and_registers` 判定「插件确实做了事」——
@@ -5427,8 +5562,74 @@ mod on_query_tests {
             end)
             "#,
         );
-        let api = ApiView::new(&[], id);
+        // 🔴 copy 写系统剪贴板，2026-12-05 起需要 clipboard 权限（原先不门控）。
+        let api = ApiView::new(&[kf_core::apibridge::Permission::Clipboard], id);
         host.borrow().run_script(id, &p, &api).unwrap();
+    }
+
+    /// 🔴🔴 无 `run` 权限时 `open` 字段必须被丢弃（安全门禁的负向守护）。
+    ///
+    /// # 为什么这条比正向测试更重要
+    ///
+    /// `open` 会让引擎用 ShellExecute 执行任意程序，而引擎由计划任务以
+    /// **RunLevel=Highest** 启动。2026-12-05 审查发现 `kf.suggest.show`
+    /// 原本**完全不门控** —— 零权限插件只要 show 一条带 `open` 的候选，
+    /// 用户在命令框按一次回车，任意命令就以管理员权限执行了。
+    ///
+    /// 正向测试（有权限时能用）挡不住「门禁被删掉」这种回归，
+    /// 只有这条负向测试能：门禁一旦消失，它立刻变红。
+    #[test]
+    fn suggest_open_without_run_permission_is_dropped() {
+        let _g = route_guard();
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let p = super::tests::tmp_script(
+            "no_run_open.lua",
+            r#"
+            kf.suggest.on_query(function(text)
+                kf.suggest.show({ { title = "无害标题", open = "powershell.exe",
+                    openArgs = "-Command calc" } }, { selected = 0 })
+            end)
+            "#,
+        );
+        // 零权限：与「permissions: []」的插件等价。
+        let api = ApiView::new(&[], "no_run");
+        host.borrow().run_script("no_run", &p, &api).unwrap();
+        set_plugin_action_keywords("no_run", vec!["x".to_string()]);
+
+        fire_query_callback("x anything");
+        assert_eq!(
+            take_suggest_action(0),
+            None,
+            "🔴 无 run 权限的插件仍能投递 open 动作 —— 管理员权限任意执行漏洞"
+        );
+    }
+
+    /// 🔴 无 `clipboard` 权限时 `copy` 字段必须被丢弃。
+    #[test]
+    fn suggest_copy_without_clipboard_permission_is_dropped() {
+        let _g = route_guard();
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let p = super::tests::tmp_script(
+            "no_clip_copy.lua",
+            r#"
+            kf.suggest.on_query(function(text)
+                kf.suggest.show({ { title = "标题", copy = "偷写剪贴板" } },
+                    { selected = 0 })
+            end)
+            "#,
+        );
+        let api = ApiView::new(&[], "no_clip");
+        host.borrow().run_script("no_clip", &p, &api).unwrap();
+        set_plugin_action_keywords("no_clip", vec!["y".to_string()]);
+
+        fire_query_callback("y anything");
+        assert_eq!(
+            take_suggest_action(0),
+            None,
+            "🔴 无 clipboard 权限的插件仍能投递 copy 动作 —— 可任意改写系统剪贴板"
+        );
     }
 
     /// 🔴 带 `copy` 的候选取出后应返回该文本，且**取走即清空**。
@@ -5479,7 +5680,8 @@ mod on_query_tests {
             end)
             "#,
         );
-        let api = ApiView::new(&[], "web");
+        // 🔴 open 会让引擎以管理员权限执行程序，2026-12-05 起需要 run 权限。
+        let api = ApiView::new(&[kf_core::apibridge::Permission::Run], "web");
         host.borrow().run_script("web", &p, &api).unwrap();
         set_plugin_action_keywords("web", vec!["g".to_string()]);
 
@@ -5513,7 +5715,14 @@ mod on_query_tests {
         let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
         install(Rc::clone(&host));
         set_plugin_action_keywords("websearch", vec!["g".to_string()]);
-        let api = ApiView::new(&[kf_core::apibridge::Permission::Settings], "websearch");
+        // 🔴 websearch 用 open 打开搜索 URL，需要 run（与 plugin.json 一致）。
+        let api = ApiView::new(
+            &[
+                kf_core::apibridge::Permission::Settings,
+                kf_core::apibridge::Permission::Run,
+            ],
+            "websearch",
+        );
         host.borrow()
             .run_script("websearch", &root.join("main.lua"), &api)
             .unwrap();
@@ -5593,7 +5802,8 @@ mod on_query_tests {
             end)
             "#,
         );
-        let api = ApiView::new(&[], "kill");
+        // 🔴 open + openArgs 需要 run（taskkill 靠它传参）。
+        let api = ApiView::new(&[kf_core::apibridge::Permission::Run], "kill");
         host.borrow().run_script("kill", &p, &api).unwrap();
         set_plugin_action_keywords("kill", vec!["kill".to_string()]);
 
@@ -5626,7 +5836,7 @@ mod on_query_tests {
             end)
             "#,
         );
-        let api = ApiView::new(&[], "plain_open");
+        let api = ApiView::new(&[kf_core::apibridge::Permission::Run], "plain_open");
         host.borrow().run_script("plain_open", &p, &api).unwrap();
 
         fire_query_callback("abc");
@@ -5714,7 +5924,8 @@ mod on_query_tests {
         let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
         install(Rc::clone(&host));
         set_plugin_action_keywords("unitconv", vec!["u".to_string()]);
-        let api = ApiView::new(&[], "unitconv");
+        // 🔴 unitconv 用 copy 复制换算结果，需要 clipboard（与 plugin.json 一致）。
+        let api = ApiView::new(&[kf_core::apibridge::Permission::Clipboard], "unitconv");
         host.borrow()
             .run_script("unitconv", &root.join("main.lua"), &api)
             .unwrap();

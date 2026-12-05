@@ -51,20 +51,36 @@ pub fn run(args: &[String]) -> i32 {
         return 1;
     }
 
-    // robocopy 退出码 0-7 为成功（位标志）；>= 8 为失败。
-    let src_s = src.to_string_lossy().into_owned();
-    let dst_s = dst.to_string_lossy().into_owned();
-    let rc = run_robocopy(&[&src_s, &dst_s, "/E", "/NFL", "/NDL", "/NJH", "/NJS"]);
-    let rc = match rc {
-        Ok(code) => code,
-        Err(e) => {
-            eprintln!("[FAIL] robocopy {e}");
-            return 1;
-        }
-    };
-    if !robocopy_ok(rc) {
-        eprintln!("[FAIL] robocopy exit {rc}");
+    // 🔴 只同步 **bundled** 插件（2026-12-05 审查发现的口径分叉）：
+    //   原实现用 robocopy /E **全量复制** plugins/examples，不看 bundled；
+    //   而 `list_plugin_dirs`（check-plugin-mirror 与 sync-plugin-mirror 用）
+    //   已经按 bundled 过滤。于是 examples 下一旦出现 `bundled: false` 的
+    //   插件，门禁会绿（把它排除），但真正的部署仍把它复制进生产树。
+    //
+    //   改成逐个复制 bundled 目录，两条路径共用同一份判定。
+    let ids = list_plugin_dirs(&src);
+    if ids.is_empty() {
+        eprintln!("[FAIL] plugins/examples 下没有可同步的 bundled 插件");
         return 1;
+    }
+    // robocopy 退出码 0-7 为成功（位标志）；>= 8 为失败。
+    for id in &ids {
+        let s = src.join(id);
+        let d = dst.join(id);
+        let src_s = s.to_string_lossy().into_owned();
+        let dst_s = d.to_string_lossy().into_owned();
+        let rc = run_robocopy(&[&src_s, &dst_s, "/E", "/NFL", "/NDL", "/NJH", "/NJS"]);
+        match rc {
+            Ok(code) if robocopy_ok(code) => {}
+            Ok(code) => {
+                eprintln!("[FAIL] robocopy {id} exit {code}");
+                return 1;
+            }
+            Err(e) => {
+                eprintln!("[FAIL] robocopy {id}: {e}");
+                return 1;
+            }
+        }
     }
 
     // --- tombstone：删除用户已删的 bundled 插件 ---
