@@ -11,6 +11,12 @@ use crate::translatewin::layout::Hit;
 /// 用回调而不是直接依赖 translatehost，窗口层与翻译实现解耦（低耦合）。
 pub type Retranslate = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 
+/// 目标语言变更回调：新语言 → 是否已成功持久化。
+///
+/// 用回调是为了让窗口层不依赖「插件设置存在哪」—— 窗口只负责选，
+/// 谁来落盘由调用方决定（Lua 插件路径 = 引擎写 plugin-settings.json）。
+pub type LangChange = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
 /// 单个窗口的完整状态。每个窗口一份，不再使用全局单例（多窗口互不干扰）。
 pub struct Ui {
     pub original: String,
@@ -37,4 +43,129 @@ pub struct Ui {
     pub retranslate: Option<Retranslate>,
     /// 后台线程回传结果的槽。
     pub pending: Arc<Mutex<Option<Result<String, String>>>>,
+    /// 当前目标语言（显示在语言栏右侧）。
+    ///
+    /// 🔴 以前这里画的是硬编码字面量「简体中文」—— 用户把设置改成
+    ///    English 后窗口仍显示「简体中文」，是明摆着的谎。
+    pub target_lang: String,
+    /// 语言列表是否展开。
+    pub lang_picker_open: bool,
+    /// 语言列表当前悬停项。
+    pub lang_picker_hover: Option<usize>,
+    /// 语言变更回调；`None` 时语言栏退化回只读展示。
+    pub on_lang_change: Option<LangChange>,
+    /// 选完语言后的短暂提示（如「已设为 English」）。
+    pub lang_toast: Option<(String, Instant)>,
+}
+
+// ── 删换行 ──────────────────────────────────────────────────────────────
+
+/// 是否 CJK 字符（含中文、日文假名、韩文、全角标点）。
+///
+/// 用途只有一个：判断换行合并时**该不该补空格**。
+/// 英文 `a\nb` 合并成 `a b` 才对；中文 `这是\n一句话` 合并成
+/// `这是 一句话` 就是明显的多余空格。
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32,
+        0x3000..=0x303F     // 中文标点
+        | 0x3040..=0x30FF   // 日文假名
+        | 0x3400..=0x4DBF   // 扩展 A
+        | 0x4E00..=0x9FFF   // 基本汉字
+        | 0xAC00..=0xD7AF   // 韩文音节
+        | 0xF900..=0xFAFF   // 兼容汉字
+        | 0xFF00..=0xFFEF   // 全角
+    )
+}
+
+/// 把硬换行合并成一段：**删换行**。
+///
+/// 从 PDF / 终端 / 聊天记录复制来的文本常被硬换行切碎，一段话十几行，
+/// 直接拿去翻译会让模型在断句上出错。Pot 的 `translate.delete_newline`
+/// 就是干这个的。
+///
+/// 规则：
+/// 1. `\r\n` / `\r` / `\n` 一律视为空白；
+/// 2. 连续空白压成一个空格；
+/// 3. **两侧都是 CJK 时不补空格**（中文换行合并后不该多出空格）；
+/// 4. 首尾空白丢弃。
+///
+/// 幂等：对已经是单行的文本调用不会改变它。
+pub fn merge_newlines(s: &str) -> String {
+    let flat: String = s.replace("\r\n", " ").replace(['\r', '\n'], " ");
+    let cs: Vec<char> = flat.chars().collect();
+    let mut out = String::with_capacity(flat.len());
+    let mut i = 0;
+    while i < cs.len() {
+        if cs[i] == ' ' {
+            let mut j = i;
+            while j < cs.len() && cs[j] == ' ' {
+                j += 1;
+            }
+            let prev = out.chars().last();
+            let next = cs.get(j).copied();
+            let keep = match (prev, next) {
+                (Some(p), Some(n)) => !(is_cjk(p) && is_cjk(n)),
+                // 开头或结尾的空白丢弃
+                _ => false,
+            };
+            if keep {
+                out.push(' ');
+            }
+            i = j;
+        } else {
+            out.push(cs[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod merge_newlines_tests {
+    use super::merge_newlines;
+
+    #[test]
+    fn english_gets_space() {
+        assert_eq!(merge_newlines("hello\nworld"), "hello world");
+    }
+
+    #[test]
+    fn chinese_gets_no_space() {
+        assert_eq!(merge_newlines("这是\n一句话"), "这是一句话");
+    }
+
+    #[test]
+    fn multiple_blank_lines_collapse() {
+        assert_eq!(merge_newlines("a\n\n\n\nb"), "a b");
+        assert_eq!(merge_newlines("这是\n\n\n一句话"), "这是一句话");
+    }
+
+    #[test]
+    fn crlf_and_cr_handled() {
+        assert_eq!(merge_newlines("a\r\nb"), "a b");
+        assert_eq!(merge_newlines("a\rb"), "a b");
+    }
+
+    #[test]
+    fn trims_edges() {
+        assert_eq!(merge_newlines("  a  "), "a");
+        assert_eq!(merge_newlines("\nabc\n"), "abc");
+    }
+
+    #[test]
+    fn idempotent_on_single_line() {
+        assert_eq!(merge_newlines("已经是单行了"), "已经是单行了");
+        assert_eq!(merge_newlines("already one line"), "already one line");
+    }
+
+    #[test]
+    fn mixed_cjk_latin_single_space() {
+        assert_eq!(merge_newlines("中文\nEnglish"), "中文 English");
+    }
+
+    #[test]
+    fn empty_stays_empty() {
+        assert_eq!(merge_newlines(""), "");
+        assert_eq!(merge_newlines("\n\n"), "");
+    }
 }

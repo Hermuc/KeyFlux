@@ -208,7 +208,8 @@ local function translate(text)
         kf.log("[tr] 翻译成功 len=" .. #content)
         -- 🔴 用 T60/T61 的 Pot 风格专用翻译窗，不用朴素 kf.ui.panel。
         --    专用窗自带浅/深主题、复制、滚动、月亮/太阳切换。
-        kf.ui.translate(text, content, cfg.provider_label)
+        -- 第 4 参：当前目标语言 —— 显示在窗口语言栏，点它可切换并写回设置
+    kf.ui.translate(text, content, cfg.provider_label, cfg.target)
     end)
 
     if not ok then

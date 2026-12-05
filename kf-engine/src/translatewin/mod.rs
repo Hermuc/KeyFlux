@@ -53,6 +53,9 @@ const WM_RETRANSLATED: u32 = WM_APP + 1;
 /// 重新翻译回调（对外类型别名，避免调用方依赖 model 模块）。
 pub type Retranslate = model::Retranslate;
 
+/// 目标语言变更回调（对外别名）。
+pub type LangChange = model::LangChange;
+
 unsafe fn ui_ptr(hwnd: HWND) -> *mut model::Ui {
     GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut model::Ui
 }
@@ -128,9 +131,28 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let (x, y) = xy(lparam);
             let mut r = RECT::default();
             let _ = GetClientRect(hwnd, &mut r);
-            let hit = layout::hit_test(&layout::rects(r.right, r.bottom), x, y);
+            let rs = layout::rects(r.right, r.bottom);
+            let hit = layout::hit_test(&rs, x, y);
+            let mut dirty = false;
             if ui.hot != hit {
                 ui.hot = hit;
+                dirty = true;
+            }
+            // 语言列表展开时，悬停要高亮列表项（而不是底下的按钮）
+            if ui.lang_picker_open && ui.on_lang_change.is_some() {
+                let mut hover = None;
+                for (i, rc) in layout::lang_picker_rects(&rs) {
+                    if layout::in_rect(&rc, x, y) {
+                        hover = Some(i);
+                        break;
+                    }
+                }
+                if ui.lang_picker_hover != hover {
+                    ui.lang_picker_hover = hover;
+                    dirty = true;
+                }
+            }
+            if dirty {
                 let _ = InvalidateRect(Some(hwnd), None, false);
             }
             LRESULT(0)
@@ -139,7 +161,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let (x, y) = xy(lparam);
             let mut r = RECT::default();
             let _ = GetClientRect(hwnd, &mut r);
-            let hit = layout::hit_test(&layout::rects(r.right, r.bottom), x, y);
+            let rs = layout::rects(r.right, r.bottom);
+            let mut hit = layout::hit_test(&rs, x, y);
+
+            // 🔴 语言列表画在最上层 ⇒ 命中判断也必须最先。
+            //    否则会点穿到被它遮住的按钮（比如译文卡的复制）。
+            if ui.lang_picker_open && ui.on_lang_change.is_some() {
+                let mut picked = None;
+                for (i, rc) in layout::lang_picker_rects(&rs) {
+                    if layout::in_rect(&rc, x, y) {
+                        picked = Some(i);
+                        break;
+                    }
+                }
+                match picked {
+                    Some(i) => hit = layout::Hit::LangPick(i),
+                    None => {
+                        // 点列表外 = 收起列表，且**不**把这次点击算作别的按钮
+                        ui.lang_picker_open = false;
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                        return LRESULT(0);
+                    }
+                }
+            }
+
             match hit {
                 layout::Hit::Close => {
                     let _ = DestroyWindow(hwnd);
@@ -162,6 +207,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     let text = ui.original.clone();
                     copy_text(hwnd, ui, &text);
                 }
+                layout::Hit::DeleteNewline => {
+                    // 纯字符串处理，不改译文；原文变了要让用户看得见
+                    let merged = model::merge_newlines(&ui.original);
+                    if merged != ui.original {
+                        ui.original = merged;
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
                 layout::Hit::CopyDst => {
                     let text = ui.translated.clone();
                     copy_text(hwnd, ui, &text);
@@ -172,6 +225,34 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     } else {
                         let text = ui.translated.clone();
                         copy_text(hwnd, ui, &text);
+                    }
+                }
+                layout::Hit::OpenLangPicker => {
+                    if ui.on_lang_change.is_some() {
+                        ui.lang_picker_open = !ui.lang_picker_open;
+                        ui.lang_picker_hover = None;
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                layout::Hit::LangPick(i) => {
+                    let lang = layout::LANG_OPTIONS.get(i).copied().unwrap_or("");
+                    if !lang.is_empty() {
+                        let saved = ui
+                            .on_lang_change
+                            .as_ref()
+                            .map(|f| f(lang))
+                            .unwrap_or(false);
+                        ui.target_lang = lang.to_string();
+                        ui.lang_picker_open = false;
+                        ui.lang_toast = Some((
+                            if saved {
+                                format!("已设为 {lang}")
+                            } else {
+                                format!("已设为 {lang}（未能保存到设置）")
+                            },
+                            Instant::now(),
+                        ));
+                        let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                 }
                 layout::Hit::None => {}
@@ -364,6 +445,21 @@ pub fn show_result(
     provider_label: &str,
     retranslate: Option<Retranslate>,
 ) {
+    // 没有语言变更回调 = 语言栏只读（沿用旧行为）
+    show_result_with_lang(original, translated, provider_label, retranslate, None, None);
+}
+
+/// 带目标语言 / 语言变更能力的版本。
+///
+/// `target_lang` 显示在语言栏右侧；`on_lang_change` 为 `None` 时该栏只读。
+pub fn show_result_with_lang(
+    original: String,
+    translated: String,
+    provider_label: &str,
+    retranslate: Option<Retranslate>,
+    target_lang: Option<String>,
+    on_lang_change: Option<model::LangChange>,
+) {
     let ui = Box::new(model::Ui {
         original,
         translated,
@@ -378,6 +474,11 @@ pub fn show_result(
         retranslating: false,
         retranslate,
         pending: Arc::new(Mutex::new(None)),
+        target_lang: target_lang.unwrap_or_else(|| "简体中文".to_string()),
+        lang_picker_open: false,
+        lang_picker_hover: None,
+        on_lang_change,
+        lang_toast: None,
     });
     std::thread::spawn(move || unsafe {
         // 🔴🔴 这一段是「文字发糊」的根因修复，改动前必读：
@@ -474,6 +575,86 @@ pub fn provider_label(provider: &str) -> &'static str {
         "openai" => "AI",
         _ => "翻译",
     }
+}
+
+/// 自测报告：验证新增控件的**命中几何**。
+///
+/// # 为什么需要它
+///
+/// 验证点击通常要跨进程发鼠标消息，但引擎跑在管理员权限（计划任务
+/// Highest），普通权限的测试进程发消息会被 **UIPI 拦掉**（实测：
+/// `GetForegroundWindow` 已确认是目标窗口，鼠标事件仍无反应）。
+/// 所以把「命中几何」这一层单独抽出来在本进程内验证 —— 剩下
+/// 「鼠标消息 → hit_test」是 Windows 标准路径，与已工作的 CopySrc 同构。
+pub fn selftest_report() -> String {
+    let mut out = Vec::new();
+    crate::translatewin::theme::set_dpi(96);
+    let (w, h) = (640, 560);
+    let r = layout::rects(w, h);
+
+    // 1) 删换行按钮中心必须命中 DeleteNewline
+    let cx = (r.del_nl.left + r.del_nl.right) / 2;
+    let cy = (r.del_nl.top + r.del_nl.bottom) / 2;
+    let hit = layout::hit_test(&r, cx, cy);
+    out.push(format!(
+        "del_nl rect=({},{}..{},{}) center=({cx},{cy}) hit={hit:?} {}",
+        r.del_nl.left, r.del_nl.top, r.del_nl.right, r.del_nl.bottom,
+        if hit == layout::Hit::DeleteNewline { "OK" } else { "FAIL" }
+    ));
+
+    // 2) 删换行按钮**不能**重叠「复制」的文字区（文字约占 pad+44 .. pad+88）
+    let copy_text_left = r.copy_src.right + 4;
+    let copy_text_right = copy_text_left + 40;
+    out.push(format!(
+        "overlap check: copy_text={copy_text_left}..{copy_text_right} del_nl.left={} {}",
+        r.del_nl.left,
+        if r.del_nl.left >= copy_text_right { "OK" } else { "FAIL(重叠)" }
+    ));
+
+    // 3) 语言栏中心命中 OpenLangPicker
+    let lx = (r.lang_dst.left + r.lang_dst.right) / 2;
+    let ly = (r.lang_dst.top + r.lang_dst.bottom) / 2;
+    let lhit = layout::hit_test(&r, lx, ly);
+    out.push(format!(
+        "lang_dst center=({lx},{ly}) hit={lhit:?} {}",
+        if lhit == layout::Hit::OpenLangPicker { "OK" } else { "FAIL" }
+    ));
+
+    // 4) 语言列表每一项的中心都能命中对应的 LangPick(i)
+    let items = layout::lang_picker_rects(&r);
+    let mut all_ok = true;
+    for (i, rc) in &items {
+        let ix = (rc.left + rc.right) / 2;
+        let iy = (rc.top + rc.bottom) / 2;
+        let mut picked = None;
+        for (j, rc2) in layout::lang_picker_rects(&r) {
+            if layout::in_rect(&rc2, ix, iy) {
+                picked = Some(j);
+                break;
+            }
+        }
+        if picked != Some(*i) {
+            all_ok = false;
+            out.push(format!("  item {i} center=({ix},{iy}) picked={picked:?} FAIL"));
+        }
+    }
+    out.push(format!(
+        "lang_picker items={} {}",
+        items.len(),
+        if all_ok { "OK" } else { "FAIL" }
+    ));
+
+    // 5) merge_newlines 走一遍真实样例
+    let sample = "This is line one.\nThis is line two.\n这是第三行中文。\n这是第四行中文。";
+    let merged = model::merge_newlines(sample);
+    out.push(format!("merge_newlines => {:?}", merged));
+    out.push(format!(
+        "merged_has_newline={} {}",
+        merged.contains('\n'),
+        if !merged.contains('\n') { "OK" } else { "FAIL" }
+    ));
+
+    out.join("\n")
 }
 
 #[cfg(test)]

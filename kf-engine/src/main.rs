@@ -75,8 +75,10 @@ mod brightness;
 mod brightnesspanel;
 mod clockutil;
 mod clipcmd;
+mod clipstore;
 mod clipwin;
 mod clipwatch;
+mod uilist;
 
 /// 剪贴板历史：单条文本的字节上限。超过整条丢弃（不截断）。
 /// 照 `docs/DESIGN-CLIPBOARD.md` §4；64 KiB 约等于 2 万字中文。
@@ -1432,6 +1434,30 @@ fn build_mode_tables(
         }
     }
 
+    // ── 热键表自检 ────────────────────────────────────
+    //
+    // 🔴 必须留痕：用户配了热键却没反应时，日志里必须能回答
+    //    「配置到底读到了没有、这条键在不在表里」。
+    //    没有这条，只能靠猜 —— 而猜错的代价是把好配置当成坏配置重配一遍。
+    //
+    // 只打计数与 customHotkeys 的键位：自定义热键是用户手改最多的区域，
+    // 也是「配了不生效」投诉最集中的地方。
+    {
+        let mut total: usize = 0;
+        let mut custom_keys: Vec<String> = Vec::new();
+        for km in &cfg.keymaps {
+            for (k, acts) in &km.hotkeys {
+                total += acts.len();
+                if km.hotkey == "customHotkeys" {
+                    custom_keys.push(k.clone());
+                }
+            }
+        }
+        crate::hooklog::push(format!(
+            "    · [hotkey] 共 {total} 个绑定；customHotkeys = {custom_keys:?}"
+        ));
+    }
+
     (registry, leader, mode_names)
 }
 
@@ -1825,6 +1851,31 @@ fn main() {
                 .map(|p| p.join("clipboard"))
                 .unwrap_or_else(|| std::path::PathBuf::from("clipboard"));
             std::process::exit(subcommands::run_clip_test(&cmd, &dir, &early_args, &cfg));
+        }
+
+        // 通用列表控件自检（独立进程）。
+        //
+        // 必须在单实例检查之前：主引擎常驻时也要能起得来（它只是渲染一次）。
+        // 不读配置、不碰全局 store —— 样例数据写死在 demo.rs。
+        // 翻译窗自测：只验证命中几何与纯逻辑，**不创建窗口** ——
+    // 因此不需要停掉正在运行的引擎（不触发单实例检查）。
+    if early_args.iter().any(|a| a == "--translate-selftest") {
+        println!("{}", crate::translatewin::selftest_report());
+        std::process::exit(0);
+    }
+
+    if early_args.iter().any(|a| a == "--uilist-demo") {
+            let hold = early_args.iter().any(|a| a == "--hold");
+            std::process::exit(uilist::demo::run(hold));
+        }
+
+        // 直接跑一个 Lua 脚本（独立进程，用于端到端验证插件）。
+        //
+        // 与 --clip-test 同理由：不装热键钩子、不读生产配置，
+        // 只把 kf.* 能力层建起来然后执行脚本。脚本里可以调 kf.ui.list
+        // 真正弹出浮层 —— 这是验证「插件能否驱动引擎界面」的唯一可靠方式。
+        if let Some(script_path) = arg_value(&early_args, "--lua-run") {
+            std::process::exit(run_lua_script(&script_path));
         }
 
         // 剪贴板历史选择器（独立进程）。
@@ -2480,18 +2531,22 @@ fn main() {
         clip_cfg.max_text_bytes,
         clip_cfg.exclude_sensitive
     ));
-    let mut clip_store = match kf_core::clipboard_history::store::ClipStore::open(&clipboard_dir) {
+    // 🔴 store 装进全局 `clipstore`，主循环与 Lua 能力层（kf.clipboard.*）
+    //    访问的是**同一个实例**。若各自持有一份，插件删除的条目在引擎侧仍存在，
+    //    下一次 compact 会把它写回文件 —— 表现为「删了又回来」。
+    let clip_ok = match kf_core::clipboard_history::store::ClipStore::open(&clipboard_dir) {
         Ok(s) => {
             hooklog::push(format!(
                 "    · [clip] 历史 {} 条（{}）",
                 s.len(),
                 clipboard_dir.display()
             ));
-            Some(s)
+            clipstore::install(s);
+            true
         }
         Err(e) => {
             eprintln!("  ✗ 剪贴板历史加载失败，本功能停用: {e}");
-            None
+            false
         }
     };
     // 上一次 fsync 的时间（按批落盘，见 DESIGN-CLIPBOARD.md §2.2）。
@@ -2554,15 +2609,26 @@ fn main() {
             }
         }
         // 失败必须逐条打印 —— 静默失败的插件用户查不到原因
+        //
+        // 🔴 同时写进 hooklog：计划任务启动时**没有控制台**，
+        //    `println!` 全部丢失，用户只看到「插件没生效」却查不到原因。
+        //    实测：新增插件后日志里只有其它插件的加载行，失败原因完全不可见。
         for (id, why) in &report.failed {
             if id.is_empty() {
                 println!("    ✗ {why}");
+                crate::hooklog::push(format!("    · [plugin] 扫描失败: {why}"));
             } else {
                 println!("    ✗ 插件 [{id}]: {why}");
+                crate::hooklog::push(format!("    · [plugin] 加载失败 [{id}]: {why}"));
             }
         }
+        // 🔴 警告同样要进日志：`log_warn` 只把消息推进内存数组，
+        //    `take_warnings` 的结果若只 println，计划任务下**全部丢失**。
+        //    插件注册被拒 / 入口执行失败 / 权限词表外的权限名 都走这条路径，
+        //    结果就是「插件不生效但日志里一个字都没有」（实测确认）。
         for w in plugin_host.take_warnings() {
             println!("    · {w}");
+            crate::hooklog::push(format!("    · [plugin] {w}"));
         }
     }
     // ── 拉起命令框进程
@@ -2663,17 +2729,49 @@ fn main() {
         //
         // 紧跟在 pump_once 之后：WM_CLIPBOARDUPDATE 由这次泵消息派发，
         // 紧接着 poll 就能看到新序号，延迟 ≤ 一轮主循环。
-        if let Some(store) = clip_store.as_mut() {
-            if let Some(item) = clipwatch::poll_and_record(
-                store,
+        // 🔴 必须分两步，且顺序不能反：
+        //    1) poll_and_decide 会调 Lua 插件策略回调 → **不能持有 store 锁**
+        //    2) record 持有 store 锁 → **不能调 Lua**
+        //    合并成一步就是自死锁（插件在回调里读 kf.clipboard.* 时）。
+        //
+        // 🔴 `clip_ok` 之外还要看 `clipstore::is_recording()`：
+        //    「插件化」的判据是禁用插件后功能**真的消失**。如果引擎无条件记录，
+        //    禁用 `clipboard` 插件后历史仍在增长 —— 那只是换了个 UI，不是插件化。
+        //    开关由插件在加载时打开（`kf.clipboard.set_recording(true)`），
+        //    默认关闭（fail-closed：没有插件就不记录）。
+        if clip_ok && clipstore::is_recording() {
+            // 第一步：读 + 过滤 + 问插件（无锁、可调 Lua）
+            let decision = clipwatch::poll_and_decide(
                 clip_cfg.max_text_bytes,
                 !clip_cfg.exclude_sensitive,
-            ) {
-                hooklog::push(format!("    · [clip] 记录 {} 字节（共 {} 条）", item.bytes, store.len()));
+            );
+            // 第二步：入库（持锁、不碰 Lua）
+            if let Some(d) = decision {
+                let bytes = d.snap.text.len();
+                let group = d.group.clone();
+                let recorded = clipstore::with_mut(|store| {
+                    let r = clipwatch::record(store, d);
+                    r.map(|item| (item, store.len()))
+                });
+                match recorded {
+                    Some(Ok((item, total))) => {
+                        hooklog::push(format!(
+                            "    · [clip] 记录 {} 字节（共 {} 条）",
+                            item.bytes, total
+                        ));
+                        let _ = bytes;
+                        let _ = group;
+                    }
+                    Some(Err(e)) => hooklog::push(format!("    · [clip] 入库失败: {e}")),
+                    None => {}
+                }
             }
             if clip_last_sync.elapsed() >= CLIPBOARD_SYNC_INTERVAL {
-                if let Err(e) = store.sync() {
-                    hooklog::push(format!("    · [clip] sync 失败: {e}"));
+                let synced = clipstore::with(|store| store.sync());
+                match synced {
+                    Some(Err(e)) => hooklog::push(format!("    · [clip] sync 失败: {e}")),
+                    None => {}
+                    Some(Ok(())) => {}
                 }
                 clip_last_sync = std::time::Instant::now();
             }
@@ -2686,36 +2784,45 @@ fn main() {
             // 加时间节流：主循环没有 sleep，不节流会反复重写文件。
             if clip_last_compact_check.elapsed() >= CLIPBOARD_COMPACT_CHECK_INTERVAL {
                 clip_last_compact_check = std::time::Instant::now();
-                if store.needs_compact() {
-                    let rows_before = store.rows();
-                    match store.compact() {
-                        Ok(()) => hooklog::push(format!(
-                            "    · [clip] 压缩历史：{} 行 → {} 条",
-                            rows_before,
-                            store.len()
-                        )),
-                        Err(e) => hooklog::push(format!("    · [clip] 压缩失败: {e}")),
+                let compacted = clipstore::with_mut(|store| {
+                    if !store.needs_compact() {
+                        return None;
                     }
+                    let rows_before = store.rows();
+                    Some((rows_before, store.compact().map(|_| store.len())))
+                });
+                match compacted {
+                    Some(Some((rows_before, Ok(len)))) => hooklog::push(format!(
+                        "    · [clip] 压缩历史：{} 行 → {} 条",
+                        rows_before, len
+                    )),
+                    Some(Some((_, Err(e)))) => {
+                        hooklog::push(format!("    · [clip] 压缩失败: {e}"))
+                    }
+                    _ => {}
                 }
             }
 
             // 定期清理：按保留天数 + 条数上限裁剪（置顶永不删）。
             if clip_last_cleanup.elapsed() >= CLIPBOARD_CLEANUP_INTERVAL {
                 let cutoff = clipwatch::unix_now() - clip_cfg.retention_days * 86_400;
-                let expired = store.remove_older_than(cutoff);
-                let overflow = store.trim_to(clip_cfg.max_entries);
-                if expired + overflow > 0 {
-                    match store.compact() {
-                        Ok(()) => hooklog::push(format!(
-                            "    · [clip] 清理 {} 过期 + {} 超限，剩余 {} 条",
-                            expired,
-                            overflow,
-                            store.len()
-                        )),
-                        Err(e) => {
-                            hooklog::push(format!("    · [clip] 清理后压缩失败: {e}"))
-                        }
+                let cleaned = clipstore::with_mut(|store| {
+                    let expired = store.remove_older_than(cutoff);
+                    let overflow = store.trim_to(clip_cfg.max_entries);
+                    if expired + overflow == 0 {
+                        return None;
                     }
+                    Some((expired, overflow, store.compact().map(|_| store.len())))
+                });
+                match cleaned {
+                    Some(Some((expired, overflow, Ok(len)))) => hooklog::push(format!(
+                        "    · [clip] 清理 {} 过期 + {} 超限，剩余 {} 条",
+                        expired, overflow, len
+                    )),
+                    Some(Some((_, _, Err(e)))) => {
+                        hooklog::push(format!("    · [clip] 清理后压缩失败: {e}"))
+                    }
+                    _ => {}
                 }
                 clip_last_cleanup = std::time::Instant::now();
             }
@@ -4712,6 +4819,84 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
         .position(|a| a == flag)
         .and_then(|i| args.get(i + 1))
         .cloned()
+}
+
+/// `--lua-run <脚本>`：把 kf.* 能力层搭起来，执行一个 Lua 脚本。
+///
+/// # 用途
+///
+/// 端到端验证插件：脚本里调 `kf.ui.list.show(...)` 会**真正弹出浮层**，
+/// 而不是像 `--uilist-demo` 那样只渲染写死的样例。
+///
+/// # 为什么是独立进程
+///
+/// 与 `--clip-show` 同理由：不装热键钩子、不读生产配置、不碰单实例锁。
+/// 主引擎常驻时也要能起得来，否则无法在开发机上验证。
+///
+/// # 权限
+///
+/// 给全权限（`--lua-run` 是开发工具，不是生产路径）。生产路径的权限
+/// 由 `plugin.json` 的 `permissions` 决定。
+fn run_lua_script(path: &str) -> i32 {
+    let src = match std::fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("--lua-run: 读不到 {path}: {e}");
+            return 1;
+        }
+    };
+
+    // 打开剪贴板历史（与主循环同一份存储）。
+    let data_dir = {
+        let mut p = std::env::current_exe().unwrap_or_default();
+        p.pop();
+        p.push("data");
+        p
+    };
+    let _ = std::fs::create_dir_all(&data_dir);
+    match kf_core::clipboard_history::store::ClipStore::open(data_dir.join("clipboard")) {
+        Ok(store) => clipstore::install(store),
+        Err(e) => {
+            eprintln!("--lua-run: 打开剪贴板存储失败: {e}");
+            return 1;
+        }
+    }
+
+    // 写到一个临时文件：run_script 需要路径（它用文件名做报错定位）。
+    let tmp = std::env::temp_dir().join("kf-lua-run.lua");
+    if let Err(e) = std::fs::write(&tmp, &src) {
+        eprintln!("--lua-run: 写临时脚本失败: {e}");
+        return 1;
+    }
+
+    if !clipstore::is_installed() {
+        eprintln!("--lua-run: 剪贴板存储未安装，kf.clipboard.* 将全部返回空");
+    }
+
+    let host = match luahost::LuaHost::with_settings_path(
+        luahost::DEFAULT_MAX_INSTRUCTIONS,
+        luahost::DEFAULT_MAX_MEMORY,
+        std::path::PathBuf::new(),
+    ) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("--lua-run: 建立 Lua 环境失败: {e}");
+            return 1;
+        }
+    };
+
+    // 开发工具：给全权限（生产路径由 plugin.json 的 permissions 决定）。
+    let view = kf_core::apibridge::ApiView::new(&kf_core::apibridge::Permission::ALL, "lua-run");
+    match host.run_script("lua-run", &tmp, &view) {
+        Ok(_) => {
+            println!("--lua-run: 脚本执行完成");
+            0
+        }
+        Err(e) => {
+            eprintln!("--lua-run: 脚本出错: {e}");
+            1
+        }
+    }
 }
 
 #[cfg(not(windows))]

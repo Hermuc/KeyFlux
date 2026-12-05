@@ -453,6 +453,25 @@ pub fn read_bool_setting(settings: &std::path::Path, scope_id: &str, key: &str) 
     Some(v.trim() == "true")
 }
 
+/// 写入一项插件设置（`<scope>:<key>` = value）。
+///
+/// 复用 kf_core 的 [`PluginConfig`]（与读取同一套实现），不自己拼 JSON ——
+/// 格式、转义、落盘方式与面板侧保持一致，避免两份实现漂移。
+///
+/// 用途：翻译窗口里切换目标语言时持久化（`kf.ui.translate` 的语言列表）。
+pub fn write_setting(
+    settings: &std::path::Path,
+    scope_id: &str,
+    key: &str,
+    value: &str,
+) -> Result<(), String> {
+    use kf_core::pluginconfig::{FsStore, PluginConfig, PluginScope};
+
+    let scope = PluginScope::new(scope_id).map_err(|e| e.to_string())?;
+    let mut cfg = PluginConfig::new(FsStore::new(settings));
+    cfg.set(&scope, key, value).map_err(|e| e.to_string())
+}
+
 /// 读一个「字符串列表」设置项（QS-02）。
 ///
 /// # 存储形态
@@ -826,6 +845,7 @@ pub fn load_all(
     //    它的回调仍留在表里，触发时会调到一个已失效的 RegistryKey。
     //    见 luahost::clear_query_callbacks 的文档。
     crate::luahost::clear_query_callbacks();
+    crate::luahost::clear_plugin_action_keywords();
     crate::luahost::clear_policy_callbacks();
     // 取词回调同理：插件重载后旧 RegistryKey 失效，不清会让 drain 调到野指针。
     crate::luahost::clear_capture_callbacks();
@@ -845,6 +865,17 @@ pub fn load_all(
     // 排序：目录遍历顺序不保证，输出稳定便于对比日志
     let mut dirs: Vec<_> = entries.flatten().map(|e| e.path()).collect();
     dirs.sort();
+
+    // 🔴 扫描结果必须留痕：计划任务没有控制台，失败信息默认全部丢失。
+    //    没有这行，新增插件不生效时日志里**一条相关记录都没有**，
+    //    用户与开发者都无法判断「是没扫到、还是扫到了但解析失败」。
+    crate::hooklog::push(format!(
+        "    · [plugin] 扫描 {} 个目录: {:?}",
+        dirs.len(),
+        dirs.iter()
+            .filter_map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+            .collect::<Vec<_>>()
+    ));
 
     for dir in dirs {
         if !dir.is_dir() {
@@ -910,6 +941,13 @@ pub fn load_all(
             continue;
         }
 
+        // 🔴 前缀关键字必须在 **load_entry 之前** 登记：
+        //    加载脚本时插件就会调用 `kf.suggest.on_query`，而
+        //    `set_query_callback` 要从这张表里查自己的前缀。
+        //    顺序反了 → 回调的前缀永远是空 → 插件被当成全局，前缀路由失效
+        //    （且不报错，是最难查的那种）。
+        let action_keywords = parsed.manifest.action_keywords.clone();
+
         // 注册（严格权限校验在这里发生）
         if !mgr.register(parsed.manifest, host, bus) {
             report
@@ -917,6 +955,9 @@ pub fn load_all(
                 .push((id, "注册被拒绝（见 plugin_error 事件）".to_string()));
             continue;
         }
+
+        // 登记前缀（必须在 load_entry 之前，见上）。
+        crate::luahost::set_plugin_action_keywords(&id, action_keywords);
 
         // 拉起入口
         let before = mgr.action_count();
@@ -1616,6 +1657,15 @@ mod lua_port_tests {
     /// 加 `lib.rs` 会改动 crate 结构，超出本任务范围。
     #[test]
     fn every_real_plugin_loads_and_registers() {
+        // 🔴 必须串行：本测试断言「每个插件都注册了动作或策略回调」，
+        //    而策略回调存在**全局**的 `POLICY_CALLBACKS`（`luahost.rs:4204`）。
+        //    并行跑时，其它测试的 `clear_policy_callbacks()` 会在本测试
+        //    `load_all` 与本断言之间把它清空 —— 表现为**偶发**失败：
+        //    同一份代码连跑两次，一次 347 passed、一次 346 passed + 1 failed。
+        //    实测确认（2026-12-05）。
+        static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+
         let root = std::path::PathBuf::from(REAL_PLUGINS_DIR);
         if !root.is_dir() {
             eprintln!("跳过：读不到 {REAL_PLUGINS_DIR}");
@@ -1660,9 +1710,15 @@ mod lua_port_tests {
         for id in &ids {
             let has_action = report.actions.iter().any(|(pid, _)| pid == id);
             let has_policy = crate::luahost::has_policy_callback_for(id);
+            // 🔴 第三类贡献：`kf.suggest.on_query` 回调。
+            //
+            // 2026-12-05 加入 `calculator`（第一个**纯 on_query** 插件）时暴露：
+            // 它不产生动作、不注册策略回调，只在检索词变化时投递候选。
+            // 原断言只查前两类 ⇒ 报「什么都没做」，其实是测试漏了一类。
+            let has_query = crate::luahost::has_query_callback_for(id);
             assert!(
-                has_action || has_policy,
-                "插件 {id} 既没注册动作也没注册回调，等于加载后什么都不做。actions = {:?}",
+                has_action || has_policy || has_query,
+                "插件 {id} 既没注册动作、也没注册策略/查询回调，等于加载后什么都不做。actions = {:?}",
                 report.actions
             );
         }

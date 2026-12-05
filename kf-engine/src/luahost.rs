@@ -510,10 +510,19 @@ impl LuaHost {
         //    不值得。传 None 让蓝色主按钮退化为「复制译文」——
         //    这是 T62 已实现并验证过的分支（paint.rs:129-132），
         //    用户不会点到一个没反应的按钮。
+        // 语言切换要落盘，需要 settings 路径与当前插件 id（闭包必须 'static）
+        let tr_settings = self.settings_path.clone();
+        let tr_plugin_id = api.plugin_id().to_string();
         let ui_tr = self
             .lua
             .create_function(
-                move |_lua, (orig, trans, provider): (String, String, Option<String>)| {
+                move |_lua,
+                      (orig, trans, provider, target_lang): (
+                    String,
+                    String,
+                    Option<String>,
+                    Option<String>,
+                )| {
                     let label = provider.unwrap_or_else(|| "插件".to_string());
                     // 🔴 重译按钮暂不接插件回调。
                     //
@@ -521,13 +530,43 @@ impl LuaHost {
                     // （mlua 的 RegistryKey 不 Send）。要接就得再加一条
                     // 「窗口线程 → 主循环 → 调 Lua → 回窗口」的中转，
                     // 本轮不做，传 None 让蓝色按钮退化为「复制译文」（T62 已实现的分支）。
-                    crate::translatewin::show_result(orig, trans, &label, None);
+                    // 语言列表：选中后写 `<plugin>:targetLang`，下次翻译生效。
+                    //
+                    // 为什么可以这么做而「重译」不行：写配置是**纯 Rust**，
+                    // 不涉及 Lua 回调跨线程；重译要回调 Lua 才被搁置。
+                    let sp = tr_settings.clone();
+                    let pid = tr_plugin_id.clone();
+                    let on_lang: Option<crate::translatewin::LangChange> =
+                        Some(std::sync::Arc::new(move |lang: &str| {
+                            crate::pluginhost::write_setting(&sp, &pid, "targetLang", lang)
+                                .is_ok()
+                        }));
+                    crate::translatewin::show_result_with_lang(
+                        orig, trans, &label, None, target_lang, on_lang,
+                    );
                     Ok(true)
                 },
             )
             .map_err(|e| LuaError::Sandbox(format!("创建 kf.ui.translate 失败: {e}")))?;
         ui.set("translate", ui_tr)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.ui.translate 失败: {e}")))?;
+
+        // ── kf.ui.list：通用列表选择器 ────────────────────────────
+        //
+        // 与 kf.ui.panel / kf.ui.translate 同一哲学：**界面由引擎画，插件只给数据**。
+        // 插件自己画不出参考图那种精细度（圆角、徽章、页签、命中测试），
+        // 也不该让每个插件重复实现一遍 Win32。
+        //
+        // 🔴 这个调用是**阻塞**的：内部自己跑消息泵，直到用户选中或取消。
+        //    见 uilist::api 的模块注释。
+        //
+        // 权限用 Config（settings 命名空间在 apibridge 里叫 Config）：
+        // 能弹全屏浮层的插件必须显式申请，否则任何插件都能打断用户。
+        //
+        // 🔴 必须在 kf.set("ui", ui) **之前**：set 会把 ui 移进 kf 表。
+        let allowed_uilist = api.has(kf_core::apibridge::Namespace::Config);
+        crate::uilist::api::install(&self.lua, &ui, allowed_uilist)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.ui.list 失败: {e}")))?;
 
         kf.set("ui", ui)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.ui 失败: {e}")))?;
@@ -688,6 +727,249 @@ impl LuaHost {
             .map_err(|e| LuaError::Sandbox(format!("创建 kf.clipboard.on_policy 失败: {e}")))?;
         cb.set("on_policy", cb_on_policy)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.clipboard.on_policy 失败: {e}")))?;
+
+        // ── 数据能力：query / delete / pin / clear ────────────────
+        //
+        // # 为什么这些放在引擎而不是让插件自己读文件
+        //
+        // 历史文件是 JSONL、有去重合并、原子压缩、损坏恢复 —— 让 Lua 重新实现
+        // 一遍等于把 kf-core 的 11 个存储单测全部作废，且两边语义必然漂移。
+        // 插件要的是「条目视图」，不是「文件格式」。
+        //
+        // # 🔴 锁纪律
+        //
+        // 这些函数**会加全局 store 锁**。调用方必须保证调用它们时
+        // **没有持有同一把锁**。当前唯一会调 Lua 的地方（策略回调、动作回调）
+        // 都已经在锁外（见 clipwatch::poll_and_decide 的注释）。
+        // 违反这条就是自死锁。
+
+        // query([opts]) → 条目数组
+        //
+        // opts（全部可选）：
+        //   keyword  string  子串过滤（大小写不敏感，匹配原文）
+        //   limit    number  最多返回多少条（默认 60，与浮层 MAX_ROWS 一致）
+        //   kind     string  "text" / "unknown"，按类型过滤
+        //   pinned   bool    只看置顶
+        //
+        // 返回：{ {seq, text, bytes, created, updated, count, pinned,
+        //          source, kind, sub, time}, ... }
+        //   time = 相对时间文案（"3 分钟前"），省得插件自己算
+        let allowed_q = api.has(kf_core::apibridge::Namespace::Selection);
+        let cb_query = self
+            .lua
+            .create_function(move |lua, opts: Option<mlua::Table>| {
+                let t = lua.create_table()?;
+                if !allowed_q {
+                    crate::hooklog::push(
+                        "    · [lua deny] clipboard.query: 插件未申请 clipboard 权限".to_string(),
+                    );
+                    return Ok(t);
+                }
+                let keyword = opts
+                    .as_ref()
+                    .and_then(|o| o.get::<Option<String>>("keyword").ok().flatten())
+                    .unwrap_or_default();
+                let limit = opts
+                    .as_ref()
+                    .and_then(|o| o.get::<Option<usize>>("limit").ok().flatten())
+                    .unwrap_or(60);
+                let kind = opts
+                    .as_ref()
+                    .and_then(|o| o.get::<Option<String>>("kind").ok().flatten());
+                let only_pinned = opts
+                    .as_ref()
+                    .and_then(|o| o.get::<Option<bool>>("pinned").ok().flatten())
+                    .unwrap_or(false);
+
+                // 在锁内只做「取快照」，出锁后再建 Lua 表。
+                let snapshot: Vec<kf_core::clipboard_history::ClipItem> =
+                    match crate::clipstore::with(|store| {
+                        let mut items: Vec<_> = store.items().to_vec();
+                        if !keyword.is_empty() {
+                            let kw = keyword.to_lowercase();
+                            items.retain(|it| it.text.to_lowercase().contains(&kw));
+                        }
+                        if let Some(k) = kind.as_deref() {
+                            items.retain(|it| match it.kind {
+                                kf_core::clipboard_history::ClipKind::Text => k == "text",
+                                kf_core::clipboard_history::ClipKind::Unknown => k == "unknown",
+                            });
+                        }
+                        if only_pinned {
+                            items.retain(|it| it.pinned);
+                        }
+                        items
+                    }) {
+                        Some(v) => v,
+                        None => return Ok(t),
+                    };
+
+                let mut snapshot = snapshot;
+                kf_core::clipboard_history::rank::sort(
+                    &mut snapshot,
+                    kf_core::clipboard_history::rank::SortBy::Updated,
+                );
+                snapshot.truncate(limit);
+
+                let now = crate::clipwatch::unix_now();
+                for (i, it) in snapshot.iter().enumerate() {
+                    let row = lua.create_table()?;
+                    row.set("seq", it.seq)?;
+                    row.set("text", it.text.as_str())?;
+                    row.set("bytes", it.bytes)?;
+                    row.set("created", it.created)?;
+                    row.set("updated", it.updated)?;
+                    row.set("count", it.count)?;
+                    row.set("pinned", it.pinned)?;
+                    row.set("source", it.source.as_deref())?;
+                    row.set(
+                        "kind",
+                        match it.kind {
+                            kf_core::clipboard_history::ClipKind::Text => "text",
+                            kf_core::clipboard_history::ClipKind::Unknown => "unknown",
+                        },
+                    )?;
+                    row.set(
+                        "sub",
+                        it.sub.map(|s| {
+                            kf_core::clipboard_history::format::sub_kind_label(s).to_string()
+                        }),
+                    )?;
+                    row.set(
+                        "time",
+                        kf_core::clipboard_history::format::relative_time(it.updated, now),
+                    )?;
+                    // 列表展示用的一行摘要（换行压成 ⏎、超长省略）
+                    let (title, _sub) = kf_core::clipboard_history::format::row(it, now);
+                    row.set("title", title)?;
+                    t.set(i + 1, row)?;
+                }
+                Ok(t)
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.clipboard.query 失败: {e}")))?;
+        cb.set("query", cb_query)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.clipboard.query 失败: {e}")))?;
+
+        // delete(seq) → bool  删除一条（成功返回 true）
+        let allowed_d = api.has(kf_core::apibridge::Namespace::Selection);
+        let cb_delete = self
+            .lua
+            .create_function(move |_lua, seq: u64| {
+                if !allowed_d {
+                    crate::hooklog::push(
+                        "    · [lua deny] clipboard.delete: 插件未申请 clipboard 权限".to_string(),
+                    );
+                    return Ok(false);
+                }
+                let ok = crate::clipstore::with_mut(|store| store.remove(seq)).unwrap_or(false);
+                Ok(ok)
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.clipboard.delete 失败: {e}")))?;
+        cb.set("delete", cb_delete)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.clipboard.delete 失败: {e}")))?;
+
+        // pin(seq, pinned) → bool  置顶/取消置顶
+        let allowed_p = api.has(kf_core::apibridge::Namespace::Selection);
+        let cb_pin = self
+            .lua
+            .create_function(move |_lua, (seq, pinned): (u64, bool)| {
+                if !allowed_p {
+                    crate::hooklog::push(
+                        "    · [lua deny] clipboard.pin: 插件未申请 clipboard 权限".to_string(),
+                    );
+                    return Ok(false);
+                }
+                let ok = crate::clipstore::with_mut(|store| store.set_pinned(seq, pinned))
+                    .unwrap_or(false);
+                Ok(ok)
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.clipboard.pin 失败: {e}")))?;
+        cb.set("pin", cb_pin)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.clipboard.pin 失败: {e}")))?;
+
+        // paste(text) → bool  写入剪贴板并发送 Ctrl+V 到当前焦点窗口
+        //
+        // # 为什么由引擎做而不是让插件自己 write + send_key
+        //
+        // 「写剪贴板 → 抑制回环 → 读回校验 → 发 Ctrl+V」是一条**有顺序要求**
+        // 的链路（见 clipcmd::paste 的注释）。让插件拆开做，任何一步漏掉都会
+        // 出现「粘贴了但历史里多一条自己写的内容」或「粘贴了但内容不完整」。
+        //
+        // 与 kf.clipboard.write 的区别：write 只写不粘（插件想自己处理粘贴时机时用）。
+        let allowed_paste = api.has(kf_core::apibridge::Namespace::Selection);
+        let cb_paste = self
+            .lua
+            .create_function(move |_lua, text: String| {
+                if !allowed_paste {
+                    crate::hooklog::push(
+                        "    · [lua deny] clipboard.paste: 插件未申请 clipboard 权限".to_string(),
+                    );
+                    return Ok(false);
+                }
+                let ok = crate::clipcmd::paste(&text);
+                if !ok {
+                    crate::hooklog::push(
+                        "    · [lua err] clipboard.paste: 写入或 SendInput 被拒绝".to_string(),
+                    );
+                }
+                Ok(ok)
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.clipboard.paste 失败: {e}")))?;
+        cb.set("paste", cb_paste)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.clipboard.paste 失败: {e}")))?;
+
+        // set_recording(on) → nil  开启/关闭「收录新内容」
+        //
+        // # 这是插件化的关键开关
+        //
+        // 引擎默认**不记录**（fail-closed）。`clipboard` 插件加载时调
+        // `set_recording(true)`，禁用/删除插件后没人再调它 ——
+        // 引擎重启后开关回到 false，历史不再增长。
+        //
+        // 这样「禁用插件后功能消失」才是真的：不只是界面没了，
+        // 连数据都不再产生。
+        let allowed_rec = api.has(kf_core::apibridge::Namespace::Selection);
+        let cb_rec = self
+            .lua
+            .create_function(move |_lua, on: bool| {
+                if !allowed_rec {
+                    crate::hooklog::push(
+                        "    · [lua deny] clipboard.set_recording: 插件未申请 clipboard 权限"
+                            .to_string(),
+                    );
+                    return Ok(());
+                }
+                crate::clipstore::set_recording(on);
+                crate::hooklog::push(format!(
+                    "    · [clip] 收录{}（由插件控制）",
+                    if on { "已开启" } else { "已暂停" }
+                ));
+                Ok(())
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.clipboard.set_recording 失败: {e}")))?;
+        cb.set("set_recording", cb_rec)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.clipboard.set_recording 失败: {e}")))?;
+
+        // clear() → bool  清空全部历史（含置顶）
+        //
+        // 🔴 破坏性操作，故意**不**提供「无参数静默清空」以外的便捷：
+        //    插件要二次确认请自己在 Lua 侧做（比如先 query 再弹确认）。
+        let allowed_c = api.has(kf_core::apibridge::Namespace::Selection);
+        let cb_clear = self
+            .lua
+            .create_function(move |_lua, ()| {
+                if !allowed_c {
+                    crate::hooklog::push(
+                        "    · [lua deny] clipboard.clear: 插件未申请 clipboard 权限".to_string(),
+                    );
+                    return Ok(false);
+                }
+                let ok = crate::clipstore::with_mut(|store| store.clear().is_ok()).unwrap_or(false);
+                Ok(ok)
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.clipboard.clear 失败: {e}")))?;
+        cb.set("clear", cb_clear)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.clipboard.clear 失败: {e}")))?;
 
         kf.set("clipboard", cb)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.clipboard 失败: {e}")))?;
@@ -1333,6 +1615,78 @@ impl LuaHost {
         ev_tbl
             .set("query", ev_query)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.everything.query 失败: {e}")))?;
+
+        // ── kf.everything.query_ipc：走 0x40C 主通道 ───────────────────
+        //
+        // # 为什么需要它（2026-12-05 实测发现）
+        //
+        // `kf.everything.query` 走 **es.exe 子进程**，而 es.exe 把整个查询串当
+        // **字面字符串**匹配、不做分词。实测：
+        //
+        //   `ext:lnk`          → 764 条  ✅（单独用能被识别为扩展名过滤器）
+        //   `ext:lnk chrome`   → 0 条    ❌（整串当字面串找）
+        //   `keyflux source`   → 0 条    ❌（连普通双词都失败）
+        //
+        // 而**主通道（0x40C / IPC3）**把 text 原样交给 Everything，由它自己
+        // 按空格分词做 AND —— 同样的查询在那里是正常的。
+        //
+        // 所以应用搜索这类需要「ext: + 关键词」的插件，必须走主通道。
+        // 这个能力把 `searchbridge::query`（引擎已有的 0x40C 客户端）暴露给 Lua。
+        let evq_ipc = self.lua.create_function(
+            move |lua, (query, limit): (String, Option<u32>)| {
+                if !allowed_ev {
+                    crate::hooklog::push(
+                        "    · [lua deny] everything.query_ipc: 插件未申请 run 权限".to_string(),
+                    );
+                    return Ok(mlua::MultiValue::from(vec![
+                        mlua::Value::Nil,
+                        mlua::Value::String(lua.create_string("no-permission")?),
+                    ]));
+                }
+                // 命令框没在跑时主通道不可用 —— 如实报错，让插件回落到 query()。
+                let Some(box_hwnd) = crate::commandbox::find_command_box() else {
+                    return Ok(mlua::MultiValue::from(vec![
+                        mlua::Value::Nil,
+                        mlua::Value::String(lua.create_string("no-commandbox")?),
+                    ]));
+                };
+                let max = limit.unwrap_or(kf_core::esession::MAX_RESULTS);
+                // match_path=true：与引擎内置查询的默认行为一致（路径也参与匹配）。
+                let payload = crate::searchbridge::encode_query(&query, max, 0, false, true);
+                match crate::searchbridge::query(box_hwnd, 0, &payload) {
+                    Ok(hits) => {
+                        let tbl = lua.create_table()?;
+                        for (i, h) in hits.iter().enumerate() {
+                            let row = lua.create_table()?;
+                            row.set("name", h.name.as_str())?;
+                            // 镜像里的 path 是**父目录**（见 Hit.path 的文档），
+                            // 这里直接拼成完整路径给插件用 —— 插件不该关心这个区别。
+                            let full = format!("{}\\{}", h.path, h.name);
+                            row.set("path", full)?;
+                            row.set("is_folder", h.is_folder)?;
+                            tbl.set(i + 1, row)?;
+                        }
+                        Ok(mlua::MultiValue::from(vec![
+                            mlua::Value::Table(tbl),
+                            mlua::Value::Nil,
+                        ]))
+                    }
+                    Err(e) => {
+                        crate::hooklog::push(format!(
+                            "    · [lua err] everything.query_ipc({query:?}): {e}"
+                        ));
+                        Ok(mlua::MultiValue::from(vec![
+                            mlua::Value::Nil,
+                            mlua::Value::String(lua.create_string("ipc-failed")?),
+                        ]))
+                    }
+                }
+            },
+        )
+        .map_err(|e| LuaError::Sandbox(format!("创建 kf.everything.query_ipc 失败: {e}")))?;
+        ev_tbl
+            .set("query_ipc", evq_ipc)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.everything.query_ipc 失败: {e}")))?;
         // ── kf.everything.ensure_running：Everything 没跑就拉起来 ──────
         //
         // # 🔴 为什么需要它
@@ -1398,6 +1752,8 @@ impl LuaHost {
 
         // 不门控：往命令框投递候选不构成安全风险，
         // 且命令框不在跑时投递会静默失败（已有行为）。
+        // 🔴 闭包要捕获 plugin_id：认领只对**前缀插件**生效（见下方注释）。
+        let sg_pid = api.plugin_id().to_string();
         let sg_show = self
             .lua
             .create_function(
@@ -1405,15 +1761,35 @@ impl LuaHost {
                     use kf_core::resultpayload::{encode_payload, Item, RowStyle};
 
                     let mut rows: Vec<Item> = Vec::new();
+                    let mut actions: Vec<Option<SuggestAction>> = Vec::new();
                     for pair in items.sequence_values::<mlua::Table>() {
                         let t = pair?;
                         let title: String = t.get("title").unwrap_or_default();
                         let sub: String = t.get("sub").unwrap_or_default();
+                        // `copy` / `open` 是**不上屏**的隐藏字段，声明选中后做什么。
+                        // 两者都空 → None（走原有「打开文件」逻辑）。
+                        // `copy` 优先（同一条同时给两个时以复制为准，语义更保守）。
+                        let copy: String = t.get("copy").unwrap_or_default();
+                        let open: String = t.get("open").unwrap_or_default();
+                        // `openArgs` 可选：命令行参数。空串 = 无参数。
+                        let open_args: String = t.get("openArgs").unwrap_or_default();
+                        actions.push(if !copy.is_empty() {
+                            Some(SuggestAction::Copy(copy))
+                        } else if !open.is_empty() {
+                            Some(SuggestAction::Open {
+                                target: open,
+                                args: if open_args.is_empty() { None } else { Some(open_args) },
+                            })
+                        } else {
+                            None
+                        });
                         rows.push(Item {
                             title,
                             subtitle: sub,
                         });
                     }
+                    // 记下本轮每条候选的动作（回车时由 esearch_open_selected 消费）。
+                    SUGGEST_ACTIONS.with(|c| *c.borrow_mut() = actions);
 
                     let (selected, style) = match opts {
                         Some(o) => {
@@ -1446,6 +1822,32 @@ impl LuaHost {
                             rows.len()
                         ));
                         return Ok(false);
+                    }
+
+                    // 标记「本轮已有插件认领」—— `esearch_poll` 据此跳过内置查询。
+                    //
+                    // 🔴 只对**声明了 actionKeywords 的插件**置位，全局插件不算。
+                    //
+                    // # 为什么（2026-12-05 实测，差点造成 10 倍退化）
+                    //
+                    // `everything_search` 也是用 `suggest.show` 投递的，但它走
+                    // `kf.everything.query` → **es.exe 子进程（~130ms）**；
+                    // 而内置查询走 **0x40C 桥（~12ms）**。
+                    // 若全局插件也认领，普通文件搜索会从 12ms 掉到 130ms。
+                    //
+                    // 语义上也是对的：全局插件是「旁听/补充」，内置查询才是主路径；
+                    // 前缀插件是「专属通道」，此时内置查询毫无意义（`=1+2` 去搜文件名？）。
+                    // ⚠️ 注意这个条件的方向：**有前缀**才认领。
+                    //    第一版误写成 `!has_keywords`，结果正好反过来 ——
+                    //    全局插件认领、前缀插件不认领，两条测试同时红。
+                    let has_keywords = ACTION_KEYWORDS.with(|c| {
+                        c.borrow()
+                            .iter()
+                            .any(|(id, kws)| id == &sg_pid && !kws.is_empty())
+                    });
+                    let claims = !rows.is_empty() && has_keywords;
+                    if claims {
+                        SUGGEST_CLAIMED.with(|c| c.set(true));
                     }
 
                     let payload = encode_payload(&rows, selected, style);
@@ -1814,7 +2216,7 @@ mod tests {
     }
 
     /// 递归复制目录（测试辅助；只处理普通文件，不跟符号链接）。
-    fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
+    pub(crate) fn copy_dir(src: &std::path::Path, dst: &std::path::Path) {
         let Ok(entries) = std::fs::read_dir(src) else {
             return;
         };
@@ -1828,6 +2230,86 @@ mod tests {
                 std::fs::copy(&from, &to).unwrap();
             }
         }
+    }
+
+    /// 🔴 计算器的表达式求值必须正确 —— 这条覆盖 `plugins/examples/calculator/lua/eval.lua`。
+    ///
+    /// # 为什么在引擎侧测而不是插件侧
+    ///
+    /// Lua 沙箱里没有 load/loadstring，也没有独立的 lua 解释器可用（本机实测无）。
+    /// 插件自己的单测基础设施为零，所以「求值对不对」只能由宿主跑真实沙箱来验。
+    /// 放在这里的好处是：改 eval.lua 时跑 `cargo test` 就能发现回归，
+    /// 不必等用户输入一个算错的式子。
+    #[test]
+    fn calculator_eval_is_correct() {
+        const SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "\\..\\plugins\\examples\\calculator");
+        let root = std::env::temp_dir().join("kf-lua-calc-eval");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("lua")).unwrap();
+        std::fs::copy(
+            std::path::Path::new(SRC).join("lua").join("eval.lua"),
+            root.join("lua").join("eval.lua"),
+        )
+        .unwrap();
+
+        // 探针：把每条用例的结果写进 _G.R，Rust 侧统一断言。
+        let probe = root.join("probe.lua");
+        std::fs::write(
+            &probe,
+            r#"
+            local ev = require("eval")
+            _G.R = {}
+            local function ok(expr, want)
+                local v, err = ev.evaluate(expr)
+                if v == nil then
+                    _G.R[#_G.R + 1] = expr .. " => ERR " .. tostring(err)
+                else
+                    _G.R[#_G.R + 1] = expr .. " => " .. ev.fmt(v)
+                end
+            end
+            ok("1+2*3")
+            ok("(1+2)*3")
+            ok("10/4")
+            ok("2^10")
+            ok("2^3^2")
+            ok("-5+3")
+            ok("10%3")
+            ok("0.1+0.2")
+            ok("1/0")
+            ok("1+")
+            ok("(1+2")
+            ok("abc")
+            ok("")
+            ok("1 2")
+            "#,
+        )
+        .unwrap();
+
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let api = ApiView::new(&[], "calc");
+        host.borrow().run_script("calc", &probe, &api).unwrap();
+
+        let g = host.borrow();
+        let t: mlua::Table = g.lua_handle().globals().get("R").unwrap();
+        let got: Vec<String> = (1..=t.raw_len()).map(|i| t.get::<String>(i).unwrap()).collect();
+        let want = vec![
+            "1+2*3 => 7",
+            "(1+2)*3 => 9",
+            "10/4 => 2.5",
+            "2^10 => 1024",
+            "2^3^2 => 512",
+            "-5+3 => -2",
+            "10%3 => 1",
+            "0.1+0.2 => 0.3",
+            "1/0 => ERR 除数为 0",
+            "1+ => ERR 这里应该是一个数字",
+            "(1+2 => ERR 缺少右括号",
+            "abc => ERR 这里应该是一个数字",
+            " => ERR 请输入算式",
+            "1 2 => ERR 无法解析：2",
+        ];
+        assert_eq!(got, want, "计算器求值结果不符");
     }
 
     #[test]
@@ -3711,6 +4193,12 @@ mod suggest_tests {
 //
 // 用 RefCell<Option<RegistryKey>> 而不是直接存 Function：
 // RegistryKey 是 'static 的，Function 不是。
+/// 一条已注册的查询回调：(plugin_id, 前缀路由关键字, 回调, kf 表)。
+///
+/// 抽成别名而不是内联：这个元组在 static 声明、注册函数、遍历调用三处出现，
+/// 内联写会让 clippy 报 type_complexity，且改结构时要同步多份。
+type QueryCallback = (String, Vec<String>, mlua::RegistryKey, mlua::Table);
+
 thread_local! {
     /// 回调 + **注册时的 kf 表**。
     ///
@@ -3721,7 +4209,47 @@ thread_local! {
     /// 实测症状（2026-12-01）：候选列表不显示，日志刷
     /// 「查询跳过：Everything 通道: 无」—— 因为 `kf.config.get("everythingPath")`
     /// 被 quick_switch 的闭包执行，读 `quick_switch:everythingPath` = nil。
-    static QUERY_CALLBACKS: std::cell::RefCell<Vec<(String, mlua::RegistryKey, mlua::Table)>> =
+    /// 查询回调表：`(plugin_id, action_keywords, RegistryKey, kf 表)`。
+    ///
+    /// 第二项是该插件的**前缀路由关键字**（空 = 全局插件）。它决定
+    /// `fire_query_callback` 这一次要不要调用这个回调 —— 见该函数文档。
+    static QUERY_CALLBACKS: std::cell::RefCell<Vec<QueryCallback>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+
+    /// 「本次 on_query 已有插件投递了候选」标志。
+    ///
+    /// # 为什么需要
+    ///
+    /// `esearch_poll` 的流程是：先 `fire_query_callback`（Lua 插件），
+    /// 然后**照常执行内置 Everything 查询**。两条链的结果都写同一个候选列表 ——
+    /// 谁后写谁赢。
+    ///
+    /// 于是计算器 `=1+2` 会出现：计算器先 show「3」，随后内置查询搜
+    /// 字面串 `=1+2`（搜不到东西）→ 用**空列表覆盖** → 用户什么都看不到。
+    ///
+    /// 修法：`suggest.show` 置此标志，`esearch_poll` 读后跳过内置查询。
+    /// 对应 `docs/DESIGN-CLIPBOARD-PLUGIN.md` §exclusive 令牌的设计意图。
+    static SUGGEST_CLAIMED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+
+    /// 「每条候选选中后要做什么」—— 由 `suggest.show` 填充，回车时消费。
+    ///
+    /// # 为什么在引擎侧记，而不是塞进 KFR3 载荷
+    ///
+    /// KFR3 只有 `[title][sub]`（见 `kf-core/src/resultpayload.rs:16-22`）。
+    /// 要加「动作类型 + 参数」得改协议两端 + 命令框渲染 + 回传，改动面大。
+    /// 而**引擎自己就是调用 `suggest.show` 的那一方**，完全知道每条候选
+    /// 对应什么动作 —— 记在本地、回车时查即可，零协议改动。
+    ///
+    /// `None` = 该条没有自定义动作（走原有「打开文件」逻辑）。
+    static SUGGEST_ACTIONS: std::cell::RefCell<Vec<Option<SuggestAction>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+
+    /// 插件 → 前缀关键字。由 `pluginhost::load_all` 在加载每个插件时写入，
+    /// `set_query_callback` 读取后随回调一起存进 `QUERY_CALLBACKS`。
+    ///
+    /// 为什么要单独一张表：`set_query_callback` 只能拿到 `plugin_id`，
+    /// 拿不到 manifest（那是 `pluginhost` 层的东西）。
+    static ACTION_KEYWORDS: std::cell::RefCell<Vec<(String, Vec<String>)>> =
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
@@ -4121,6 +4649,101 @@ pub fn fire_policy_callback(text: &str, source: Option<&str>) -> ClipPolicy {
     result
 }
 
+/// 候选选中后要执行的动作。
+///
+/// 由 `suggest.show` 的 item 字段声明：
+///
+/// | item 字段 | 动作 | 典型用途 |
+/// |---|---|---|
+/// | `copy = "..."` | [`Copy`](SuggestAction::Copy) | 计算器「回车复制结果」 |
+/// | `open = "..."` | [`Open`](SuggestAction::Open) | 网页搜索「回车打开浏览器」 |
+///
+/// 两者都**不上屏**（KFR3 只编码 title/sub），纯引擎内部路由。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SuggestAction {
+    /// 把这段文本写进剪贴板。
+    Copy(String),
+    /// 用默认程序打开，可带命令行参数。
+    ///
+    /// `target` 走 `ShellExecuteW` 的 lpFile，`args` 走 lpParameters。
+    /// 两者分开传 —— 把 `"taskkill.exe /IM x /F"` 整串丢给 lpFile 是打不开的：
+    /// ShellExecute 会把它当**文件名**去找，而不是「程序 + 参数」。
+    ///
+    /// 2026-12-05 补 `args`：进程结束插件需要 `taskkill /IM xxx /F`，
+    /// 而原来的单字符串形态表达不了，只能交付一个「弹窗但不杀进程」的假功能。
+    Open { target: String, args: Option<String> },
+}
+
+/// 取第 `index` 条候选的自定义动作。
+///
+/// 取走即清空整张表：一次回车只该消费一次，否则下次打开文件会误用旧动作。
+pub fn take_suggest_action(index: usize) -> Option<SuggestAction> {
+    SUGGEST_ACTIONS.with(|c| {
+        let mut v = c.borrow_mut();
+        let got = v.get(index).and_then(|x| x.clone());
+        v.clear();
+        got
+    })
+}
+
+/// 清空候选动作表（新一轮 `suggest.show` 之前无需调用 —— 它整体覆盖）。
+pub fn clear_suggest_actions() {
+    SUGGEST_ACTIONS.with(|c| c.borrow_mut().clear());
+}
+
+/// 某插件是否注册了 `kf.suggest.on_query` 回调。
+///
+/// 供 `every_real_plugin_loads_and_registers` 判定「插件确实做了事」——
+/// 该测试原本只查「动作」与「策略回调」，漏了 `on_query` 这一类。
+/// 2026-12-05 加入计算器（第一个纯 on_query 插件）时暴露：
+/// 它明明注册了回调，测试却报「什么都没做」。
+#[cfg_attr(not(test), allow(dead_code))] // 生产代码不查，仅 `every_real_plugin_loads_and_registers` 用
+pub fn has_query_callback_for(plugin_id: &str) -> bool {
+    QUERY_CALLBACKS.with(|c| c.borrow().iter().any(|(id, _, _, _)| id == plugin_id))
+}
+
+/// 读取并复位「本轮已有插件投递候选」标志。
+///
+/// `esearch_poll` 在 `fire_query_callback` 之后调用；返回 true 表示
+/// 本轮不该再跑内置 Everything 查询（否则会覆盖插件结果）。
+pub fn take_suggest_claimed() -> bool {
+    SUGGEST_CLAIMED.with(|c| c.replace(false))
+}
+
+/// 复位「已认领」标志（新一轮轮询开始时调用）。
+pub fn clear_suggest_claimed() {
+    SUGGEST_CLAIMED.with(|c| c.set(false));
+}
+
+/// 登记某插件的前缀路由关键字（`pluginhost::load_all` 调用）。
+///
+/// 重复登记同一插件 = 覆盖自己（插件重载时语义正确）。
+pub(crate) fn set_plugin_action_keywords(plugin_id: &str, keywords: Vec<String>) {
+    ACTION_KEYWORDS.with(|c| {
+        let mut v = c.borrow_mut();
+        v.retain(|(id, _)| id != plugin_id);
+        if !keywords.is_empty() {
+            v.push((plugin_id.to_string(), keywords));
+        }
+    });
+}
+
+/// 清空前缀表（`load_all` 重新加载前调用，与 `clear_query_callbacks` 配对）。
+pub(crate) fn clear_plugin_action_keywords() {
+    ACTION_KEYWORDS.with(|c| c.borrow_mut().clear());
+}
+
+/// 查某插件的前缀关键字（没有 = 全局插件，返回空）。
+fn action_keywords_of(plugin_id: &str) -> Vec<String> {
+    ACTION_KEYWORDS.with(|c| {
+        c.borrow()
+            .iter()
+            .find(|(id, _)| id == plugin_id)
+            .map(|(_, k)| k.clone())
+            .unwrap_or_default()
+    })
+}
+
 /// 注册检索词变化回调（**按插件 ID 去重**，不同插件互不覆盖）。
 ///
 /// # 🔴 为什么是「按插件 ID」而不是「全局单槽」
@@ -4140,11 +4763,21 @@ pub fn fire_policy_callback(text: &str, source: Option<&str>) -> ClipPolicy {
 ///
 /// 顺序按注册先后，输出稳定。
 pub(crate) fn set_query_callback(plugin_id: &str, key: mlua::RegistryKey, kf: mlua::Table) {
+    // 🔴 这里**不快照**前缀，存空占位；触发时用 `action_keywords_of` 现查。
+    //
+    // # 为什么（2026-12-05 实测教训）
+    //
+    // 第一版在这里快照。测试里「先注册回调、再 set_plugin_action_keywords」
+    // 的顺序让 5 个路由测试全红 —— 因为快照拿到的是空列表，插件被当成全局。
+    // 生产代码虽然刻意把登记放在 load_entry 之前（顺序正确），但
+    // **依赖调用顺序的设计是脆弱的**：任何后来的重构改一下顺序，
+    // 前缀路由就静默失效（不报错、不崩、只是全走全局）。现查则顺序无关。
+    let keywords: Vec<String> = Vec::new();
     QUERY_CALLBACKS.with(|c| {
         let mut v = c.borrow_mut();
         // 先移除同名的（同一插件重新注册 = 替换自己）
-        v.retain(|(id, _, _)| id != plugin_id);
-        v.push((plugin_id.to_string(), key, kf));
+        v.retain(|(id, _, _, _)| id != plugin_id);
+        v.push((plugin_id.to_string(), keywords, key, kf));
     });
 }
 
@@ -4170,11 +4803,53 @@ pub fn fire_query_callback(text: &str) -> Option<String> {
     //    先把 (id, key, kf) 拷出来，再逐个调。
     // 把整个 Vec 取出来（take），避免 clone —— RegistryKey 不实现 Clone。
     // 取完后表是空的；本轮结束后再放回去。
-    let callbacks: Vec<(String, mlua::RegistryKey, mlua::Table)> =
+    let callbacks: Vec<(String, Vec<String>, mlua::RegistryKey, mlua::Table)> =
         QUERY_CALLBACKS.with(|c| std::mem::take(&mut *c.borrow_mut()));
     if callbacks.is_empty() {
         return None;
     }
+
+    // ── 前缀路由（ActionKeyword）────────────────────────────────
+    //
+    // 对应 Flow Launcher 的 `QueryBuilder.cs:27-59`：
+    //   命中前缀 → 只发给声明该前缀的插件（全局插件**不参与**）
+    //   未命中   → 只发给全局插件（无前缀声明者）
+    //
+    // 🔴 为什么这一步是性能关键，不只是功能：
+    //   `fire_query_callback` 是**串行 for 循环**（每个回调 `f.call` 同步执行、无超时）。
+    //   若 N 个 provider 全部无条件执行，延迟会**相加**。
+    //   有了路由，打 `=1+1` 时 everything_search 根本不被调用 —— 省掉整次
+    //   Everything 往返（实测主通道 ~12ms、回落 es.exe ~130ms）。
+    // 前缀**现查**（不依赖注册时快照，见 set_query_callback 的注释）。
+    let resolved: Vec<(String, Vec<String>)> = callbacks
+        .iter()
+        .map(|(id, _, _, _)| (id.clone(), action_keywords_of(id)))
+        .collect();
+    let known: Vec<String> = resolved.iter().flat_map(|(_, k)| k.clone()).collect();
+    let parsed = kf_core::query::parse(text, &known);
+    let routed: Vec<&(String, Vec<String>, mlua::RegistryKey, mlua::Table)> = match &parsed.prefix {
+        Some(p) => callbacks
+            .iter()
+            .zip(resolved.iter())
+            .filter(|(_, (_, kws))| kws.iter().any(|k| k.eq_ignore_ascii_case(p)))
+            .map(|(cb, _)| cb)
+            .collect(),
+        None => callbacks
+            .iter()
+            .zip(resolved.iter())
+            .filter(|(_, (_, kws))| kws.is_empty())
+            .map(|(cb, _)| cb)
+            .collect(),
+    };
+    if routed.is_empty() {
+        // 命中了前缀但没有插件认领（例如插件被禁用）→ 静默不调用任何回调。
+        // 把表放回，等下轮。
+        QUERY_CALLBACKS.with(|c| *c.borrow_mut() = callbacks);
+        return None;
+    }
+    // 传给插件的文本：命中前缀时是**剥离后**的（`=1+1` → `1+1`），
+    // 未命中时是原样（`parsed.text` 就等于 `text`）。
+    let routed_text: &str = parsed.text.as_str();
 
     // 🔴 每个回调都必须看到**它注册时**那个 kf 表。
     //
@@ -4196,7 +4871,7 @@ pub fn fire_query_callback(text: &str) -> Option<String> {
     // 注册时连 kf 表一起存（见 set_query_callback），触发时逐个切回去，
     // 调用完还原。这样每个回调看到的 `kf` 都是它自己那个插件的。
     let mut errors: Vec<String> = Vec::new();
-    for (id, key, kf_tbl) in &callbacks {
+    for (id, _kws, key, kf_tbl) in routed {
         let prev: mlua::Value = match host.lua.globals().get("kf") {
             Ok(v) => v,
             Err(e) => {
@@ -4217,7 +4892,7 @@ pub fn fire_query_callback(text: &str) -> Option<String> {
                 continue;
             }
         };
-        let r = f.call::<()>(text.to_string());
+        let r = f.call::<()>(routed_text.to_string());
 
         // 还原：不还原会让后续所有 Lua 代码都用这个插件的配置表。
         let _ = host.lua.globals().set("kf", prev);
@@ -4243,6 +4918,21 @@ mod on_query_tests {
     //! kf.suggest.on_query 的注册与触发。
 
     use super::*;
+
+    /// 🔴 路由测试必须串行：`ACTION_KEYWORDS` 与 `QUERY_CALLBACKS` 都是
+    /// **thread_local 但进程级唯一**的状态，cargo test 默认并行跑测试函数，
+    /// 两个测试同时改前缀表会互相污染 ——
+    /// 实测症状：`global_plugin_runs_when_no_prefix` 偶发失败，
+    /// 因为另一个测试给同名插件设了前缀。
+    static ROUTE_SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// 取串行锁 + 清空全局状态，返回守卫。
+    fn route_guard() -> std::sync::MutexGuard<'static, ()> {
+        let g = ROUTE_SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        clear_query_callbacks();
+        clear_plugin_action_keywords();
+        g
+    }
 
     /// 注册后能被触发，参数是当前检索词。
     #[test]
@@ -4270,6 +4960,530 @@ mod on_query_tests {
         assert_eq!(seen.raw_len(), 2, "应记录 2 次");
         assert_eq!(seen.get::<String>(1).unwrap(), "abc");
         assert_eq!(seen.get::<String>(2).unwrap(), "abcd");
+    }
+
+    // ── 前缀路由（ActionKeyword）────────────────────────────────
+
+    /// 建一个只记录「收到的文本」的插件。
+    fn recorder(host: &Rc<RefCell<LuaHost>>, id: &str, var: &str) {
+        let p = super::tests::tmp_script(
+            &format!("{id}.lua"),
+            &format!(
+                r#"
+                _G.{var} = {{}}
+                kf.suggest.on_query(function(text)
+                    _G.{var}[#_G.{var} + 1] = text
+                end)
+                "#
+            ),
+        );
+        let api = ApiView::new(&[], id);
+        host.borrow().run_script(id, &p, &api).unwrap();
+    }
+
+    fn seen(host: &Rc<RefCell<LuaHost>>, var: &str) -> Vec<String> {
+        let g = host.borrow();
+        let t: mlua::Table = g.lua_handle().globals().get(var).unwrap();
+        (1..=t.raw_len()).map(|i| t.get::<String>(i).unwrap()).collect()
+    }
+
+    /// 🔴 前缀未命中 → **只有全局插件**收到原文；前缀插件完全不执行。
+    #[test]
+    fn global_plugin_runs_when_no_prefix() {
+        let _g = route_guard();
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        recorder(&host, "glob", "G_SEEN");
+        recorder(&host, "calc", "C_SEEN");
+        set_plugin_action_keywords("calc", vec!["=".to_string()]);
+
+        assert!(fire_query_callback("hello world").is_none());
+
+        assert_eq!(seen(&host, "G_SEEN"), vec!["hello world"], "全局插件应收到原文");
+        assert!(seen(&host, "C_SEEN").is_empty(), "前缀插件不该被调用");
+    }
+
+    /// 🔴 前缀命中 → **只有该插件**收到剥离后的文本；全局插件完全不执行。
+    ///
+    /// 这条是性能关键：`=1+1` 时 everything_search 不该跑（省 12~130ms）。
+    #[test]
+    fn prefixed_plugin_runs_alone_and_gets_stripped_text() {
+        let _g = route_guard();
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        recorder(&host, "glob", "G_SEEN");
+        recorder(&host, "calc", "C_SEEN");
+        set_plugin_action_keywords("calc", vec!["=".to_string()]);
+
+        assert!(fire_query_callback("=1+1").is_none());
+
+        assert_eq!(seen(&host, "C_SEEN"), vec!["1+1"], "前缀插件应收到剥离后的文本");
+        assert!(seen(&host, "G_SEEN").is_empty(), "全局插件不该被调用");
+    }
+
+    /// 整词前缀同样生效，且只剥离前缀词。
+    #[test]
+    fn whole_word_prefix_strips_only_the_word() {
+        let _g = route_guard();
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        recorder(&host, "glob", "G_SEEN");
+        recorder(&host, "bm", "B_SEEN");
+        set_plugin_action_keywords("bm", vec!["b".to_string()]);
+
+        assert!(fire_query_callback("b github").is_none());
+        assert_eq!(seen(&host, "B_SEEN"), vec!["github"]);
+        assert!(seen(&host, "G_SEEN").is_empty());
+    }
+
+    /// ⚠️ 反例：`bash` 不能被前缀 `b` 吃掉（与 kf-core::query 的规则一致）。
+    #[test]
+    fn alpha_prefix_does_not_swallow_words() {
+        let _g = route_guard();
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        recorder(&host, "glob", "G_SEEN");
+        recorder(&host, "bm", "B_SEEN");
+        set_plugin_action_keywords("bm", vec!["b".to_string()]);
+
+        assert!(fire_query_callback("bash").is_none());
+        assert_eq!(seen(&host, "G_SEEN"), vec!["bash"], "bash 应走全局");
+        assert!(seen(&host, "B_SEEN").is_empty());
+    }
+
+    /// 只声明前缀的插件在无前缀时**完全不参与** —— 即使它是唯一插件。
+    #[test]
+    fn prefixed_only_setup_yields_nothing_without_prefix() {
+        let _g = route_guard();
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        recorder(&host, "calc", "C_SEEN");
+        set_plugin_action_keywords("calc", vec!["=".to_string()]);
+
+        assert!(fire_query_callback("plain").is_none());
+        assert!(seen(&host, "C_SEEN").is_empty());
+    }
+
+    // ── 认领（exclusive）──────────────────────────────────────
+
+    /// 在 on_query 里调用 suggest.show 的插件。
+    fn shower(host: &Rc<RefCell<LuaHost>>, id: &str) {
+        let p = super::tests::tmp_script(
+            &format!("{id}_show.lua"),
+            r#"
+            kf.suggest.on_query(function(text)
+                kf.suggest.show({ { title = "hit" } }, { selected = 0, single_line = true })
+            end)
+            "#,
+        );
+        let api = ApiView::new(&[], id);
+        host.borrow().run_script(id, &p, &api).unwrap();
+    }
+
+    /// 🔴 前缀插件投递候选 → 认领 → 内置查询应被跳过。
+    #[test]
+    fn prefixed_plugin_claims_builtin_query() {
+        let _g = route_guard();
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        shower(&host, "calc");
+        set_plugin_action_keywords("calc", vec!["=".to_string()]);
+
+        fire_query_callback("=1+2");
+        assert!(take_suggest_claimed(), "前缀插件应认领");
+    }
+
+    /// 🔴 **全局插件不得认领** —— 否则普通文件搜索会从 0x40C(12ms)
+    /// 掉到 es.exe(130ms)，慢 10 倍。
+    ///
+    /// `everything_search` 正是一个「用 suggest.show 投递」的全局插件，
+    /// 这条守的就是它。
+    #[test]
+    fn global_plugin_does_not_claim_builtin_query() {
+        let _g = route_guard();
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        shower(&host, "everything_search");
+        // 不设前缀 = 全局插件
+
+        fire_query_callback("abc");
+        assert!(!take_suggest_claimed(), "全局插件不该认领，否则文件搜索退化 10 倍");
+    }
+
+    // ── 真实插件的端到端路由 ───────────────────────────────
+
+    /// 🔴 用**真实插件**（`everything_search` + `calculator`）验证整条路由链。
+    ///
+    /// # 为什么值得单独一条
+    ///
+    /// 上面几条用的是合成脚本，只证明「机制成立」。这条用真实 manifest +
+    /// 真实脚本，证明「装在生产树里那套东西确实按预期工作」——
+    /// 包括 `require("eval")` 的子目录布局、manifest 的 actionKeywords 解析、
+    /// 以及「前缀插件认领、全局插件不认领」这个决定性区别。
+    #[test]
+    fn real_plugins_route_end_to_end() {
+        let _g = route_guard();
+        const SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "\\..\\plugins\\examples");
+
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+
+        // 按真实布局把两个插件复制到临时目录（保留 lua/ 子目录）。
+        let root = std::env::temp_dir().join("kf-route-e2e");
+        let _ = std::fs::remove_dir_all(&root);
+        for id in ["calculator", "everything_search"] {
+            let src = std::path::Path::new(SRC).join(id);
+            let dst = root.join(id);
+            std::fs::create_dir_all(&dst).unwrap();
+            super::tests::copy_dir(&src, &dst);
+        }
+
+        // 从真实 plugin.json 读 actionKeywords —— 这一步同时验证了解析器。
+        let calc_manifest = std::fs::read_to_string(root.join("calculator").join("plugin.json")).unwrap();
+        let calc = kf_core::pluginload::parse_manifest(&calc_manifest, "calc").unwrap();
+        assert_eq!(
+            calc.manifest.action_keywords,
+            vec!["="],
+            "calculator 的 plugin.json 必须声明 actionKeywords = [\"=\"]"
+        );
+
+        let es_manifest =
+            std::fs::read_to_string(root.join("everything_search").join("plugin.json")).unwrap();
+        let es = kf_core::pluginload::parse_manifest(&es_manifest, "es").unwrap();
+        assert!(
+            es.manifest.action_keywords.is_empty(),
+            "everything_search 必须是全局插件（无 actionKeywords）"
+        );
+
+        // 登记前缀（与 pluginhost::load_all 的顺序一致：先登记，再 load_entry）。
+        for (id, kws) in [
+            ("calculator", vec!["=".to_string()]),
+            ("everything_search", vec![]),
+        ] {
+            set_plugin_action_keywords(id, kws);
+            let entry = root.join(id).join("main.lua");
+            let api = ApiView::new(
+                &[
+                    kf_core::apibridge::Permission::Selection,
+                    kf_core::apibridge::Permission::Run,
+                    kf_core::apibridge::Permission::Settings,
+                ],
+                id,
+            );
+            let r = host.borrow().run_script(id, &entry, &api);
+            assert!(r.is_ok(), "真实插件 {id} 必须能加载: {r:?}");
+        }
+
+        // ① 前缀命中：计算器认领，内置查询应被跳过。
+        clear_suggest_claimed();
+        fire_query_callback("=1+2");
+        assert!(
+            take_suggest_claimed(),
+            "`=1+2` 必须由 calculator 认领（否则内置 Everything 会覆盖它）"
+        );
+
+        // ② 无前缀：全局插件 everything_search 投递候选，但**不认领** ——
+        //    内置查询仍要走 0x40C（12ms），不能被 es.exe(130ms) 替掉。
+        clear_suggest_claimed();
+        fire_query_callback("keyflux");
+        assert!(
+            !take_suggest_claimed(),
+            "普通搜索必须保留内置 0x40C 查询（全局插件不得认领）"
+        );
+    }
+
+    // ── 候选动作（copy 字段）────────────────────────────────
+
+    /// 在 on_query 里 show 一条带 `copy` 的候选。
+    fn shower_with_copy(host: &Rc<RefCell<LuaHost>>, id: &str) {
+        let p = super::tests::tmp_script(
+            &format!("{id}_copy.lua"),
+            r#"
+            kf.suggest.on_query(function(text)
+                kf.suggest.show({ { title = "1+2 = 3", copy = "3" } },
+                    { selected = 0, single_line = true })
+            end)
+            "#,
+        );
+        let api = ApiView::new(&[], id);
+        host.borrow().run_script(id, &p, &api).unwrap();
+    }
+
+    /// 🔴 带 `copy` 的候选取出后应返回该文本，且**取走即清空**。
+    ///
+    /// 清空是必须的：下一次打开真实文件时若还留着旧的 copy 文本，
+    /// 回车会把计算结果写进剪贴板而不是打开文件。
+    #[test]
+    fn suggest_copy_action_is_taken_once() {
+        let _g = route_guard();
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        shower_with_copy(&host, "calc");
+        set_plugin_action_keywords("calc", vec!["=".to_string()]);
+
+        fire_query_callback("=1+2");
+        assert_eq!(
+            take_suggest_action(0),
+            Some(SuggestAction::Copy("3".to_string())),
+            "应取到 Copy 动作"
+        );
+        assert_eq!(take_suggest_action(0), None, "取走即清空，第二次必须为空");
+    }
+
+    /// 没有 `copy` 字段的候选 → 动作是 None（走原有打开逻辑）。
+    #[test]
+    fn suggest_without_copy_has_no_action() {
+        let _g = route_guard();
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        shower(&host, "es_like");
+
+        fire_query_callback("abc");
+        assert_eq!(take_suggest_action(0), None, "无 copy/open 字段 = 无自定义动作");
+    }
+
+    /// `open` 字段 → `SuggestAction::Open`（网页搜索用）。
+    #[test]
+    fn suggest_open_action_is_parsed() {
+        let _g = route_guard();
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let p = super::tests::tmp_script(
+            "web_like.lua",
+            r#"
+            kf.suggest.on_query(function(text)
+                kf.suggest.show({ { title = "搜索 " .. text, open = "https://example.com/?q=" .. text } },
+                    { selected = 0, single_line = true })
+            end)
+            "#,
+        );
+        let api = ApiView::new(&[], "web");
+        host.borrow().run_script("web", &p, &api).unwrap();
+        set_plugin_action_keywords("web", vec!["g".to_string()]);
+
+        fire_query_callback("g rust");
+        assert_eq!(
+            take_suggest_action(0),
+            Some(SuggestAction::Open {
+                target: "https://example.com/?q=rust".to_string(),
+                args: None,
+            }),
+            "open 字段应解析成 Open 动作"
+        );
+    }
+
+    /// 🔴 真实 websearch 插件：中文关键词的 URL 编码必须逐字节正确。
+    ///
+    /// # 为什么值得单独测
+    ///
+    /// 中文一个字符是 3 个 UTF-8 字节。若按「字符」用 `string.format("%%%02X", char)`
+    /// 编码，会得到超出单字节范围的值（Lua 的 %X 对 >255 会输出多位），
+    /// 生成一个**打不开的 URL** —— 而在编辑器里看字符串又是「像那么回事」的。
+    #[test]
+    fn real_websearch_encodes_cjk_url() {
+        let _g = route_guard();
+        const SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "\\..\\plugins\\examples\\websearch");
+        let root = std::env::temp_dir().join("kf-web-e2e");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        super::tests::copy_dir(std::path::Path::new(SRC), &root);
+
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        set_plugin_action_keywords("websearch", vec!["g".to_string()]);
+        let api = ApiView::new(&[kf_core::apibridge::Permission::Settings], "websearch");
+        host.borrow()
+            .run_script("websearch", &root.join("main.lua"), &api)
+            .unwrap();
+
+        fire_query_callback("g rust 教程");
+        let act = take_suggest_action(0).expect("应有 Open 动作");
+        let SuggestAction::Open { target: url, .. } = act else {
+            panic!("websearch 应产出 Open 动作，实际 {act:?}");
+        };
+        // "rust 教程" 的 UTF-8 编码：
+        //   r=72 u=75 s=73 t=74 space=20
+        //   教 = E6 95 99，程 = E7 A8 8B
+        assert_eq!(
+            url,
+            "https://www.bing.com/search?q=rust%20%E6%95%99%E7%A8%8B",
+            "中文必须逐字节 URL 编码（不是按字符）"
+        );
+    }
+
+    /// 🔴 真实 syscmd 插件：短名 → 打开对应程序。
+    #[test]
+    fn real_syscmd_maps_alias_to_program() {
+        let _g = route_guard();
+        const SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "\\..\\plugins\\examples\\syscmd");
+        let root = std::env::temp_dir().join("kf-sys-e2e");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        super::tests::copy_dir(std::path::Path::new(SRC), &root);
+
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        set_plugin_action_keywords("syscmd", vec![">".to_string()]);
+        let api = ApiView::new(&[kf_core::apibridge::Permission::Run], "syscmd");
+        host.borrow()
+            .run_script("syscmd", &root.join("main.lua"), &api)
+            .unwrap();
+
+        // `>cmd` → 恰好一条，Open 指向 cmd.exe。
+        fire_query_callback(">cmd");
+        assert_eq!(
+            take_suggest_action(0),
+            Some(SuggestAction::Open {
+                target: "cmd.exe".to_string(),
+                args: None,
+            }),
+            ">cmd 应打开 cmd.exe"
+        );
+
+        // `>`（空前缀内容）→ 列出多条（这里是 10 条上限），第一条可打开。
+        clear_suggest_actions();
+        fire_query_callback(">");
+        assert!(
+            take_suggest_action(0).is_some(),
+            "只打 > 应列出候选而不是空列表"
+        );
+    }
+
+    /// 🔴 `open` + `openArgs` 必须分别解码 —— 这是「进程结束」的前提。
+    ///
+    /// 2026-12-05：`SuggestAction::Open` 原本只有单字符串，表达不了
+    /// `taskkill /IM xxx /F`，导致 killproc 插件只能交付「弹窗但不杀进程」的假功能。
+    /// 这条守住「参数被正确带出来」。
+    #[test]
+    fn suggest_open_with_args_is_parsed() {
+        let _g = route_guard();
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let p = super::tests::tmp_script(
+            "kill_like.lua",
+            r#"
+            kf.suggest.on_query(function(text)
+                kf.suggest.show({ {
+                    title = "chrome.exe",
+                    open = "taskkill.exe",
+                    openArgs = "/IM chrome.exe /F",
+                } }, { selected = 0, single_line = true })
+            end)
+            "#,
+        );
+        let api = ApiView::new(&[], "kill");
+        host.borrow().run_script("kill", &p, &api).unwrap();
+        set_plugin_action_keywords("kill", vec!["kill".to_string()]);
+
+        fire_query_callback("kill chrome");
+        assert_eq!(
+            take_suggest_action(0),
+            Some(SuggestAction::Open {
+                target: "taskkill.exe".to_string(),
+                args: Some("/IM chrome.exe /F".to_string()),
+            }),
+            "open + openArgs 必须分别解码，否则 taskkill 拿不到参数"
+        );
+    }
+
+    /// 只给 `open` 不给 `openArgs` → args 为 None（不传空的 lpParameters）。
+    ///
+    /// ⚠️ 必须用**带 open 的**脚本。第一版复用了 `shower` 辅助函数，
+    /// 它 show 的候选只有 title（没有 open），动作是 None —— 测试因此假失败。
+    #[test]
+    fn suggest_open_without_args_has_none() {
+        let _g = route_guard();
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let p = super::tests::tmp_script(
+            "plain_open.lua",
+            r#"
+            kf.suggest.on_query(function(text)
+                kf.suggest.show({ { title = "x", open = "cmd.exe" } },
+                    { selected = 0, single_line = true })
+            end)
+            "#,
+        );
+        let api = ApiView::new(&[], "plain_open");
+        host.borrow().run_script("plain_open", &p, &api).unwrap();
+
+        fire_query_callback("abc");
+        let act = take_suggest_action(0).expect("应有 Open 动作");
+        match act {
+            SuggestAction::Open { target, args } => {
+                assert_eq!(target, "cmd.exe");
+                assert_eq!(args, None, "无 openArgs 时必须是 None");
+            }
+            other => panic!("期望 Open，实际 {other:?}"),
+        }
+    }
+
+    /// 🔴 `kf.everything.query_ipc` 在任何失败下都必须**安全返回**，不能崩。
+    ///
+    /// # 为什么不能断言具体错误码
+    ///
+    /// 本测试跑在**真实桌面**上：若 KeyFlux 正在运行，`find_command_box()` 会
+    /// 找到那个真实窗口（不是 None），于是走到 `searchbridge::query` 并因为
+    /// 跨进程/超时而得到 `ipc-failed`；若没运行则得到 `no-commandbox`。
+    /// 两种都是合法结果 —— 断言应锁「不崩 + rows 为 nil + 错误码非空」。
+    #[test]
+    fn query_ipc_failure_is_safe() {
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let p = super::tests::tmp_script(
+            "ipc_probe.lua",
+            r#"
+            local rows, err = kf.everything.query_ipc("ext:lnk test", 10)
+            _G.IPC_ROWS = tostring(rows)
+            _G.IPC_ERR = tostring(err)
+            "#,
+        );
+        // 需要 run 权限，否则会先被权限门挡下（那是另一条路径）。
+        let api = ApiView::new(&[kf_core::apibridge::Permission::Run], "ipc_probe");
+        host.borrow().run_script("ipc_probe", &p, &api).unwrap();
+
+        let g = host.borrow();
+        let rows: String = g.lua_handle().globals().get("IPC_ROWS").unwrap();
+        let err: String = g.lua_handle().globals().get("IPC_ERR").unwrap();
+        assert_eq!(rows, "nil", "失败时 rows 必须是 nil（插件据此回落）");
+        assert!(
+            err == "no-commandbox" || err == "ipc-failed",
+            "错误码必须明确（实际 {err}）"
+        );
+    }
+
+    /// 无 run 权限时 `query_ipc` 返回 no-permission（与 query 一致）。
+    #[test]
+    fn query_ipc_denied_without_run_permission() {
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let p = super::tests::tmp_script(
+            "ipc_deny.lua",
+            r#"
+            local rows, err = kf.everything.query_ipc("x", 10)
+            _G.IPC2_ROWS = tostring(rows)
+            _G.IPC2_ERR = tostring(err)
+            "#,
+        );
+        let api = ApiView::new(&[], "ipc_deny");
+        host.borrow().run_script("ipc_deny", &p, &api).unwrap();
+
+        let g = host.borrow();
+        let err: String = g.lua_handle().globals().get("IPC2_ERR").unwrap();
+        assert_eq!(err, "no-permission");
+    }
+
+    /// 索引越界 → None（不是 panic）。
+    #[test]
+    fn suggest_action_out_of_range_is_none() {
+        let _g = route_guard();
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        shower_with_copy(&host, "calc2");
+        set_plugin_action_keywords("calc2", vec!["=".to_string()]);
+
+        fire_query_callback("=1");
+        assert_eq!(take_suggest_action(99), None, "越界应返回 None 而不是 panic");
     }
 
     /// 没注册时触发不 panic、返回 None。

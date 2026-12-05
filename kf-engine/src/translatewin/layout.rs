@@ -12,9 +12,13 @@ pub struct Rects {
     pub close: RECT,
     pub src_card: RECT,
     pub copy_src: RECT,
+    /// 「删换行」按钮（原文卡左下，紧邻「复制」右侧）。
+    pub del_nl: RECT,
     pub chip: RECT,
     pub copy_main: RECT,
     pub lang: RECT,
+    /// 语言栏右侧「目标语言」按钮（可点，弹出语言列表）。
+    pub lang_dst: RECT,
     pub dst_card: RECT,
     pub copy_dst: RECT,
 }
@@ -27,8 +31,45 @@ pub enum Hit {
     Theme,
     Close,
     CopySrc,
+    /// 删除原文里的硬换行（PDF / 终端复制常见）。
+    DeleteNewline,
     CopyMain,
     CopyDst,
+    /// 点开语言列表（语言栏的目标语言一侧）。
+    OpenLangPicker,
+    /// 语言列表中的第 N 项（索引见 `LANG_OPTIONS`）。
+    LangPick(usize),
+}
+
+/// 语言列表里可选的常用目标语言。
+///
+/// 只放「用户真的会切」的几档；要更多语言去设置面板手写
+/// （`translate:targetLang` 是自由文本，那条路一直保留）。
+pub const LANG_OPTIONS: [&str; 6] = [
+    "简体中文",
+    "繁體中文",
+    "English",
+    "日本語",
+    "한국어",
+    "Français",
+];
+
+/// 语言列表的几何：每项 26px 高、140px 宽，从语言栏底部向下展开。
+///
+/// 单独抽成函数：绘制与命中必须用同一份几何，否则点错项。
+pub fn lang_picker_rects(r: &Rects) -> Vec<(usize, RECT)> {
+    let item_h = sc(26);
+    let width = sc(140);
+    let left = (r.lang_dst.right - width).max(r.lang.left);
+    let top = r.lang.bottom - sc(2);
+    LANG_OPTIONS
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            let t = top + item_h * i as i32;
+            (i, rect(left, t, left + width, t + item_h))
+        })
+        .collect()
 }
 
 pub fn rect(l: i32, t: i32, r: i32, b: i32) -> RECT {
@@ -54,9 +95,15 @@ pub fn rects(w: i32, h: i32) -> Rects {
         close: rect(w - sc(42), sc(8), w - sc(10), sc(36)),
         src_card: rect(pad, top, w - pad, top + sc(140)),
         copy_src: rect(pad + sc(12), top + sc(104), pad + sc(44), top + sc(132)),
+        // 🔴 起点必须避开「复制」的文字宽度：
+        //    copy_src 右边缘 = pad+44，其文字从 +4 起、宽 40 ⇒ 占到 pad+88。
+        //    起点若写 pad+60 会和「复制」两字重叠（实测截图里糊成一团）。
+        del_nl: rect(pad + sc(92), top + sc(104), pad + sc(124), top + sc(132)),
         chip: rect(w - sc(196), top + sc(102), w - sc(130), top + sc(132)),
         copy_main: rect(w - sc(120), top + sc(100), w - pad - sc(12), top + sc(134)),
         lang: rect(pad, top + sc(152), w - pad, top + sc(186)),
+        // 目标语言一侧（右侧 140px）可点
+        lang_dst: rect(w - pad - sc(140), top + sc(152), w - pad, top + sc(186)),
         dst_card: rect(pad, top + sc(198), w - pad, h - sc(16)),
         copy_dst: rect(pad + sc(12), h - sc(50), pad + sc(44), h - sc(22)),
     }
@@ -77,10 +124,14 @@ pub fn hit_test(r: &Rects, x: i32, y: i32) -> Hit {
         Hit::Close
     } else if in_rect(&r.copy_src, x, y) {
         Hit::CopySrc
+    } else if in_rect(&r.del_nl, x, y) {
+        Hit::DeleteNewline
     } else if in_rect(&r.copy_main, x, y) {
         Hit::CopyMain
     } else if in_rect(&r.copy_dst, x, y) {
         Hit::CopyDst
+    } else if in_rect(&r.lang_dst, x, y) {
+        Hit::OpenLangPicker
     } else {
         Hit::None
     }

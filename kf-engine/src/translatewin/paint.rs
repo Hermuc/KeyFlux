@@ -14,7 +14,7 @@ use windows::Win32::Graphics::Gdi::{
     PS_SOLID, TRANSPARENT,
 };
 
-use crate::translatewin::layout::{max_scroll, rects, text_view_height};
+use crate::translatewin::layout::{LANG_OPTIONS, lang_picker_rects, max_scroll, rects, text_view_height};
 use crate::translatewin::model::Ui;
 use crate::gdi::fill_rect;
 use crate::translatewin::theme::{Theme, sc};
@@ -199,8 +199,10 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
         &ui.original,
         r.src_card.left + sc(16),
         r.src_card.top + sc(14),
+        // 正文区从卡片顶 +14 到按钮行 +104，可用约 86；
+        // 写 74 时 4 行中文（每行 20px）会被裁掉最后一行。
         w - 2 * r.src_card.left - sc(16),
-        sc(74),
+        sc(84),
         th.text,
         DT_LEFT | DT_WORDBREAK,
     );
@@ -224,6 +226,27 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
         r.copy_src.right + sc(4),
         r.copy_src.top,
         sc(40),
+        sc(28),
+        th.muted,
+        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+    );
+
+    // 「删换行」：PDF / 终端复制来的文本常被硬换行切碎，一键合并
+    icon(
+        hdc,
+        "\u{E8E4}",
+        &r.del_nl,
+        th.muted,
+        14,
+        ui.hot == crate::translatewin::layout::Hit::DeleteNewline,
+        th,
+    );
+    draw_text(
+        hdc,
+        "删换行",
+        r.del_nl.right + sc(4),
+        r.del_nl.top,
+        sc(60),
         sc(28),
         th.muted,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -305,9 +328,22 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
         th.muted,
         DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
+    // 目标语言：可点时先铺一层 hover 底，让用户知道这里能点
+    if ui.on_lang_change.is_some() && ui.hot == crate::translatewin::layout::Hit::OpenLangPicker {
+        round_rect(
+            hdc,
+            r.lang_dst.left,
+            r.lang_dst.top + sc(3),
+            r.lang_dst.right,
+            r.lang_dst.bottom - sc(3),
+            6,
+            th.hover,
+            th.hover,
+        );
+    }
     draw_text(
         hdc,
-        "简体中文",
+        &ui.target_lang,
         r.lang.right - sc(16) - sc(120),
         r.lang.top,
         sc(120),
@@ -315,6 +351,19 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
         th.text,
         DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
     );
+    // 可点时补一个下拉箭头，暗示有列表
+    if ui.on_lang_change.is_some() {
+        draw_text(
+            hdc,
+            "\u{25BE}",
+            r.lang.right - sc(14),
+            r.lang.top,
+            sc(12),
+            r.lang.bottom - r.lang.top,
+            th.muted,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
 
     // 译文卡
     round_rect(
@@ -329,12 +378,14 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
     );
     let mut head = ui.provider.clone();
     head.push_str(" 翻译");
+    // 字数：中文按字符数算（不是字节数），用户看到的是「多少字」
+    head.push_str(&format!(" · {} 字", ui.translated.chars().count()));
     draw_text(
         hdc,
         &head,
         r.dst_card.left + sc(16),
         r.dst_card.top + sc(12),
-        sc(200),
+        sc(320),
         sc(22),
         th.muted,
         DT_LEFT | DT_SINGLELINE,
@@ -437,6 +488,48 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
         th.muted,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
     );
+
+    // ── 语言列表（覆盖层，必须画在最后）────────────────────────────
+    //
+    // 画在所有内容之上：它是个临时浮层，被译文卡盖住就没法点了。
+    if ui.lang_picker_open && ui.on_lang_change.is_some() {
+        let items = lang_picker_rects(&r);
+        if let (Some((_, first)), Some((_, last))) = (items.first(), items.last()) {
+            round_rect(
+                hdc,
+                first.left,
+                first.top,
+                last.right,
+                last.bottom,
+                8,
+                th.card,
+                th.border,
+            );
+        }
+        for (i, rc) in &items {
+            if ui.lang_picker_hover == Some(*i) {
+                crate::gdi::fill_rect(
+                    hdc,
+                    rc.left + 1,
+                    rc.top,
+                    rc.right - 1,
+                    rc.bottom,
+                    th.hover,
+                );
+            }
+            let current = LANG_OPTIONS[*i] == ui.target_lang;
+            draw_text(
+                hdc,
+                LANG_OPTIONS[*i],
+                rc.left + sc(10),
+                rc.top,
+                rc.right - rc.left - sc(20),
+                rc.bottom - rc.top,
+                if current { th.accent } else { th.text },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+        }
+    }
 
     let _ = SelectObject(hdc, old_tr);
     let _ = DeleteObject(f_tr.into());
