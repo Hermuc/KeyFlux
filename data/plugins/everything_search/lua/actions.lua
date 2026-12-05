@@ -34,6 +34,9 @@ local ev_launched = false
 --- @return table probes
 function M.probe()
   return {
+    -- ⚠️ Lua 层**无法探测**命令框是否在跑（没有对应 API）。
+    -- 这个字段恒为 false，只影响 channel.summary() 的诊断文本，
+    -- 不再影响实际查询路径 —— 真正的通道选择见 M.refresh 里的 query_ipc 优先。
     bridge_ok = false,
     es_path = kf.config.get("esPath") or "",
     everything_path = kf.config.get("everythingPath") or "",
@@ -136,9 +139,19 @@ function M.refresh(query)
   -- 只取 rows 也能跑（Lua 丢弃多余返回值），但那样失败时只有一句
   -- 「查询失败」—— 用户不知道该等还是该去启动 Everything。
   -- err 与 AHK 的 ES_ERR_* 常量逐字相同。
-  local rows, err = kf.everything.query(query, M.MAX_RESULTS)
+  -- 🔴 优先走 0x40C 主通道（query_ipc，约 12ms），再回落 es.exe（约 130ms）。
+  --
+  -- 2026-12-05 自查发现：原来只用 kf.everything.query（es.exe 子进程），
+  -- 而 M.probe() 里的 `bridge_ok` 是**硬编码 false**，注释说的「三级回落」
+  -- 第 1 级从来没生效过 —— 通道判定永远落在 es/gui 上。
+  --
+  -- query_ipc 不可用时返回 (nil, "no-commandbox")，下面的重试逻辑会自然回落。
+  local rows, err
+  if type(kf.everything.query_ipc) == "function" then
+    rows, err = kf.everything.query_ipc(query, M.MAX_RESULTS)
+  end
   if rows == nil then
-    -- 第一次查询可能因为 Everything 刚启动还没连上 IPC 而失败。
+    -- 主通道不可用（命令框没起）或首次查询 Everything 还没连上 IPC。
     -- 重试一次，仍失败才放弃。
     rows, err = kf.everything.query(query, M.MAX_RESULTS)
     if rows == nil then

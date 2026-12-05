@@ -1,0 +1,19 @@
+{
+  "id": "appsearch",
+  "name": "应用搜索",
+  "nameEn": "App Search",
+  "version": "1.0.0",
+  "specVersion": 1,
+  "description": "输入 a 加应用名快速启动程序，如 a 微信、a code。搜开始菜单快捷方式与 Program Files 下的可执行文件。",
+  "author": "KeyFlux",
+  "entry": {
+    "kind": "lua",
+    "file": "main.lua"
+  },
+  "permissions": [
+    "run"
+  ],
+  "actionKeywords": ["a"],
+  "bundled": true,
+  "settings": []
+}

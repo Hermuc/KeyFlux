@@ -399,11 +399,31 @@ pub fn accept_check(text: &str, max_bytes: usize, collect_sensitive: bool) -> Re
     Ok(())
 }
 
-pub fn poll_and_record(
-    store: &mut kf_core::clipboard_history::store::ClipStore,
-    max_bytes: usize,
-    collect_sensitive: bool,
-) -> Option<kf_core::clipboard_history::ClipItem> {
+/// 一次「已通过全部过滤、等待入库」的决策。
+///
+/// # 为什么要把「决策」与「入库」拆开
+///
+/// 决策阶段会调用 Lua 插件回调（`kf.clipboard.on_policy`），而插件可能
+/// 反过来调 `kf.clipboard.*` 去读写历史。如果此时还持有全局 store 的锁，
+/// 就是**自死锁**（同一线程重复加非重入 Mutex）。
+///
+/// 所以拆成两步：
+///   1. [`poll_and_decide`]：读剪贴板 + 过滤 + 问插件 —— **不碰 store**
+///   2. [`record`]：拿着决策去入库 —— 持有 store 锁，**不碰 Lua**
+///
+/// 这个顺序是不变量，改代码时不要合并回去。
+pub struct ClipDecision {
+    /// 读到的内容与来源。
+    pub snap: ClipSnapshot,
+    /// 插件给出的分组（`AcceptWithGroup` 时非空）。
+    ///
+    /// 当前存储层没有「分组」字段，先保留：插件可以用它决定展示顺序，
+    /// 或将来接上分组存储。
+    pub group: Option<String>,
+}
+
+/// 第一阶段：读剪贴板、过滤、问插件。**不访问 store，不持有任何锁。**
+pub fn poll_and_decide(max_bytes: usize, collect_sensitive: bool) -> Option<ClipDecision> {
     let snap = poll(max_bytes, collect_sensitive)?;
 
     if let Err(reason) = accept_check(&snap.text, max_bytes, collect_sensitive) {
@@ -448,18 +468,30 @@ pub fn poll_and_record(
         return None;
     }
 
+    // 分组信息当前只做记录：存储层没有 group 字段（见 ClipDecision::group）。
+    let group = match &policy {
+        crate::luahost::ClipPolicy::AcceptWithGroup(g) => Some(g.clone()),
+        _ => None,
+    };
+    Some(ClipDecision { snap, group })
+}
+
+/// 第二阶段：把决策写进 store。**持有 store 锁，不调用 Lua。**
+///
+/// 返回入库后的条目；失败返回 `None`（调用方负责记日志）。
+pub fn record(
+    store: &mut kf_core::clipboard_history::store::ClipStore,
+    decision: ClipDecision,
+) -> Result<kf_core::clipboard_history::ClipItem, String> {
     let now = unix_now();
-    match store.upsert_with_source(&snap.text, now, snap.source.clone()) {
+    match store.upsert_with_source(&decision.snap.text, now, decision.snap.source.clone()) {
         Ok(outcome) => {
             // 🔴 只有入库成功才推进序号。被拒绝（超长/敏感）或入库失败时
             //    保持序号不变，下次轮询会重新尝试 —— 否则那份内容永久丢失。
-            advance_seen(snap.seq);
-            Some(outcome.item)
+            advance_seen(decision.snap.seq);
+            Ok(outcome.item)
         }
-        Err(e) => {
-            crate::hooklog::push(format!("    · [clip] 入库失败: {e}"));
-            None
-        }
+        Err(e) => Err(format!("{e}")),
     }
 }
 

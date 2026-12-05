@@ -163,11 +163,35 @@ pub fn list_plugin_dirs(root: &std::path::Path) -> Vec<String> {
         // 🔴 目录名与 manifest.id 必须一致 —— 引擎按 manifest.id 拼脚本路径，
         //    不一致时插件静默失败。镜像同步也跳过它，让问题在源头暴露。
         .filter(|e| dir_matches_manifest_id(&e.path()).is_ok())
+        // 🔴 只同步 **bundled**（官方随包）插件。
+        //
+        // 本模块文档第一行就写着「把 bundled（官方）插件同步进 <OutDir>/data/plugins」，
+        // 但 2026-12-05 之前这里**没有实现这个判定** —— 于是用户/探针插件
+        // （如 `zz_trans`，`bundled: false`）也被算进镜像，导致 `check-plugin-mirror` 报
+        // `missing in target: zz_trans` 的假红。
+        .filter(|e| is_bundled_plugin(&e.path()))
         .filter_map(|e| e.file_name().to_str().map(str::to_string))
         .filter(|name| is_valid_plugin_id(name))
         .collect();
     ids.sort();
     ids
+}
+
+/// 该插件目录是否声明 `"bundled": true`。
+///
+/// # 缺失字段按 `true` 处理
+///
+/// `bundled` 是后加的字段（早期清单没有）。把「缺失」当 `false` 会让
+/// **所有老插件突然退出镜像同步** —— 那是比假红严重得多的静默故障。
+/// 所以只有**显式** `false` 才排除。
+fn is_bundled_plugin(dir: &std::path::Path) -> bool {
+    let Ok(text) = fs::read_to_string(dir.join("plugin.json")) else {
+        return false; // 读不到清单的目录前面已被过滤掉, 这里只是兜底
+    };
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
+        return false;
+    };
+    v.get("bundled").and_then(|b| b.as_bool()).unwrap_or(true)
 }
 
 /// 目录名与 `plugin.json` 的 `id` 是否一致。

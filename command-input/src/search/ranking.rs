@@ -23,6 +23,7 @@
 //! 打分刻意做成**整数**：可复现、可单测、不依赖浮点平台差异。
 
 use super::ipc::Hit;
+use super::noise;
 
 /// 运行次数权重（每次 +20，封顶 100 次 ⇒ 上限 2000）。
 const W_RUN: i64 = 20;
@@ -39,6 +40,17 @@ const W_DEPTH: i64 = 30;
 const W_LEN: i64 = 5;
 /// 文件夹的轻惩罚：用户搜文件名时通常要的是文件。
 const W_DIR: i64 = 200;
+/// 落在噪声目录（`target` / `node_modules` / `.git` …）内的重罚。
+///
+/// 2026-12-05 实测：开启路径匹配后搜 `we-sync` 命中 7016 条，
+/// 排序后前 12 行有 **11 条** 是 `target\debug\.fingerprint\we-sync-<hash>`。
+/// 深度惩罚（每层 −30）压不住它们：这些路径深度 4-5 层只扣 120-150，
+/// 而 `W_SUBSTR` 给的 +400 足以让它们挤进前列。
+///
+/// 取 −2500：足以压过 `W_PREFIX`(+1500) 与任意 `run_count`(≤2000)，
+/// 但仍**低于** `W_EXACT`(+3000) —— 用户若真在 `target` 里找某个
+/// 名字完全一致的文件（如 `config.toml`），它仍可能排上来。
+const W_NOISE: i64 = 2500;
 
 /// 单个命中项的打分。`query` 必须已归一（小写、去首尾空白）。
 fn score(hit: &Hit, query: &str) -> i64 {
@@ -63,6 +75,13 @@ fn score(hit: &Hit, query: &str) -> i64 {
     s -= i64::try_from(hit.name.chars().count()).unwrap_or(0) * W_LEN;
     if hit.is_dir {
         s -= W_DIR;
+    }
+    // 噪声目录重罚。两个判定都要：
+    //   is_noise(path)       → 文件**在** target\debug 里面（如 .fingerprint\xxx）
+    //   is_noise_name(name)  → 条目**本身**就是 .git / target / node_modules
+    // 放在最后，语义上「先按匹配质量排，再把噪声整体沉底」。
+    if noise::is_noise(&hit.path) || noise::is_noise_name(&hit.name) {
+        s -= W_NOISE;
     }
     s
 }
@@ -205,6 +224,76 @@ mod tests {
         let mut v = vec![h("b", r"D:", false, 0), h("a", r"D:", false, 9)];
         rank(&mut v, "   ");
         assert_eq!(v[0].name, "b", "空查询不得重排");
+    }
+
+    #[test]
+    fn noise_dir_loses_to_clean_path() {
+        // 2026-12-05 实测场景：`we-sync` 搜出 7016 条，
+        // 前 12 行被 target\debug\.fingerprint 占满。
+        let clean = h("we-sync", r"D:\Repos", true, 0);
+        let noisy = h(
+            "we-sync-0f0a4364",
+            r"D:\Repos\we-sync\target\debug\.fingerprint",
+            true,
+            0,
+        );
+        assert!(
+            score(&clean, "we-sync") > score(&noisy, "we-sync"),
+            "干净路径必须压过 target 内的构建产物"
+        );
+    }
+
+    #[test]
+    fn noise_penalty_beats_run_count() {
+        // 即便噪声文件被打开过 100 次（+2000），也不该压过干净路径。
+        let clean = h("config.json", r"D:\app", false, 0);
+        let hot_noise = h("config.json", r"D:\app\node_modules\x", false, 100);
+        assert!(score(&clean, "config") > score(&hot_noise, "config"));
+    }
+
+    #[test]
+    fn exact_match_in_noise_still_can_win() {
+        // 但用户若真在 target 里找名字完全一致的文件，仍应可见：
+        // W_EXACT(+3000) > W_NOISE(-2500)。
+        let clean_substr = h("my-config.json", r"D:\app", false, 0);
+        let noise_exact = h("config", r"D:\app\target\debug", false, 0);
+        assert!(
+            score(&noise_exact, "config") > score(&clean_substr, "config"),
+            "噪声内的精确同名文件仍应压过干净路径的普通子串匹配"
+        );
+    }
+
+    #[test]
+    fn rank_puts_clean_paths_before_noise() {
+        let mut v = vec![
+            h(
+                "we-sync-aaa",
+                r"D:\Repos\we-sync\target\debug\.fingerprint",
+                true,
+                0,
+            ),
+            h(
+                "we-sync-bbb",
+                r"D:\Repos\we-sync\target\debug\build",
+                true,
+                0,
+            ),
+            h("we-sync", r"D:\Repos", true, 0),
+        ];
+        rank(&mut v, "we-sync");
+        assert_eq!(v[0].name, "we-sync", "干净路径必须排第 1");
+    }
+
+    #[test]
+    fn noise_dir_itself_is_penalized() {
+        // 搜 `we-sync` 时会列出 `D:\Repos\we-sync\.git` 与 `...\target`，
+        // 它们是噪声目录本身（path 不是噪声，name 才是）。
+        let git = h(".git", r"D:\Repos\we-sync", true, 0);
+        let src = h("src", r"D:\Repos\we-sync", true, 0);
+        assert!(
+            score(&src, "we-sync") > score(&git, "we-sync"),
+            ".git 目录本身必须被罚"
+        );
     }
 
     #[test]

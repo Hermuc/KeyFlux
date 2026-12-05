@@ -338,6 +338,15 @@ fn build_es_args(
         max.to_string(),
         // 只输出完整路径（一行一条），避免解析多列。
         "-full-path-and-name".to_string(),
+        // 连路径一起匹配 —— 与主通道（0x40C / IPC3 MATCH_PATH）保持一致。
+        //
+        // 2026-12-05 实测：`-p` **不增加耗时**（hexora 125ms→112ms、
+        // keyflux 113ms→115ms；ecopaste 107ms→200ms 只是因为要多返回 1000 条而非 3 条）。
+        //
+        // 为什么必须一致：两条通道对同一查询给出不同结果集，用户会看到
+        // 「搜索时好时坏」。实测 `keyfluxsource` 在回落通道 = 0 条、
+        // 主通道 = 2 条 —— 这类不一致必须消灭。
+        "-p".to_string(),
     ];
     if let Some(s) = sort {
         argv.extend(s.to_args());
@@ -840,6 +849,18 @@ mod tests {
         assert_eq!(c[1], kf_max().to_string());
     }
 
+    /// 回落通道必须带 `-p`，与主通道的 MATCH_PATH 保持一致。
+    ///
+    /// 守护的是「两条通道对同一查询给出同一结果集」——缺了 `-p`，
+    /// 路径关键词（如目录名）在回落时全部搜不到，用户看到「搜索时好时坏」。
+    #[test]
+    fn args_always_match_path() {
+        let a = build_es_args(1000, None, "ge");
+        assert!(a.contains(&"-p".to_string()), "回落通道必须带 -p：{a:?}");
+        // 加了 -p 也不能破坏「检索词在最后」这条铁律。
+        assert_eq!(a.last().unwrap(), "ge", "检索词必须仍是最后一个参数：{a:?}");
+    }
+
     fn kf_max() -> u32 {
         crate::esession::MAX_RESULTS
     }
@@ -935,7 +956,14 @@ mod tests {
     fn query_is_always_the_last_argument() {
         let a = build_es_args(100, None, "-- -setup");
         assert_eq!(a.last().unwrap(), "-- -setup");
-        assert_eq!(a.len(), 4, "-n/100/-full-path-and-name/检索词");
+        // 不硬编码个数：开关会增减（例如后来加的 -p），
+        // 唯一不变量是「检索词在最后、且恰好出现一次」。
+        assert_eq!(
+            a.iter().filter(|x| *x == "-- -setup").count(),
+            1,
+            "检索词只能出现一次：{a:?}"
+        );
+        assert!(!a[..a.len() - 1].contains(&"-- -setup".to_string()), "检索词之前不得有它");
 
         let b = build_es_args(100, None, "普通词");
         assert_eq!(b.last().unwrap(), "普通词");

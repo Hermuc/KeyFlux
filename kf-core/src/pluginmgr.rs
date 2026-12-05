@@ -282,6 +282,16 @@ pub struct PluginManifest {
     pub permissions: Vec<String>,
     /// HTTP host 白名单（manifest 的 `httpHosts`）。空 = 一个地址都不允许。
     pub http_hosts: Vec<String>,
+    /// 前缀路由关键字（manifest 的 `actionKeywords`）。**空 = 全局插件**。
+    ///
+    /// # 语义（对应 Flow Launcher 的 `ActionKeyword`）
+    ///
+    /// - 空：无前缀输入时参与检索（现有 `everything_search` 就是这种）。
+    /// - 非空：只有输入命中其中之一时才被调用，其余时候**完全不被调用**。
+    ///
+    /// 这解决了「多 provider 串行叠加延迟」：打 `=1+1` 时只跑计算器，
+    /// `everything_search` 根本不执行（见 `luahost::fire_query_callback`）。
+    pub action_keywords: Vec<String>,
 }
 
 impl PluginManifest {
@@ -292,7 +302,14 @@ impl PluginManifest {
             entry: Some(PluginEntry::default()),
             permissions: Vec::new(),
             http_hosts: Vec::new(),
+            action_keywords: Vec::new(),
         }
+    }
+
+    /// 设置前缀路由关键字。空列表 = 全局插件（默认）。
+    pub fn with_action_keywords(mut self, keywords: Vec<String>) -> Self {
+        self.action_keywords = keywords;
+        self
     }
 
     /// 设置 HTTP host 白名单。

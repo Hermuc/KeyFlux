@@ -290,8 +290,23 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
     // 不是键盘钩子回调里，所以同步执行是安全的。
     // 但插件若在回调里同步查 es.exe（约 130ms），会拖慢这一轮主循环 ——
     // 这一点已在 luahost 的 kf.suggest.on_query 文档里写明。
+    //
+    // 🔴 2026-12-05：插件可以对本轮结果「认领」（exclusive）。
+    //    典型是计算器：打 `=1+2` 时它 show「3」，而内置 Everything 查
+    //    字面串 `=1+2` 得到空列表 —— 两条链写同一个候选框，后写的赢，
+    //    用户会看到计算器结果被**空列表覆盖**。认领后跳过内置查询即可。
+    // 每轮先清空上一轮的插件候选动作 —— 否则插件这次没 show（例如
+    // 前缀已切走）时，回车会误用上一次残留的 `copy` 文本。
+    crate::luahost::clear_suggest_actions();
+    crate::luahost::clear_suggest_claimed();
     if let Some(err) = crate::luahost::fire_query_callback(&text) {
         crate::hooklog::push(format!("    · [lua] on_query 失败: {err}"));
+    }
+    if crate::luahost::take_suggest_claimed() {
+        // 插件已产出候选：本轮不走内置 Everything。
+        // 检索词仍已由 on_query_synced 记下，用户继续打字会重新判定。
+        drop(g);
+        return;
     }
 
     let query = s.query().to_string();
@@ -433,6 +448,9 @@ pub(crate) fn esearch_run_query(box_hwnd: HWND, query: &str) -> Vec<crate::searc
         kf_core::esession::MAX_RESULTS,
         ipc_sort.property,
         ipc_sort.descending,
+        // 路径匹配：Everything 的 MATCH_PATH 标志。开启后检索词也命中**目录名**，
+        // 实测 `hexora` 36 → 13853 条（385×）。代价是结果量暴涨，靠 ranking 排序收拢。
+        true,
     );
     // 🔴 桥失败要**记下原因**再回落 —— 它是首选通道，静默吞掉会让
     //    「搜索没结果」完全无从排查（SND_NODEFAULT 那类静默失败我们已经踩过）。
@@ -738,13 +756,68 @@ pub(crate) fn handle_esearch_key(vk: u16) -> bool {
 
 /// 打开当前高亮项。
 pub(crate) fn esearch_open_selected() {
+    // 先取当前高亮索引（插件动作与文件打开都要用）。
+    let sel = ESEARCH_SESSION
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.selected()))
+        .unwrap_or(0);
+
+    // 🔴 插件候选的自定义动作优先。
+    //
+    // 计算器（`=1+2`）投递的候选不是文件路径，走下面「打开文件」会在
+    // 路径校验处被拒（`1+2 = 3` 不是存在的路径）。插件在 `suggest.show`
+    // 的 item 里带 `copy` 字段时，这里把该文本写进剪贴板并收尾。
+    //
+    // 取走即清空（`take_suggest_action` 内部清表）—— 否则下一次打开
+    // 真实文件会误用上一次的残留动作。
+    if let Some(action) = crate::luahost::take_suggest_action(sel) {
+        use crate::luahost::SuggestAction;
+        let ok = match action {
+            SuggestAction::Copy(text) => {
+                let r = crate::winexec::write_clipboard_text(&text);
+                crate::hooklog::push(if r {
+                    format!("  · 插件动作：已复制 [{text}]")
+                } else {
+                    format!("  ! 插件动作：复制失败（剪贴板被占用？）[{text}]")
+                });
+                r
+            }
+            SuggestAction::Open { target, args } => {
+                // 用 ShellExecuteW 打开：URL → 浏览器，路径 → 关联程序。
+                // 与 `kf.run.program` 同一条通道（`winexec::shell_execute`，
+                // 见 winexec.rs:660 的文档「支持 .lnk / 文件夹 / 网址 / exe」）。
+                //
+                // `args` 走 lpParameters —— 进程结束插件靠它传 `/IM xxx /F`。
+                let r = match crate::winexec::shell_execute(&target, args.as_deref()) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        crate::hooklog::push(format!("    · 打开失败: {e}"));
+                        false
+                    }
+                };
+                crate::hooklog::push(if r {
+                    format!("  · 插件动作：已打开 [{target}]")
+                } else {
+                    format!("  ! 插件动作：打开失败 [{target}]")
+                });
+                r
+            }
+        };
+        // 与「打开文件」一致：执行成功就结束会话（命令框收起）。
+        if ok {
+            if let Ok(mut g) = ESEARCH_SESSION.lock() {
+                if let Some(s) = g.as_mut() {
+                    s.end();
+                }
+            }
+            let _ = crate::commandbox::hide();
+        }
+        return;
+    }
+
     // 取当前高亮项的 (路径, 是否文件夹)。
     let picked = {
-        let sel = ESEARCH_SESSION
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|s| s.selected()))
-            .unwrap_or(0);
         let h = ESEARCH_HITS.lock().ok();
         h.as_ref()
             .and_then(|h| h.get(sel))

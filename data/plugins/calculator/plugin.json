@@ -1,0 +1,19 @@
+{
+  "id": "calculator",
+  "name": "计算器",
+  "nameEn": "Calculator",
+  "version": "1.0.0",
+  "specVersion": 1,
+  "description": "在命令框输入 = 加算式直接算结果，如 =1+2*3。支持 + - * / % ^ 与括号，回车把结果复制到剪贴板。",
+  "author": "KeyFlux",
+  "entry": {
+    "kind": "lua",
+    "file": "main.lua"
+  },
+  "permissions": [
+    "clipboard"
+  ],
+  "actionKeywords": ["="],
+  "bundled": true,
+  "settings": []
+}

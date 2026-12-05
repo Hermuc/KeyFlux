@@ -1,0 +1,14 @@
+{
+  "id": "bookmarks",
+  "name": "书签搜索",
+  "nameEn": "Bookmark Search",
+  "version": "1.0.0",
+  "specVersion": 1,
+  "description": "输入 b 加关键词搜索浏览器书签，如 b github。支持 Chrome 与 Edge。",
+  "author": "KeyFlux",
+  "entry": { "kind": "lua", "file": "main.lua" },
+  "permissions": ["paths"],
+  "actionKeywords": ["b"],
+  "bundled": true,
+  "settings": []
+}

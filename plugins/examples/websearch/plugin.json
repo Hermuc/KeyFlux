@@ -1,0 +1,35 @@
+{
+  "id": "websearch",
+  "name": "网页搜索",
+  "nameEn": "Web Search",
+  "version": "1.0.0",
+  "specVersion": 1,
+  "description": "在命令框输入 g 加关键词直接搜网页，回车用浏览器打开。支持 Bing / Google / 百度 / 自定义。",
+  "author": "KeyFlux",
+  "entry": {
+    "kind": "lua",
+    "file": "main.lua"
+  },
+  "permissions": [
+    "settings"
+  ],
+  "actionKeywords": ["g"],
+  "bundled": true,
+  "settings": [
+    {
+      "key": "engine",
+      "type": "select",
+      "label": "搜索引擎",
+      "labelEn": "Search engine",
+      "default": "bing",
+      "options": [
+        { "value": "bing", "label": "Bing" },
+        { "value": "google", "label": "Google" },
+        { "value": "baidu", "label": "百度" },
+        { "value": "duckduckgo", "label": "DuckDuckGo" }
+      ],
+      "hint": "回车后用它打开搜索结果页。",
+      "hintEn": "Opens results in this search engine."
+    }
+  ]
+}

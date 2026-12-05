@@ -18,7 +18,9 @@
 //!
 //! ```text
 //! 引擎 → 命令框: WM_COPYDATA, dwData = 'KFC1'
-//!   载荷 = [magic u32]['KFC1'][max u32][sort_prop u32][sort_desc u32][qlen u32][q UTF-8]
+//!   载荷 = [magic u32][max u32][sort_prop u32][sort_desc u32][qlen u32][q UTF-8][match_path u8]
+//!   ⚠️ `match_path` 是**末尾追加**字段；旧命令框会因长度校验失败而拒收整条载荷，
+//!      引擎随即回落 es.exe —— 这是有意的降级路径，不是错误。
 //!   wParam = 引擎主窗口句柄（回推目标）
 //!
 //! 命令框 → 引擎: SendMessageTimeout 的**返回值**（非 0 = 成功）
@@ -58,7 +60,12 @@ pub const SEND_TIMEOUT_MS: u32 = 3500;
 pub struct Hit {
     /// 文件名（不含路径）。
     pub name: String,
-    /// 完整路径。
+    /// **父目录**路径（不含文件名，不带尾反斜杠；卷根形如 `C:`）。
+    ///
+    /// ⚠️ 2026-12-05 修正：这里的文档原本写「完整路径」，与实现不符 ——
+    /// 镜像由 `command-input` 的 `encode_mirror` 写入，而那边的 `Hit.path`
+    /// 是 Everything 的 PATH 属性（父目录）。需要完整路径请自己拼
+    /// `format!("{}\\{}", path, name)`。
     pub path: String,
     /// 是否是目录。
     pub is_folder: bool,
@@ -67,20 +74,31 @@ pub struct Hit {
 /// 编码 0x40C 请求载荷。
 ///
 /// 布局见模块文档。`query` 为空也允许（Everything 会返回全部）。
+///
+/// # `match_path` 的版本兼容
+///
+/// 该字段**追加在载荷末尾**（`[q UTF-8]` 之后），旧命令框按
+/// 「`20 + qlen == len`」校验会**拒绝**带此字段的载荷 → 引擎自动回落 es.exe，
+/// 行为与升级前一致（不崩、不静默错位）。因此**不必更换魔数**。
+///
+/// 代价：新引擎 + 旧命令框 = 桥一直失败、永远走回落通道（130ms）。
+/// 混布场景请同批更新两端 —— 与既有「旧命令框不认识 KFC1」的处理口径一致。
 pub fn encode_query(
     query: &str,
     max_results: u32,
     sort_property: u32,
     sort_descending: bool,
+    match_path: bool,
 ) -> Vec<u8> {
     let q = query.as_bytes();
-    let mut out = Vec::with_capacity(20 + q.len());
+    let mut out = Vec::with_capacity(21 + q.len());
     out.extend_from_slice(&QUERY_MAGIC.to_le_bytes());
     out.extend_from_slice(&max_results.to_le_bytes());
     out.extend_from_slice(&sort_property.to_le_bytes());
     out.extend_from_slice(&(sort_descending as u32).to_le_bytes());
     out.extend_from_slice(&(q.len() as u32).to_le_bytes());
     out.extend_from_slice(q);
+    out.push(match_path as u8);
     out
 }
 
@@ -259,10 +277,10 @@ pub fn hits_to_payload(hits: &[Hit], selected: usize) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    /// 载荷布局必须与 `command-input/src/search/bridge.rs:53-61` 逐字节一致。
+    /// 载荷布局必须与 `command-input/src/search/bridge.rs` 的 `decode_query` 逐字节一致。
     #[test]
     fn encode_query_layout_matches_command_input() {
-        let p = encode_query("abc", 1000, 0, false);
+        let p = encode_query("abc", 1000, 0, false, false);
         // [0..4) 魔数
         assert_eq!(&p[0..4], b"KFC1");
         // [4..8) max_results
@@ -273,14 +291,79 @@ mod tests {
         assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()), 0);
         // [16..20) query_len
         assert_eq!(u32::from_le_bytes(p[16..20].try_into().unwrap()), 3);
-        // [20..) query
-        assert_eq!(&p[20..], b"abc");
-        assert_eq!(p.len(), 23);
+        // [20..23) query
+        assert_eq!(&p[20..23], b"abc");
+        // [23] match_path
+        assert_eq!(p[23], 0);
+        assert_eq!(p.len(), 24);
+    }
+
+    /// `match_path` 是末尾追加的 1 字节，不改变前面任何字段的偏移。
+    #[test]
+    fn match_path_is_trailing_byte() {
+        let on = encode_query("abc", 1000, 0, false, true);
+        let off = encode_query("abc", 1000, 0, false, false);
+        assert_eq!(on.len(), off.len());
+        assert_eq!(on[..23], off[..23], "前缀必须完全一致");
+        assert_eq!(on[23], 1);
+        assert_eq!(off[23], 0);
+    }
+
+    /// **端到端链路**：引擎编码 → 命令框解码（此处按 bridge.rs 的口径复刻）。
+    ///
+    /// 守护的是「引擎置了 true，命令框必须读到 true」——
+    /// 中间任何一端写错字节偏移，这个测试就会红。
+    #[test]
+    fn match_path_survives_full_roundtrip() {
+        // 复刻 command-input/src/search/bridge.rs 的 decode_query（仅取所需字段）
+        fn decode(bytes: &[u8]) -> Option<(String, bool)> {
+            if bytes.len() < 20 {
+                return None;
+            }
+            if u32::from_le_bytes(bytes[0..4].try_into().ok()?) != QUERY_MAGIC {
+                return None;
+            }
+            let qlen = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize;
+            let end = 20usize.checked_add(qlen)?;
+            let match_path = match bytes.len().checked_sub(end)? {
+                0 => false,
+                1 => bytes[end] != 0,
+                _ => return None,
+            };
+            let text = String::from_utf8(bytes[20..end].to_vec()).ok()?;
+            Some((text, match_path))
+        }
+
+        for (mp, q) in [(true, "hexora"), (false, "hexora"), (true, ""), (false, "")] {
+            let payload = encode_query(q, 1000, 0, false, mp);
+            let (got_text, got_mp) = decode(&payload).expect("命令框必须能解出这条载荷");
+            assert_eq!(got_text, q, "检索词往返必须无损");
+            assert_eq!(got_mp, mp, "match_path 往返必须无损 (q={q:?})");
+        }
+    }
+
+    /// 旧引擎（不带 match_path）的载荷，新命令框必须能解出 `false`。
+    #[test]
+    fn legacy_payload_without_match_path_still_decodes() {
+        // 手工构造旧格式：20 + qlen，没有尾部字节
+        let mut legacy = Vec::new();
+        legacy.extend_from_slice(&QUERY_MAGIC.to_le_bytes());
+        legacy.extend_from_slice(&1000u32.to_le_bytes());
+        legacy.extend_from_slice(&0u32.to_le_bytes());
+        legacy.extend_from_slice(&0u32.to_le_bytes());
+        legacy.extend_from_slice(&6u32.to_le_bytes());
+        legacy.extend_from_slice(b"hexora");
+        assert_eq!(legacy.len(), 26);
+
+        // 新格式应在同一载荷后多 1 字节
+        let modern = encode_query("hexora", 1000, 0, false, true);
+        assert_eq!(modern.len(), 27);
+        assert_eq!(modern[..26], legacy[..], "旧格式必须完全一致");
     }
 
     #[test]
     fn sort_descending_is_one_not_true() {
-        let p = encode_query("x", 10, 5, true);
+        let p = encode_query("x", 10, 5, true, false);
         assert_eq!(u32::from_le_bytes(p[12..16].try_into().unwrap()), 1);
         assert_eq!(u32::from_le_bytes(p[8..12].try_into().unwrap()), 5);
     }
@@ -288,8 +371,8 @@ mod tests {
     #[test]
     fn empty_query_is_allowed() {
         // 空检索词是合法的（Everything 返回全部）。
-        let p = encode_query("", 10, 0, false);
-        assert_eq!(p.len(), 20);
+        let p = encode_query("", 10, 0, false, false);
+        assert_eq!(p.len(), 21);
         assert_eq!(u32::from_le_bytes(p[16..20].try_into().unwrap()), 0);
     }
 

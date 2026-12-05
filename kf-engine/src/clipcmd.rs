@@ -603,10 +603,8 @@ fn pump_messages() {
 /// 3. 最后发 Ctrl+V。
 ///
 /// 顺序反了（先写再登记）会有一个几毫秒的窗口，监听可能已经读到。
-#[expect(
-    dead_code,
-    reason = "预留：剪贴板浮层的粘贴动作，UI 接线前无调用者（T57 剪贴板模块后续）"
-)]
+// 调用方：`kf.clipboard.paste`（Lua 插件层的粘贴动作）。
+// 插件 `clipboard` 选中条目后调它完成「写回 + 抑制回环 + Ctrl+V」三步。
 pub fn paste(text: &str) -> bool {
     paste_with(text, true)
 }

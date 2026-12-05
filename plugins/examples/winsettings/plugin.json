@@ -1,0 +1,14 @@
+{
+  "id": "winsettings",
+  "name": "系统设置",
+  "nameEn": "Windows Settings",
+  "version": "1.0.0",
+  "specVersion": 1,
+  "description": "输入 s 加关键词快速打开 Windows 设置页，如 s 电源、s wifi、s 显示。",
+  "author": "KeyFlux",
+  "entry": { "kind": "lua", "file": "main.lua" },
+  "permissions": [],
+  "actionKeywords": ["s"],
+  "bundled": true,
+  "settings": []
+}

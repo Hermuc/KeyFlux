@@ -63,7 +63,7 @@ use crate::config;
 use crate::easing::accelerate_decelerate;
 use crate::geometry;
 use crate::render::{BackendError, FrameState, RenderBackend};
-use crate::results::RowStyle;
+use crate::results::{Item, RowStyle};
 use crate::skin::{self, Rgb};
 use crate::win::resources;
 
@@ -94,6 +94,14 @@ const LIST_NOTE_FORMAT: DRAW_TEXT_FORMAT = DRAW_TEXT_FORMAT(
 /// 屏幕上一条备注都画不出来。**度量与绘制必须是两套格式位**, 别为省常量合并。
 const LIST_MEASURE_FORMAT: DRAW_TEXT_FORMAT =
     DRAW_TEXT_FORMAT(DT_SINGLELINE.0 | DT_NOPREFIX.0 | DT_CALCRECT.0);
+
+/// 分段绘制格式: **不带省略号**。
+///
+/// 🔴 分段高亮时每段单独量宽再画, 若带 `DT_END_ELLIPSIS`, 每段都会被**独立**省略
+///    —— 「KeyFlux」会变成「KeyF...」后面再接「lux.exe」。
+///    省略行为只保留在「无命中」的整串绘制路径里。
+const LIST_SEGMENT_FORMAT: DRAW_TEXT_FORMAT =
+    DRAW_TEXT_FORMAT(DT_SINGLELINE.0 | DT_VCENTER.0 | DT_NOPREFIX.0);
 
 /// 常规字重 (FW_NORMAL = 400; 查询区用 FW_BOLD 与其分层)。
 const FW_NORMAL: i32 = 400;
@@ -270,6 +278,9 @@ pub struct GdiBackend {
     list_text_color: COLORREF,
     /// 结果行副标题 (路径) 色 COLORREF (主文字色向面板内容色混 45%, Flow 灰)
     list_sub_color: COLORREF,
+    /// 匹配片段高亮色 COLORREF (取 skin::list_accent_color, 与选中条同色系)。
+    /// 只用于标题里命中检索词的那几段 —— 让用户一眼看出「为什么这条被搜到」。
+    list_highlight_color: COLORREF,
     /// 系统文件图标缓存 (按路径; 见 `shell_icon` 模块解耦注)
     icons: IconCache,
     res: Option<Resources>,
@@ -290,6 +301,7 @@ impl GdiBackend {
             search_text_color: COLORREF(0),
             list_text_color: COLORREF(0),
             list_sub_color: COLORREF(0),
+            list_highlight_color: COLORREF(0),
             icons: IconCache::new(),
             res: None,
             frame_full: Vec::new(),
@@ -679,8 +691,12 @@ impl GdiBackend {
         }
     }
 
-    /// 查询区文字: 显示层大写化 + 逐字形固定步距 (pitch = 4×网格步距 DIP) 水平居中于
-    /// 各单元格、整串以查询区中心为轴、垂直居中 (原版活体排版定案)。
+    /// 查询区文字: 逐字形固定步距 (pitch = 4×网格步距 DIP) 水平居中于各单元格、
+    /// 整串以查询区中心为轴、垂直居中 (原版活体排版定案)。
+    ///
+    /// 大小写: **常态**在显示层整体大写化 (`CharUpperW`, 原版观感 `abc` → `A B C`);
+    /// **搜索模式**保留真实大小写 —— 判据与 `inputcase::display_force_upper` 同源,
+    /// 否则 Shift 切出的大写与默认小写在屏幕上是同一个样子, 输入大小写不可见。
     fn draw_query_text(&self, hdc: HDC, state: &FrameState, res: &Resources, rect: &RECT) {
         let mut units: Vec<u16> = state.text.to_vec();
         if units.is_empty() {
@@ -706,15 +722,18 @@ impl GdiBackend {
                 geometry::text_pitch_px(state.dpi),
             )
         };
-        // SAFETY: hdc 为调用方传入的有效 DIB DC; font 有效 (常态/搜索态二选一); units 为本地 Vec, CharUpperW 前已 push(0) 保证 NUL 结尾且独占可变; 退出前还原字体。
+        // SAFETY: hdc 为调用方传入的有效 DIB DC; font 有效 (常态/搜索态二选一); units 为本地 Vec, 仅在大写化分支内 push(0) 保证 NUL 结尾且独占可变; 退出前还原字体。
         unsafe {
             let old = SelectObject(hdc, HGDIOBJ(font.0));
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, color);
-            // 显示层大写化 (原版观感 'abc'→'A B C', CharUpperW 同源; NUL 结尾就地变换)
-            units.push(0);
-            CharUpperW(PWSTR(units.as_mut_ptr()));
-            units.pop();
+            // 显示层大写化 (原版观感 'abc'→'A B C', CharUpperW 同源; NUL 结尾就地变换)。
+            // 搜索模式关闭: 归一化后的大小写必须看得见, 否则默认小写与 Shift 大写同为大写。
+            if crate::inputcase::display_force_upper(state.search_mode) {
+                units.push(0);
+                CharUpperW(PWSTR(units.as_mut_ptr()));
+                units.pop();
+            }
             // 码元 → 字形单元 (代理对两码元并作一格)
             let mut cells: Vec<(usize, usize)> = Vec::new(); // (start, len)
             let mut i = 0usize;
@@ -891,6 +910,146 @@ impl GdiBackend {
         }
     }
 
+    /// 画标题, 并把**命中检索词**的片段用高亮色。
+    ///
+    /// # 为什么分段画而不是改字符串
+    ///
+    /// `DrawTextW` 一次只能设一种颜色。要让部分文字变色, 只能拆成多次调用、
+    /// 各自 `SetTextColor`。代价是要自己算 x 偏移。
+    ///
+    /// # 防御: 分段总宽与整串宽偏差过大时回退
+    ///
+    /// 字距(kerning)会让「分段和」与「整串宽」有几个像素差, 正常不可见;
+    /// 但口径若真错(格式位不同/字体异常), 累加会把文字推出右缘、与下一段重叠。
+    /// 所以偏差超过 2px 就**静默回退整串绘制** —— 宁可没有高亮, 也不能让标题糊掉。
+    unsafe fn paint_title_highlighted(
+        &self,
+        hdc: HDC,
+        state: &FrameState,
+        item: &Item,
+        rect: RECT,
+    ) {
+        let query = String::from_utf16_lossy(state.text);
+        let spans = crate::search::highlight::spans(&item.title, &query);
+
+        // 无命中 → 走原路径(整串一次画, 保留省略号行为)。
+        if spans.is_empty() {
+            let mut u: Vec<u16> = item.title.encode_utf16().collect();
+            if u.is_empty() {
+                return;
+            }
+            let mut r = rect;
+            DrawTextW(hdc, &mut u, &mut r, LIST_TITLE_FORMAT);
+            return;
+        }
+
+        let chars: Vec<char> = item.title.chars().collect();
+
+        // 整串宽度作为上界。
+        let mut whole = RECT {
+            left: 0,
+            top: rect.top,
+            right: 0,
+            bottom: rect.bottom,
+        };
+        let mut whole_u: Vec<u16> = item.title.encode_utf16().collect();
+        DrawTextW(hdc, &mut whole_u, &mut whole, LIST_MEASURE_FORMAT);
+        let whole_w = (whole.right - whole.left).max(0);
+
+        // 切成 [普通][高亮][普通]… 段。
+        let mut segs: Vec<(std::ops::Range<usize>, bool)> = Vec::new();
+        let mut pos = 0usize;
+        for sp in &spans {
+            let start = sp.start.min(chars.len());
+            let end = sp.end.min(chars.len());
+            if pos < start {
+                segs.push((pos..start, false));
+            }
+            if start < end {
+                segs.push((start..end, true));
+            }
+            pos = end;
+        }
+        if pos < chars.len() {
+            segs.push((pos..chars.len(), false));
+        }
+
+        let mut total = 0i32;
+        for (r, _) in &segs {
+            total += Self::measure_segment(hdc, &chars[r.clone()], rect);
+        }
+        if (total - whole_w).abs() > 2 {
+            // 静默回退: 内部保护, 不是用户可行动的故障。
+            let mut r = rect;
+            let mut u: Vec<u16> = item.title.encode_utf16().collect();
+            DrawTextW(hdc, &mut u, &mut r, LIST_TITLE_FORMAT);
+            return;
+        }
+
+        let mut x = rect.left;
+        for (r, hl) in &segs {
+            let color = if *hl {
+                self.list_highlight_color
+            } else {
+                self.list_text_color
+            };
+            x += self.paint_segment(hdc, &chars[r.clone()], x, rect, color);
+        }
+    }
+
+    /// 只量一段的像素宽度(不绘制)。自由函数: 不读 self, 便于单测。
+    unsafe fn measure_segment(hdc: HDC, chars: &[char], box_: RECT) -> i32 {
+        if chars.is_empty() {
+            return 0;
+        }
+        let s: String = chars.iter().collect();
+        let mut u: Vec<u16> = s.encode_utf16().collect();
+        let mut m = RECT {
+            left: 0,
+            top: box_.top,
+            right: 0,
+            bottom: box_.bottom,
+        };
+        DrawTextW(hdc, &mut u, &mut m, LIST_MEASURE_FORMAT);
+        (m.right - m.left).max(0)
+    }
+
+    /// 画一段文字, 返回它占用的像素宽度。
+    unsafe fn paint_segment(
+        &self,
+        hdc: HDC,
+        chars: &[char],
+        x: i32,
+        box_: RECT,
+        color: COLORREF,
+    ) -> i32 {
+        if chars.is_empty() {
+            return 0;
+        }
+        let s: String = chars.iter().collect();
+        let mut u: Vec<u16> = s.encode_utf16().collect();
+        // DrawTextW 会改缓冲区, 用 clone 保留原串。
+        let mut m = RECT {
+            left: 0,
+            top: box_.top,
+            right: 0,
+            bottom: box_.bottom,
+        };
+        let mut probe = u.clone();
+        DrawTextW(hdc, &mut probe, &mut m, LIST_MEASURE_FORMAT);
+        let w = (m.right - m.left).max(0);
+        let mut d = RECT {
+            left: x,
+            top: box_.top,
+            right: x + w + 2,
+            bottom: box_.bottom,
+        };
+        let prev = SetTextColor(hdc, color);
+        DrawTextW(hdc, &mut u, &mut d, LIST_SEGMENT_FORMAT);
+        SetTextColor(hdc, prev);
+        w
+    }
+
     /// 单行内容 (draw_results / repaint_rows 共用): 选中底 + 强调条 + 图标 +
     /// 标题/副标题双行 (或无路径时的单行提示)。调用方保证字体/文字色已选入。
     // SAFETY: 调用方须传入有效的 DIB DC (hdc) 与有效的 res 资源集合, 且已按契约选入标题/副标题字体与文字色; 本函数只绘制, 不获取/释放句柄。
@@ -971,16 +1130,16 @@ impl GdiBackend {
         }
         let text_left = icon_left + lay.icon_sz + lay.icon_gap;
 
-        // 标题 (上行, 主文字色): 文件名含后缀, 上半带垂直居中
-        let mut tu: Vec<u16> = item.title.encode_utf16().collect();
-        if !tu.is_empty() {
-            let mut tr = RECT {
+        // 标题 (上行, 主文字色): 文件名含后缀, 上半带垂直居中。
+        // 命中检索词的片段用高亮色 —— 让用户看出「为什么这条被搜到」。
+        if !item.title.is_empty() {
+            let tr = RECT {
                 left: text_left,
                 top: top + 2,
                 right: lay.text_right.max(text_left + 1),
                 bottom: top + row_h / 2 + 2,
             };
-            DrawTextW(hdc, &mut tu, &mut tr, LIST_TITLE_FORMAT);
+            self.paint_title_highlighted(hdc, state, item, tr);
         }
         // 副标题 (下行, 灰): 完整路径, 下半带垂直居中, 路径省略保留首尾
         let mut su: Vec<u16> = item.subtitle.encode_utf16().collect();
@@ -1195,6 +1354,8 @@ impl RenderBackend for GdiBackend {
         self.text_color = COLORREF(skin::query_text_color(state.skin).as_colorref());
         self.search_text_color = COLORREF(skin::search_text_color(state.skin).as_colorref());
         self.list_text_color = self.text_color; // 结果行标题与查询区同色 (留独立字段便于后续分层)
+                                                // 高亮色取选中条强调色 —— 同一色系，视觉上「高亮」与「选中」是亲戚不是敌人。
+        self.list_highlight_color = COLORREF(skin::list_accent_color(state.skin).as_colorref());
         self.list_sub_color = COLORREF(skin::list_sub_color(state.skin).as_colorref());
         let res = Self::create_resources(state)?;
         let plan = res.plan.clone();
@@ -1322,5 +1483,109 @@ impl GdiBackend {
                 let _ = SetWindowRgn(self.hwnd, Some(rgn), true);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 🔴 **分段绘制的核心正确性**: 各段宽度之和必须约等于整串宽度。
+    ///
+    /// # 这条守的是什么
+    ///
+    /// 高亮标题是「把一串拆成多段、逐段量宽累加 x 偏移再分别 DrawTextW」。
+    /// 如果量宽口径与整串不一致(例如用了不同格式位), 累加出的 x 会偏,
+    /// 表现为**相邻两段重叠**或**中间出现缝隙** —— 而代码看起来完全正常。
+    ///
+    /// kerning 会让两者有几个像素差, 所以断言用容差而非相等。
+    /// 生产代码容差是 2px, 这里放宽到 4px 以容纳不同 DPI/字体,
+    /// 但仍能抓住「口径完全错」这类量级问题。
+    #[test]
+    #[cfg(windows)]
+    fn segmented_width_matches_whole() {
+        unsafe {
+            let screen = GetDC(None);
+            assert!(!screen.0.is_null(), "GetDC 失败");
+            let dc = CreateCompatibleDC(Some(screen));
+            assert!(!dc.0.is_null(), "CreateCompatibleDC 失败");
+
+            let font = create_test_font(18);
+            let prev = SelectObject(dc, HGDIOBJ(font.0));
+
+            let box_ = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 20,
+            };
+            // 模拟「keyflux 高亮 + .exe 普通」的两段切分。
+            let whole: Vec<char> = "keyflux.exe".chars().collect();
+            let seg1: Vec<char> = "keyflux".chars().collect();
+            let seg2: Vec<char> = ".exe".chars().collect();
+
+            let w_whole = measure_whole(dc, &whole, box_);
+            let w_sum = GdiBackend::measure_segment(dc, &seg1, box_)
+                + GdiBackend::measure_segment(dc, &seg2, box_);
+
+            assert!(w_whole > 0, "整串宽度应大于 0 (字体没选进去?)");
+            assert!(
+                (w_whole - w_sum).abs() <= 4,
+                "分段和 {w_sum} 与整串 {w_whole} 相差过大 —— 量宽口径不一致, 会导致高亮文字重叠"
+            );
+
+            // 中文场景: 分段口径必须同样自洽。
+            let cjk: Vec<char> = "测试文件".chars().collect();
+            let c1: Vec<char> = "测试".chars().collect();
+            let c2: Vec<char> = "文件".chars().collect();
+            let cw = measure_whole(dc, &cjk, box_);
+            let cs = GdiBackend::measure_segment(dc, &c1, box_)
+                + GdiBackend::measure_segment(dc, &c2, box_);
+            assert!(cw > 0);
+            assert!((cw - cs).abs() <= 4, "中文分段和 {cs} 与整串 {cw} 不一致");
+
+            SelectObject(dc, prev);
+            let _ = DeleteObject(HGDIOBJ(font.0));
+            let _ = DeleteDC(dc);
+            ReleaseDC(None, screen);
+        }
+    }
+
+    /// 量整串(与 `measure_segment` 同格式位, 保证对比公平)。
+    unsafe fn measure_whole(dc: HDC, chars: &[char], box_: RECT) -> i32 {
+        let s: String = chars.iter().collect();
+        let mut u: Vec<u16> = s.encode_utf16().collect();
+        let mut m = RECT {
+            left: 0,
+            top: box_.top,
+            right: 0,
+            bottom: box_.bottom,
+        };
+        DrawTextW(dc, &mut u, &mut m, LIST_MEASURE_FORMAT);
+        (m.right - m.left).max(0)
+    }
+
+    /// 造一个测试字体 (系统已装的字体都行, 只要量宽自洽)。
+    unsafe fn create_test_font(height: i32) -> HFONT {
+        use windows::Win32::Graphics::Gdi::{
+            CreateFontW, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, FF_DONTCARE,
+            OUT_DEFAULT_PRECIS,
+        };
+        CreateFontW(
+            height,
+            0,
+            0,
+            0,
+            FW_NORMAL,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            FF_DONTCARE.0 as u32,
+            windows::core::w!("Segoe UI"),
+        )
     }
 }

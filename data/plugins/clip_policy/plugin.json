@@ -1,0 +1,47 @@
+{
+  "id": "clip_policy",
+  "name": "剪贴板收录规则",
+  "nameEn": "Clipboard Policy",
+  "version": "1.0.0",
+  "specVersion": 1,
+  "description": "决定哪些剪贴板内容入库、归到哪个分组。引擎负责监听与窗口，本插件只提供规则：可排除指定应用（密码管理器等）与指定前缀的内容，也可按来源应用分组。",
+  "author": "KeyFlux",
+  "entry": {
+    "kind": "lua",
+    "file": "main.lua"
+  },
+  "permissions": [
+    "clipboard",
+    "settings"
+  ],
+  "bundled": true,
+  "settings": [
+    {
+      "key": "excludeApps",
+      "type": "text",
+      "label": "不记录这些应用（逗号分隔）",
+      "labelEn": "Excluded apps (comma separated)",
+      "default": "KeePass.exe,1Password.exe,Bitwarden.exe",
+      "hint": "按来源应用的可执行文件名排除，多个用英文逗号分隔。密码管理器建议保留。",
+      "hintEn": "Exclude by source executable name, comma separated."
+    },
+    {
+      "key": "excludePatterns",
+      "type": "text",
+      "label": "不记录这些前缀（逗号分隔）",
+      "labelEn": "Excluded prefixes (comma separated)",
+      "default": "",
+      "hint": "内容以任一前缀开头时不入库，多个用英文逗号分隔。",
+      "hintEn": "Skip content starting with any prefix, comma separated."
+    },
+    {
+      "key": "groupByApp",
+      "type": "bool",
+      "label": "按来源应用分组",
+      "labelEn": "Group by app",
+      "default": "false",
+      "hint": "开启后历史列表按来源应用分组，而不是按日期。",
+      "hintEn": "Group history by source app instead of by date."
+    }
+  ]
+}

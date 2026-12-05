@@ -9,6 +9,7 @@
 //!     - `textbuf`   文本状态机 (R17/R22)
 //!     - `geometry`  R11/R13/R28 几何公式 (截断取整; 闭环单测 925/200/497/300)
 //!     - `easing`    R15 Accelerate-Decelerate 0.5/0.5
+//!     - `inputcase` 搜索模式下的字母大小写归一化（忽略 CapsLock，只看 Shift）
 //!     - `protocol`  R14-R19/R22 事件分派状态机 (AppEvent → Command)
 //!     - `results`   结果列表面板模型 + 0x406 载荷编解码 (命令框向下延伸的列表状态)
 //!     - `compose`   逐像素合成数学 (白边/填充/阴影 → 预乘 RGBA)
@@ -31,6 +32,7 @@ pub mod compose;
 pub mod config;
 pub mod easing;
 pub mod geometry;
+pub mod inputcase;
 pub mod protocol;
 pub mod render;
 pub mod results;

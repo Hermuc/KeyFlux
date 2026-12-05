@@ -47,6 +47,8 @@ pub struct QueryReq {
     /// IPC3 排序属性 ID (0=名称; 引擎侧镜像 Everything GUI 的当前排序)。
     pub sort_property: u32,
     pub sort_descending: bool,
+    /// 是否连路径一起匹配。缺省 `false` —— 旧引擎不带该字段。
+    pub match_path: bool,
     pub text: String,
 }
 
@@ -58,8 +60,18 @@ pub struct QueryReq {
 ///   [12..16) sort_descending u32 (0/1)
 ///   [16..20) query_len u32
 ///   [20..)   query UTF-8
+///   [20+qlen] match_path u8      ← 可选 (旧引擎不带)
 /// ```
 /// 任何结构问题返回 `None` (调用方忽略该消息, 绝不让对端数据带崩命令框)。
+///
+/// # `match_path` 的兼容策略
+///
+/// 新引擎在 query 之后多带 1 字节。这里**同时接受两种长度**:
+/// - `20 + qlen`          → 旧引擎, `match_path = false`
+/// - `20 + qlen + 1`      → 新引擎, 读该字节 (`!= 0`)
+///
+/// 其余长度一律拒收。这样**新命令框可以配旧引擎**（降级为不匹配路径），
+/// 而旧命令框配新引擎会整条拒收 → 引擎回落 es.exe（见 searchbridge.rs 注释）。
 pub fn decode_query(bytes: &[u8]) -> Option<QueryReq> {
     if bytes.len() < 20 || bytes.len() > 64 * 1024 {
         return None;
@@ -72,14 +84,19 @@ pub fn decode_query(bytes: &[u8]) -> Option<QueryReq> {
     let sort_property = u32::from_le_bytes(bytes[8..12].try_into().ok()?);
     let sort_descending = u32::from_le_bytes(bytes[12..16].try_into().ok()?) != 0;
     let qlen = u32::from_le_bytes(bytes[16..20].try_into().ok()?) as usize;
-    if 20 + qlen != bytes.len() {
-        return None;
-    }
-    let text = String::from_utf8(bytes[20..].to_vec()).ok()?;
+    let end = 20usize.checked_add(qlen)?;
+    // 只接受「不带 match_path」或「带 1 字节 match_path」两种长度。
+    let match_path = match bytes.len().checked_sub(end)? {
+        0 => false,
+        1 => bytes[end] != 0,
+        _ => return None,
+    };
+    let text = String::from_utf8(bytes[20..end].to_vec()).ok()?;
     Some(QueryReq {
         max_results,
         sort_property,
         sort_descending,
+        match_path,
         text,
     })
 }
@@ -210,7 +227,8 @@ impl Bridge {
             text: req.text.clone(),
             offset: 0,
             max_results: req.max_results,
-            match_path: false,
+            // 由引擎决定（新引擎置 true）；旧引擎不带该字段 → false，行为不变。
+            match_path: req.match_path,
             sort_property: req.sort_property,
             sort_descending: req.sort_descending,
         };
@@ -338,9 +356,34 @@ mod tests {
                 max_results: 300,
                 sort_property: 5,
                 sort_descending: true,
+                // 旧引擎不带 match_path 字节 → 缺省 false
+                match_path: false,
                 text: "ab".into(),
             }
         );
+    }
+
+    /// 新引擎在 query 之后多带 1 字节 match_path —— 必须被正确读出。
+    #[test]
+    fn decode_query_accepts_trailing_match_path() {
+        let mut b = Vec::new();
+        b.extend_from_slice(&QUERY_MAGIC.to_le_bytes());
+        b.extend_from_slice(&300u32.to_le_bytes());
+        b.extend_from_slice(&5u32.to_le_bytes());
+        b.extend_from_slice(&1u32.to_le_bytes());
+        b.extend_from_slice(&2u32.to_le_bytes());
+        b.extend_from_slice(b"ab");
+        b.push(1); // match_path = true
+        let req = decode_query(&b).expect("decode");
+        assert!(req.match_path);
+        assert_eq!(req.text, "ab");
+
+        // 同一载荷把末字节改成 0 → false，其余字段不变
+        let mut b2 = b.clone();
+        *b2.last_mut().unwrap() = 0;
+        let req2 = decode_query(&b2).expect("decode");
+        assert!(!req2.match_path);
+        assert_eq!(req2.text, "ab");
     }
 
     #[test]
@@ -355,6 +398,16 @@ mod tests {
         b.extend_from_slice(&0u32.to_le_bytes()); // len=0 但总长 > 20
         b.extend_from_slice(&[0u8; 5]);
         assert!(decode_query(&b).is_none());
+
+        // 尾部多余字节 > 1 必须拒收（只有 0 或 1 字节的尾部是合法的）
+        let mut c = Vec::new();
+        c.extend_from_slice(&QUERY_MAGIC.to_le_bytes());
+        c.extend_from_slice(&1u32.to_le_bytes());
+        c.extend_from_slice(&0u32.to_le_bytes());
+        c.extend_from_slice(&0u32.to_le_bytes());
+        c.extend_from_slice(&0u32.to_le_bytes());
+        c.extend_from_slice(&[1u8, 0u8]); // 2 字节尾部
+        assert!(decode_query(&c).is_none(), "尾部 2 字节应拒收");
     }
 
     #[test]

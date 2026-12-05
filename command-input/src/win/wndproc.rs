@@ -22,7 +22,7 @@
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_SHIFT};
 use windows::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, GetSystemMetrics, GetWindowLongPtrW, PeekMessageW, PostMessageW,
     PostQuitMessage, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
@@ -85,6 +85,24 @@ macro_rules! frame_state {
             search_mode: $shell.state.badge.is_some(),
         }
     };
+}
+
+/// 当前 Shift 是否按下。
+///
+/// # 为什么用 `GetKeyState` 而不是 `GetAsyncKeyState`
+///
+/// 本函数在窗口过程里处理 `WM_CHAR`，此时该按键消息已从本线程的消息队列取出，
+/// `GetKeyState` 返回的正是**与本条消息对应**的同步状态。
+/// `GetAsyncKeyState` 是全局异步查询 —— 快速输入时可能读到「键已抬起」，
+/// 于是 Shift+a 偶发变成 a。
+///
+/// # 为什么只看高位
+///
+/// `GetKeyState` 返回值 < 0 表示「按下」（最高位为 1），>= 0 表示抬起。
+/// 低位是 CapsLock/NumLock 那种「开关状态」，对 Shift 无意义。
+fn shift_is_down() -> bool {
+    // SAFETY: GetKeyState 只查询当前线程的按键状态，无指针参数、无副作用。
+    unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 }
 }
 
 /// WM_CREATE: R11 几何一次定案 (R12: 之后不再查询); 列表可视行数按屏幕收敛。
@@ -593,7 +611,30 @@ pub(crate) unsafe extern "system" fn wndproc(
         config::APP_CANCEL => dispatch_event(shell, hwnd, AppEvent::CancelHide),
         // R17: WM_CHAR = 唯一文本写入通道; wParam 低 16 位 = 码元; lParam 无语义不读
         config::WM_CHAR_VAL => {
-            dispatch_event(shell, hwnd, AppEvent::Char((wparam.0 & 0xFFFF) as u16))
+            let ch = (wparam.0 & 0xFFFF) as u16;
+            // 搜索模式下忽略 CapsLock：英文字母大小写只由 Shift 决定。
+            //
+            // 判据只有一条：`badge.is_some()` —— 徽标在显 = 搜索模式
+            // （与 `frame_state!` :85 同一判据；引擎在 `Intent::EnterSearch` 时发 0x40A）。
+            //
+            // 🔴 这里**不要**再加 `!composing` 之类的附加条件。
+            //    2026-12-05 第一次实现曾加过它并以为它是故障点；随后用 `%TEMP%` 诊断
+            //    日志实测到 `composing=false` 且 `out` 已是小写 —— **该推断被推翻**。
+            //    当时「看起来仍是大写」的真因在绘制层：`backend_gdi::draw_query_text`
+            //    无条件 `CharUpperW`，把输入文本整体大写后逐字排布。现已按搜索模式关闭。
+            //    另外 `normalize_search_char` 只动 ASCII 字母，中文/日文码元（0x4E2D 等）
+            //    本来就不在 A-Z/a-z 区间、会原样返回，不需要 IME 保护。
+            //
+            // 非搜索模式：`badge` 为 None ⇒ `ch` 原样进 `AppEvent::Char`，
+            // 行为与改动前逐字节一致。
+            let badge_on = shell.state.badge.is_some();
+            let shift = shift_is_down();
+            let out = if badge_on {
+                crate::inputcase::normalize_search_char(ch, shift)
+            } else {
+                ch
+            };
+            dispatch_event(shell, hwnd, AppEvent::Char(out))
         }
 
         // ---- 2026-10-04 协议扩展 (Rust 版自有; 中文检索读回/激活/组合态) ----

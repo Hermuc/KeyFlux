@@ -1,0 +1,48 @@
+{
+  "id": "clipboard",
+  "name": "剪贴板历史",
+  "nameEn": "Clipboard History",
+  "version": "1.0.0",
+  "specVersion": 1,
+  "description": "记录剪贴板历史并提供可视化选择器。可按类型筛选、搜索、置顶、删除，选中即粘贴回原窗口。",
+  "author": "KeyFlux",
+  "entry": {
+    "kind": "lua",
+    "file": "main.lua"
+  },
+  "permissions": [
+    "selection",
+    "settings"
+  ],
+  "provides": {
+    "actions": [
+      {
+        "id": "show",
+        "label": "剪贴板历史",
+        "labelEn": "Clipboard history",
+        "kind": "plugin"
+      }
+    ]
+  },
+  "bundled": true,
+  "settings": [
+    {
+      "key": "maxCount",
+      "type": "number",
+      "label": "最多保留条数",
+      "labelEn": "Max entries",
+      "default": "500",
+      "hint": "超出后按「最久未使用」淘汰，置顶项永不淘汰。",
+      "hintEn": "Least-recently-used entries beyond this limit are dropped. Pinned entries are never dropped."
+    },
+    {
+      "key": "excludeApps",
+      "type": "text",
+      "label": "排除的应用",
+      "labelEn": "Excluded apps",
+      "default": "KeePass.exe,1Password.exe,Bitwarden.exe",
+      "hint": "逗号分隔的进程名。这些应用复制的内容不入库（密码管理器建议保留）。",
+      "hintEn": "Comma-separated process names whose clipboard content is never recorded."
+    }
+  ]
+}

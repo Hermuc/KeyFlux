@@ -33,6 +33,7 @@ fn manifest_with(perms: &[&str]) -> PluginManifest {
         entry: Some(PluginEntry::default()),
         permissions: perms.iter().map(|s| s.to_string()).collect(),
         http_hosts: Vec::new(),
+        action_keywords: Vec::new(),
     }
 }
 

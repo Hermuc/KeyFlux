@@ -142,6 +142,23 @@ pub fn parse_manifest(text: &str, dir: &str) -> Result<ParsedPlugin, ParseError>
         })
         .unwrap_or_default();
 
+    // actionKeywords：前缀路由关键字。缺省为空 = 全局插件（行为与加此字段前一致）。
+    //
+    // 校验口径与 pluginmgr::PluginManifest 的注释一致：**去空白、丢空串**。
+    // 不做「必须单字符」之类的限制 —— 多字符前缀（`kill`、`todo`）合法，
+    // 只是不能紧贴（见 `kf_core::query::parse`）。
+    let action_keywords: Vec<String> = v
+        .get("actionKeywords")
+        .and_then(|x| x.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| x.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default();
+
     // 🔴 `kind` 映射：`"script"`（AHK 遗留）与 `"builtin"` 都归到 `Builtin`，
     //    `"lua"` 归到 `Lua`。未知值回落 `Builtin` 并保留原文在
     //    `ParsedPlugin.entry_kind` 里 —— 拒绝与否是调用方的事（解析层只如实翻译）。
@@ -157,6 +174,7 @@ pub fn parse_manifest(text: &str, dir: &str) -> Result<ParsedPlugin, ParseError>
             }),
             permissions,
             http_hosts: http_hosts.clone(),
+            action_keywords,
         },
         entry_kind,
         entry_file,
@@ -169,6 +187,30 @@ pub fn parse_manifest(text: &str, dir: &str) -> Result<ParsedPlugin, ParseError>
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 缺省无 actionKeywords → 全局插件（空列表）。
+    #[test]
+    fn missing_action_keywords_means_global() {
+        let json = r#"{"id":"x","entry":{"func":"F"}}"#;
+        let p = parse_manifest(json, "/x").unwrap();
+        assert!(p.manifest.action_keywords.is_empty());
+    }
+
+    /// 声明了 actionKeywords → 按顺序保留，去空白、丢空串。
+    #[test]
+    fn parses_action_keywords() {
+        let json = r#"{"id":"calc","entry":{"func":"F"},"actionKeywords":["="," > ","","  "]} "#;
+        let p = parse_manifest(json.trim(), "/calc").unwrap();
+        assert_eq!(p.manifest.action_keywords, vec!["=", ">"]);
+    }
+
+    /// 非数组 / 非字符串元素 → 安全降级为空列表（不 panic、不误判）。
+    #[test]
+    fn bad_action_keywords_degrade_to_global() {
+        let json = r#"{"id":"x","entry":{"func":"F"},"actionKeywords":"nope"}"#;
+        let p = parse_manifest(json, "/x").unwrap();
+        assert!(p.manifest.action_keywords.is_empty());
+    }
 
     /// 用**真实生产清单**的形态测（`everything_search`）。
     #[test]
