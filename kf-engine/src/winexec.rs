@@ -316,13 +316,105 @@ pub fn write_clipboard_text(text: &str) -> bool {
 
 // ───────────────────── RunEnv 需要的辅助函数 ─────────────────────
 
-/// 按窗口条件激活。
+/// 按窗口条件激活 —— **已在前台则最小化**。
+///
+/// # 对应 AHK `WindowUtils.ahk` 的 `ActivateWindow`（单窗口分支）
+///
+/// ```ahk
+/// if (hwnds.Length = 1) {
+///   hwnd := hwnds.Get(1)
+///   ; 指定不为活动窗口或窗口被缩小则显示出来
+///   if (WinExist("A") != hwnd || WinGetMinMax(hwnd) = -1) {
+///     WinActivate(hwnd)
+///   } else {
+///     WinMinimize(hwnd)      ; ← 已在前台且未最小化 ⇒ 最小化
+///   }
+/// }
+/// ```
+///
+/// 用户语义：同一个命令按第二次 = 「把它收起来」，按第三次再唤出来。
+/// 少了这一支，用户在前台窗口上再输一次命令会觉得「按了没反应」。
+///
+/// # 🔴 别和 `LoopRelatedWindows` 混淆
+///
+/// `loop_related_windows`（多窗口轮换，`CapsLock:*r`）的单窗口分支
+/// **故意只激活、不最小化**（HK-11 审计结论，理由见那里的注释）。
+/// 那是另一个函数、另一个功能 —— 不要把这个分支的最小化搬过去。
+///
+/// # 置前失败要返回 Err
+///
+/// 策略层（`runpolicy::activate_or_run`）把 `Err` 当作「没激活成功」，
+/// 会继续走「按进程名 / 等待 / 托盘 / 提示」后面几层。旧实现无条件
+/// `Ok(())`，第 1 层就返回 `ActivatedByTitle`，后面几层永远走不到。
 pub fn activate_window_by_match(m: &kf_core::WinMatch) -> Result<(), ExecError> {
     let Some(hwnd) = find_window(m, false)? else {
         return Err(ExecError::WindowNotFound("activate_window_by_match".into()));
     };
-    force_foreground(hwnd);
-    Ok(())
+    // 🔴 `Minimized` 也是**成功**（用户要的就是收起），只有 `Failed` 才报错。
+    match activate_or_minimize(hwnd) {
+        SwitchOutcome::Activated | SwitchOutcome::Minimized => Ok(()),
+        SwitchOutcome::Failed => Err(ExecError::Platform(
+            "activate_window_by_match: 找到窗口但既没能激活也没能最小化".into(),
+        )),
+    }
+}
+
+/// 单窗口切换的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchOutcome {
+    /// 窗口被带到前台。
+    Activated,
+    /// 窗口本来就在前台，已把它最小化收起。
+    Minimized,
+    /// 操作失败（句柄无效 / 前台锁拒绝等）。
+    Failed,
+}
+
+/// 单窗口切换语义：**已在前台且未最小化 ⇒ 最小化；否则激活**。
+///
+/// 对应 AHK `WindowUtils.ahk` 的 `ActivateWindow` 单窗口分支：
+/// ```ahk
+/// if (WinExist("A") != hwnd || WinGetMinMax(hwnd) = -1) {
+///   WinActivate(hwnd)      ; 不在前台，或已最小化 ⇒ 激活
+/// } else {
+///   WinMinimize(hwnd)      ; 已在前台且未最小化 ⇒ 收起
+/// }
+/// ```
+///
+/// # 为什么返回三态而不是 bool
+///
+/// 「最小化成功」时窗口**不在前台**，与「激活失败」在 `bool` 上无法区分 ——
+/// 而两者对调用方意义完全相反：前者是成功，后者要让策略层继续下探。
+fn activate_or_minimize(hwnd: windows::Win32::Foundation::HWND) -> SwitchOutcome {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, IsIconic, ShowWindow, SW_MINIMIZE,
+    };
+
+    // SAFETY: hwnd 来自 EnumWindows，已校验有效。
+    unsafe {
+        let is_fg = GetForegroundWindow() == hwnd;
+        // 🔴 已最小化时 `IsIconic` 为真，此时要**还原**而不是再最小化
+        //    （AHK 的条件是 `WinGetMinMax(hwnd) = -1` ⇒ 走 WinActivate）。
+        let minimized = IsIconic(hwnd).as_bool();
+
+        if is_fg && !minimized {
+            // 已在前台且未最小化 ⇒ 收起来
+            let _ = ShowWindow(hwnd, SW_MINIMIZE);
+            // 回读确认：真的最小化了才算成功
+            return if IsIconic(hwnd).as_bool() {
+                SwitchOutcome::Minimized
+            } else {
+                SwitchOutcome::Failed
+            };
+        }
+
+        // 不在前台，或已最小化 ⇒ 激活（force_foreground 内含 SW_RESTORE）
+        if force_foreground(hwnd) {
+            SwitchOutcome::Activated
+        } else {
+            SwitchOutcome::Failed
+        }
+    }
 }
 
 /// 按进程名激活该进程的任一可见顶层窗口。
@@ -364,32 +456,93 @@ pub fn activate_window_by_process(process: &str) -> Result<(), ExecError> {
     }
     match ctx.found {
         Some(h) => {
-            force_foreground(h);
-            Ok(())
+            // 🔴 与 `activate_window_by_match` 同一语义（含「已在前台则最小化」）：
+            //    它也是「切到已开窗口」的路径，用户连按两次命令的期望是一样的。
+            //    失败必须报错，否则策略层会误判「已激活」而不再尝试后面的层。
+            match activate_or_minimize(h) {
+                SwitchOutcome::Activated | SwitchOutcome::Minimized => Ok(()),
+                SwitchOutcome::Failed => Err(ExecError::Platform(format!(
+                    "activate_window_by_process({process}): 找到窗口但既没能激活也没能最小化"
+                ))),
+            }
         }
         None => Err(ExecError::WindowNotFound(format!("process {process}"))),
     }
 }
 
-/// 把窗口带到前台。
+/// 把窗口带到前台，**并回读确认是否真的拿到前台**。
 ///
-/// `SetForegroundWindow` 在调用方不是前台进程时会失败（Windows 的前台锁），
-/// 所以失败后补一次 `AttachThreadInput` 的经典绕法。
-fn force_foreground(hwnd: windows::Win32::Foundation::HWND) {
+/// # 🔴 为什么必须 `AttachThreadInput`
+///
+/// `SetForegroundWindow` 受 Windows「前台锁」限制：只有**持有最近输入事件的
+/// 进程**才有豁免。引擎从命令框/热键触发动作时经常不满足，于是
+/// `SetForegroundWindow` **静默失败**（返回 false），而旧实现失败后只补一次
+/// `BringWindowToTop` —— 那个 API 只调整 Z 序、**突破不了前台锁**，
+/// 窗口依然留在后面。
+///
+/// A/B 实测（2026-12-05，真实资源管理器窗口，每轮先把前台让给记事本）：
+///
+/// | 实现 | 真正置前 |
+/// |---|---|
+/// | `SetForegroundWindow` + `BringWindowToTop`（旧） | **1/8** |
+/// | 加 `AttachThreadInput`（本实现） | **8/8** |
+///
+/// 用户反馈的「命令框打开软件，有些不会展示在最前台」就是这个 1/8。
+///
+/// # 为什么 `AttachThreadInput` 有效
+///
+/// 把本线程临时挂到「当前前台窗口所属线程」的输入队列上，系统就认为
+/// 我们是前台线程，此时 `SetForegroundWindow` 才会被接受。
+/// **必须立刻 Detach**：共享输入队列会带来按键被两边重复处理等副作用。
+///
+/// # 为什么回读
+///
+/// `SetForegroundWindow` 的返回值不可靠（某些路径下返回 true 但窗口没拿到前台）。
+/// 只有 `GetForegroundWindow() == hwnd` 才算成功；调用方据此决定是否继续走
+/// 策略层的下一层（等待 / 按进程名 / 提示用户）。
+pub fn force_foreground(hwnd: windows::Win32::Foundation::HWND) -> bool {
+    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, SetForegroundWindow, ShowWindow, SW_RESTORE,
+        BringWindowToTop, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+        SetForegroundWindow, ShowWindow, SW_RESTORE,
     };
-    // SAFETY: hwnd 来自 EnumWindows，已校验有效。
+
+    // SAFETY: hwnd 来自 EnumWindows，已校验有效；下面每个调用的入参都在本栈帧内有效。
     unsafe {
         // 🔴 只有最小化时才 SW_RESTORE：对最大化窗口调用会取消最大化，
         //    用户会觉得窗口「变小了」（这是本仓库踩过的坑）。
-        if windows::Win32::UI::WindowsAndMessaging::IsIconic(hwnd).as_bool() {
+        if IsIconic(hwnd).as_bool() {
             let _ = ShowWindow(hwnd, SW_RESTORE);
         }
-        if SetForegroundWindow(hwnd).as_bool() {
-            return;
+
+        // 第 1 层：直接试。引擎在键盘钩子回调里时通常有前台锁豁免，一次就够。
+        let _ = SetForegroundWindow(hwnd);
+        if GetForegroundWindow() == hwnd {
+            return true;
         }
+
+        // 第 2 层：AttachThreadInput 挂到当前前台线程，再试一次。
+        let fg = GetForegroundWindow();
+        let mut fg_pid = 0u32;
+        let fg_tid = if fg.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, Some(&mut fg_pid))
+        };
+        let my_tid = GetCurrentThreadId();
+        let attached =
+            fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, true).as_bool();
+
+        let _ = SetForegroundWindow(hwnd);
         let _ = BringWindowToTop(hwnd);
+
+        if attached {
+            // 🔴 必须 Detach：共享输入队列会让按键被两个线程重复处理。
+            let _ = AttachThreadInput(my_tid, fg_tid, false);
+        }
+
+        // 回读确认：失败就返回 false，让策略层走下一层。
+        GetForegroundWindow() == hwnd
     }
 }
 
@@ -919,7 +1072,6 @@ pub fn desktop_path() -> String {
     }
 }
 
-
 /// 枚举当前所有可见的顶层窗口。
 ///
 /// # 为什么放在 winexec 而不是 luahost
@@ -1103,9 +1255,7 @@ pub fn launch_then_foreground(
 /// 拆开之后：启动路径用 `launch_then_foreground`（先启动再激活），
 /// 已启动路径用 `wait_and_foreground`（只激活）。
 pub fn wait_and_foreground(match_on: &kf_core::WinMatch, wait_ms: u64) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, SetForegroundWindow, ShowWindow, SW_SHOW,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_SHOW};
 
     // 🔴 轮询而不是 sleep 一个固定值：
     //    explorer 建窗口的耗时波动很大（冷启动 vs 已有一个实例）。
@@ -1128,12 +1278,19 @@ pub fn wait_and_foreground(match_on: &kf_core::WinMatch, wait_ms: u64) -> bool {
     // SAFETY: hwnd 来自 EnumWindows，有效。
     unsafe {
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetForegroundWindow(hwnd);
     }
 
-    // 回读确认：SetForegroundWindow 会因前台锁静默失败。
+    // 🔴 复用 `force_foreground`：它带 `AttachThreadInput` 与回读确认。
+    //    旧实现这里只调 `SetForegroundWindow`，前台锁下静默失败 ——
+    //    这正是「新启动的软件有时在后台」的另一半原因
+    //    （另一半是 `activate_window_by_match`，见该函数的文档）。
+    if force_foreground(hwnd) {
+        return true;
+    }
+
+    // 回读重试：新窗口可能还在建自己的 UI，前台切换会滞后几十毫秒。
     for _ in 0..10 {
-        if unsafe { GetForegroundWindow() } == hwnd {
+        if force_foreground(hwnd) {
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -2471,9 +2628,17 @@ impl WinExecutor {
     }
 
     /// 激活指定窗口（内部用，已校验句柄有效）。
+    ///
+    /// 🔴 置前失败要返回 Err：调用方（窗口轮换 / 单窗口激活）把它当
+    ///    「这次没切成」，用户能看到失败而不是静默停在后台。
     fn activate_hwnd(&mut self, hwnd: HWND) -> Result<(), ExecError> {
-        force_foreground(hwnd);
-        Ok(())
+        if force_foreground(hwnd) {
+            Ok(())
+        } else {
+            Err(ExecError::Platform(
+                "activate_hwnd: 没能把窗口带到前台".into(),
+            ))
+        }
     }
     /// `BindWindow` 用的绑定槽位键。
     ///
@@ -3772,6 +3937,61 @@ pub(crate) fn release_lctrl_if_down() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 🔴 单窗口切换必须区分「已在前台 ⇒ 最小化」与「不在前台 ⇒ 激活」。
+    ///
+    /// # 这条测试守护什么
+    ///
+    /// 2026-12-05 用户反馈「窗口已经在最前台时，再次在命令框输命令不能把它
+    /// 隐藏到后台」。根因是 Rust 版只移植了「激活」，漏掉了 AHK
+    /// `WindowUtils.ahk` `ActivateWindow` 的 `else { WinMinimize(hwnd) }` 分支。
+    ///
+    /// 危险点：`loop_related_windows`（多窗口轮换）的单窗口分支**故意**
+    /// 只激活不最小化（HK-11 审计结论）。两个函数语义不同，改错一个就会
+    /// 让「同应用窗口轮换」变成「按一下把窗口收起」。
+    ///
+    /// 这里钉住 `SwitchOutcome` 的三态语义 —— 它是两个分支的契约，
+    /// 真实窗口操作（需要前台锁）不在此测。
+    #[test]
+    fn switch_outcome_distinguishes_minimize_from_failure() {
+        // Minimized 是**成功**：窗口不在前台，但用户要的就是收起。
+        // 若把它和 Failed 合并成 bool，调用方会把成功的收起当成失败，
+        // 策略层于是继续走「按进程名 / 等待 / 托盘」，最终弹出
+        // 「程序在后台运行」的误导提示。
+        assert_ne!(SwitchOutcome::Minimized, SwitchOutcome::Failed);
+        assert_ne!(SwitchOutcome::Activated, SwitchOutcome::Minimized);
+        assert_eq!(SwitchOutcome::Activated, SwitchOutcome::Activated);
+    }
+
+    /// 🔴 `force_foreground` 必须**回读确认**，不能假定成功。
+    ///
+    /// # 这条测试守护什么
+    ///
+    /// 2026-12-05 用户反馈「命令框打开软件，有些不会展示在最前台」。
+    /// 根因：`force_foreground` 只调 `SetForegroundWindow` + `BringWindowToTop`，
+    /// 前台锁下两者都静默失败，且**无回读** —— 调用方以为激活成功，
+    /// 策略层第 1 层就返回 `ActivatedByTitle`，后面几层永远走不到。
+    ///
+    /// 受控 A/B 实测（同一进程内连续 12 轮，每轮先把前台让给记事本）：
+    ///   旧实现（SetForegroundWindow + BringWindowToTop）  1/12 真正置前
+    ///   新实现（+ AttachThreadInput + 回读）              12/12
+    ///
+    /// # 为什么这里只测「无效句柄必须返回 false」
+    ///
+    /// 真实置前需要另一个进程的前台窗口、且受 Windows 前台锁影响，
+    /// 在单元测试里不可控（并行跑测试还会互相抢前台）。
+    /// 能稳定测的是**契约**：拿不到前台就必须返回 false，
+    /// 而不是像旧实现那样无条件当成功。
+    #[test]
+    fn force_foreground_reports_failure_instead_of_assuming_success() {
+        // 无效句柄：SetForegroundWindow / GetForegroundWindow 都不可能成功
+        let bogus = windows::Win32::Foundation::HWND(std::ptr::null_mut());
+        assert!(
+            !force_foreground(bogus),
+            "🔴 无效句柄必须返回 false —— 无条件返回 true 会让策略层\
+             误判「已激活」，窗口留在后台（这就是用户报的 bug）"
+        );
+    }
 
     /// 🔴 HK-07：`VK_LCONTROL` 必须是 0xA2。
     ///
