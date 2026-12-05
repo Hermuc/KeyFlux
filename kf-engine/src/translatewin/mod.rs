@@ -131,6 +131,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let (x, y) = xy(lparam);
             let mut r = RECT::default();
             let _ = GetClientRect(hwnd, &mut r);
+            crate::translatewin::theme::set_dpi(ui.dpi);
             let rs = layout::rects(r.right, r.bottom);
             let hit = layout::hit_test(&rs, x, y);
             let mut dirty = false;
@@ -141,7 +142,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // 语言列表展开时，悬停要高亮列表项（而不是底下的按钮）
             if ui.lang_picker_open && ui.on_lang_change.is_some() {
                 let mut hover = None;
-                for (i, rc) in layout::lang_picker_rects(&rs) {
+                for (i, rc) in layout::lang_picker_rects(&rs, layout::lang_options_for(&ui.target_lang).len()) {
                     if layout::in_rect(&rc, x, y) {
                         hover = Some(i);
                         break;
@@ -161,6 +162,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let (x, y) = xy(lparam);
             let mut r = RECT::default();
             let _ = GetClientRect(hwnd, &mut r);
+            crate::translatewin::theme::set_dpi(ui.dpi);
             let rs = layout::rects(r.right, r.bottom);
             let mut hit = layout::hit_test(&rs, x, y);
 
@@ -168,7 +170,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             //    否则会点穿到被它遮住的按钮（比如译文卡的复制）。
             if ui.lang_picker_open && ui.on_lang_change.is_some() {
                 let mut picked = None;
-                for (i, rc) in layout::lang_picker_rects(&rs) {
+                for (i, rc) in layout::lang_picker_rects(&rs, layout::lang_options_for(&ui.target_lang).len()) {
                     if layout::in_rect(&rc, x, y) {
                         picked = Some(i);
                         break;
@@ -216,11 +218,17 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 }
                 layout::Hit::CopyDst => {
-                    let text = ui.translated.clone();
-                    copy_text(hwnd, ui, &text);
+                    // 译文已过期（切过目标语言）：不要静默复制旧语言的译文，
+                    // 那会让用户以为复制的是当前语言的版本。
+                    if ui.lang_changed_to.is_none() {
+                        let text = ui.translated.clone();
+                        copy_text(hwnd, ui, &text);
+                    }
                 }
                 layout::Hit::CopyMain => {
-                    if ui.retranslate.is_some() {
+                    if ui.lang_changed_to.is_some() {
+                        // 同上：过期状态下不复制
+                    } else if ui.retranslate.is_some() {
                         start_retranslate(hwnd, ui);
                     } else {
                         let text = ui.translated.clone();
@@ -235,23 +243,30 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     }
                 }
                 layout::Hit::LangPick(i) => {
-                    let lang = layout::LANG_OPTIONS.get(i).copied().unwrap_or("");
+                    let options = layout::lang_options_for(&ui.target_lang);
+                    let lang = options.get(i).map(String::as_str).unwrap_or("");
                     if !lang.is_empty() {
                         let saved = ui
                             .on_lang_change
                             .as_ref()
                             .map(|f| f(lang))
                             .unwrap_or(false);
+                        // 只有真的改了语言才标记「译文过期」；
+                        // 点的是当前项就当收起列表，不要误伤。
+                        if ui.target_lang != lang {
+                            ui.lang_changed_to = Some(lang.to_string());
+                            // 提示文本比旧译文短，滚动位置要归零，
+                            // 否则会停在一个超出新内容高度的位置（滚轮也拉不回来）
+                            ui.scroll = 0;
+                        }
                         ui.target_lang = lang.to_string();
                         ui.lang_picker_open = false;
-                        ui.lang_toast = Some((
-                            if saved {
-                                format!("已设为 {lang}")
-                            } else {
-                                format!("已设为 {lang}（未能保存到设置）")
-                            },
-                            Instant::now(),
-                        ));
+                        ui.lang_picker_hover = None;
+                        if !saved {
+                            crate::hooklog::push(format!(
+                                "    · [translate] 目标语言 {lang} 未能写入设置（仅本次生效）"
+                            ));
+                        }
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                 }
@@ -301,7 +316,15 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         WM_KEYDOWN => {
             if wparam.0 == 0x1B {
-                let _ = DestroyWindow(hwnd);
+                // 🔴 Esc 分两级：列表开着先收列表，再按一次才关窗。
+                //    早先无条件关窗 —— 用户想收起列表，结果整个翻译窗没了。
+                if ui.lang_picker_open {
+                    ui.lang_picker_open = false;
+                    ui.lang_picker_hover = None;
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                } else {
+                    let _ = DestroyWindow(hwnd);
+                }
             }
             LRESULT(0)
         }
@@ -317,6 +340,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let y = sy - wr.top;
             let mut r = RECT::default();
             let _ = GetClientRect(hwnd, &mut r);
+            crate::translatewin::theme::set_dpi(ui.dpi);
             let rs = layout::rects(r.right, r.bottom);
             if y < crate::translatewin::theme::sc(TOP_H)
                 && !layout::in_rect(&rs.pin, x, y)
@@ -478,7 +502,8 @@ pub fn show_result_with_lang(
         lang_picker_open: false,
         lang_picker_hover: None,
         on_lang_change,
-        lang_toast: None,
+        dpi: crate::translatewin::theme::dpi(),
+        lang_changed_to: None,
     });
     std::thread::spawn(move || unsafe {
         // 🔴🔴 这一段是「文字发糊」的根因修复，改动前必读：
@@ -621,13 +646,14 @@ pub fn selftest_report() -> String {
     ));
 
     // 4) 语言列表每一项的中心都能命中对应的 LangPick(i)
-    let items = layout::lang_picker_rects(&r);
+    let options = layout::lang_options_for("简体中文");
+    let items = layout::lang_picker_rects(&r, options.len());
     let mut all_ok = true;
     for (i, rc) in &items {
         let ix = (rc.left + rc.right) / 2;
         let iy = (rc.top + rc.bottom) / 2;
         let mut picked = None;
-        for (j, rc2) in layout::lang_picker_rects(&r) {
+        for (j, rc2) in layout::lang_picker_rects(&r, options.len()) {
             if layout::in_rect(&rc2, ix, iy) {
                 picked = Some(j);
                 break;
@@ -642,6 +668,19 @@ pub fn selftest_report() -> String {
         "lang_picker items={} {}",
         items.len(),
         if all_ok { "OK" } else { "FAIL" }
+    ));
+
+    // 6) 自定义语言（不在 6 个常用项里）必须出现在列表最前
+    let custom = layout::lang_options_for("文言文");
+    out.push(format!(
+        "custom lang list[0]={:?} len={} {}",
+        custom.first(),
+        custom.len(),
+        if custom.first().map(String::as_str) == Some("文言文") && custom.len() == 7 {
+            "OK"
+        } else {
+            "FAIL"
+        }
     ));
 
     // 5) merge_newlines 走一遍真实样例

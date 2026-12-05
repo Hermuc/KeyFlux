@@ -14,7 +14,9 @@ use windows::Win32::Graphics::Gdi::{
     PS_SOLID, TRANSPARENT,
 };
 
-use crate::translatewin::layout::{LANG_OPTIONS, lang_picker_rects, max_scroll, rects, text_view_height};
+use crate::translatewin::layout::{
+    lang_options_for, lang_picker_rects, max_scroll, rects, text_view_height,
+};
 use crate::translatewin::model::Ui;
 use crate::gdi::fill_rect;
 use crate::translatewin::theme::{Theme, sc};
@@ -135,6 +137,10 @@ fn copied_label(ui: &Ui) -> Option<&'static str> {
 fn main_label(ui: &Ui) -> &'static str {
     if ui.retranslating {
         "翻译中…"
+    } else if ui.lang_changed_to.is_some() {
+        // 译文已失效：按钮点下去没有意义，文案直接说明白，
+        // 免得用户点了复制、粘出来还是旧语言的内容
+        "译文已失效"
     } else if let Some(label) = copied_label(ui) {
         label
     } else if ui.retranslate.is_some() {
@@ -146,6 +152,8 @@ fn main_label(ui: &Ui) -> &'static str {
 
 /// 绘制整个窗口。
 pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
+    // 每次绘制前把全局 DPI 恢复成本窗口的 —— 多窗口不同缩放时否则会串
+    crate::translatewin::theme::set_dpi(ui.dpi);
     let th = crate::translatewin::theme::of(ui.dark);
     let r = rects(w, h);
 
@@ -378,8 +386,13 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
     );
     let mut head = ui.provider.clone();
     head.push_str(" 翻译");
-    // 字数：中文按字符数算（不是字节数），用户看到的是「多少字」
-    head.push_str(&format!(" · {} 字", ui.translated.chars().count()));
+    // 字数：中文按字符数算（不是字节数），用户看到的是「多少字」。
+    // 译文已过期时字数没有意义，改成状态说明。
+    if ui.lang_changed_to.is_some() {
+        head.push_str(" · 待重新翻译");
+    } else {
+        head.push_str(&format!(" · {} 字", ui.translated.chars().count()));
+    }
     draw_text(
         hdc,
         &head,
@@ -402,10 +415,20 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
     );
 
     // 译文（支持滚动 + 裁剪）
+    //
+    // 🔴 目标语言刚被改过时，旧译文与新语言**不对应**。
+    //    继续显示会造成「English + 一段中文」的误导（比原来的硬编码更糟），
+    //    所以这里换成提示，等用户重新翻译。
+    let body_text: String = match &ui.lang_changed_to {
+        Some(lang) => format!(
+            "目标语言已设为 {lang}。\n\n按 RShift 重新翻译（当前译文是切换前语言的，已失效）。"
+        ),
+        None => ui.translated.clone(),
+    };
     let text_w = w - 2 * r.dst_card.left - sc(32);
     let f_tr = make_font(19, 400, "Microsoft YaHei UI");
     let old_tr = SelectObject(hdc, f_tr.into());
-    let mut measure: Vec<u16> = ui.translated.encode_utf16().collect();
+    let mut measure: Vec<u16> = body_text.encode_utf16().collect();
     let mut mr = RECT {
         left: 0,
         top: 0,
@@ -430,12 +453,16 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
     );
     draw_text(
         hdc,
-        &ui.translated,
+        &body_text,
         r.dst_card.left + sc(16),
         r.dst_card.top + sc(42) - scroll,
         text_w,
         text_h + sc(8),
-        th.text,
+        if ui.lang_changed_to.is_some() {
+            th.muted
+        } else {
+            th.text
+        },
         DT_LEFT | DT_WORDBREAK,
     );
     let _ = RestoreDC(hdc, saved);
@@ -478,7 +505,11 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
     );
     draw_text(
         hdc,
-        copied_label(ui).unwrap_or("复制译文"),
+        copied_label(ui).unwrap_or(if ui.lang_changed_to.is_some() {
+            "译文已失效"
+        } else {
+            "复制译文"
+        }),
         r.copy_dst.right + sc(4),
         r.copy_dst.top,
         // 🔴 80/28 是 96-DPI 设计值；漏缩放时 125% 下字体 24px、
@@ -493,7 +524,9 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
     //
     // 画在所有内容之上：它是个临时浮层，被译文卡盖住就没法点了。
     if ui.lang_picker_open && ui.on_lang_change.is_some() {
-        let items = lang_picker_rects(&r);
+        // 列表项 = 常用语言 + （若当前值不在表里）当前值本身
+        let options = lang_options_for(&ui.target_lang);
+        let items = lang_picker_rects(&r, options.len());
         if let (Some((_, first)), Some((_, last))) = (items.first(), items.last()) {
             round_rect(
                 hdc,
@@ -517,10 +550,10 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
                     th.hover,
                 );
             }
-            let current = LANG_OPTIONS[*i] == ui.target_lang;
+            let current = options[*i] == ui.target_lang;
             draw_text(
                 hdc,
-                LANG_OPTIONS[*i],
+                &options[*i],
                 rc.left + sc(10),
                 rc.top,
                 rc.right - rc.left - sc(20),

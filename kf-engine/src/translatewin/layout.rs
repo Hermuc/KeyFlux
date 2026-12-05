@@ -54,18 +54,34 @@ pub const LANG_OPTIONS: [&str; 6] = [
     "Français",
 ];
 
+/// 当前语言的实际下拉项。
+///
+/// # 🔴 为什么不是直接用 `LANG_OPTIONS`
+///
+/// `translate:targetLang` 是**自由文本**（用户可以在设置里写「文言文」「粤语」
+/// 或「简体中文，保留英文术语」）。那些值不在 6 个常用项里 ——
+/// 如果列表只列常用项，用户打开下拉会发现「当前值不见了」，
+/// 会以为设置丢了或者写坏了。
+///
+/// 所以：当前值不在表里时，把它**插到最前面**，作为可见的当前项。
+pub fn lang_options_for(current: &str) -> Vec<String> {
+    let mut v: Vec<String> = LANG_OPTIONS.iter().map(|s| s.to_string()).collect();
+    if !current.is_empty() && !v.iter().any(|x| x == current) {
+        v.insert(0, current.to_string());
+    }
+    v
+}
+
 /// 语言列表的几何：每项 26px 高、140px 宽，从语言栏底部向下展开。
 ///
 /// 单独抽成函数：绘制与命中必须用同一份几何，否则点错项。
-pub fn lang_picker_rects(r: &Rects) -> Vec<(usize, RECT)> {
+pub fn lang_picker_rects(r: &Rects, count: usize) -> Vec<(usize, RECT)> {
     let item_h = sc(26);
     let width = sc(140);
     let left = (r.lang_dst.right - width).max(r.lang.left);
     let top = r.lang.bottom - sc(2);
-    LANG_OPTIONS
-        .iter()
-        .enumerate()
-        .map(|(i, _)| {
+    (0..count)
+        .map(|i| {
             let t = top + item_h * i as i32;
             (i, rect(left, t, left + width, t + item_h))
         })
