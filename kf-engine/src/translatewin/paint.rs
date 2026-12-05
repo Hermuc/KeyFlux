@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY,
     CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, IntersectClipRect,
     RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode, SetTextColor, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_LEFT, DT_RIGHT,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_LEFT,
     DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, HDC, HFONT, OUT_DEFAULT_PRECIS,
     PS_SOLID, TRANSPARENT,
 };
@@ -207,17 +207,19 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
         &ui.original,
         r.src_card.left + sc(16),
         r.src_card.top + sc(14),
-        // 正文区从卡片顶 +14 到按钮行 +104，可用约 86；
-        // 写 74 时 4 行中文（每行 20px）会被裁掉最后一行。
+        // 正文区从卡片顶 +14 到按钮行 +140，可用约 118（原卡高 140 时只有 84）。
         w - 2 * r.src_card.left - sc(16),
-        sc(84),
+        sc(118),
         th.text,
         DT_LEFT | DT_WORDBREAK,
     );
     let _ = SelectObject(hdc, old);
     let _ = DeleteObject(f_body.into());
 
-    let f_small = make_font(12, 400, "Microsoft YaHei UI");
+    // 🔴 19 号字：与下方译文框的「复制译文」完全一致。
+    //    原来是 12 号，用户实测反馈「上方按钮比下方小一圈」。
+    //    下方那个按钮用的是 f_tr（19 号），因为它在 SelectObject 之后没恢复。
+    let f_small = make_font(19, 400, "Microsoft YaHei UI");
     let old_small = SelectObject(hdc, f_small.into());
     icon(
         hdc,
@@ -233,7 +235,8 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
         "复制",
         r.copy_src.right + sc(4),
         r.copy_src.top,
-        sc(40),
+        // 19 号字两个字约 38px；40 太紧，放到 48 留余量。
+        sc(48),
         sc(28),
         th.muted,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -254,7 +257,8 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
         "删换行",
         r.del_nl.right + sc(4),
         r.del_nl.top,
-        sc(60),
+        // 19 号字三个字约 57px；60 太紧，放到 68。
+        sc(68),
         sc(28),
         th.muted,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
@@ -314,17 +318,22 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
         th.card2,
         th.border,
     );
-    let f_body2 = make_font(13, 400, "Microsoft YaHei UI");
+    // 🔴 13 → 16：用户反馈语言栏字偏小。
+    let f_body2 = make_font(16, 400, "Microsoft YaHei UI");
     let old_body2 = SelectObject(hdc, f_body2.into());
+    // 🔴 「自动检测」与目标语言都改成**各自在半区内居中**（原来分别贴左、贴右）。
+    //    用户明确要求「不要左对齐或右对齐，要居中」。
+    //    中线与「⇄」的位置一致，三者仍然互不重叠。
+    let lang_mid = (r.lang.left + r.lang.right) / 2;
     draw_text(
         hdc,
         "自动检测",
-        r.lang.left + sc(16),
+        r.lang.left,
         r.lang.top,
-        sc(120),
+        lang_mid - r.lang.left,
         r.lang.bottom - r.lang.top,
         th.text,
-        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
     draw_text(
         hdc,
@@ -352,12 +361,13 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
     draw_text(
         hdc,
         &ui.target_lang,
-        r.lang.right - sc(16) - sc(120),
+        lang_mid,
         r.lang.top,
-        sc(120),
+        // 右半区居中，但要给最右侧的下拉箭头留出 20px，避免长语言名压到箭头。
+        r.lang.right - lang_mid - sc(20),
         r.lang.bottom - r.lang.top,
         th.text,
-        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+        DT_CENTER | DT_VCENTER | DT_SINGLELINE,
     );
     // 可点时补一个下拉箭头，暗示有列表
     if ui.on_lang_change.is_some() {
@@ -512,9 +522,10 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
         }),
         r.copy_dst.right + sc(4),
         r.copy_dst.top,
-        // 🔴 80/28 是 96-DPI 设计值；漏缩放时 125% 下字体 24px、
-        //    「复制译文」四字约 96px 宽 > 80px ⇒ 被裁成「复制译」。
-        sc(80),
+        // 🔴 110/28 是 96-DPI 设计值。
+        //    19 号字下「复制译文」四字约 76px，但「译文已失效」五字约 95px；
+        //    125% 下放大到 119px，原来的 80（→100px）会把最后一字裁掉。
+        sc(110),
         sc(28),
         th.muted,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,

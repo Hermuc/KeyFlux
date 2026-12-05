@@ -109,18 +109,24 @@ pub fn rects(w: i32, h: i32) -> Rects {
         pin: rect(sc(10), sc(8), sc(38), sc(36)),
         theme: rect(w - sc(78), sc(8), w - sc(46), sc(36)),
         close: rect(w - sc(42), sc(8), w - sc(10), sc(36)),
-        src_card: rect(pad, top, w - pad, top + sc(140)),
-        copy_src: rect(pad + sc(12), top + sc(104), pad + sc(44), top + sc(132)),
+        // 🔴 原文卡高度 140 → 180：用户反馈「上下宽度不够」。
+        //    原文正文区从 +14 到按钮行 +140，可用约 118（原来 84，只能显示 4 行）。
+        src_card: rect(pad, top, w - pad, top + sc(180)),
+        copy_src: rect(pad + sc(12), top + sc(140), pad + sc(44), top + sc(168)),
         // 🔴 起点必须避开「复制」的文字宽度：
-        //    copy_src 右边缘 = pad+44，其文字从 +4 起、宽 40 ⇒ 占到 pad+88。
-        //    起点若写 pad+60 会和「复制」两字重叠（实测截图里糊成一团）。
-        del_nl: rect(pad + sc(92), top + sc(104), pad + sc(124), top + sc(132)),
-        chip: rect(w - sc(196), top + sc(102), w - sc(130), top + sc(132)),
-        copy_main: rect(w - sc(120), top + sc(100), w - pad - sc(12), top + sc(134)),
-        lang: rect(pad, top + sc(152), w - pad, top + sc(186)),
-        // 目标语言一侧（右侧 140px）可点
-        lang_dst: rect(w - pad - sc(140), top + sc(152), w - pad, top + sc(186)),
-        dst_card: rect(pad, top + sc(198), w - pad, h - sc(16)),
+        //    copy_src 右边缘 = pad+44，其文字从 +4 起、宽 48（19 号字两个字约 38）
+        //    ⇒ 占到 pad+96。起点若靠左会和「复制」重叠（实测截图里糊成一团）。
+        del_nl: rect(pad + sc(100), top + sc(140), pad + sc(132), top + sc(168)),
+        chip: rect(w - sc(206), top + sc(138), w - sc(140), top + sc(168)),
+        // 🔴 宽 92 → 102：按钮字号与下方「复制译文」统一成 19 后，
+        //    「译文已失效」五个字约 95px，原来的 92 会被裁掉最后一个字。
+        copy_main: rect(w - sc(130), top + sc(136), w - pad - sc(12), top + sc(170)),
+        lang: rect(pad, top + sc(192), w - pad, top + sc(226)),
+        // 🔴 目标语言一侧从「右侧 140px」改为**整个右半**：
+        //    文字改成在右半居中后，中心距右边缘约 150px，已经落在原 140px
+        //    命中区之外 —— 不改的话用户点文字打不开列表。
+        lang_dst: rect(w / 2, top + sc(192), w - pad, top + sc(226)),
+        dst_card: rect(pad, top + sc(238), w - pad, h - sc(16)),
         copy_dst: rect(pad + sc(12), h - sc(50), pad + sc(44), h - sc(22)),
     }
 }
@@ -199,17 +205,26 @@ mod tests {
     /// 改 DPI 的测试必须串行 —— `set_dpi` 是全局状态。
     static DPI_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    /// 96 DPI（100%）下，布局必须与加缩放前完全一致。
+    /// 96 DPI（100%）下的布局基线。
     ///
-    /// 这是**回归护栏**：引入 DPI 缩放不能改变 100% 用户的观感。
+    /// 🔴 语义已变：原来这条断言「引入 DPI 缩放不能改变 100% 用户的观感」，
+    /// 现在 `rects` 里的字面量本身就是 96-DPI 设计值（全部过 `sc()`），
+    /// 所以 100% 下 `sc()` 是恒等映射 —— 这条测试改为**钉住当前设计值**，
+    /// 防止有人误改字面量后缩放与基线一起漂移。
+    ///
+    /// 2026-12-05 更新：原文卡 140 → 180（用户反馈「上下宽度不够」），
+    /// 语言栏与译文卡随之整体下移 40。
     #[test]
-    fn layout_at_96_dpi_is_unchanged() {
+    fn layout_at_96_dpi_matches_design_values() {
         let _g = DPI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::translatewin::theme::set_dpi(96);
         let r = rects(640, 560);
         assert_eq!((r.pin.left, r.pin.top, r.pin.right, r.pin.bottom), (10, 8, 38, 36));
         assert_eq!((r.src_card.left, r.src_card.top), (16, 44));
-        assert_eq!((r.lang.top, r.dst_card.top), (196, 242));
+        // 原文卡加高到 180 ⇒ 底边 224
+        assert_eq!(r.src_card.bottom, 224);
+        // 语言栏 236..270，译文卡从 282 起
+        assert_eq!((r.lang.top, r.dst_card.top), (236, 282));
         assert_eq!(r.dst_card.bottom, 544);
     }
 

@@ -1864,6 +1864,37 @@ fn main() {
         std::process::exit(0);
     }
 
+    // 翻译窗样式演示（独立进程，与 --uilist-demo 同构）。
+    //
+    // 🔴 为什么需要它：翻译窗在 `std::thread::spawn` 里创建（mod.rs:508），
+    // 主线程不等待。所以任何「跑完脚本就退出」的入口（--lua-run）都会把窗口
+    // 一起带走 —— 想截一张图调样式就必须让主线程活着。
+    //
+    // `--hold` 保持 60 秒供截图/肉眼检查；不带则弹窗后立即返回。
+    // 数据写死，不读配置、不碰全局 store，与 --uilist-demo 一致。
+    if early_args.iter().any(|a| a == "--translate-demo") {
+        let hold = early_args.iter().any(|a| a == "--hold");
+        // 🔴 --light 强制浅色：调样式要在同一台机器上看两套主题，
+        //    而系统主题只有一个（且点击切换按钮会被 UIPI/坐标换算卡住）。
+        let light = early_args.iter().any(|a| a == "--light");
+        crate::translatewin::show_result_with_lang(
+            "len".to_string(),
+            "长度".to_string(),
+            "group/never-stuck",
+            None,
+            Some("简体中文".to_string()),
+            // 语言切换回调：demo 里不落盘，点一下能验证列表交互即可。
+            Some(std::sync::Arc::new(|_lang: &str| true)),
+            // 🔴 参数是 dark 不是 light：--light 要传 !light。
+            //    第一版写成 Some(light)，结果 --light 反而强制了深色。
+            Some(!light),
+        );
+        if hold {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+        std::process::exit(0);
+    }
+
     if early_args.iter().any(|a| a == "--uilist-demo") {
             let hold = early_args.iter().any(|a| a == "--hold");
             std::process::exit(uilist::demo::run(hold));

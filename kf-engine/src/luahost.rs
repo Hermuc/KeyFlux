@@ -565,7 +565,7 @@ impl LuaHost {
                                 .is_ok()
                         }));
                     crate::translatewin::show_result_with_lang(
-                        orig, trans, &label, None, target_lang, on_lang,
+                        orig, trans, &label, None, target_lang, on_lang, None,
                     );
                     Ok(true)
                 },

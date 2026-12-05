@@ -470,7 +470,15 @@ pub fn show_result(
     retranslate: Option<Retranslate>,
 ) {
     // 没有语言变更回调 = 语言栏只读（沿用旧行为）
-    show_result_with_lang(original, translated, provider_label, retranslate, None, None);
+    show_result_with_lang(
+        original,
+        translated,
+        provider_label,
+        retranslate,
+        None,
+        None,
+        None,
+    );
 }
 
 /// 带目标语言 / 语言变更能力的版本。
@@ -483,12 +491,16 @@ pub fn show_result_with_lang(
     retranslate: Option<Retranslate>,
     target_lang: Option<String>,
     on_lang_change: Option<model::LangChange>,
+    // 强制主题；None = 跟随系统（生产路径）。
+    // 只有 --translate-demo 会传 Some —— 调样式时要在同一台机器上
+    // 同时看到深浅两套，而系统主题只有一个。
+    dark: Option<bool>,
 ) {
     let ui = Box::new(model::Ui {
         original,
         translated,
         provider: provider_label.to_string(),
-        dark: theme::system_prefers_dark(),
+        dark: dark.unwrap_or_else(theme::system_prefers_dark),
         pinned: false,
         hot: layout::Hit::None,
         scroll: 0,
@@ -627,9 +639,10 @@ pub fn selftest_report() -> String {
         if hit == layout::Hit::DeleteNewline { "OK" } else { "FAIL" }
     ));
 
-    // 2) 删换行按钮**不能**重叠「复制」的文字区（文字约占 pad+44 .. pad+88）
+    // 2) 删换行按钮**不能**重叠「复制」的文字区
+    //    文字框宽 48（19 号字两个字约 38），起点是 copy_src.right + 4
     let copy_text_left = r.copy_src.right + 4;
-    let copy_text_right = copy_text_left + 40;
+    let copy_text_right = copy_text_left + 48;
     out.push(format!(
         "overlap check: copy_text={copy_text_left}..{copy_text_right} del_nl.left={} {}",
         r.del_nl.left,
