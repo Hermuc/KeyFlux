@@ -519,38 +519,22 @@ fn on_ipc_query(shell: &mut Shell, hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -
         note_channel("down", &format!("decode_query 失败: cbData={size}"));
         return LRESULT(0); // 结构非法 → 忽略 (对端错误不得带崩命令框)
     };
-    // 🔴 分段计时（2026-12-05）：WM_COPYDATA(KFC1) 实测 91-107ms，
-    //   但不知道是 Everything IPC 慢、排序慢、还是写镜像慢 —— 三者修法完全不同。
-    //   临时诊断，定位后移除。
-    let t_ipc = std::time::Instant::now();
     let mut hits = match shell.ipc.query(&req) {
         Some(hits) => hits,
         None => return LRESULT(0), // Everything 未运行/超时/断连 → 引擎回落旧通道
     };
-    let d_ipc = t_ipc.elapsed();
-    let n_hits = hits.len();
-
     // 排序（唯一真源在 search::ranking）：Everything 只按列排、结果平权，启动器要的是
     // "最可能的那条在第 1 行"。排完再写镜像 —— 保证 AHK 侧的行号与框内显示一致。
     // 失败回落到 es.exe 通道时不经这里，顺序与该通道升级前一致（有意）。
-    let t_rank = std::time::Instant::now();
+    //
+    // 📌 2026-12-05 分段计时实测（已移除诊断代码，结论留档）：
+    //   Everything IPC 查询 52-107ms（平均 77ms）、排序 1ms、写镜像 0ms。
+    //   全部开销在 Everything 查询本身 —— 它是命令框窗口过程的固有阻塞，
+    //   引擎侧的应对是「打字过程中不发起查询」（见 esearchcmd 的去抖）。
     crate::search::ranking::rank(&mut hits, &req.text);
-    let d_rank = t_rank.elapsed();
-
-    let t_mirror = std::time::Instant::now();
-    let mirror_ok = shell.ipc.write_mirror(&hits);
-    let d_mirror = t_mirror.elapsed();
-    if !mirror_ok {
+    if !shell.ipc.write_mirror(&hits) {
         note_channel("down", "write_mirror 失败（共享内存段）");
         return LRESULT(0); // 镜像段失败 → 引擎拿不到 items, 同样整体回落
-    }
-    if d_ipc.as_millis() > 5 || d_rank.as_millis() > 5 || d_mirror.as_millis() > 5 {
-        wndproc_slow_log(&format!(
-            "KFC1 分段: ipc={}ms rank={}ms mirror={}ms hits={n_hits}",
-            d_ipc.as_millis(),
-            d_rank.as_millis(),
-            d_mirror.as_millis()
-        ));
     }
     note_channel("ok", &format!("query+mirror ok: hits={}", hits.len()));
     // 回推目标 = wParam (发送方窗口 = 引擎脚本窗口); 与 0x406 同一登记口径
@@ -602,88 +586,7 @@ fn wheel_target(shell: &Shell, wparam: WPARAM) -> Option<usize> {
 // SAFETY: 本函数注册为窗口类 lpfnWndProc, 仅由系统消息派发以合法 HWND/消息参数调用;
 // 其内将 GWLP_USERDATA 解引用为 *mut Shell, 故调用方须保证该槽要么为 NUL 要么指向
 // WM_NCCREATE 存入的、生命周期覆盖消息处理的 Shell。
-/// 整条消息处理耗时测量（2026-12-05 排查「搜索模式打字卡顿」）。
-///
-/// 🔴 上一轮我只测了 `dispatch_event`（WM_CHAR 分支），**漏了 WM_PAINT** ——
-///   重绘与分层合成（`UpdateLayeredWindow`）都在 WM_PAINT 里，
-///   那恰恰是最可能慢的路径。这次测**整条窗口过程**，不留盲区。
-///
-/// 临时诊断，定位后移除。
 pub(crate) unsafe extern "system" fn wndproc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    let t_msg = std::time::Instant::now();
-    let r = wndproc_inner(hwnd, msg, wparam, lparam);
-    let d_msg = t_msg.elapsed();
-    if d_msg.as_millis() > 10 {
-        wndproc_slow_log(&format!("msg=0x{msg:04X} {}ms", d_msg.as_millis()));
-    }
-    r
-}
-
-/// 两级候选落盘：先 `%TEMP%`，失败退到 exe 目录（计划任务拉起的进程里
-/// `temp_dir()` 可能不可写，日志静默消失比没有更糟）。
-fn wndproc_slow_log(line: &str) {
-    use std::io::Write;
-    const NAME: &str = "kf-cmdinput-wndproc-slow.log";
-
-    let mut candidates: Vec<std::path::PathBuf> = vec![std::env::temp_dir().join(NAME)];
-    if let Some(dir) = std::env::current_exe()
-        .ok()
-        .and_then(|e| e.parent().map(std::path::Path::to_path_buf))
-    {
-        candidates.push(dir.join(NAME));
-    }
-    for path in candidates {
-        if std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .and_then(|mut f| writeln!(f, "{line}"))
-            .is_ok()
-        {
-            return;
-        }
-    }
-}
-
-unsafe fn wndproc_inner(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    // 🔴 WM_COPYDATA 细分测量（2026-12-05 定位到它耗时 500ms）：
-    //   0x004A 有两条路径 —— KFR2/KFR3 结果推送 与 KFC1 查询桥。
-    //   分开计时才能知道是「引擎推结果时命令框处理慢」还是
-    //   「命令框自己查 Everything 慢」。两条的修复方向完全不同。
-    if msg == 0x004A {
-        let t_cd = std::time::Instant::now();
-        let magic = {
-            let ptr = lparam.0 as *const COPYDATASTRUCT;
-            if ptr.is_null() {
-                0
-            } else {
-                (*ptr).dwData as u32
-            }
-        };
-        let r = wndproc_inner_real(hwnd, msg, wparam, lparam);
-        let d_cd = t_cd.elapsed();
-        if d_cd.as_millis() > 10 {
-            wndproc_slow_log(&format!(
-                "WM_COPYDATA magic=0x{magic:08X} {}ms",
-                d_cd.as_millis()
-            ));
-        }
-        return r;
-    }
-    wndproc_inner_real(hwnd, msg, wparam, lparam)
-}
-
-unsafe fn wndproc_inner_real(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
