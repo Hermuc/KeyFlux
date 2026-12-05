@@ -219,9 +219,27 @@ pub fn is_ime_composing() -> Result<bool, String> {
 ///
 /// 载荷格式见 `kf_core::resultpayload`（KFR3）。命令框对任何结构问题
 /// 返回 None 并静默忽略，所以这里只需保证字节正确。
+/// 推送超时上限（毫秒）。
+///
+/// # 为什么必须有上限（2026-12-05 用户反馈「打字卡顿」）
+///
+/// 本函数跑在**主循环**里（`esearch_drain_results` → `esearch_push_results`），
+/// 而主循环是**全机键盘钩子的宿主**。命令框收到 WM_COPYDATA 后要做
+/// 解码 → 排序 → 分层重绘，期间它的窗口过程不返回 ——
+/// 无超时的 `SendMessageW` 会把主循环一直挂在那里，用户敲的键全部延迟。
+///
+/// 实测症状：长按字母约 30 字符/秒，每次「查询 12ms + 推送阻塞」约 33ms，
+/// 累积约 7 个字符后用户明显感到「打不动了」。
+///
+/// 超时即**放弃本次推送**：结果列表这一帧不更新，但下一次推送会整表覆盖，
+/// 用户只会看到列表晚一帧，而打字不再卡。
+const POST_RESULTS_TIMEOUT_MS: u32 = 50;
+
 pub fn post_results(payload: &[u8]) -> Result<(), String> {
     use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-    use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_COPYDATA};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_COPYDATA,
+    };
 
     let hwnd = find_command_box().ok_or_else(|| "命令框未运行".to_string())?;
     let cds = COPYDATASTRUCT {
@@ -240,14 +258,24 @@ pub fn post_results(payload: &[u8]) -> Result<(), String> {
     //
     // 传 0 时行为与旧版一致（命令框静默丢弃），所以窗口没就绪也不会坏。
     let target = crate::msgwin::hwnd().unwrap_or(0);
-    let _ = unsafe {
-        SendMessageW(
+    // 🔴 带超时的同步投递（理由见 POST_RESULTS_TIMEOUT_MS 的文档）。
+    //    WM_COPYDATA 仍必须同步 —— 系统在接收方返回前保持 lpData 有效，
+    //    但我们不再无限等它。
+    let mut result: usize = 0;
+    let sent = unsafe {
+        SendMessageTimeoutW(
             hwnd,
             WM_COPYDATA,
-            Some(WPARAM(target as usize)),
-            Some(LPARAM(&cds as *const _ as isize)),
+            WPARAM(target as usize),
+            LPARAM(&cds as *const _ as isize),
+            SMTO_ABORTIFHUNG,
+            POST_RESULTS_TIMEOUT_MS,
+            Some(&mut result as *mut usize),
         )
     };
+    if sent.0 == 0 {
+        return Err("命令框忙（推送超时）".to_string());
+    }
     Ok(())
 }
 

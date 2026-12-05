@@ -268,6 +268,9 @@ pub(crate) fn esearch_handle_notify(row: usize, kind: i32) {
         _ => {}
     }
 }
+/// 查询最小间隔（毫秒）—— 快速连打时丢弃中间态。
+const QUERY_MIN_INTERVAL_MS: u64 = 60;
+
 /// 轮询命令框文本，检索词变了就重查。
 ///
 /// 对应 AHK 的 `_SyncQuery`（`EverythingSession.ahk:460`，40ms 一次）。
@@ -312,6 +315,28 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
     };
     if intent != kf_core::esession::Intent::Refresh {
         return;
+    }
+
+    // 🔴 查询去抖（2026-12-05 用户反馈「长按字母最多打 7 个就卡一下」）：
+    //   每次文本变化都立即起查询 + 推送，而推送是**主循环里的同步跨进程调用**
+    //   （WM_COPYDATA 等命令框解码/排序/分层重绘完才返回）。
+    //   长按约 30 字符/秒时，每 33ms 就阻塞主循环一次 —— 累积约 7 个字符后
+    //   用户明显感到「打不动了」，然后循环。
+    //
+    //   限制最小查询间隔：快速连打时中间态直接丢弃（检索词反正会变），
+    //   只查最后一个稳定值。打字流畅，结果列表最多晚 60ms —— 远低于感知阈值。
+    //
+    //   与 ESEARCH_BUSY 的分工：BUSY 防「上一个查询还没回来就再起一个」
+    //   （避免线程堆积），本条防「明明空闲也按 30Hz 空转」。
+    static LAST_QUERY: std::sync::Mutex<Option<std::time::Instant>> =
+        std::sync::Mutex::new(None);
+    if let Ok(mut last) = LAST_QUERY.lock() {
+        if let Some(t) = *last {
+            if t.elapsed() < std::time::Duration::from_millis(QUERY_MIN_INTERVAL_MS) {
+                return;
+            }
+        }
+        *last = Some(std::time::Instant::now());
     }
 
     // 🔴 先把检索词交给 Lua 插件（kf.suggest.on_query），再走内置查询。
