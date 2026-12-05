@@ -328,6 +328,55 @@ mod poll_backoff {
     }
 }
 
+/// 推送节流 + 指数退避。
+///
+/// 与 `poll_backoff` 同机制，但作用在**推送**路径：
+/// `esearch_drain_results` 每轮主循环都调，而 `post_results` 是
+/// 跨进程同步 WM_COPYDATA（50ms 上限）。命令框忙时（0x40C 桥同步等
+/// Everything 查询）每次推送都吃满超时 —— 主循环是全机键盘钩子的宿主，
+/// 连续阻塞就是「打字卡顿」。
+///
+/// 基础间隔比轮询更短（结果列表要跟手），退避上限相同。
+mod push_backoff {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// 基础间隔：结果推送要跟手，20ms 足够（低于 60ms 的查询去抖）。
+    const BASE_MS: u64 = 20;
+    const MAX_SHIFT: u32 = 4; // 20 → 40 → 80 → 160 → 320ms
+
+    static STATE: Mutex<(Option<Instant>, u32)> = Mutex::new((None, 0));
+
+    /// 本轮是否该推送。
+    pub(super) fn allow() -> bool {
+        let Ok(mut st) = STATE.lock() else {
+            return true; // 拿不到锁就放行，不能因节流把结果列表彻底卡死
+        };
+        let gap = Duration::from_millis(BASE_MS << st.1);
+        match st.0 {
+            Some(t) if t.elapsed() < gap => false,
+            _ => {
+                st.0 = Some(Instant::now());
+                true
+            }
+        }
+    }
+
+    /// 推送超时：命令框忙 → 退避一档。
+    pub(super) fn on_timeout() {
+        if let Ok(mut st) = STATE.lock() {
+            st.1 = (st.1 + 1).min(MAX_SHIFT);
+        }
+    }
+
+    /// 推送成功：立刻恢复基础间隔。
+    pub(super) fn on_success() {
+        if let Ok(mut st) = STATE.lock() {
+            st.1 = 0;
+        }
+    }
+}
+
 /// 轮询命令框文本，检索词变了就重查。
 ///
 /// 对应 AHK 的 `_SyncQuery`（`EverythingSession.ahk:460`，40ms 一次）。
@@ -545,17 +594,33 @@ pub(crate) fn esearch_drain_results() {
         return;
     }
 
-    for hits in batches {
-        let n = hits.len();
-        if let Ok(mut h) = ESEARCH_HITS.lock() {
-            *h = hits;
+    // 🔴 只推**最后一批**（2026-12-05 卡顿）：
+    //   快速打字时通道里可能积压多批（每批都要 clone 全部 hits + 编码 KFR3
+    //   + 跨进程 WM_COPYDATA）。中间态没有意义 —— 检索词早就变了。
+    let Some(hits) = batches.into_iter().next_back() else {
+        return;
+    };
+    let n = hits.len();
+    if let Ok(mut h) = ESEARCH_HITS.lock() {
+        *h = hits;
+    }
+    if let Ok(mut g) = ESEARCH_SESSION.lock() {
+        if let Some(s) = g.as_mut() {
+            s.set_results(n);
         }
-        if let Ok(mut g) = ESEARCH_SESSION.lock() {
-            if let Some(s) = g.as_mut() {
-                s.set_results(n);
-            }
-        }
-        esearch_push_results();
+    }
+
+    // 🔴 推送退避：命令框忙时（0x40C 桥同步等 Everything）post_results
+    //   会吃满 50ms 超时，而本函数**每轮主循环都调**（不门控）——
+    //   主循环是全机键盘钩子的宿主，连续 50ms 阻塞就是打字卡顿。
+    //   超时后拉长下次推送间隔，成功立刻恢复。
+    if !push_backoff::allow() {
+        return;
+    }
+    if esearch_push_results() {
+        push_backoff::on_success();
+    } else {
+        push_backoff::on_timeout();
     }
 }
 
@@ -709,7 +774,8 @@ pub(crate) fn esearch_run_query(box_hwnd: HWND, query: &str) -> Vec<crate::searc
 }
 
 /// 把当前结果推给命令框（0x004A WM_COPYDATA，KFR3 载荷）。
-pub(crate) fn esearch_push_results() {
+/// 返回 `false` = 推送超时/失败（调用方据此退避）。
+pub(crate) fn esearch_push_results() -> bool {
     // 🔴 锁顺序必须是 SESSION → HITS，全局统一。
     //
     //    `esearch_open_selected` 先锁 SESSION 再锁 HITS。若这里反过来，
@@ -727,8 +793,10 @@ pub(crate) fn esearch_push_results() {
         .unwrap_or_default();
     let payload = crate::searchbridge::hits_to_payload(&hits, sel);
     if let Err(e) = crate::commandbox::post_results(&payload) {
-        println!("  ✗ 推送搜索结果失败: {e}");
+        crate::hooklog::push(format!("  ✗ 推送搜索结果失败: {e}"));
+        return false;
     }
+    true
 }
 
 /// 把一条提示推给命令框（ESE-18）。
@@ -876,7 +944,7 @@ pub(crate) fn handle_esearch_key(vk: u16) -> bool {
             //   move_selection 仍要执行：认领时 result_count 已被设成
             //   插件候选数（见 esearch_poll），移动边界是对的。
             if !SUGGEST_CLAIMED.load(std::sync::atomic::Ordering::Relaxed) {
-                esearch_push_results();
+                let _ = esearch_push_results();
             }
             // 高亮同步给命令框（0x407）。
             let sel = ESEARCH_SESSION
