@@ -7,7 +7,7 @@
   "description": "输入 s 加关键词快速打开 Windows 设置页，如 s 电源、s wifi、s 显示。",
   "author": "KeyFlux",
   "entry": { "kind": "lua", "file": "main.lua" },
-  "permissions": [],
+  "permissions": ["run"],
   "actionKeywords": ["s"],
   "bundled": true,
   "settings": []

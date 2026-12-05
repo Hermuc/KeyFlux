@@ -114,6 +114,23 @@ pub(crate) fn esearch_begin() {
     let Some(ch) = crate::pluginhost::esearch_channel() else {
         return;
     };
+    // 🔴 清掉上一会话残留的插件动作与认领标志（2026-12-05 自查发现的安全隐患）：
+    //   `SUGGEST_ACTIONS` 只在查询前被 `clear_suggest_actions()` 清，
+    //   会话结束时不清。触发链：
+    //     会话 A 打 `kill chrome` → killproc 认领并 show 带
+    //     `open = taskkill.exe, openArgs = /IM chrome.exe /F` 的候选
+    //     → Esc 结束会话（动作表未清）
+    //     → 会话 B 打 `config`，在「停止打字后一次成功轮询」之前按回车
+    //     → `take_suggest_action(0)` 取到残留 → **以管理员权限杀掉 Chrome**，
+    //     而屏幕上显示的是文件列表。
+    //
+    //   引擎由计划任务 `RunLevel=Highest` 启动，所以这是提权执行。
+    //   「打完字立刻回车」是常见操作模式，窗口覆盖整个打字过程。
+    crate::luahost::clear_suggest_actions();
+    crate::luahost::clear_suggest_claimed();
+    SUGGEST_CLAIMED.store(false, std::sync::atomic::Ordering::SeqCst);
+    QUERIED_THIS_TEXT.store(false, std::sync::atomic::Ordering::Relaxed);
+
     let mut s = kf_core::esession::Session::with_trigger(ch.trigger);
     s.begin();
     if let Ok(mut g) = ESEARCH_SESSION.lock() {
@@ -139,6 +156,13 @@ pub(crate) fn esearch_end() {
     if let Ok(mut h) = ESEARCH_HITS.lock() {
         h.clear();
     }
+    // 🔴 会话结束就清动作表与认领标志（理由见 esearch_begin 的注释）：
+    //   残留动作会在下一次会话的「打字中途回车」时以管理员权限执行。
+    //   在**结束**时也清是双保险 —— 引擎重启路径不走 esearch_begin。
+    crate::luahost::clear_suggest_actions();
+    crate::luahost::clear_suggest_claimed();
+    SUGGEST_CLAIMED.store(false, std::sync::atomic::Ordering::SeqCst);
+    QUERIED_THIS_TEXT.store(false, std::sync::atomic::Ordering::Relaxed);
     let _ = crate::commandbox::post(crate::commandbox::APP_RESULTS_CLEAR, 0, 0);
     let _ = crate::commandbox::post(crate::commandbox::APP_BADGE_HIDE, 0, 0);
 }
@@ -418,6 +442,13 @@ mod push_backoff {
 static LAST_TEXT_CHANGE: std::sync::Mutex<Option<std::time::Instant>> =
     std::sync::Mutex::new(None);
 
+/// 当前文本是否已经查过一次（去抖的「只查一次」闸门）。
+///
+/// 🔴 必需（2026-12-05 自查）：没有它，停止打字后 ready 永远为 true，
+/// 每 40ms 轮询都会重查 —— 查询背靠背、命令框持续忙。文本变化时复位。
+static QUERIED_THIS_TEXT: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 /// 轮询命令框文本，检索词变了就重查。
 ///
 /// 对应 AHK 的 `_SyncQuery`（`EverythingSession.ahk:460`，40ms 一次）。
@@ -508,10 +539,11 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
         Some(kf_core::esession::Intent::Refresh)
     );
     if changed {
-        // 文本刚变：重置计时器，本轮不查（等它稳定）。
+        // 文本刚变：重置计时器与「已查询」标志，本轮不查（等它稳定）。
         if let Ok(mut t) = LAST_TEXT_CHANGE.lock() {
             *t = Some(std::time::Instant::now());
         }
+        QUERIED_THIS_TEXT.store(false, std::sync::atomic::Ordering::Relaxed);
         return;
     }
     // 文本没变：距上次变化够久才查。
@@ -524,6 +556,18 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
         Err(_) => true, // 拿不到锁就放行，不能把搜索彻底卡死
     };
     if !ready {
+        return;
+    }
+    // 🔴 同一个文本**只查一次**（2026-12-05 自查发现的 P0 回归）：
+    //   去抖的 ready 判定只看「距上次变化多久」，而停止打字后文本一直不变
+    //   ⇒ ready 永远为 true ⇒ 每 40ms 轮询都会 fire_query_callback + 起查询。
+    //   实测后果：桥通道 77ms/次 > 40ms 轮询 ⇒ 查询背靠背连续跑，
+    //   命令框窗口过程持续被占 —— 正是去抖本该消除的形态；
+    //   回落 es.exe 时还会每 ~130ms 起一个子进程。
+    //
+    //   `swap(true)` 原子地「检查并置位」：首个通过 ready 的轮询拿到 false
+    //   （放行），后续全部拿到 true（跳过），直到文本再变时复位。
+    if QUERIED_THIS_TEXT.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
 
