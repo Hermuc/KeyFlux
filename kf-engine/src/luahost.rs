@@ -4847,14 +4847,16 @@ thread_local! {
         const { std::cell::RefCell::new(Vec::new()) };
 }
 
-/// 策略决定。
-#[derive(Debug, Clone, PartialEq, Eq)]
 /// 剪贴板策略（插件可拒绝/分组）。
 ///
-/// 🔴 当前**没有外部调用方**：`kf.clipboard.on_policy` 的引擎侧接入尚未完成
-///    （设计见 docs/DESIGN-CLIPBOARD.md）。留着是因为 Lua 侧 API 已暴露，
-///    删掉会让插件加载时拿不到这个函数。等接入后再去掉 allow。
-#[allow(dead_code)]
+/// 🔴 2026-12-05 修正（原注释与事实相反）：
+///    旧注释写「当前**没有外部调用方**，引擎侧接入尚未完成」并标了
+///    `#[allow(dead_code)]`。实际上 `clipwatch.rs:454-473` 的 `poll_and_decide`
+///    就在调用 `has_policy_callback` → `fire_policy_callback` → 匹配本枚举，
+///    而 `main.rs` 每轮主循环都调 `poll_and_decide` —— 生产链完整。
+///
+///    那条错误注释会让下一个人误判「整条策略链是死的」而删掉或不再维护。
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ClipPolicy {
     /// 接受，用默认分组。
     Accept,
@@ -4897,7 +4899,6 @@ pub fn has_policy_callback_for(plugin_id: &str) -> bool {
 ///   `"分组名"`                 → AcceptWithGroup
 ///   `{ accept = false, reason = "..." }` → Reject(reason)
 ///   `{ group = "分组名" }`     → AcceptWithGroup
-#[allow(dead_code)]
 fn parse_policy(v: mlua::Value) -> ClipPolicy {
     match v {
         mlua::Value::Nil | mlua::Value::Boolean(true) => ClipPolicy::Accept,
@@ -4939,7 +4940,6 @@ fn parse_policy(v: mlua::Value) -> ClipPolicy {
 ///
 /// 插件报错不该导致「用户的剪贴板内容记不下来」——
 /// 那比「记了不该记的」更难让用户理解。
-#[allow(dead_code)]
 pub fn fire_policy_callback(text: &str, source: Option<&str>) -> ClipPolicy {
     let Some(host) = current() else {
         return ClipPolicy::Accept;

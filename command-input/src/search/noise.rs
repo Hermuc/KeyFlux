@@ -74,19 +74,6 @@ pub fn is_noise_name(name: &str) -> bool {
     NOISE_DIRS.iter().any(|n| lower == *n)
 }
 
-/// 该路径命中的噪声目录深度（0 = 不是噪声）。
-///
-/// 用于「噪声路径按深度递减惩罚」：越深的噪声越该沉底。
-/// 返回的是**第一个**命中的噪声段之前的分段数 + 1。
-pub fn noise_depth(path: &str) -> Option<usize> {
-    for (i, seg) in path.split(['\\', '/']).enumerate() {
-        let lower = seg.to_ascii_lowercase();
-        if NOISE_DIRS.iter().any(|n| lower == *n) {
-            return Some(i + 1);
-        }
-    }
-    None
-}
 
 #[cfg(test)]
 mod tests {
@@ -143,13 +130,5 @@ mod tests {
         assert!(!is_noise_name("my-target"));
         assert!(!is_noise_name("gitignore"));
         assert!(!is_noise_name("we-sync"));
-    }
-
-    #[test]
-    fn noise_depth_reports_first_hit() {
-        // D: \ Repos \ we-sync \ target  → target 是第 4 段
-        assert_eq!(noise_depth(r"D:\Repos\we-sync\target\debug"), Some(4));
-        assert_eq!(noise_depth(r"D:\node_modules"), Some(2));
-        assert_eq!(noise_depth(r"D:\Repos\we-sync\src"), None);
     }
 }

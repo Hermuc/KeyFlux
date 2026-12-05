@@ -400,8 +400,13 @@ pub fn read_box_text_timeout(box_hwnd: HWND, timeout_ms: u32) -> Option<String> 
     if n == 0 {
         return Some(String::new());
     }
+    // 🔴 超长文本返回 None（跳过本轮），不能返回 Some("")：
+    //   函数契约写明「None = 超时或失败，调用方应跳过本轮，
+    //   **不要当成『文本变空了』**—— 那会触发空查询、候选列表闪烁」。
+    //   `esearch_poll` 按契约把 Some("") 当真实文本 ⇒ on_query_synced("")
+    //   ⇒ 空查询 ⇒ 列表被清空。触发条件：粘贴 >8192 字符。
     if n > 8192 {
-        return Some(String::new());
+        return None;
     }
     let mut buf = vec![0u16; n + 1];
     let mut copied: usize = 0;

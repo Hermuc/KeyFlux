@@ -37,12 +37,6 @@ pub struct ParsedQuery {
     pub text: String,
 }
 
-impl ParsedQuery {
-    /// 是否命中前缀。
-    pub fn has_prefix(&self) -> bool {
-        self.prefix.is_some()
-    }
-}
 
 /// 解析查询前缀。
 ///

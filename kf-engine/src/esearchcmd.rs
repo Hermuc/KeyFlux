@@ -660,7 +660,14 @@ pub(crate) fn esearch_spawn_query(box_hwnd: HWND, query: String) {
     // HWND 内部是 *mut c_void，不实现 Send —— 转成 isize 传过去，
     // 线程里再转回来。句柄本身跨线程使用是安全的（窗口句柄是进程级的）。
     let raw = box_hwnd.0 as isize;
-    std::thread::spawn(move || {
+    // 🔴 用 `Builder::spawn`（返回 Result）而不是 `thread::spawn`（失败直接 panic）：
+    //   `ESEARCH_BUSY` 在上面已 `swap(true)`，而 `BusyGuard` 在**闭包内部** ——
+    //   若 spawn 本身失败（线程数达上限 / 内存不足），守卫永不创建，
+    //   `ESEARCH_BUSY` 永久为 `true` ⇒ 搜索永久失效且无任何日志。
+    //   （`BusyGuard` 对**闭包内** panic 是有效的，缺口只在 spawn 本身。）
+    //
+    //   失败时手动复位 + 留痕，让下一轮轮询能重试。
+    let spawned = std::thread::Builder::new().spawn(move || {
         // RAII：panic 时也复位 BUSY，否则搜索永久失效（见 BusyGuard 的注释）。
         let _guard = BusyGuard;
         let box_hwnd = HWND(raw as *mut std::ffi::c_void);
@@ -669,6 +676,10 @@ pub(crate) fn esearch_spawn_query(box_hwnd: HWND, query: String) {
             let _ = tx.send(hits);
         }
     });
+    if let Err(e) = spawned {
+        ESEARCH_BUSY.store(false, Ordering::SeqCst);
+        crate::hooklog::push(format!("  ✗ 起查询线程失败（BUSY 已复位）: {e}"));
+    }
 }
 
 /// 收后台查询的结果。主循环每轮调一次（非阻塞）。
@@ -749,9 +760,11 @@ pub(crate) fn esearch_drain_results() {
 fn ensure_everything_running() {
     static LAST_TRY: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
-    let Ok(mut last) = LAST_TRY.lock() else {
-        return;
-    };
+    // 🔴 不能用 `let Ok(..) else { return }`：本函数跑在**后台线程**
+    //   （EnterSearch 的 spawn + 查询线程），后台线程 panic 不杀进程，
+    //   但会让锁 poison ⇒ 此后每次都 return ⇒ Everything 一退出就永久空白，
+    //   且无任何日志。poison 时拿回内部值继续跑（冷却逻辑本身无副作用）。
+    let mut last = LAST_TRY.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(t) = *last {
         if t.elapsed() < std::time::Duration::from_secs(3) {
             return;
@@ -979,7 +992,9 @@ pub(crate) fn esearch_push_hint(text: &str) {
     };
     let payload = crate::searchbridge::hits_to_payload(std::slice::from_ref(&hit), 0);
     if let Err(e) = crate::commandbox::post_results(&payload) {
-        println!("  ✗ 推送提示失败: {e}");
+        // 🔴 不能用 println!：引擎是 GUI 子系统，没有控制台，输出不落任何文件。
+        //   Everything 未运行时每次查询都走这条路径 —— 静默等于没日志。
+        crate::hooklog::push(format!("  ✗ 推送提示失败: {e}"));
     }
 }
 
