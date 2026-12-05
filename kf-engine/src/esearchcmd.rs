@@ -271,14 +271,86 @@ pub(crate) fn esearch_handle_notify(row: usize, kind: i32) {
 /// 查询最小间隔（毫秒）—— 快速连打时丢弃中间态。
 const QUERY_MIN_INTERVAL_MS: u64 = 60;
 
+/// 轮询节流 + 指数退避。
+///
+/// # 为什么需要（2026-12-05 实测）
+///
+/// 主循环每 5ms 一轮，而读命令框文本是**跨进程同步调用**。命令框忙时
+/// （0x40C 桥同步等 Everything 查询）每次读都吃满超时上限，主循环周期
+/// 从 5ms 变成 25ms —— 实测每秒约 40 轮 × 20ms，**80% 时间在阻塞**。
+/// 主循环是全机键盘钩子的宿主，这就是「打字卡顿」的直接原因。
+///
+/// AHK 原版是 `SetTimer 40ms`，Rust 版跟着主循环跑成 5ms。
+/// 这里补上两层保护：
+///
+/// 1. **最小间隔 40ms**（与 AHK 对齐）：把每秒 200 次跨进程往返降到 25 次；
+/// 2. **指数退避**：命令框连续超时就把间隔翻倍（40 → 80 → 160 → 320ms 上限），
+///    成功一次立刻回到 40ms。命令框持续忙时，主循环的阻塞频率自动降到
+///    每秒 3 次以下。
+mod poll_backoff {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// 基础间隔（AHK 原版的 40ms）。
+    const BASE_MS: u64 = 40;
+    /// 退避上限倍数（2^3 = 8 倍 ⇒ 320ms）。
+    const MAX_SHIFT: u32 = 3;
+
+    static STATE: Mutex<(Option<Instant>, u32)> = Mutex::new((None, 0));
+
+    /// 本轮是否该轮询。
+    pub(super) fn allow() -> bool {
+        let Ok(mut st) = STATE.lock() else {
+            return true; // 拿不到锁就放行，不能因节流把搜索彻底卡死
+        };
+        let gap = Duration::from_millis(BASE_MS << st.1);
+        match st.0 {
+            Some(t) if t.elapsed() < gap => false,
+            _ => {
+                st.0 = Some(Instant::now());
+                true
+            }
+        }
+    }
+
+    /// 读文本超时：命令框忙 → 退避一档。
+    pub(super) fn on_timeout() {
+        if let Ok(mut st) = STATE.lock() {
+            st.1 = (st.1 + 1).min(MAX_SHIFT);
+        }
+    }
+
+    /// 读文本成功：立刻恢复基础间隔。
+    pub(super) fn on_success() {
+        if let Ok(mut st) = STATE.lock() {
+            st.1 = 0;
+        }
+    }
+}
+
 /// 轮询命令框文本，检索词变了就重查。
 ///
 /// 对应 AHK 的 `_SyncQuery`（`EverythingSession.ahk:460`，40ms 一次）。
 /// 不轮询的话用户打字后列表不更新。
 pub(crate) fn esearch_poll(box_hwnd: HWND) {
-    // 🔴 先判会话是否活跃，**再**考虑读文本（2026-12-05 卡顿修复）：
-    //   原实现先做两次跨进程 `SendMessageW` 再查会话 —— 非搜索模式下
-    //   主循环每 5ms 白白跨进程往返一次。
+    // 🔴 轮询最小间隔 40ms —— 与 AHK 原版对齐（2026-12-05 卡顿实测）。
+    //
+    //   主循环每 5ms 一轮，而本函数要跨进程读命令框文本。
+    //   诊断实测：命令框忙时（0x40C 桥同步等 Everything）每次读都吃满
+    //   超时上限，于是主循环周期从 5ms 变 25ms —— **每秒约 40 轮 × 20ms，
+    //   80% 时间在阻塞**，而主循环是全机键盘钩子的宿主。
+    //
+    //   AHK 原版是 `SetTimer 40ms`（`EverythingSession.ahk:460`），
+    //   Rust 版跟着主循环跑成了 5ms，快了 8 倍却没有对应收益。
+    //
+    //   叠加**指数退避**（见 poll_backoff）：命令框持续忙时自动拉长间隔，
+    //   忙完立刻恢复 40ms。
+    if !poll_backoff::allow() {
+        return;
+    }
+
+    // 🔴 先判会话是否活跃，**再**考虑读文本：非搜索模式下
+    //   主循环不再每 5ms 白白跨进程往返一次。
     {
         let Ok(g) = ESEARCH_SESSION.lock() else {
             return;
@@ -295,11 +367,13 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
     //   绘制合成）主循环被堵住 —— 而主循环是全机键盘钩子的宿主，
     //   用户表现为「搜索模式打字卡顿」。
     //
-    //   超时返回 None ⇒ **跳过本轮**（下轮自然重试）。绝不能当成「文本空了」，
+    //   超时返回 None ⇒ **跳过本轮并退避**。绝不能当成「文本空了」，
     //   那会触发空查询、候选列表闪烁。
-    let Some(text) = crate::commandbox::read_box_text_timeout(box_hwnd, 20) else {
+    let Some(text) = crate::commandbox::read_box_text_timeout(box_hwnd, 12) else {
+        poll_backoff::on_timeout();
         return;
     };
+    poll_backoff::on_success();
 
     let Ok(mut g) = ESEARCH_SESSION.lock() else {
         return;
