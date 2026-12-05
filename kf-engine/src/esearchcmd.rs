@@ -474,28 +474,28 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
     if !s.is_active() {
         return;
     }
-    let Some(intent) = s.on_query_synced(&text) else {
-        return;
-    };
-    if intent != kf_core::esession::Intent::Refresh {
-        return;
-    }
-
     // 🔴 真正的去抖（debounce），不是节流（throttle）—— 2026-12-05 修正。
     //
-    //   # 之前实现错了
+    //   # 两版都错过
     //
-    //   原实现是「距上次**查询**不足 150ms 就跳过」+ 查询时才更新时间戳。
-    //   那是**节流**：打字时每 150ms 仍会查一次，而 Everything 查询实测
-    //   **67.6ms**（48 次里 42 次还是空结果）⇒ 查询背靠背连续跑，
-    //   命令框窗口过程一直被占，引擎主循环的跨进程调用全部被堵。
+    //   第一版是**节流**：「距上次**查询**不足 150ms 就跳过」+ 查询时才更新
+    //   时间戳。打字时每 150ms 仍查一次，而 Everything 查询实测 67.6ms
+    //   ⇒ 查询背靠背连续跑 ⇒ 命令框窗口过程一直被占 ⇒ 主循环被堵。
     //
-    //   # 现在
+    //   第二版（本段的第一稿）把去抖检查放在 `on_query_synced` **之后**：
+    //   文本没变时 `on_query_synced` 返回 None 直接 return，去抖检查永远
+    //   到不了；文本变了时计时器刚被重置（elapsed≈0）又立刻 return。
+    //   **两个分支都 return ⇒ 查询永远不发起**（实测 KFC1 从 48 次降到 1 次，
+    //   那 1 次是计时器初值 None 时的首次查询）。用户反馈「不卡了」
+    //   其实是因为搜索整个停了 —— 严重 bug。
     //
-    //   **每次文本变化都重置计时器**，只有停止打字 250ms 后才查。
-    //   打字过程中一次查询都不发 ⇒ 命令框全程空闲 ⇒ 主循环不被堵。
-    //   停止打字后 250ms 出结果 —— 远低于感知阈值，
-    //   而且打字过程中本来也不需要实时结果。
+    //   # 现在的正确形态
+    //
+    //   文本**变了** ⇒ 只重置计时器并返回（本轮不查）。
+    //   文本**没变** ⇒ 才走到去抖检查：距上次变化 ≥250ms 才查。
+    //
+    //   所以打字过程中一次查询都不发（命令框全程空闲、主循环不被堵），
+    //   停止打字 250ms 后出结果。
     //
     //   # 与其它保护的关系
     //
@@ -503,22 +503,28 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
     //   · `poll_backoff`：防轮询本身过频（跨进程读文本）
     //   · `push_backoff`：防推送过频（跨进程 WM_COPYDATA）
     //   · 本条：打字过程中**根本不发查询**
-    {
-        // 本轮文本确实变了（上面 on_query_synced 返回 Refresh）→ 重置计时器。
+    let changed = matches!(
+        s.on_query_synced(&text),
+        Some(kf_core::esession::Intent::Refresh)
+    );
+    if changed {
+        // 文本刚变：重置计时器，本轮不查（等它稳定）。
         if let Ok(mut t) = LAST_TEXT_CHANGE.lock() {
             *t = Some(std::time::Instant::now());
         }
-        // 还在打字（距上次变化不足 250ms）⇒ 不查，等下一轮轮询再判断。
-        let ready = match LAST_TEXT_CHANGE.lock() {
-            Ok(t) => match *t {
-                Some(when) => when.elapsed() >= std::time::Duration::from_millis(QUERY_DEBOUNCE_MS),
-                None => true,
-            },
-            Err(_) => true, // 拿不到锁就放行，不能把搜索彻底卡死
-        };
-        if !ready {
-            return;
-        }
+        return;
+    }
+    // 文本没变：距上次变化够久才查。
+    let ready = match LAST_TEXT_CHANGE.lock() {
+        Ok(t) => match *t {
+            // None = 从未变化过（刚进搜索模式）⇒ 立即查一次。
+            Some(when) => when.elapsed() >= std::time::Duration::from_millis(QUERY_DEBOUNCE_MS),
+            None => true,
+        },
+        Err(_) => true, // 拿不到锁就放行，不能把搜索彻底卡死
+    };
+    if !ready {
+        return;
     }
 
     // 🔴 先把检索词交给 Lua 插件（kf.suggest.on_query），再走内置查询。
