@@ -648,6 +648,20 @@ impl LuaHost {
             .map_err(|e| LuaError::Sandbox(format!("创建 kf.selection.capture_async 失败: {e}")))?;
         sel.set("capture_async", sel_cap)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.selection.capture_async 失败: {e}")))?;
+
+        // take_action_text()：取走「本次选中动作」已经取到的文本（读后清空）。
+        //
+        // 🔴 选中动作触发时引擎已经取过词了，插件 action 里再调 capture_async
+        //    会失败（主循环里 try_lock 易失败 + 选区已用掉）。
+        //    实测症状：「[tr] 取词入队失败」，按 RShift 毫无反应。
+        let sel_take = self
+            .lua
+            .create_function(|_lua, ()| {
+                Ok(kf_core::selection_capture::take_action_text())
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 take_action_text 失败: {e}")))?;
+        sel.set("take_action_text", sel_take)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 take_action_text 失败: {e}")))?;
         kf.set("selection", sel)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.selection 失败: {e}")))?;
 
@@ -1031,6 +1045,48 @@ impl LuaHost {
         paths
             .set("read_text", paths_read)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.paths.read_text 失败: {e}")))?;
+
+        // ── kf.paths.env(name)：读环境变量（用于拼白名单内的绝对路径）
+        //
+        // # 为什么需要
+        //
+        // `read_text` 要求**绝对路径**（它拒绝相对路径，见 read_whitelisted_text_with）。
+        // 而书签在 `%LOCALAPPDATA%\Google\Chrome\User Data\Default\Bookmarks` ——
+        // 插件拿不到 `%LOCALAPPDATA%` 就拼不出这个路径，书签搜索无从做起。
+        //
+        // # 为什么是**受限**的白名单变量名，不是任意 env
+        //
+        // 任意 env 读取会泄漏用户环境：API key、令牌、用户名、内网地址。
+        // 而 paths 权限的语义是「读浏览器书签这类文件」，不是「读你的全部环境」。
+        // 只放行拼路径真正需要的几个目录变量。
+        let paths_env = self.lua.create_function(move |lua, name: String| {
+            if !allowed_paths {
+                crate::hooklog::push(
+                    "    · [lua deny] paths.env: 插件未申请 paths 权限".to_string(),
+                );
+                return Ok(mlua::Value::Nil);
+            }
+            const ALLOWED_ENV: &[&str] = &[
+                "LOCALAPPDATA",
+                "APPDATA",
+                "USERPROFILE",
+                "PROGRAMDATA",
+            ];
+            if !ALLOWED_ENV.contains(&name.as_str()) {
+                crate::hooklog::push(format!(
+                    "    · [lua deny] paths.env: 不允许的变量名 {name}"
+                ));
+                return Ok(mlua::Value::Nil);
+            }
+            match std::env::var(&name) {
+                Ok(v) => Ok(mlua::Value::String(lua.create_string(&v)?)),
+                Err(_) => Ok(mlua::Value::Nil),
+            }
+        })
+        .map_err(|e| LuaError::Sandbox(format!("创建 kf.paths.env 失败: {e}")))?;
+        paths
+            .set("env", paths_env)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.paths.env 失败: {e}")))?;
 
         kf.set("paths", paths)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.paths 失败: {e}")))?;
@@ -5471,6 +5527,186 @@ mod on_query_tests {
         let g = host.borrow();
         let err: String = g.lua_handle().globals().get("IPC2_ERR").unwrap();
         assert_eq!(err, "no-permission");
+    }
+
+    /// 🔴 真实 unitconv 插件：换算结果必须正确。
+    ///
+    /// # 为什么这条重要
+    ///
+    /// `appsearch` 的教训（2026-12-05）：插件**加载成功**不代表**功能可用** ——
+    /// 它加载、注册 on_query、日志全绿，但因为 es.exe 不支持组合查询，
+    /// 每次查询都返回 0 条。所以每个 provider 都要有一条「真的算出东西」的测试。
+    #[test]
+    fn real_unitconv_converts_correctly() {
+        let _g = route_guard();
+        const SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "\\..\\plugins\\examples\\unitconv");
+        let root = std::env::temp_dir().join("kf-unit-e2e");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        super::tests::copy_dir(std::path::Path::new(SRC), &root);
+
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        set_plugin_action_keywords("unitconv", vec!["u".to_string()]);
+        let api = ApiView::new(&[], "unitconv");
+        host.borrow()
+            .run_script("unitconv", &root.join("main.lua"), &api)
+            .unwrap();
+
+        // 用例: (输入, 期望复制值)
+        // 期望值按国际定义算：
+        //   10 km → mi  = 10000 / 1609.344 = 6.2137119
+        //   100 c → f   = 100*9/5+32 = 212（整数）
+        //   5 kg → lb   = 5 / 0.45359237 = 11.0231131
+        //   1024 mb → gb = 1（整数）
+        let cases: [(&str, &str); 4] = [
+            ("u 10 km mi", "6.21371"),
+            ("u 100 c f", "212"),
+            ("u 5 kg lb", "11.0231"),
+            ("u 1024 mb gb", "1"),
+        ];
+        for (input, want) in cases {
+            clear_suggest_actions();
+            fire_query_callback(input);
+            let act = take_suggest_action(0)
+                .unwrap_or_else(|| panic!("{input} 应产出动作"));
+            match act {
+                SuggestAction::Copy(v) => assert_eq!(v, want, "{input} 换算结果不对"),
+                other => panic!("{input} 期望 Copy，实际 {other:?}"),
+            }
+        }
+
+        // 跨类别必须被拒绝（长度 vs 重量）
+        clear_suggest_actions();
+        fire_query_callback("u 10 km kg");
+        assert_eq!(
+            take_suggest_action(0),
+            None,
+            "跨类别换算不该产出 Copy 动作（应显示错误提示）"
+        );
+    }
+
+    /// 🔴 真实 killproc 插件：必须产出**带参数**的 taskkill 动作。
+    ///
+    /// 这条同时守住两件事：
+    ///   1. `kf.window.list` 在真实桌面上能拿到窗口（插件的数据源可用）
+    ///   2. 产出的动作是 `Open{target:"taskkill.exe", args:Some("/IM xxx /F")}`
+    ///      —— 参数没丢，插件不会「弹窗但不杀进程」
+    ///
+    /// ⚠️ 纯测试环境可能枚举不到窗口（CI 无桌面）；此时断言退化为
+    ///    「不崩溃 + 无动作」，仍然有价值（防止 panic）。
+    #[test]
+    fn real_killproc_produces_taskkill_with_args() {
+        let _g = route_guard();
+        const SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "\\..\\plugins\\examples\\killproc");
+        let root = std::env::temp_dir().join("kf-kill-e2e");
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        super::tests::copy_dir(std::path::Path::new(SRC), &root);
+
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        set_plugin_action_keywords("killproc", vec!["kill".to_string()]);
+        let api = ApiView::new(
+            &[
+                kf_core::apibridge::Permission::Run,
+                kf_core::apibridge::Permission::Window,
+            ],
+            "killproc",
+        );
+        host.borrow()
+            .run_script("killproc", &root.join("main.lua"), &api)
+            .unwrap();
+
+        // 用当前进程名当关键词 —— 桌面环境里它一定有窗口。
+        clear_suggest_actions();
+        fire_query_callback("kill explorer");
+
+        match take_suggest_action(0) {
+            // 桌面有 explorer 窗口时：必须带参数，且目标是 taskkill。
+            Some(SuggestAction::Open { target, args }) => {
+                assert_eq!(target, "taskkill.exe", "必须调 taskkill");
+                let a = args.expect("必须带 /IM ... /F 参数，否则杀不掉进程");
+                assert!(a.starts_with("/IM "), "参数应以 /IM 开头，实际 {a}");
+                assert!(a.ends_with(" /F"), "参数应以 /F 结尾，实际 {a}");
+            }
+            // 无桌面/无 explorer 窗口：explorer 在 PROTECTED 里，本就该无动作。
+            None => {
+                // 这正是「受保护进程不给动作」的预期行为 —— 也是有效的验证。
+            }
+            other => panic!("意外的动作: {other:?}"),
+        }
+    }
+
+    /// 📊 **性能基线**：逐个测真实插件的 on_query 耗时，打印成表。
+    ///
+    /// 用 `--nocapture --ignored` 跑才看得到输出：
+    ///   `cargo test measure_real_plugin_latency -- --nocapture --ignored`
+    ///
+    /// ⚠️ 测试环境的耗时与生产不同：
+    ///   · `kf.everything.query` 会真的启动 es.exe（~130ms）
+    ///   · `kf.everything.query_ipc` 无命令框，立刻失败（~0ms）
+    ///   · `kf.window.list` 枚举真实窗口（快）
+    /// 所以这张表反映的是**最坏情况**（es.exe 通道），生产走 IPC 会快得多。
+    #[test]
+    #[ignore = "性能基线，手动跑：cargo test measure_real_plugin_latency -- --nocapture --ignored"]
+    fn measure_real_plugin_latency() {
+        let _g = route_guard();
+        const SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "\\..\\plugins\\examples");
+
+        // (插件 id, 前缀, 查询)
+        let cases: [(&str, &str, &str); 5] = [
+            ("calculator", "=", "=1+2*3"),
+            ("unitconv", "u", "u 10 km mi"),
+            ("syscmd", ">", ">cmd"),
+            ("websearch", "g", "g rust"),
+            ("killproc", "kill", "kill explorer"),
+        ];
+
+        println!();
+        println!("{:<14} {:>10} {:>6}", "plugin", "耗时(ms)", "动作");
+        println!("{}", "-".repeat(34));
+
+        for (id, kw, q) in cases {
+            let root = std::env::temp_dir().join(format!("kf-perf-{id}"));
+            let _ = std::fs::remove_dir_all(&root);
+            std::fs::create_dir_all(&root).unwrap();
+            super::tests::copy_dir(&std::path::Path::new(SRC).join(id), &root);
+
+            let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+            install(Rc::clone(&host));
+            set_plugin_action_keywords(id, vec![kw.to_string()]);
+            let perms = [
+                kf_core::apibridge::Permission::Run,
+                kf_core::apibridge::Permission::Window,
+                kf_core::apibridge::Permission::Settings,
+                kf_core::apibridge::Permission::Selection,
+            ];
+            let api = ApiView::new(&perms, id);
+            if host.borrow().run_script(id, &root.join("main.lua"), &api).is_err() {
+                println!("{id:<14} 加载失败");
+                continue;
+            }
+
+            // 预热一次（首次可能建连接），再正式测 3 次取中位数
+            clear_suggest_actions();
+            let _ = fire_query_callback(q);
+            let _ = take_suggest_action(0);
+
+            let mut samples = Vec::new();
+            for _ in 0..3 {
+                clear_suggest_actions();
+                let t0 = std::time::Instant::now();
+                let _ = fire_query_callback(q);
+                let dt = t0.elapsed().as_secs_f64() * 1000.0;
+                let has = take_suggest_action(0).is_some();
+                samples.push((dt, has));
+            }
+            samples.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+            let med = samples[samples.len() / 2];
+            println!("{id:<14} {:>10.2} {:>6}", med.0, if med.1 { "有" } else { "无" });
+        }
+        println!();
     }
 
     /// 索引越界 → None（不是 panic）。

@@ -75,6 +75,36 @@ const MAX_PENDING: usize = 4;
 /// 共用一个上限会让「请求堆积」把「结果」挤掉。
 const MAX_DONE: usize = 8;
 
+/// 最近一次「选中动作」已经取到的文本（消费型）。
+///
+/// # 🔴 为什么需要它
+///
+/// 选中动作的链路是：引擎取词 → `execute` → `plugin:<id>:<action>`。
+/// 也就是说**引擎已经取过词了**。如果插件 action 里再调
+/// `kf.selection.capture_async`，就是重复取词：
+///
+/// * 插件 action 跑在**主循环线程**，而 `enqueue` 用的是 `try_lock`
+///   （见本文件 `enqueue` 的注释）—— 主循环上下文里极易失败；
+/// * 即使入队成功，选区也可能已经被第一次取词用掉。
+///
+/// 实测症状：日志刷「[lua] [tr] 取词入队失败」，按 RShift 毫无反应。
+///
+/// 所以把已取到的文本放进这个槽，插件优先取它；`take` 语义
+/// （读后清空）保证独立触发时不会拿到上一次的陈旧内容。
+static LAST_ACTION_TEXT: Mutex<Option<String>> = Mutex::new(None);
+
+/// 记录本次选中动作的文本（由选中动作链路写入）。
+pub fn set_action_text(text: &str) {
+    if let Ok(mut g) = LAST_ACTION_TEXT.lock() {
+        *g = Some(text.to_string());
+    }
+}
+
+/// 取走本次选中动作的文本（读后清空）。
+pub fn take_action_text() -> Option<String> {
+    LAST_ACTION_TEXT.lock().ok()?.take()
+}
+
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
 static PENDING: Mutex<Vec<Request>> = Mutex::new(Vec::new());
@@ -231,5 +261,43 @@ mod tests {
             MAX_DONE as u64 + 2,
             "最新的结果必须保留"
         );
+    }
+}
+
+#[cfg(test)]
+mod action_text_tests {
+    use super::*;
+
+    /// 改全局槽的测试必须串行（cargo test 默认多线程）。
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    /// take 语义：读得到、且读完就空。
+    ///
+    /// 🔴 这条是「插件不会拿到上一次陈旧文本」的唯一保证。
+    ///    如果 take 不退化成 peek，用户在 A 处选词翻译后，
+    ///    再到 B 处用命令框触发翻译，会拿到 A 的旧文本。
+    #[test]
+    fn take_returns_then_clears() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_action_text("hello");
+        assert_eq!(take_action_text(), Some("hello".to_string()));
+        assert_eq!(take_action_text(), None, "第二次必须为空（消费语义）");
+    }
+
+    /// 没设置过就是 None —— 独立触发（命令框）时插件应回落到自己取词。
+    #[test]
+    fn take_without_set_is_none() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = take_action_text(); // 清掉可能的残留
+        assert_eq!(take_action_text(), None);
+    }
+
+    /// 后一次覆盖前一次（不排队、不累积）。
+    #[test]
+    fn set_overwrites() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        set_action_text("first");
+        set_action_text("second");
+        assert_eq!(take_action_text(), Some("second".to_string()));
     }
 }

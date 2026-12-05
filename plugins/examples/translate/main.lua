@@ -225,6 +225,27 @@ local function translate(text)
 end
 
 kf.action("translate", function()
+    -- 🔴 优先用「选中动作」已经取到的文本。
+    --
+    -- 选中动作的链路是：引擎取词 → execute → plugin:translate:translate。
+    -- 也就是说触发本 action 时，引擎**已经取过词了**。
+    -- 这时再调 capture_async 会失败：
+    --   1. 本 action 跑在主循环线程，而 capture 的入队用 try_lock —— 容易失败；
+    --   2. 选区可能已经被第一次取词用掉。
+    -- 实测症状：日志刷「[tr] 取词入队失败」，按 RShift 毫无反应。
+    --
+    -- take 语义（读后清空）保证：独立触发（命令框等）时这里是 nil，
+    -- 会走下面的 capture_async 分支，不会拿到上一次的陈旧文本。
+    local pre = kf.selection.take_action_text()
+    if pre and pre ~= "" then
+        if not needs_translation(pre) then
+            kf.log("[tr] 跳过：已是中文或无可译内容")
+            return
+        end
+        translate(pre)
+        return
+    end
+
     local ok = kf.selection.capture_async(function(text, err)
         if err then
             kf.log("[tr] 取词失败: " .. tostring(err))

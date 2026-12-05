@@ -4166,6 +4166,11 @@ fn run_selected_action_with(cfg: &LegacyConfig, events: &mut EventBus) -> Result
             Ok(())
         }
         kf_core::selectedaction::Decision::Run(rule) => {
+            // 🔴 把已取到的文本交给插件层。插件 action 里用
+            //    kf.selection.take_action_text() 直接拿，不必再调 capture_async
+            //    （主循环里 try_lock 易失败、选区也可能已被用掉 —— 实测
+            //    「[tr] 取词入队失败」，按 RShift 毫无反应）。
+            kf_core::selection_capture::set_action_text(&selection.content);
             match kf_core::selectedaction::execute(&rule, &selection.content, &mut host) {
                 kf_core::selectedaction::Executed::Done => {
                     println!("  ▶ 选中动作 [{}] 完成", rule.action);

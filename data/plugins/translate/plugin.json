@@ -1,0 +1,73 @@
+{
+  "id": "translate",
+  "name": "划词翻译",
+  "nameEn": "Selection Translate",
+  "version": "1.0.0",
+  "specVersion": 1,
+  "description": "选中任意非中文文本按热键，用 AI 翻译成中文并在面板里显示。支持任何 OpenAI 兼容接口（DeepSeek / Ollama / OneAPI 等）。",
+  "author": "KeyFlux",
+  "entry": {
+    "kind": "lua",
+    "file": "main.lua"
+  },
+  "permissions": [
+    "selection",
+    "network",
+    "settings"
+  ],
+  "httpHosts": [
+    "api.deepseek.com",
+    "api.openai.com",
+    "127.0.0.1",
+    "localhost"
+  ],
+  "provides": {
+    "actions": [
+      {
+        "id": "translate",
+        "label": "翻译选中文本",
+        "labelEn": "Translate selection",
+        "kind": "plugin"
+      }
+    ]
+  },
+  "bundled": true,
+  "settings": [
+    {
+      "key": "baseUrl",
+      "type": "text",
+      "label": "接口地址",
+      "labelEn": "API base URL",
+      "default": "https://api.deepseek.com/chat/completions",
+      "hint": "任何 OpenAI 兼容的 /chat/completions 地址。本地 Ollama 可填 http://127.0.0.1:11434/v1/chat/completions",
+      "hintEn": "Any OpenAI-compatible /chat/completions endpoint."
+    },
+    {
+      "key": "apiKey",
+      "type": "text",
+      "label": "API Key",
+      "labelEn": "API key",
+      "default": "",
+      "hint": "本地 Ollama 可留空。",
+      "hintEn": "Leave empty for local Ollama."
+    },
+    {
+      "key": "model",
+      "type": "text",
+      "label": "模型",
+      "labelEn": "Model",
+      "default": "deepseek-chat",
+      "hint": "如 deepseek-chat / gpt-4o-mini / qwen2.5:7b",
+      "hintEn": "e.g. deepseek-chat / gpt-4o-mini / qwen2.5:7b"
+    },
+    {
+      "key": "targetLang",
+      "type": "text",
+      "label": "目标语言",
+      "labelEn": "Target language",
+      "default": "简体中文",
+      "hint": "直接写语言名，模型按它输出。常用：简体中文 / 繁體中文 / English / 日本語 / 한국어。也可写更具体的，如「文言文」「粤语」「简体中文，保留英文术语」。",
+      "hintEn": "Free-form language name. Common: Simplified Chinese / English / Japanese. Can also be specific, e.g. \"Classical Chinese\" or \"Simplified Chinese, keep English terms\"."
+    }
+  ]
+}
