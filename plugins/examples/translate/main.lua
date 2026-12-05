@@ -161,7 +161,10 @@ local function extract_content(resp)
 end
 
 -- ── 主流程 ────────────────────────────────────────────
-local function translate(text)
+--
+-- win_id：重译时传入**已有窗口**的编号，译文回填到那个窗口（下方就地更新）；
+--         首次翻译为 nil，开新窗口并注册重译回调。
+local function translate(text, win_id)
     local cfg = {
         baseUrl = kf.config.get("baseUrl") or "https://api.deepseek.com/chat/completions",
         apiKey  = kf.config.get("apiKey") or "",
@@ -193,34 +196,60 @@ local function translate(text)
     }, function(resp, err)
         if err then
             kf.log("[tr] 翻译失败: " .. tostring(err))
-            kf.ui.panel({ title = "翻译失败", body = tostring(err) })
+            if win_id then
+                kf.ui.translate_update(win_id, nil, tostring(err))
+            else
+                kf.ui.panel({ title = "翻译失败", body = tostring(err) })
+            end
             return
         end
         local content, perr = extract_content(resp)
         if not content then
             kf.log("[tr] 解析失败: " .. tostring(perr))
-            kf.ui.panel({
-                title = "翻译失败",
-                body = (perr or "未知错误") .. "\n\n原始响应：\n" .. tostring(resp),
-            })
+            if win_id then
+                kf.ui.translate_update(win_id, nil, tostring(perr or "未知错误"))
+            else
+                kf.ui.panel({
+                    title = "翻译失败",
+                    body = (perr or "未知错误") .. "\n\n原始响应：\n" .. tostring(resp),
+                })
+            end
             return
         end
         kf.log("[tr] 翻译成功 len=" .. #content)
+        if win_id then
+            -- 重译：译文回填到**原窗口**，下方就地更新（不新开窗口）
+            kf.ui.translate_update(win_id, content)
+            return
+        end
         -- 🔴 用 T60/T61 的 Pot 风格专用翻译窗，不用朴素 kf.ui.panel。
         --    专用窗自带浅/深主题、复制、滚动、月亮/太阳切换。
         -- 第 4 参：当前目标语言 —— 显示在窗口语言栏，点它可切换并写回设置
-    kf.ui.translate(text, content, cfg.provider_label, cfg.target)
+        -- 第 5 参：重译回调 —— 用户在原文框改完按回车时，引擎在主循环里调它。
+        --
+        -- 🔴 `local id` 必须**先声明再赋值**：闭包捕获的是 upvalue，
+        --    写成 `local id = kf.ui.translate(...)` 时，闭包里的 id 指向的是
+        --    外层作用域（nil），回车重译会拿不到窗口编号。
+        local id
+        id = kf.ui.translate(text, content, cfg.provider_label, cfg.target, {
+            retranslate = function(new_text)
+                translate(new_text, id)
+            end,
+        })
     end)
 
     if not ok then
         kf.log("[tr] http 入队失败（地址不在白名单 / 未申请 network 权限 / 队列满）")
-        kf.ui.panel({
-            title = "翻译未发起",
-            body = "请求被拒绝。请检查：\n"
-                .. "1. 插件清单的 httpHosts 是否包含 " .. cfg.baseUrl .. " 的域名\n"
-                .. "2. permissions 是否包含 network\n"
-                .. "3. 是否连续触发太多次（队列上限 2）",
-        })
+        local msg = "请求被拒绝。请检查：\n"
+            .. "1. 插件清单的 httpHosts 是否包含 " .. cfg.baseUrl .. " 的域名\n"
+            .. "2. permissions 是否包含 network\n"
+            .. "3. 是否连续触发太多次（队列上限 2）"
+        if win_id then
+            -- 重译失败要回到原窗口，否则那里永远停在「翻译中…」
+            kf.ui.translate_update(win_id, nil, msg)
+        else
+            kf.ui.panel({ title = "翻译未发起", body = msg })
+        end
     end
 end
 

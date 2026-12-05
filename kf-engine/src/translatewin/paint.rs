@@ -6,20 +6,19 @@
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY,
     CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, IntersectClipRect,
-    RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode, SetTextColor, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_LEFT,
-    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, HDC, HFONT, OUT_DEFAULT_PRECIS,
-    PS_SOLID, TRANSPARENT,
+    RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, HDC, HFONT,
+    OUT_DEFAULT_PRECIS, PS_SOLID, TRANSPARENT,
 };
 
+use crate::gdi::fill_rect;
 use crate::translatewin::layout::{
     lang_options_for, lang_picker_rects, max_scroll, rects, text_view_height,
 };
 use crate::translatewin::model::Ui;
-use crate::gdi::fill_rect;
-use crate::translatewin::theme::{Theme, sc};
+use crate::translatewin::theme::{sc, Theme};
 
 fn rgb(color: u32) -> windows::Win32::Foundation::COLORREF {
     windows::Win32::Foundation::COLORREF(color)
@@ -43,7 +42,7 @@ unsafe fn round_rect(hdc: HDC, l: i32, t: i32, r: i32, b: i32, radius: i32, bg: 
     let _ = DeleteObject(pen.into());
 }
 
-unsafe fn make_font(size: i32, weight: i32, face: &str) -> HFONT {
+pub(crate) unsafe fn make_font(size: i32, weight: i32, face: &str) -> HFONT {
     let name: Vec<u16> = face.encode_utf16().chain(std::iter::once(0)).collect();
     // 🔴 `size` 是 96-DPI 设计值，必须缩放成物理像素再传给 GDI。
     //    漏了这一步，PMv2 下 125% 的字会明显偏小（虽然不再糊）。
@@ -128,7 +127,11 @@ fn copied(ui: &Ui) -> bool {
 /// 进程占用时写失败，用户会以为复制成功、粘贴出来还是旧内容。
 fn copied_label(ui: &Ui) -> Option<&'static str> {
     if copied(ui) {
-        Some(if ui.copied_ok { "已复制" } else { "复制失败" })
+        Some(if ui.copied_ok {
+            "已复制"
+        } else {
+            "复制失败"
+        })
     } else {
         None
     }
@@ -143,10 +146,22 @@ fn main_label(ui: &Ui) -> &'static str {
         "译文已失效"
     } else if let Some(label) = copied_label(ui) {
         label
-    } else if ui.retranslate.is_some() {
+    } else if ui.can_retry() {
         "重新翻译"
     } else {
         "复制译文"
+    }
+}
+
+/// 「原文已修改」提示文案（只在 `ui.src_dirty` 时画）。
+///
+/// 🔴 为什么要它：编辑框可编辑之后，用户改了原文却不知道要回车，
+/// 下方译文还是旧原文的 —— 没有提示就只能靠猜。
+pub fn hint_label(ui: &Ui) -> &'static str {
+    if ui.can_retry() {
+        "原文已修改 · 回车重新翻译"
+    } else {
+        "原文已修改（此窗口不能重新翻译）"
     }
 }
 
@@ -200,21 +215,9 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
         th.card,
         th.border,
     );
-    let f_body = make_font(16, 400, "Microsoft YaHei UI");
-    let old = SelectObject(hdc, f_body.into());
-    draw_text(
-        hdc,
-        &ui.original,
-        r.src_card.left + sc(16),
-        r.src_card.top + sc(14),
-        // 正文区从卡片顶 +14 到按钮行 +140，可用约 118（原卡高 140 时只有 84）。
-        w - 2 * r.src_card.left - sc(16),
-        sc(118),
-        th.text,
-        DT_LEFT | DT_WORDBREAK,
-    );
-    let _ = SelectObject(hdc, old);
-    let _ = DeleteObject(f_body.into());
+    // 🔴 原文正文**不在这里画**：它现在是真正的 EDIT 子控件
+    //    （见 mod.rs 的 create_src_edit），画两遍会重叠。
+    //    卡片背景、边框与按钮仍由这里负责。
 
     // 🔴 19 号字：与下方译文框的「复制译文」完全一致。
     //    原来是 12 号，用户实测反馈「上方按钮比下方小一圈」。
@@ -263,6 +266,24 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
         th.muted,
         DT_LEFT | DT_VCENTER | DT_SINGLELINE,
     );
+
+    // 「原文已修改」提示：编辑框内容与已提交原文不一致时才出现。
+    if ui.src_dirty {
+        let f_hint = make_font(14, 400, "Microsoft YaHei UI");
+        let old_hint = SelectObject(hdc, f_hint.into());
+        draw_text(
+            hdc,
+            hint_label(ui),
+            r.src_hint.left,
+            r.src_hint.top,
+            r.src_hint.right - r.src_hint.left,
+            r.src_hint.bottom - r.src_hint.top,
+            th.accent,
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
+        let _ = SelectObject(hdc, old_hint);
+        let _ = DeleteObject(f_hint.into());
+    }
 
     round_rect(
         hdc,
@@ -552,14 +573,7 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
         }
         for (i, rc) in &items {
             if ui.lang_picker_hover == Some(*i) {
-                crate::gdi::fill_rect(
-                    hdc,
-                    rc.left + 1,
-                    rc.top,
-                    rc.right - 1,
-                    rc.bottom,
-                    th.hover,
-                );
+                crate::gdi::fill_rect(hdc, rc.left + 1, rc.top, rc.right - 1, rc.bottom, th.hover);
             }
             let current = options[*i] == ui.target_lang;
             draw_text(
@@ -582,3 +596,40 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
     let _ = DeleteObject(f_small.into());
 }
 
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::translatewin::model::Ui;
+
+    /// 主按钮文案必须跟着「能不能重译」走，两条路（原生回调 / 插件桥）都算数。
+    #[test]
+    fn main_label_follows_can_retry() {
+        let mut ui = Ui::for_test();
+        assert_eq!(main_label(&ui), "复制译文", "没有重译能力时是复制");
+        ui.bridge_retry = true;
+        assert_eq!(main_label(&ui), "重新翻译", "插件桥路径也要显示重新翻译");
+        ui.retranslating = true;
+        assert_eq!(main_label(&ui), "翻译中…");
+    }
+
+    /// 提示文案不能撒谎：能重译才说「回车重新翻译」。
+    #[test]
+    fn hint_label_is_honest() {
+        let mut ui = Ui::for_test();
+        assert!(hint_label(&ui).contains("不能重新翻译"));
+        ui.bridge_retry = true;
+        assert_eq!(hint_label(&ui), "原文已修改 · 回车重新翻译");
+    }
+
+    /// 复制反馈：失败必须说失败（不能一律「已复制」）。
+    #[test]
+    fn copied_label_reports_failure() {
+        let mut ui = Ui::for_test();
+        assert_eq!(copied_label(&ui), None, "没有反馈时返回 None");
+        ui.copied_until = Some(std::time::Instant::now() + std::time::Duration::from_secs(1));
+        ui.copied_ok = true;
+        assert_eq!(copied_label(&ui), Some("已复制"));
+        ui.copied_ok = false;
+        assert_eq!(copied_label(&ui), Some("复制失败"));
+    }
+}

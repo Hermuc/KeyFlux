@@ -852,6 +852,8 @@ pub fn load_all(
     // 取词回调同理：插件重载后旧 RegistryKey 失效，不清会让 drain 调到野指针。
     crate::luahost::clear_capture_callbacks();
     crate::luahost::clear_http_callbacks();
+    // 翻译窗口的重译回调同理：插件重载后旧 RegistryKey 失效。
+    crate::luahost::clear_translate_retry_cbs();
     // 🔴 动作的 kf 表映射同理要清（见 LuaHost::clear_plugin_kf 的文档）。
     //    Lua 实例是懒创建的：还没建过就无需清理。
     if let Some(lua) = &host.lua {

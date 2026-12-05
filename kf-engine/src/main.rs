@@ -1877,14 +1877,57 @@ fn main() {
         // 🔴 --light 强制浅色：调样式要在同一台机器上看两套主题，
         //    而系统主题只有一个（且点击切换按钮会被 UIPI/坐标换算卡住）。
         let light = early_args.iter().any(|a| a == "--light");
+        // 🔴 --retry：给一个假重译回调（同步路径），验证「编辑原文 → 回车 → 译文更新」。
+        let retry = early_args.iter().any(|a| a == "--retry");
+        // 🔴 --bridge：走插件桥路径（异步回填），验证跨线程链路。
+        let bridge = early_args.iter().any(|a| a == "--bridge");
+        // 语言切换回调：demo 里不落盘，点一下能验证列表交互即可。
+        let on_lang: Option<crate::translatewin::LangChange> =
+            Some(std::sync::Arc::new(|_lang: &str| true));
+
+        if bridge {
+            let win_id = crate::translatewin::show_result_bridged(
+                "len".to_string(),
+                "长度".to_string(),
+                "group/never-stuck",
+                Some("简体中文".to_string()),
+                on_lang,
+                Some(!light),
+            );
+            // 迷你主循环：扮演 luahost::drain_translate_retries 的角色
+            // （--lua-run 跑完脚本就退出，不跑主循环，桥路径只能在这里手动画一遍）。
+            let secs = if hold { 60 } else { 3 };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            while std::time::Instant::now() < deadline {
+                for (id, text) in crate::translatewin::take_retry_requests() {
+                    if id == win_id {
+                        // 模拟 Lua 侧的异步 HTTP：延迟后回填译文
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(150));
+                            crate::translatewin::deliver_translation(
+                                id,
+                                Ok(format!("【桥译】{text}")),
+                            );
+                        });
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            std::process::exit(0);
+        }
+
+        let retranslate: Option<crate::translatewin::Retranslate> = if retry {
+            Some(std::sync::Arc::new(|s: &str| Ok(format!("【重译】{s}"))))
+        } else {
+            None
+        };
         crate::translatewin::show_result_with_lang(
             "len".to_string(),
             "长度".to_string(),
             "group/never-stuck",
-            None,
+            retranslate,
             Some("简体中文".to_string()),
-            // 语言切换回调：demo 里不落盘，点一下能验证列表交互即可。
-            Some(std::sync::Arc::new(|_lang: &str| true)),
+            on_lang,
             // 🔴 参数是 dark 不是 light：--light 要传 !light。
             //    第一版写成 Some(light)，结果 --light 反而强制了深色。
             Some(!light),
@@ -4000,6 +4043,9 @@ fn main() {
         let _ = crate::luahost::drain_capture_results();
         let _ = crate::httphost::pump_requests();
         let _ = crate::luahost::drain_http_results();
+        // 翻译窗口的重译请求：用户在原文框按回车 → 窗口线程把请求排进队列 →
+        // 这里在**主线程**调 Lua 回调（Lua 状态不是 Send，窗口线程不能碰）。
+        let _ = crate::luahost::drain_translate_retries();
         // 插件面板：取走排队的面板并开独立窗口显示。
         for panel in crate::pluginpanel::take() {
             crate::pluginpanel::show(panel);

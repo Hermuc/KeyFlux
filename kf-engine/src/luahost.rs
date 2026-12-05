@@ -536,43 +536,93 @@ impl LuaHost {
         // 语言切换要落盘，需要 settings 路径与当前插件 id（闭包必须 'static）
         let tr_settings = self.settings_path.clone();
         let tr_plugin_id = api.plugin_id().to_string();
+        let tr_pid_cb = tr_plugin_id.clone();
         let ui_tr = self
             .lua
             .create_function(
-                move |_lua,
-                      (orig, trans, provider, target_lang): (
+                move |lua,
+                      (orig, trans, provider, target_lang, opts): (
                     String,
                     String,
                     Option<String>,
                     Option<String>,
+                    Option<mlua::Table>,
                 )| {
                     let label = provider.unwrap_or_else(|| "插件".to_string());
-                    // 🔴 重译按钮暂不接插件回调。
-                    //
-                    // 重译按钮在**窗口线程**里被点，而 Lua 回调必须在**主线程**跑
-                    // （mlua 的 RegistryKey 不 Send）。要接就得再加一条
-                    // 「窗口线程 → 主循环 → 调 Lua → 回窗口」的中转，
-                    // 本轮不做，传 None 让蓝色按钮退化为「复制译文」（T62 已实现的分支）。
                     // 语言列表：选中后写 `<plugin>:targetLang`，下次翻译生效。
                     //
-                    // 为什么可以这么做而「重译」不行：写配置是**纯 Rust**，
-                    // 不涉及 Lua 回调跨线程；重译要回调 Lua 才被搁置。
+                    // 写配置是**纯 Rust**，不涉及 Lua 回调跨线程，所以一直可用。
                     let sp = tr_settings.clone();
                     let pid = tr_plugin_id.clone();
                     let on_lang: Option<crate::translatewin::LangChange> =
                         Some(std::sync::Arc::new(move |lang: &str| {
-                            crate::pluginhost::write_setting(&sp, &pid, "targetLang", lang)
-                                .is_ok()
+                            crate::pluginhost::write_setting(&sp, &pid, "targetLang", lang).is_ok()
                         }));
-                    crate::translatewin::show_result_with_lang(
-                        orig, trans, &label, None, target_lang, on_lang, None,
+                    // 🔴 桥接窗口：重译请求投给主循环，译文由 kf.ui.translate_update 回填。
+                    //
+                    // 旧实现传 `retranslate = None`（主按钮退化成「复制译文」），
+                    // 因为 Lua 回调只能在主线程跑、插件 HTTP 又是异步的。
+                    // 现在原文框可编辑，回车必须能重译，所以把这条链路补上了：
+                    // 窗口线程 → bridge 队列 → 主循环 drain → Lua 回调 → translate_update。
+                    let win_id = crate::translatewin::show_result_bridged(
+                        orig,
+                        trans,
+                        &label,
+                        target_lang,
+                        on_lang,
+                        None,
                     );
-                    Ok(true)
+                    // 第 5 参数 opts.retranslate = function(新原文)：用户回车时由主循环调用。
+                    if let Some(tbl) = opts {
+                        match tbl.get::<Option<mlua::Function>>("retranslate") {
+                            Ok(Some(f)) => {
+                                let key = lua.create_registry_value(f)?;
+                                let kf_tbl: mlua::Table = lua.globals().get("kf")?;
+                                register_translate_retry(win_id, &tr_pid_cb, key, kf_tbl);
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                crate::hooklog::push(format!(
+                                    "    · [lua err] ui.translate: retranslate 取值失败: {e}"
+                                ));
+                            }
+                        }
+                    }
+                    // 返回窗口编号：插件重译完成后用它回填译文。
+                    Ok(win_id)
                 },
             )
             .map_err(|e| LuaError::Sandbox(format!("创建 kf.ui.translate 失败: {e}")))?;
         ui.set("translate", ui_tr)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.ui.translate 失败: {e}")))?;
+
+        // ── kf.ui.translate_update(窗口编号, 译文[, 错误]) ──
+        //
+        // 插件重译完成后回填译文；传了错误信息时窗口显示「翻译失败：…」。
+        let ui_tr_update = self
+            .lua
+            .create_function(
+                move |_lua, (win_id, trans, err): (u64, Option<String>, Option<String>)| {
+                    let result = match (err, trans) {
+                        // 错误信息优先（只要非空白）
+                        (Some(e), _) if !e.trim().is_empty() => Err(e),
+                        (_, Some(t)) => Ok(t),
+                        // 错误是空白串又没给译文：按错误回显，别让窗口显示空译文
+                        (Some(e), None) => Err(e),
+                        (None, None) => Err("插件没有返回译文".to_string()),
+                    };
+                    let ok = crate::translatewin::deliver_translation(win_id, result);
+                    if !ok {
+                        crate::hooklog::push(format!(
+                            "    · [lua] ui.translate_update: 窗口 {win_id} 已关闭"
+                        ));
+                    }
+                    Ok(ok)
+                },
+            )
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.ui.translate_update 失败: {e}")))?;
+        ui.set("translate_update", ui_tr_update)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.ui.translate_update 失败: {e}")))?;
 
         // ── kf.ui.list：通用列表选择器 ────────────────────────────
         //
@@ -4722,6 +4772,145 @@ pub fn drain_capture_results() -> usize {
 
     if !errors.is_empty() {
         crate::hooklog::push(format!("    · [lua err] capture 回调: {}", errors.join("; ")));
+    }
+    n
+}
+
+// ── 翻译窗口重译回调 ──────────────────────────────────────────────
+//
+// # 与 HTTP 回调的差别
+//
+// HTTP 回调是**一次性**的（每个请求一个 key，用完即删）。重译回调绑定的是
+// **窗口**：用户每按一次回车就要调一次，所以不能删，只有窗口销毁后才清理
+// （drain 时顺带检查，窗口没了就释放 registry 引用）。
+//
+// 🔴 `RegistryKey` **不实现 Clone**（mlua 的 Drop 会把 id 放回 unref 列表），
+//    所以调用时必须「取出 → 调用 → 放回」，不能拿着 borrow 调 Lua ——
+//    回调里可能又注册新窗口，二次 borrow_mut 会 panic。
+
+thread_local! {
+    /// `(plugin_id, RegistryKey, kf 表)`，按**窗口编号**索引。
+    static TRANSLATE_RETRY_CBS: std::cell::RefCell<
+        std::collections::BTreeMap<u64, (String, mlua::RegistryKey, mlua::Table)>,
+    > = const { std::cell::RefCell::new(std::collections::BTreeMap::new()) };
+}
+
+/// 注册重译回调（按窗口编号）。
+pub(crate) fn register_translate_retry(
+    win_id: u64,
+    plugin_id: &str,
+    key: mlua::RegistryKey,
+    kf: mlua::Table,
+) {
+    TRANSLATE_RETRY_CBS.with(|c| {
+        c.borrow_mut()
+            .insert(win_id, (plugin_id.to_string(), key, kf));
+    });
+}
+
+/// 清空全部重译回调（`load_all` 重新加载前调用）。
+pub(crate) fn clear_translate_retry_cbs() {
+    if let Some(host) = current() {
+        let host = host.borrow();
+        TRANSLATE_RETRY_CBS.with(|c| {
+            let taken = std::mem::take(&mut *c.borrow_mut());
+            for (_, (_, key, _)) in taken {
+                let _ = host.lua.remove_registry_value(key);
+            }
+        });
+    } else {
+        TRANSLATE_RETRY_CBS.with(|c| c.borrow_mut().clear());
+    }
+}
+
+/// 主循环调用：取走翻译窗口的重译请求，在**主线程**调 Lua 回调。
+///
+/// 与 `drain_http_results` 同构：后台线程不能碰 Lua 状态。
+/// 返回实际派发的请求数。
+pub fn drain_translate_retries() -> usize {
+    let requests = crate::translatewin::take_retry_requests();
+    let has_cbs = TRANSLATE_RETRY_CBS.with(|c| !c.borrow().is_empty());
+    if requests.is_empty() && !has_cbs {
+        // 最快路径：既没有请求也没有回调（绝大多数轮次）
+        return 0;
+    }
+    let Some(host) = current() else {
+        return 0;
+    };
+    let host = host.borrow();
+    let mut errors: Vec<String> = Vec::new();
+    let mut n = 0usize;
+
+    // 1) 窗口已关闭的回调：释放 registry 引用（否则每关一次窗泄漏一个）
+    let dead: Vec<u64> = TRANSLATE_RETRY_CBS.with(|c| {
+        c.borrow()
+            .keys()
+            .copied()
+            .filter(|id| !crate::translatewin::is_window_alive(*id))
+            .collect()
+    });
+    for id in dead {
+        if let Some((_, key, _)) = TRANSLATE_RETRY_CBS.with(|c| c.borrow_mut().remove(&id)) {
+            let _ = host.lua.remove_registry_value(key);
+        }
+    }
+
+    // 2) 逐条派发
+    for (win_id, text) in requests {
+        let Some((pid, key, kf_tbl)) =
+            TRANSLATE_RETRY_CBS.with(|c| c.borrow_mut().remove(&win_id))
+        else {
+            // 没有回调：请求直接丢弃（留着只会每轮被取出来一次）
+            crate::hooklog::push(format!(
+                "    · [lua] 翻译窗口 {win_id} 的重译请求被丢弃：没有注册 retranslate 回调"
+            ));
+            continue;
+        };
+
+        let prev: mlua::Value = match host.lua.globals().get("kf") {
+            Ok(v) => v,
+            Err(_) => {
+                let _ = host.lua.remove_registry_value(key);
+                continue;
+            }
+        };
+        if host.lua.globals().set("kf", kf_tbl.clone()).is_err() {
+            let _ = host.lua.remove_registry_value(key);
+            continue;
+        }
+        let f: mlua::Function = match host.lua.registry_value(&key) {
+            Ok(f) => f,
+            Err(e) => {
+                errors.push(format!("[{pid}] 取重译回调失败: {e}"));
+                let _ = host.lua.globals().set("kf", prev);
+                // 回调取不出来：放回去也没用，直接释放
+                let _ = host.lua.remove_registry_value(key);
+                continue;
+            }
+        };
+        // 回调签名：retranslate(新原文)
+        let r = f.call::<()>((text,));
+        let _ = host.lua.globals().set("kf", prev);
+        if let Err(e) = r {
+            errors.push(format!("[{pid}] {e}"));
+        }
+        n += 1;
+
+        // 3) 放回（窗口已关闭就释放）—— 回调是持久的，下次回车还要用
+        if crate::translatewin::is_window_alive(win_id) {
+            TRANSLATE_RETRY_CBS.with(|c| {
+                c.borrow_mut().insert(win_id, (pid, key, kf_tbl));
+            });
+        } else {
+            let _ = host.lua.remove_registry_value(key);
+        }
+    }
+
+    if !errors.is_empty() {
+        crate::hooklog::push(format!(
+            "    · [lua err] 翻译重译回调: {}",
+            errors.join("; ")
+        ));
     }
     n
 }

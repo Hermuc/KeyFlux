@@ -63,6 +63,30 @@ pub struct Ui {
     /// 重绘时按别人的 DPI 算布局，整体错位。
     /// 每次绘制/命中前用本窗口自己的值恢复一次，就不会串。
     pub dpi: i32,
+    /// 原文编辑框（EDIT 子控件）句柄；0 = 尚未创建。
+    pub edit_hwnd: isize,
+    /// EDIT 的原始窗口过程（子类化前），转发用。
+    pub edit_orig_proc: isize,
+    /// EDIT 字体；随窗口销毁释放（WM_DESTROY）。
+    pub edit_font: isize,
+    /// EDIT 背景画刷；主题切换时重建，旧的在重建时释放。
+    pub edit_brush: isize,
+    /// 窗口编号（注册进 `bridge`，供 `kf.ui.translate_update` 回填译文）。
+    pub win_id: u64,
+    /// 重译走「主循环桥」（插件路径）：提交后不阻塞，结果由 Lua 侧回填。
+    ///
+    /// 🔴 为什么不能复用 `retranslate`：它是**同步**回调（后台线程调用后
+    ///    立刻拿结果），而 Lua 回调只能在主线程跑、且插件的 HTTP 是异步的。
+    pub bridge_retry: bool,
+    /// 编辑框内容与「已提交的原文」不一致（决定是否画「回车重新翻译」提示）。
+    pub src_dirty: bool,
+    /// 翻译进行中时用户又提交了一次：排队等当前请求结束后自动重发。
+    ///
+    /// 🔴 没有它的话，翻译期间再按回车会被 `retranslating` 静默丢弃 ——
+    ///    用户改完文本按回车「什么都没发生」，只能再按一次碰运气。
+    pub retry_queued: Option<String>,
+    /// 本次重译的截止时间：到点还没结果就复位，避免永远停在「翻译中…」。
+    pub retry_deadline: Option<Instant>,
     /// 已经把目标语言改成什么（`Some` = 译文已过期）。
     ///
     /// # 🔴 为什么需要它
@@ -76,6 +100,73 @@ pub struct Ui {
     ///
     /// （早先这里是个 `lang_toast` 字段：写了却从来没画，纯死数据。自查发现后删掉。）
     pub lang_changed_to: Option<String>,
+}
+
+#[cfg(test)]
+impl Ui {
+    /// 测试用最小实例（不创建窗口）。
+    pub fn for_test() -> Self {
+        Ui {
+            original: String::new(),
+            translated: String::new(),
+            provider: String::new(),
+            dark: false,
+            pinned: false,
+            hot: Hit::None,
+            scroll: 0,
+            last_max_scroll: std::cell::Cell::new(0),
+            copied_until: None,
+            copied_ok: true,
+            retranslating: false,
+            retranslate: None,
+            pending: Arc::new(Mutex::new(None)),
+            target_lang: "简体中文".to_string(),
+            lang_picker_open: false,
+            lang_picker_hover: None,
+            on_lang_change: None,
+            dpi: 96,
+            edit_hwnd: 0,
+            edit_orig_proc: 0,
+            edit_font: 0,
+            edit_brush: 0,
+            win_id: 0,
+            bridge_retry: false,
+            src_dirty: false,
+            retry_queued: None,
+            retry_deadline: None,
+            lang_changed_to: None,
+        }
+    }
+}
+
+impl Ui {
+    /// 这个窗口能不能重新翻译。
+    ///
+    /// 两条路：原生路径给同步回调（`retranslate`），插件路径走主循环桥（`bridge_retry`）。
+    /// 主按钮文案与回车提交都看这个，而不是只看 `retranslate`。
+    pub fn can_retry(&self) -> bool {
+        self.retranslate.is_some() || self.bridge_retry
+    }
+}
+
+// ── 提交 ────────────────────────────────────────────────────────────────
+
+/// 规范化用户提交的原文：`None` = 空文本，不发起翻译。
+///
+/// # 为什么 trim
+///
+/// 用户在编辑框里很容易留下首尾空白/空行（尤其从原文末尾接着打字）。
+/// 那些字符对翻译没有意义，却会让「提交后的原文」和编辑框内容对不上，
+/// 提示永远显示「原文已修改」。trim 之后写回编辑框，两边保持一致。
+///
+/// **内部换行保留** —— 用户可能故意分段（Shift+回车）。
+pub fn normalize_submit(s: &str) -> Option<String> {
+    let t = s.trim();
+    if t.is_empty() {
+        None
+    } else {
+        Some(t.to_string())
+    }
 }
 
 // ── 删换行 ──────────────────────────────────────────────────────────────
@@ -138,6 +229,42 @@ pub fn merge_newlines(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod submit_tests {
+    use super::{normalize_submit, Ui};
+
+    #[test]
+    fn trims_edges_but_keeps_inner_newlines() {
+        assert_eq!(normalize_submit("  hello  ").as_deref(), Some("hello"));
+        assert_eq!(normalize_submit("a\nb").as_deref(), Some("a\nb"));
+        assert_eq!(normalize_submit("\n\n  x  \n").as_deref(), Some("x"));
+    }
+
+    #[test]
+    fn blank_is_rejected() {
+        assert_eq!(normalize_submit(""), None);
+        assert_eq!(normalize_submit("   "), None);
+        assert_eq!(normalize_submit("\n\t \n"), None);
+    }
+
+    #[test]
+    fn unicode_survives() {
+        assert_eq!(normalize_submit("  你好 😀  ").as_deref(), Some("你好 😀"));
+    }
+
+    /// 主按钮与回车提交都看 `can_retry`，两条路都要算数。
+    #[test]
+    fn can_retry_covers_both_paths() {
+        let mut ui = Ui::for_test();
+        assert!(!ui.can_retry(), "两条路都没接 = 不能重译");
+        ui.bridge_retry = true;
+        assert!(ui.can_retry(), "插件桥接路径也算能重译");
+        ui.bridge_retry = false;
+        ui.retranslate = Some(std::sync::Arc::new(|s: &str| Ok(s.to_string())));
+        assert!(ui.can_retry(), "原生同步回调路径");
+    }
 }
 
 #[cfg(test)]

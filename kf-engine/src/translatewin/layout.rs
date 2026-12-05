@@ -11,6 +11,13 @@ pub struct Rects {
     pub theme: RECT,
     pub close: RECT,
     pub src_card: RECT,
+    /// 原文编辑框（EDIT 子控件）的位置 —— **绘制与控件创建共用这一份几何**。
+    ///
+    /// 🔴 必须是单一真源：控件按它创建，命中/提示按它判断。
+    /// 两边各算一次，改了其中一边就会错位（文字画在框外）。
+    pub src_edit: RECT,
+    /// 「原文已修改 · 回车重新翻译」提示的位置（按钮行里，删换行与来源徽章之间）。
+    pub src_hint: RECT,
     pub copy_src: RECT,
     /// 「删换行」按钮（原文卡左下，紧邻「复制」右侧）。
     pub del_nl: RECT,
@@ -112,6 +119,12 @@ pub fn rects(w: i32, h: i32) -> Rects {
         // 🔴 原文卡高度 140 → 180：用户反馈「上下宽度不够」。
         //    原文正文区从 +14 到按钮行 +140，可用约 118（原来 84，只能显示 4 行）。
         src_card: rect(pad, top, w - pad, top + sc(180)),
+        // 🔴 编辑框占原文卡上半：左右各内缩 16（与旧绘制一致），
+        //    底边停在按钮行（+140）之上 6px，避免压住「复制 / 删换行」。
+        src_edit: rect(pad + sc(16), top + sc(12), w - pad - sc(16), top + sc(134)),
+        // 🔴 起点避开「删换行」文字（右端 = pad+132+4+68 = pad+204），
+        //    终点避开来源徽章（左端 w-206），各留 6px。
+        src_hint: rect(pad + sc(210), top + sc(140), w - sc(214), top + sc(168)),
         copy_src: rect(pad + sc(12), top + sc(140), pad + sc(44), top + sc(168)),
         // 🔴 起点必须避开「复制」的文字宽度：
         //    copy_src 右边缘 = pad+44，其文字从 +4 起、宽 48（19 号字两个字约 38）
@@ -219,7 +232,10 @@ mod tests {
         let _g = DPI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         crate::translatewin::theme::set_dpi(96);
         let r = rects(640, 560);
-        assert_eq!((r.pin.left, r.pin.top, r.pin.right, r.pin.bottom), (10, 8, 38, 36));
+        assert_eq!(
+            (r.pin.left, r.pin.top, r.pin.right, r.pin.bottom),
+            (10, 8, 38, 36)
+        );
         assert_eq!((r.src_card.left, r.src_card.top), (16, 44));
         // 原文卡加高到 180 ⇒ 底边 224
         assert_eq!(r.src_card.bottom, 224);
@@ -266,6 +282,58 @@ mod tests {
         );
         assert!(text_view_height(&r) > 100, "125% 下译文区仍是正的");
         crate::translatewin::theme::set_dpi(96);
+    }
+
+    /// 原文编辑框必须完全落在原文卡内，且不压到按钮行。
+    ///
+    /// 压到按钮行的话，「复制 / 删换行」会被 EDIT 盖住点不到（子窗口优先收鼠标消息）。
+    #[test]
+    fn src_edit_sits_inside_card_and_above_buttons() {
+        let _g = DPI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::translatewin::theme::set_dpi(96);
+        let r = rects(640, 560);
+        assert!(r.src_edit.left > r.src_card.left, "编辑框左内缩");
+        assert!(r.src_edit.right < r.src_card.right, "编辑框右内缩");
+        assert!(r.src_edit.top > r.src_card.top, "编辑框上内缩");
+        assert!(
+            r.src_edit.bottom <= r.copy_src.top,
+            "编辑框底边 {} 不能越过按钮行顶边 {}",
+            r.src_edit.bottom,
+            r.copy_src.top
+        );
+        assert!(r.src_edit.bottom <= r.del_nl.top);
+        assert!(r.src_edit.bottom <= r.copy_main.top);
+        // 高度要够显示几行（16 号字行高约 22，122 至少 5 行）
+        assert!(r.src_edit.bottom - r.src_edit.top >= 100);
+    }
+
+    /// 提示区不能与「删换行」文字、来源徽章重叠，且默认宽度下放得下整句提示。
+    #[test]
+    fn src_hint_fits_between_buttons_and_chip() {
+        let _g = DPI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        crate::translatewin::theme::set_dpi(96);
+        let r = rects(640, 560);
+        // 「删换行」文字右端 = del_nl.right + 4 + 68（见 rects() 注释）
+        let del_nl_text_right = r.del_nl.right + 4 + 68;
+        assert!(
+            r.src_hint.left >= del_nl_text_right,
+            "提示左端 {} 会压到「删换行」文字右端 {}",
+            r.src_hint.left,
+            del_nl_text_right
+        );
+        assert!(r.src_hint.right <= r.chip.left, "提示右端不能压到徽章");
+        // 14 号字下「原文已修改 · 回车重新翻译」约 165px，留足余量
+        assert!(
+            r.src_hint.right - r.src_hint.left >= 180,
+            "提示区宽度 {} 太窄，整句会被截断",
+            r.src_hint.right - r.src_hint.left
+        );
+        // 最小窗口宽度（WM_GETMINMAXINFO 限 480）下也不能变负
+        let small = rects(480, 420);
+        assert!(
+            small.src_hint.right > small.src_hint.left,
+            "最小宽度下提示区仍为正"
+        );
     }
 
     #[test]
