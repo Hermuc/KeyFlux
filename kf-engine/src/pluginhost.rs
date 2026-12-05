@@ -305,9 +305,11 @@ pub struct ChannelInfo {
     pub es_exe: Option<std::path::PathBuf>,
     /// `Everything.exe` 路径（未运行时用它拉起）。`None` = 找不到。
     ///
-    /// 🔴 本轮未使用：自动拉起 Everything 还没实现（`-startup` 静默启动 + 轮询探活）。
-    ///    当前若 Everything 未运行，桥和 es.exe 都会失败并打印提示。
-    #[allow(dead_code)]
+    /// 🔴 2026-12-05 接线：`esearchcmd::ensure_everything_running` 用它拉起。
+    ///    此前标着 `#[allow(dead_code)]`（注释写「自动拉起还没实现」），
+    ///    而拉起逻辑其实一直在 `kf_core::esearch::launch_everything` 里 ——
+    ///    只差引擎侧调用。Everything 一退出就永久空白 + 每次查询白等 500ms
+    ///    就是这个缺口造成的（实测定位）。
     pub everything_exe: Option<std::path::PathBuf>,
 }
 

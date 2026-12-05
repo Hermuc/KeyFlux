@@ -2685,7 +2685,26 @@ fn main() {
     let mut box_life = boxlifecycle::BoxLifecycle::new();
     // 动作线程请求开启缩写会话时置位（钩子回调不能直接动命令框）
     // 会话由 EnterCapslockAbbr 触发，见下方主循环。
+    // 🔴 主循环周期测量（2026-12-05 排查「搜索模式打字卡顿」第二轮）。
+    //
+    //   前几轮我修了读文本超时、推送超时、查询去抖、轮询节流、推送退避，
+    //   用户实测**仍卡** —— 说明我一直在猜的那条链可能不是真凶。
+    //
+    //   这次测**整轮周期**（上一轮开头到本轮开头的间隔），不留盲区：
+    //   主循环全速运行（注释：没有 sleep），如果单轮耗时本身就长，
+    //   那不管慢在哪一段，这里都能看到。
+    //
+    //   临时诊断，定位后移除。
+    let mut last_loop_at = std::time::Instant::now();
     while win_impl::running() {
+        {
+            let now = std::time::Instant::now();
+            let gap = now.duration_since(last_loop_at);
+            last_loop_at = now;
+            if gap.as_millis() > 12 {
+                hooklog::push(format!("  ! [主循环周期] {}ms", gap.as_millis()));
+            }
+        }
         // ── 钩子回调攒下的诊断行
         //
         // 🔴 回调里不能 println!（会超 LowLevelHooksTimeout，按键延迟数秒），

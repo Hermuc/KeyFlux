@@ -74,13 +74,32 @@ impl Client {
     /// 依次尝试无名实例与 `1.5a` / `1.5` 实例；管道忙时短暂重试。
     pub fn connect() -> Result<Client, Error> {
         for round in 0..=BUSY_RETRIES {
+            // 🔴 必须区分「忙」与「不存在」（2026-12-05 实测定位）：
+            //   原实现对两者一视同仁地重试，于是 **Everything 根本没跑**时
+            //   （管道不存在）也要白等 6 轮 × 100ms = **500ms**。
+            //   实测证据：命令框窗口过程处理 WM_COPYDATA(KFC1) 稳定耗时
+            //   501-502ms，正是这 5 次 sleep；期间引擎主循环的跨进程调用
+            //   全部被堵住 —— 这就是「搜索模式打字卡顿」的真凶。
+            //
+            //   只有 `Busy`（管道存在、Everything 正在服务别的查询）才值得等；
+            //   全部后缀都 `NotRunning` 说明 Everything 没跑，等再久也没用。
+            let mut saw_busy = false;
             for suffix in INSTANCE_SUFFIXES {
                 match Conn::open(suffix) {
                     Ok(conn) => return Ok(Client { conn }),
-                    Err(Error::Busy) => break, // 所有实例忙 → 等下一轮
+                    Err(Error::Busy) => {
+                        saw_busy = true;
+                        break; // 实例忙 → 等下一轮
+                    }
                     Err(Error::NotRunning) => continue,
                     Err(e) => return Err(e),
                 }
+            }
+            if !saw_busy {
+                // 三个实例名全部不存在：Everything 没在跑，立即失败，
+                // 让引擎马上回落到 es.exe 通道（它同样会报未运行，但至少
+                // 不再白等 500ms）。
+                return Err(Error::NotRunning);
             }
             if round < BUSY_RETRIES {
                 sleep(BUSY_RETRY_DELAY);

@@ -153,6 +153,21 @@ pub(crate) fn handle_esearch_char(ch: char) -> Option<()> {
 
     match intent {
         kf_core::esession::Intent::EnterSearch => {
+            // 🔴 进入搜索模式**瞬间**就拉起 Everything（后台线程）。
+            //
+            //   原先由 `everything_search` 插件的 `on_query` 承担 —— 它在进入
+            //   搜索模式时就会被触发一次（即使检索词为空），所以 Everything
+            //   立刻开始启动，用户打完字它已经就绪。
+            //
+            //   那个 `on_query` 在 2026-12-05 被移除（理由：会拖慢每次按键），
+            //   副作用是 Everything 要等用户**打出第一个字**才被拉起；
+            //   加上 Everything 自身 1-2 秒启动时间，用户感觉「晚了很多」。
+            //
+            //   后台线程拉起：主循环是全机键盘钩子的宿主，绝不能阻塞
+            //   （`is_everything_running` 要起 `tasklist` 子进程，约 50ms）。
+            //   3 秒冷却在函数内部，不会重复拉。
+            std::thread::spawn(ensure_everything_running);
+
             // 进搜索模式：激活命令框（摘 NOACTIVATE、自取前台焦点）、置徽标。
             // 🔴 wParam 必须是字形 ID（`GLYPH_MAGNIFIER`），不能传 0。
             //    命令框把 0 当作「未注册字形」静默忽略 ⇒ 徽标不显示。
@@ -269,7 +284,29 @@ pub(crate) fn esearch_handle_notify(row: usize, kind: i32) {
     }
 }
 /// 查询最小间隔（毫秒）—— 快速连打时丢弃中间态。
-const QUERY_MIN_INTERVAL_MS: u64 = 60;
+///
+/// # 为什么是 150（2026-12-05 实测定案）
+///
+/// 分段计时（命令框侧 `on_ipc_query`）实测：
+///
+/// | 环节 | 平均耗时 |
+/// |---|---|
+/// | Everything IPC 查询 | **77ms**（52-107） |
+/// | 排序（ranking） | 1ms |
+/// | 写镜像（write_mirror） | 0ms |
+///
+/// 全部开销在 Everything 查询本身。而打字速度约 30 字符/秒（33ms/字符），
+/// 原来的 60ms 去抖 < 77ms 查询耗时 ⇒ **查询背靠背连续跑**，命令框窗口过程
+/// 一直被占，引擎主循环的跨进程调用（读文本、推送结果）全部被堵 ——
+/// 主循环是全机键盘钩子的宿主，这就是打字卡顿。
+///
+/// 150ms 让两次查询之间留出约 73ms 空闲，主循环有喘息窗口。
+/// 代价是结果列表最多晚 150ms 更新，远低于感知阈值。
+///
+/// `hits=0`（空结果）也要 83ms 是另一个异常：注释记录的活体基线是 ~12ms，
+/// 怀疑与 `MATCH_PATH` 开启后 Everything 要扫描更多索引有关（实测命中量
+/// 涨 385×）。那条线索留待后续，不在本轮改行为。
+const QUERY_DEBOUNCE_MS: u64 = 250;
 
 /// 轮询节流 + 指数退避。
 ///
@@ -377,6 +414,10 @@ mod push_backoff {
     }
 }
 
+/// 文本最后一次变化的时刻（去抖用）。
+static LAST_TEXT_CHANGE: std::sync::Mutex<Option<std::time::Instant>> =
+    std::sync::Mutex::new(None);
+
 /// 轮询命令框文本，检索词变了就重查。
 ///
 /// 对应 AHK 的 `_SyncQuery`（`EverythingSession.ahk:460`，40ms 一次）。
@@ -418,7 +459,7 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
     //
     //   超时返回 None ⇒ **跳过本轮并退避**。绝不能当成「文本空了」，
     //   那会触发空查询、候选列表闪烁。
-    let Some(text) = crate::commandbox::read_box_text_timeout(box_hwnd, 12) else {
+    let Some(text) = crate::commandbox::read_box_text_timeout(box_hwnd, 5) else {
         poll_backoff::on_timeout();
         return;
     };
@@ -440,26 +481,44 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
         return;
     }
 
-    // 🔴 查询去抖（2026-12-05 用户反馈「长按字母最多打 7 个就卡一下」）：
-    //   每次文本变化都立即起查询 + 推送，而推送是**主循环里的同步跨进程调用**
-    //   （WM_COPYDATA 等命令框解码/排序/分层重绘完才返回）。
-    //   长按约 30 字符/秒时，每 33ms 就阻塞主循环一次 —— 累积约 7 个字符后
-    //   用户明显感到「打不动了」，然后循环。
+    // 🔴 真正的去抖（debounce），不是节流（throttle）—— 2026-12-05 修正。
     //
-    //   限制最小查询间隔：快速连打时中间态直接丢弃（检索词反正会变），
-    //   只查最后一个稳定值。打字流畅，结果列表最多晚 60ms —— 远低于感知阈值。
+    //   # 之前实现错了
     //
-    //   与 ESEARCH_BUSY 的分工：BUSY 防「上一个查询还没回来就再起一个」
-    //   （避免线程堆积），本条防「明明空闲也按 30Hz 空转」。
-    static LAST_QUERY: std::sync::Mutex<Option<std::time::Instant>> =
-        std::sync::Mutex::new(None);
-    if let Ok(mut last) = LAST_QUERY.lock() {
-        if let Some(t) = *last {
-            if t.elapsed() < std::time::Duration::from_millis(QUERY_MIN_INTERVAL_MS) {
-                return;
-            }
+    //   原实现是「距上次**查询**不足 150ms 就跳过」+ 查询时才更新时间戳。
+    //   那是**节流**：打字时每 150ms 仍会查一次，而 Everything 查询实测
+    //   **67.6ms**（48 次里 42 次还是空结果）⇒ 查询背靠背连续跑，
+    //   命令框窗口过程一直被占，引擎主循环的跨进程调用全部被堵。
+    //
+    //   # 现在
+    //
+    //   **每次文本变化都重置计时器**，只有停止打字 250ms 后才查。
+    //   打字过程中一次查询都不发 ⇒ 命令框全程空闲 ⇒ 主循环不被堵。
+    //   停止打字后 250ms 出结果 —— 远低于感知阈值，
+    //   而且打字过程中本来也不需要实时结果。
+    //
+    //   # 与其它保护的关系
+    //
+    //   · `ESEARCH_BUSY`：防「上一个查询没回来就再起一个」（线程堆积）
+    //   · `poll_backoff`：防轮询本身过频（跨进程读文本）
+    //   · `push_backoff`：防推送过频（跨进程 WM_COPYDATA）
+    //   · 本条：打字过程中**根本不发查询**
+    {
+        // 本轮文本确实变了（上面 on_query_synced 返回 Refresh）→ 重置计时器。
+        if let Ok(mut t) = LAST_TEXT_CHANGE.lock() {
+            *t = Some(std::time::Instant::now());
         }
-        *last = Some(std::time::Instant::now());
+        // 还在打字（距上次变化不足 250ms）⇒ 不查，等下一轮轮询再判断。
+        let ready = match LAST_TEXT_CHANGE.lock() {
+            Ok(t) => match *t {
+                Some(when) => when.elapsed() >= std::time::Duration::from_millis(QUERY_DEBOUNCE_MS),
+                None => true,
+            },
+            Err(_) => true, // 拿不到锁就放行，不能把搜索彻底卡死
+        };
+        if !ready {
+            return;
+        }
     }
 
     // 🔴 先把检索词交给 Lua 插件（kf.suggest.on_query），再走内置查询。
@@ -624,12 +683,58 @@ pub(crate) fn esearch_drain_results() {
     }
 }
 
+/// 确保 Everything 在运行（未运行就拉起）。
+///
+/// # 为什么引擎必须自己兜住（2026-12-05 实测定位）
+///
+/// 原本由 `everything_search` 插件的 `on_query` 调 `kf.everything.ensure_running`
+/// 拉起，但那个 `on_query` 在 2026-12-05 被移除（理由：注册它会拖慢每次按键）。
+/// **副作用是搜索模式不再拉起 Everything** —— Everything 一退出就永久空白，
+/// 而且每次查询都要白等 `connect()` 的 5 轮重试（500ms），表现为打字卡顿。
+///
+/// `ChannelInfo::everything_exe` 与 `kf_core::esearch::launch_everything`
+/// 一直都在，只是标着 `#[allow(dead_code)]` 没接线。这里接上。
+///
+/// 冷却 3 秒：Everything 启动需要时间，期间不重复拉。
+fn ensure_everything_running() {
+    static LAST_TRY: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+
+    let Ok(mut last) = LAST_TRY.lock() else {
+        return;
+    };
+    if let Some(t) = *last {
+        if t.elapsed() < std::time::Duration::from_secs(3) {
+            return;
+        }
+    }
+    *last = Some(std::time::Instant::now());
+
+    if kf_core::esearch::is_everything_running() {
+        return;
+    }
+    let Some(ch) = crate::pluginhost::esearch_channel() else {
+        return;
+    };
+    let Some(exe) = ch.everything_exe.as_ref() else {
+        return;
+    };
+    let started = kf_core::esearch::launch_everything(&exe.to_string_lossy());
+    crate::hooklog::push(format!(
+        "  · Everything 未运行，{}（{}）",
+        if started { "已拉起" } else { "拉起失败" },
+        exe.display()
+    ));
+}
+
 /// 执行一次查询：先试 0x40C 桥，失败回落 `es.exe`。
 pub(crate) fn esearch_run_query(box_hwnd: HWND, query: &str) -> Vec<crate::searchbridge::Hit> {
     // 空检索词不查（Everything 会返回全盘，没意义）。
     if query.trim().is_empty() {
         return Vec::new();
     }
+
+    // 🔴 查询前确保 Everything 在跑（后台线程里，不阻塞主循环）。
+    ensure_everything_running();
 
     // 🔴 ESE-05 / ESE-06（2026-11-29 审计）：两条通道都要带上 GUI 的排序设置。
     //

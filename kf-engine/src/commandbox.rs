@@ -233,7 +233,7 @@ pub fn is_ime_composing() -> Result<bool, String> {
 ///
 /// 超时即**放弃本次推送**：结果列表这一帧不更新，但下一次推送会整表覆盖，
 /// 用户只会看到列表晚一帧，而打字不再卡。
-const POST_RESULTS_TIMEOUT_MS: u32 = 50;
+const POST_RESULTS_TIMEOUT_MS: u32 = 10;
 
 pub fn post_results(payload: &[u8]) -> Result<(), String> {
     use windows::Win32::System::DataExchange::COPYDATASTRUCT;

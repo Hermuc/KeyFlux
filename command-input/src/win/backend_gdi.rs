@@ -1017,7 +1017,16 @@ impl GdiBackend {
         let spans = crate::search::highlight::spans(&item.title, &query);
 
         // 无命中 → 走原路径(整串一次画, 保留省略号行为)。
-        if spans.is_empty() {
+        //
+        // 🔴 性能护栏：命中数超阈值也回退整串（2026-12-05 实测回归）。
+        //   分段路径每个 seg 要一次 `DrawTextW` 测量 + 一次绘制。
+        //   `spans` 改成逐词匹配后命中数上升，段数（≈ 2N+1）随之放大；
+        //   `draw_results` 对**每个可见行**都走一遍，于是单次重绘的
+        //   `DrawTextW` 次数到几十上百 —— 实测单个 WM_CHAR 处理 **111ms**，
+        //   用户直接「打不了字」（每次按键都重绘）。
+        //   宁可这一行不高亮，也不能让输入卡死。
+        const MAX_SPANS: usize = 4;
+        if spans.is_empty() || spans.len() > MAX_SPANS {
             let mut u: Vec<u16> = item.title.encode_utf16().collect();
             if u.is_empty() {
                 return;
