@@ -153,6 +153,28 @@ pub struct LuaHost {
     /// 🔴 由宿主在构造时注入：`LuaHost` 不该自己猜配置在哪 ——
     /// 生产路径与测试路径不同，猜错会静默读到空配置。
     settings_path: std::path::PathBuf,
+    /// 每个插件**自己那一份** `kf` 表：`plugin_id -> kf`。
+    ///
+    /// # 🔴 为什么必须有
+    ///
+    /// `install_kf_api` 每次 `run_script` 都**重建全局 kf**（按当前插件的
+    /// `ApiView` 裁剪权限）。单实例多插件下，最后加载的插件会覆盖前面的 ——
+    /// 于是**动作执行时**全局 `kf` 是「最后那个插件」的视图。
+    ///
+    /// 实测症状（2026-12-05）：选中英文按 RShift，日志刷
+    ///     [lua deny] config.get: 插件未申请 settings 权限
+    ///     [lua deny] http.request_async: 插件未申请 network 权限
+    /// `translate` 清单里三个权限都声明了，却被全拒 —— 因为按字母序
+    /// `unitconv` / `winsettings`（权限为空）在它之后加载，动作执行时
+    /// 用的是它们的 `kf` 表。同一缺陷模式已先在 `on_query` 回调上修过
+    /// （见 `QUERY_CALLBACKS` 的注释），动作路径当时漏了。
+    ///
+    /// # 为什么存表而不是重建
+    ///
+    /// 表里是**闭包**（捕获了各自的 `plugin_id` / 权限 / 宿主路径）。
+    /// 事后重建等于重跑 `install_kf_api`，那需要 `ApiView` 与 `&mut self`，
+    /// 而 `call_action` 拿的是 `&self`；存引用最直接也最省。
+    plugin_kf: RefCell<std::collections::HashMap<String, mlua::Table>>,
 }
 
 impl LuaHost {
@@ -273,6 +295,7 @@ impl LuaHost {
             data_dir: Rc::new(RefCell::new(std::path::PathBuf::new())),
             plugin_root: Rc::new(RefCell::new(std::path::PathBuf::new())),
             settings_path,
+            plugin_kf: RefCell::new(std::collections::HashMap::new()),
         };
         Ok(host)
     }
@@ -2064,6 +2087,23 @@ impl LuaHost {
         }
         self.install_kf_api(api)?;
 
+        // 🔴 把「本插件自己的 kf 表」存起来，供动作执行时切回。
+        //
+        // 紧接着的 exec() 可能调用 kf.action 登记动作，而动作是在**之后**
+        // 由 call_action 执行的 —— 那时全局 kf 早已被后面的插件覆盖。
+        // 必须在 exec 之前快照，否则拿不到本插件刚建好的这张表。
+        //
+        // 失败只影响「动作能否用对权限」，不该让整个插件加载失败：
+        // 记一条日志，继续。
+        match self.lua.globals().get::<mlua::Table>("kf") {
+            Ok(t) => {
+                self.plugin_kf.borrow_mut().insert(plugin_id.to_string(), t);
+            }
+            Err(e) => crate::hooklog::push(format!(
+                "    · [lua] {plugin_id} 取 kf 表失败（动作可能拿到别人的权限视图）: {e}"
+            )),
+        }
+
         let src = std::fs::read_to_string(script_path)
             .map_err(|e| LuaError::ReadFile(format!("{}: {e}", script_path.display())))?;
 
@@ -2100,11 +2140,13 @@ impl LuaHost {
                 .create_registry_value(func)
                 .map_err(|e| LuaError::Runtime(format!("保存动作 {name} 失败: {e}")))?;
             let rc = Rc::clone(&host_rc);
+            // 动作归属的插件 id：执行时要切回**这个插件**的 kf 表。
+            let owner = plugin_id.to_string();
             actions.push(PendingAction {
                 id: name,
                 run: Box::new(move || {
                     let host = rc.borrow();
-                    host.call_action(&key).map_err(|e| e.to_string())
+                    host.call_action(&key, &owner).map_err(|e| e.to_string())
                 }),
             });
         }
@@ -2117,15 +2159,51 @@ impl LuaHost {
 
     /// 调用一个已登记的动作。
     ///
+    /// `plugin_id` 是动作**归属**的插件。执行前会把它自己的 `kf` 表切回全局，
+    /// 执行后还原 —— 理由见 `LuaHost::plugin_kf` 的文档（权限串味）。
+    ///
     /// # Errors
     /// 运行期错误或超出预算。
-    pub fn call_action(&self, key: &mlua::RegistryKey) -> Result<(), LuaError> {
+    pub fn call_action(
+        &self,
+        key: &mlua::RegistryKey,
+        plugin_id: &str,
+    ) -> Result<(), LuaError> {
         self.reset_budget();
         let f: mlua::Function = self
             .lua
             .registry_value(key)
             .map_err(|e| LuaError::Runtime(format!("取动作失败: {e}")))?;
-        f.call::<()>(()).map_err(|e| match e {
+
+        // 🔴 切回**本插件**的 kf 表再执行。
+        //
+        // 不切的话，全局 kf 是「最后加载插件」的视图：权限按那个插件裁剪，
+        // 于是本插件声明了 settings/network 也被拒（实测 2026-12-05）。
+        //
+        // 拿不到自己的表（正常不会）就按现状执行，并留痕 —— 静默用别人的
+        // 权限视图是最难查的那种失败。
+        let prev: Option<mlua::Value> = self.lua.globals().get("kf").ok();
+        match self.plugin_kf.borrow().get(plugin_id) {
+            Some(tbl) => {
+                if let Err(e) = self.lua.globals().set("kf", tbl.clone()) {
+                    crate::hooklog::push(format!(
+                        "    · [lua] {plugin_id} 切 kf 表失败（沿用当前视图）: {e}"
+                    ));
+                }
+            }
+            None => crate::hooklog::push(format!(
+                "    · [lua] {plugin_id} 没有登记的 kf 表（沿用当前视图）"
+            )),
+        }
+
+        let r = f.call::<()>(());
+
+        // 还原：不还原会让后续 Lua 代码都用这个插件的视图。
+        if let Some(p) = prev {
+            let _ = self.lua.globals().set("kf", p);
+        }
+
+        r.map_err(|e| match e {
             mlua::Error::RuntimeError(m) if m.contains("指令数超限") => LuaError::Runtime(m),
             // 🔴 内存超限要与普通运行错误区分开。
             //
@@ -2181,6 +2259,94 @@ mod tests {
         let p = dir.join(name);
         std::fs::write(&p, body).unwrap();
         p
+    }
+
+    /// 🔴 动作执行时必须看到**自己插件**的权限视图，不是最后加载插件的。
+    ///
+    /// # 实测症状（2026-12-05，用户报障）
+    ///
+    /// 选中英文按 RShift，翻译窗弹出「翻译未发起：请求被拒绝」，日志：
+    ///     [lua deny] config.get: 插件未申请 settings 权限
+    ///     [lua deny] http.request_async: 插件未申请 network 权限
+    ///
+    /// 而 `translate/plugin.json` 明确声明了 `selection,network,settings`。
+    ///
+    /// # 根因
+    ///
+    /// `install_kf_api` 每次 `run_script` 都重建全局 `kf`（按当前插件权限裁剪）。
+    /// 按字母序 `unitconv` / `winsettings`（权限为空）在 `translate` 之后加载，
+    /// 于是**动作执行时**全局 kf 是它们的视图 ⇒ 三个权限全被拒。
+    ///
+    /// 同一缺陷模式先在 `on_query` 回调上修过（QUERY_CALLBACKS 存 kf 表），
+    /// 动作路径当时漏了。
+    ///
+    /// # 断言
+    ///
+    /// 先加载的插件**有** settings 权限、后加载的**没有**。
+    /// 调先加载那个的动作，它必须能读到自己的配置；若拿到后者的视图
+    /// 会读到 nil（旧代码正是如此）。
+    #[test]
+    fn action_sees_its_own_permissions_not_the_last_loaded_plugin() {
+        // 造一个只有 perm_with 那条键的配置文件。
+        let dir = std::env::temp_dir().join("kf-lua-perm-isolation");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let settings = dir.join("plugin-settings.json");
+        std::fs::write(&settings, r#"{"perm_with:someKey":"VISIBLE"}"#).unwrap();
+
+        let host = Rc::new(RefCell::new(
+            LuaHost::with_settings_path(
+                DEFAULT_MAX_INSTRUCTIONS,
+                DEFAULT_MAX_MEMORY,
+                settings,
+            )
+            .unwrap(),
+        ));
+        install(Rc::clone(&host));
+
+        // 先加载：持 settings 权限，动作里读一个只有它自己能读的键。
+        let with_settings = tmp_script(
+            "perm_with.lua",
+            r#"
+kf.action("probe", function()
+    -- 没有 settings 权限时 kf.config.get 直接返回 nil 并打 deny 日志。
+    _G.PROBE = kf.config.get("someKey") or "DENIED"
+end)
+"#,
+        );
+        let api_with = ApiView::new(
+            &[kf_core::apibridge::Permission::Settings],
+            "perm_with",
+        );
+        let loaded = host
+            .borrow()
+            .run_script("perm_with", &with_settings, &api_with)
+            .unwrap();
+        assert_eq!(loaded.actions.len(), 1, "应登记一个动作");
+
+        // 后加载：权限为空，会覆盖全局 kf —— 这正是缺陷的触发条件。
+        let bare = tmp_script("perm_bare.lua", r#"_G.BARE = true"#);
+        host.borrow()
+            .run_script("perm_bare", &bare, &ApiView::new(&[], "perm_bare"))
+            .unwrap();
+
+        // 执行先加载插件的动作。旧代码在这里会拿到 perm_bare 的视图 ⇒ DENIED。
+        let mut actions = loaded.actions;
+        let r = (actions[0].run)();
+        assert!(r.is_ok(), "动作执行失败: {r:?}");
+
+        let seen: String = host
+            .borrow()
+            .lua
+            .globals()
+            .get("PROBE")
+            .expect("动作应写入 PROBE");
+        assert_eq!(
+            seen, "VISIBLE",
+            "🔴 动作拿到了别的插件的权限视图 —— 权限串味（配置读不到）"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// 🔴 真实插件脚本必须能被沙箱**成功加载**（语法 + 顶层执行 + require 链）。
