@@ -273,13 +273,30 @@ pub(crate) fn esearch_handle_notify(row: usize, kind: i32) {
 /// 对应 AHK 的 `_SyncQuery`（`EverythingSession.ahk:460`，40ms 一次）。
 /// 不轮询的话用户打字后列表不更新。
 pub(crate) fn esearch_poll(box_hwnd: HWND) {
-    // 🔴 先读文本，**不持锁**。
+    // 🔴 先判会话是否活跃，**再**考虑读文本（2026-12-05 卡顿修复）：
+    //   原实现先做两次跨进程 `SendMessageW` 再查会话 —— 非搜索模式下
+    //   主循环每 5ms 白白跨进程往返一次。
+    {
+        let Ok(g) = ESEARCH_SESSION.lock() else {
+            return;
+        };
+        match g.as_ref() {
+            Some(s) if s.is_active() => {}
+            _ => return,
+        }
+    }
+
+    // 🔴 读文本用**带超时**版本，且**不持锁**。
     //
-    //    `read_box_text` 是跨进程 `SendMessageW`（WM_GETTEXT），命令框忙时要等。
-    //    持锁读会把锁占住几百毫秒 —— 而 `esearch_drain_results` 与
-    //    `handle_esearch_key` 都要拿同一把锁，等于把主循环也堵住。
-    //    读文本不需要会话状态，先做完再进锁。
-    let text = crate::commandbox::read_box_text(box_hwnd);
+    //   无超时的 `SendMessageW` 跑在主循环里，命令框忙时（处理 0x40C 桥 /
+    //   绘制合成）主循环被堵住 —— 而主循环是全机键盘钩子的宿主，
+    //   用户表现为「搜索模式打字卡顿」。
+    //
+    //   超时返回 None ⇒ **跳过本轮**（下轮自然重试）。绝不能当成「文本空了」，
+    //   那会触发空查询、候选列表闪烁。
+    let Some(text) = crate::commandbox::read_box_text_timeout(box_hwnd, 20) else {
+        return;
+    };
 
     let Ok(mut g) = ESEARCH_SESSION.lock() else {
         return;

@@ -332,6 +332,69 @@ pub fn ensure_running() -> Result<(), String> {
 ///
 /// 命令框是独立进程，`WM_GETTEXT` 的缓冲区指针在**本进程**，
 /// 系统会替我们做跨进程封送（`WM_GETTEXT` 是系统消息之一）。
+/// 带超时的读回（主循环高频路径专用）。
+///
+/// # 为什么需要它（2026-12-05 用户反馈「搜索模式打字卡顿」）
+///
+/// `read_box_text` 用的是**无超时** `SendMessageW`，而它跑在**主循环**里
+/// （`esearch_poll`，每 5ms 一轮）。命令框正在处理 0x40C 查询桥
+/// 或做分层合成/绘制时，它的窗口过程要等 —— 主循环就在这两次
+/// 跨进程调用上被堵住，而主循环是**全机键盘钩子的宿主**：
+/// 堵住期间用户敲的键全部延迟，表现为「打字卡顿」。
+///
+/// 更糟的是 0x40C 桥自己也在 `SendMessageTimeout` 等命令框，
+/// 两条链互相等待。
+///
+/// `None` = 超时或失败，调用方应**跳过本轮**（下轮自然重试），
+/// 不要当成「文本变空了」—— 那会触发空查询、候选列表闪烁。
+pub fn read_box_text_timeout(box_hwnd: HWND, timeout_ms: u32) -> Option<String> {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_GETTEXT, WM_GETTEXTLENGTH,
+    };
+
+    let mut len_out: usize = 0;
+    let ok = unsafe {
+        SendMessageTimeoutW(
+            box_hwnd,
+            WM_GETTEXTLENGTH,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_ABORTIFHUNG,
+            timeout_ms,
+            Some(&mut len_out as *mut usize),
+        )
+    };
+    // 0 = 超时 / 目标无响应 / 失败。
+    if ok.0 == 0 {
+        return None;
+    }
+    let n = len_out;
+    if n == 0 {
+        return Some(String::new());
+    }
+    if n > 8192 {
+        return Some(String::new());
+    }
+    let mut buf = vec![0u16; n + 1];
+    let mut copied: usize = 0;
+    let ok2 = unsafe {
+        SendMessageTimeoutW(
+            box_hwnd,
+            WM_GETTEXT,
+            WPARAM(buf.len()),
+            LPARAM(buf.as_mut_ptr() as isize),
+            SMTO_ABORTIFHUNG,
+            timeout_ms,
+            Some(&mut copied as *mut usize),
+        )
+    };
+    if ok2.0 == 0 {
+        return None;
+    }
+    let got = copied.min(n);
+    Some(String::from_utf16_lossy(&buf[..got]))
+}
+
 pub fn read_box_text(box_hwnd: HWND) -> String {
     use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_GETTEXT, WM_GETTEXTLENGTH};
 

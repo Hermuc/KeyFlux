@@ -47,7 +47,8 @@ use windows::Win32::Graphics::Gdi::{
     SelectClipRgn, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, ValidateRect, AC_SRC_ALPHA,
     AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER,
-    DT_END_ELLIPSIS, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE,
+    DT_VCENTER,
     FR_PRIVATE, FW_BOLD, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HRGN, OUT_DEFAULT_PRECIS, RGBQUAD,
     TRANSPARENT,
 };
@@ -702,7 +703,6 @@ impl GdiBackend {
         if units.is_empty() {
             return;
         }
-        let fw = rect.right - rect.left;
         // 搜索模式视觉降级 (2026-10-30): 三个渲染参数在此**集中选一次** —— 字号/颜色/字距。
         //   · 字号 + 颜色: 让常驻大字退居次要视觉层级;
         //   · 字距: pitch 由 4 格降到 3 格 (约 -25%), 整串仍以查询区中心为轴 ⇒ 向心收拢,
@@ -749,25 +749,107 @@ impl GdiBackend {
                 cells.push((i, len));
                 i += len;
             }
-            let n = cells.len() as i32;
-            let center_x = rect.left + fw / 2;
-            for (idx, &(start, len)) in cells.iter().enumerate() {
-                let cell_left = center_x - (n * pitch) / 2 + idx as i32 * pitch;
-                let mut tr = RECT {
-                    left: cell_left,
-                    top: rect.top,
-                    right: cell_left + pitch,
-                    bottom: rect.bottom,
-                };
-                let mut cellu = units[start..start + len].to_vec();
-                DrawTextW(
-                    hdc,
-                    &mut cellu,
-                    &mut tr,
-                    DRAW_TEXT_FORMAT(DT_SINGLELINE.0 | DT_CENTER.0 | DT_VCENTER.0 | DT_NOPREFIX.0),
-                );
+            if state.search_mode {
+                Self::draw_query_cells_by_width(hdc, &units, &cells, rect, state.dpi);
+            } else {
+                Self::draw_query_cells_by_pitch(hdc, &units, &cells, rect, pitch);
             }
             SelectObject(hdc, old);
+        }
+    }
+
+    /// 搜索模式：按**实际字宽**累加 + 固定小间隙（2026-12-05 用户反馈）。
+    ///
+    /// # 为什么不用固定 pitch
+    ///
+    /// 原实现对每个字形用**固定 pitch**（50px @125%）居中于等宽单元格。
+    /// 而英文字形宽只有约 20px（字高 37.5 × 0.55），
+    /// 于是字母之间留下 **30px** 空隙 —— 是中文字距（12.5px）的 2.4 倍，
+    /// `we-sync` 看起来像 `w e - s y n c` 而不是单词。
+    ///
+    /// 改成逐字测量真实宽度再累加，间隙取字高的 8%（约 3px @125%）：
+    /// 英文紧成一个词，中文也不会挤在一起。
+    ///
+    /// 整串仍以查询区中心为轴（与原版一致）；超长输入允许被裁剪，
+    /// 与原先固定 pitch 溢出时的表现相同。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须已选入搜索态字体并设好 `SetBkMode` / `SetTextColor`。
+    unsafe fn draw_query_cells_by_width(
+        hdc: HDC,
+        units: &[u16],
+        cells: &[(usize, usize)],
+        rect: &RECT,
+        dpi: f64,
+    ) {
+        let mut widths: Vec<i32> = Vec::with_capacity(cells.len());
+        for &(start, len) in cells {
+            let mut probe = units[start..start + len].to_vec();
+            let mut mr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            DrawTextW(
+                hdc,
+                &mut probe,
+                &mut mr,
+                DRAW_TEXT_FORMAT(DT_CALCRECT.0 | DT_SINGLELINE.0 | DT_NOPREFIX.0),
+            );
+            widths.push((mr.right - mr.left).max(1));
+        }
+        let gap = ((geometry::search_font_height_px(dpi) as f64) * 0.08)
+            .round()
+            .max(1.0) as i32;
+        let n = cells.len() as i32;
+        let total: i32 = widths.iter().sum::<i32>() + gap * (n - 1).max(0);
+        let center_x = rect.left + (rect.right - rect.left) / 2;
+        let mut x = center_x - total / 2;
+        for (idx, &(start, len)) in cells.iter().enumerate() {
+            let w = widths[idx];
+            let mut tr = RECT {
+                left: x,
+                top: rect.top,
+                right: x + w,
+                bottom: rect.bottom,
+            };
+            let mut cellu = units[start..start + len].to_vec();
+            DrawTextW(
+                hdc,
+                &mut cellu,
+                &mut tr,
+                DRAW_TEXT_FORMAT(DT_SINGLELINE.0 | DT_LEFT.0 | DT_VCENTER.0 | DT_NOPREFIX.0),
+            );
+            x += w + gap;
+        }
+    }
+
+    /// 常态：原版「逐字固定步距 + 每格居中」的观感（`abc` → `A B C`）。
+    ///
+    /// # Safety
+    ///
+    /// 调用方必须已选入常态字体并设好 `SetBkMode` / `SetTextColor`。
+    unsafe fn draw_query_cells_by_pitch(
+        hdc: HDC,
+        units: &[u16],
+        cells: &[(usize, usize)],
+        rect: &RECT,
+        pitch: i32,
+    ) {
+        let n = cells.len() as i32;
+        let center_x = rect.left + (rect.right - rect.left) / 2;
+        for (idx, &(start, len)) in cells.iter().enumerate() {
+            let cell_left = center_x - (n * pitch) / 2 + idx as i32 * pitch;
+            let mut tr = RECT {
+                left: cell_left,
+                top: rect.top,
+                right: cell_left + pitch,
+                bottom: rect.bottom,
+            };
+            let mut cellu = units[start..start + len].to_vec();
+            DrawTextW(
+                hdc,
+                &mut cellu,
+                &mut tr,
+                DRAW_TEXT_FORMAT(DT_SINGLELINE.0 | DT_CENTER.0 | DT_VCENTER.0 | DT_NOPREFIX.0),
+            );
         }
     }
 
