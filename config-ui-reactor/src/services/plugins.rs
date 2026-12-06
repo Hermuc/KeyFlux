@@ -251,12 +251,19 @@ pub fn select_options(setting: &PluginSetting, english: bool) -> Vec<(String, St
         .iter()
         .map(|o| {
             let text = if english {
-                o.label_en.clone().filter(|s| !s.is_empty()).unwrap_or_else(|| o.label.clone())
+                o.label_en
+                    .clone()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| o.label.clone())
             } else {
                 o.label.clone()
             };
             // 两个都空时至少显示值本身，免得出现空白选项
-            let text = if text.is_empty() { o.value.clone() } else { text };
+            let text = if text.is_empty() {
+                o.value.clone()
+            } else {
+                text
+            };
             (o.value.clone(), text)
         })
         .collect()

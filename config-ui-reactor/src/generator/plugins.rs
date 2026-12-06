@@ -1081,7 +1081,10 @@ mod tests {
         assert_eq!(setting.setting_type, "select");
         assert_eq!(setting.options.len(), 2);
         assert_eq!(setting.options[0].value, "zh");
-        assert_eq!(setting.options[0].label_en.as_deref(), Some("Simplified Chinese"));
+        assert_eq!(
+            setting.options[0].label_en.as_deref(),
+            Some("Simplified Chinese")
+        );
         assert_eq!(setting.options[1].label_en, None);
         // 落盘值必须仍是字符串（与扁平字符串存储同构）
         assert_eq!(setting.default.as_deref(), Some("zh"));

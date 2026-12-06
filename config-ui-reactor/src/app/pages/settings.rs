@@ -581,10 +581,6 @@ impl Shell {
     ///
     /// 三家凭据全列出来（不按 provider 隐藏）：切换服务时不用来回切页，
     /// 而且用户通常只填一家，其余留空即可。
-    #[expect(
-        clippy::too_many_lines,
-        reason = "设置分区把 8 个字段平铺展示；拆成子函数反而看不清页面顺序"
-    )]
     fn settings_section_translate(&self, context: &mut ViewContext<Self>) -> View {
         let t = self
             .config
@@ -635,72 +631,52 @@ impl Shell {
             settings_view::text_field(
                 i18n::t("2612"),
                 &baidu_appid,
-                context.callback(|value: String| {
-                    Message::Opt(OptEdit::TranslateField(0, value))
-                }),
+                context.callback(|value: String| Message::Opt(OptEdit::TranslateField(0, value))),
             ),
             settings_view::text_field(
                 i18n::t("2613"),
                 &baidu_key,
-                context.callback(|value: String| {
-                    Message::Opt(OptEdit::TranslateField(1, value))
-                }),
+                context.callback(|value: String| Message::Opt(OptEdit::TranslateField(1, value))),
             ),
             settings_view::text_field(
                 i18n::t("2614"),
                 &caiyun_token,
-                context.callback(|value: String| {
-                    Message::Opt(OptEdit::TranslateField(2, value))
-                }),
+                context.callback(|value: String| Message::Opt(OptEdit::TranslateField(2, value))),
             ),
             settings_view::text_field(
                 i18n::t("2615"),
                 &youdao_key,
-                context.callback(|value: String| {
-                    Message::Opt(OptEdit::TranslateField(3, value))
-                }),
+                context.callback(|value: String| Message::Opt(OptEdit::TranslateField(3, value))),
             ),
             settings_view::text_field(
                 i18n::t("2616"),
                 &youdao_secret,
-                context.callback(|value: String| {
-                    Message::Opt(OptEdit::TranslateField(4, value))
-                }),
+                context.callback(|value: String| Message::Opt(OptEdit::TranslateField(4, value))),
             ),
             settings_view::text_field(
                 i18n::t("2617"),
                 &max_chars,
-                context.callback(|value: String| {
-                    Message::Opt(OptEdit::TranslateMaxChars(value))
-                }),
+                context.callback(|value: String| Message::Opt(OptEdit::TranslateMaxChars(value))),
             ),
             settings_view::text_field(
                 i18n::t("2618"),
                 &timeout_ms,
-                context.callback(|value: String| {
-                    Message::Opt(OptEdit::TranslateTimeout(value))
-                }),
+                context.callback(|value: String| Message::Opt(OptEdit::TranslateTimeout(value))),
             ),
             settings_view::text_field(
                 i18n::t("2620"),
                 &ai_base_url,
-                context.callback(|value: String| {
-                    Message::Opt(OptEdit::TranslateField(5, value))
-                }),
+                context.callback(|value: String| Message::Opt(OptEdit::TranslateField(5, value))),
             ),
             settings_view::text_field(
                 i18n::t("2621"),
                 &ai_api_key,
-                context.callback(|value: String| {
-                    Message::Opt(OptEdit::TranslateField(6, value))
-                }),
+                context.callback(|value: String| Message::Opt(OptEdit::TranslateField(6, value))),
             ),
             settings_view::text_field(
                 i18n::t("2622"),
                 &ai_model,
-                context.callback(|value: String| {
-                    Message::Opt(OptEdit::TranslateField(7, value))
-                }),
+                context.callback(|value: String| Message::Opt(OptEdit::TranslateField(7, value))),
             ),
             settings_view::hint_row(i18n::t("2623")),
             settings_view::hint_row(i18n::t("2619")),
