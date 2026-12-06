@@ -641,13 +641,7 @@ impl LuaHost {
         crate::uilist::api::install(&self.lua, &ui, allowed_uilist)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.ui.list 失败: {e}")))?;
 
-        // ── kf.ui.preview：文件预览（自建独立窗口）─────────────
-        //
-        // # 2026-12-06 改版：不再调用 QuickLook
-        //
-        // 旧方案把预览交给外部 QuickLook，有三个无法在外部解决的缺陷
-        // （位置被覆盖 / 防抖有效率 6.6% / Switch 后漂移，详见
-        // `docs/PREVIEW-DEFECT-AND-FIX.md`）。用户决定改为自建窗。
+        // ── kf.ui.preview：文件预览（引擎自建独立窗口）─────────────
         //
         // # 参数
         //
@@ -700,7 +694,7 @@ impl LuaHost {
         let ui_preview_close = self
             .lua
             .create_function(|_lua, ()| {
-                // 关掉自建预览窗（不再需要清理 QuickLook）。
+                // 关掉预览窗。
                 crate::previewwin::close();
                 Ok(true)
             })

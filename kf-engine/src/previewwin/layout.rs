@@ -2,10 +2,8 @@
 //!
 //! # 为什么单独一个文件
 //!
-//! 「贴命令框右侧」这件事在旧 QuickLook 方案里是个大坑：位置被第三方
-//! 覆盖、Switch 后漂移。自建窗把几何算成纯函数，可以单测穷举边界。
-//!
-//! 相关教训见 `docs/PREVIEW-DEFECT-AND-FIX.md` 附录 B。
+//! 「贴命令框右侧」的几何算成纯函数，可以单测穷举边界。
+//! 窗口位置完全由本模块决定，不依赖任何外部程序。
 
 /// 屏幕工作区（不含任务栏），物理像素。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,8 +127,7 @@ mod tests {
         assert!(p.w >= MIN_W && p.h > 0);
     }
 
-    /// 回归：旧 QuickLook 方案的窗口会漂到屏幕中央 / 贴屏幕右缘。
-    /// 自建窗必须始终在命令框右侧。
+    /// 回归：预览窗必须始终在命令框右侧，不能漂到屏幕中央或贴右缘。
     #[test]
     fn always_right_of_box() {
         let p = place_beside_box(box_rect(), screen(), 1002, 792);

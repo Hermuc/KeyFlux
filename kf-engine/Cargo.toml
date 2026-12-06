@@ -70,8 +70,4 @@ windows = { version = "=0.62.2", features = [
     # 见 previewwin/handler.rs）。只是打开已有依赖的 feature，不新增 crate。
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
-    # WinEvent 钩子：QuickLook 预览窗一显示就收到 EVENT_OBJECT_SHOW，
-    # 赶在用户看清它停在屏幕中央之前完成摆位（见 previewwin/extern_preview.rs）。
-    # 实测轮询方案有 62ms 硬下限（密集轮询也是 62ms），钩子可以做到 0。
-    "Win32_UI_Accessibility",
 ] }

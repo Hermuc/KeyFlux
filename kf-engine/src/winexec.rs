@@ -947,10 +947,9 @@ pub fn shell_execute_full(
 ///
 /// 会闪黑框（控制台窗口），且要处理引号与本地化输出。
 ///
-/// 注：原先紧跟其后的 `close_quicklook_preview` 已于 2026-12-06 删除 ——
-/// 文件预览改为引擎自建窗口，该函数再无调用方。当时 `esearch_end` 里
-/// 那一行忘了跟着改，导致预览窗永远不关（命令框隐藏后仍浮在最上层），
-/// 已同步修复。
+/// 注：原先紧跟其后的「关闭外部预览窗」函数已删除 —— 文件预览改为引擎
+/// 自建窗口，该函数再无调用方。当时 `esearch_end` 里那一行忘了跟着改，
+/// 导致预览窗永远不关（命令框隐藏后仍浮在最上层），已同步修复。
 pub fn close_process_and_wait(name: &str, timeout_ms: u64) -> bool {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
