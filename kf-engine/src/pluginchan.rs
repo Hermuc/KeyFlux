@@ -13,7 +13,7 @@
 //! 语义：`send` 成功 = 请求已排队，**不代表动作执行成功**。
 //! 真正的失败走 `plugin_error` 事件 + 日志。
 
-use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Mutex, OnceLock};
 
 /// 一条插件动作请求：`(插件 id, 动作 id)`。

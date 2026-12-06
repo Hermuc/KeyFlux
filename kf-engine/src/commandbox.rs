@@ -102,6 +102,41 @@ pub fn find_command_box() -> Option<HWND> {
     }
 }
 
+/// 取命令框窗口的屏幕矩形（物理像素，左闭右开）。
+///
+/// `None` = 命令框没在运行，或 `GetWindowRect` 失败。
+///
+/// # 用途
+///
+/// QuickLook 预览窗要贴在命令框**右侧**，不能盖住命令框与候选列表
+/// （用户反馈 2026-12-06：「quicklook 的窗口位置不合理，要像前面自绘的
+/// 那样放在命令框右侧」）。
+///
+/// 命令框是分层窗口 + 圆角区域，`GetWindowRect` 给的是**窗口矩形**
+/// 而不是可见圆角区域 —— 对「贴边定位」来说窗口矩形才是对的：
+/// 圆角只影响四个角的 16px，贴边留 gap 后看不出来。
+///
+/// # 为什么不受「窗口隐藏」影响
+///
+/// 实测（2026-12-05 U3 spike）：命令框 `IsWindowVisible == false` 时
+/// `GetWindowRect` 仍返回正确矩形 `925x200 @ (497,300)` ——
+/// 它是窗口创建期 `SetWindowPos` 存下的位置，隐藏不清零。
+/// 所以可以在**显示之前**就算好预览窗该放哪。
+pub fn command_box_rect() -> Option<kf_core::windowgeom::WindowRect> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
+
+    let hwnd = find_command_box()?;
+    let mut r = RECT::default();
+    // SAFETY: hwnd 来自 FindWindowW 且已校验非空；&mut r 是本栈帧局部值。
+    if unsafe { GetWindowRect(hwnd, &mut r) }.is_err() {
+        return None;
+    }
+    Some(kf_core::windowgeom::WindowRect::new(
+        r.left, r.top, r.right, r.bottom,
+    ))
+}
+
 /// 向命令框投递一条消息（不等待处理）。
 ///
 /// 用 `PostMessage` 而不是 `SendMessage`：AHK 侧同样是 PostMessage
@@ -322,17 +357,76 @@ const COMMAND_INPUT_EXE: &str = "KeyFlux-CommandInput.exe";
 /// 已在运行就什么都不做。多实例会让 `FindWindowW` 找到其中一个，
 /// 消息发错进程。
 pub fn ensure_running() -> Result<(), String> {
+    ensure_running_from(None)
+}
+
+/// 同 [`ensure_running`]，但可指定命令框 exe 路径。
+///
+/// 默认实现只在引擎自身目录找 `KeyFlux-CommandInput.exe`；
+/// 开发时引擎跑在 `target\release\` 而命令框构建到别处，需要显式指定。
+pub fn ensure_running_from(exe_path: Option<&str>) -> Result<(), String> {
     // 已经能查到窗口 = 已在运行
     if find_command_box().is_some() {
         return Ok(());
     }
 
-    let exe_dir = std::env::current_exe()
-        .map_err(|e| format!("取不到引擎路径: {e}"))?
-        .parent()
-        .ok_or_else(|| "引擎路径没有父目录".to_string())?
-        .to_path_buf();
-    let cmd_input = exe_dir.join(COMMAND_INPUT_EXE);
+    // 🔴 启动冷却（2026-12-07 实测定位）。
+    //
+    // # 症状
+    //
+    // 日志出现连续两次「命令框不在，尝试重新启动」，随后系统里
+    // **同时存在两个 `KeyFlux-CommandInput.exe`**（实测 PID 15508 + 15564，
+    // 同一秒启动，各有自己的窗口）。
+    //
+    // # 根因：竞态
+    //
+    // 命令框从 `ShellExecute` 到建出窗口要几百毫秒。这期间
+    // `find_command_box()` 仍返回 `None`，于是**下一次调用**又拉起一个。
+    //
+    // # 为什么命令框自己的单实例互斥体挡不住
+    //
+    // `command-input/src/win/single_instance.rs` 顶部明写：
+    // 「互斥体并不阻止第二进程存活（跨完整性级别并存是实测常态，R31）」。
+    // 引擎由计划任务以 Highest 启动、命令框继承同一权限，而用户手动启动的
+    // 是普通权限 —— 两者的命名互斥体不在同一会话对象里，互不可见。
+    //
+    // # 双实例的后果
+    //
+    // `FindWindowW` 只返回**其中一个**窗口。引擎把结果推给 A、
+    // 用户在 B 上操作时，`0x409` 悬浮回推永远到不了引擎 —— 表现为
+    // 「QuickLook 在运行，但悬浮不预览」。
+    //
+    // # 修法
+    //
+    // 拉起后 8 秒内不再尝试。8 秒远大于实测建窗耗时（约 0.3-1 秒），
+    // 又不至于让「命令框真的崩了」要等太久。
+    {
+        use std::sync::Mutex;
+        use std::time::{Duration, Instant};
+        static LAST_SPAWN: Mutex<Option<Instant>> = Mutex::new(None);
+        let Ok(mut g) = LAST_SPAWN.lock() else {
+            return Err("启动冷却锁不可用".to_string());
+        };
+        if let Some(t) = *g {
+            if t.elapsed() < Duration::from_secs(8) {
+                // 冷却中：说明刚拉过一个，正在建窗。不报错，让调用方稍后重试。
+                return Ok(());
+            }
+        }
+        *g = Some(Instant::now());
+    }
+
+    let cmd_input = match exe_path {
+        Some(p) => std::path::PathBuf::from(p),
+        None => {
+            let exe_dir = std::env::current_exe()
+                .map_err(|e| format!("取不到引擎路径: {e}"))?
+                .parent()
+                .ok_or_else(|| "引擎路径没有父目录".to_string())?
+                .to_path_buf();
+            exe_dir.join(COMMAND_INPUT_EXE)
+        }
+    };
 
     if !cmd_input.exists() {
         return Err(format!("命令框不存在: {}", cmd_input.display()));

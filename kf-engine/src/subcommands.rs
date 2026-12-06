@@ -208,7 +208,9 @@ pub(crate) fn run_clip_test(
             {
                 match reason {
                     crate::clipwatch::Reject::TooLong { bytes, max } => {
-                        eprintln!("拒绝：{bytes} 字节超过上限 {max}（config.json 的 maxTextBytes）");
+                        eprintln!(
+                            "拒绝：{bytes} 字节超过上限 {max}（config.json 的 maxTextBytes）"
+                        );
                     }
                     crate::clipwatch::Reject::Sensitive => {
                         eprintln!("拒绝：疑似密钥内容（config.json 的 excludeSensitive=true）");

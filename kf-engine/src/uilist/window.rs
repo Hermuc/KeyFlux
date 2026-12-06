@@ -19,16 +19,16 @@ use std::sync::Mutex;
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Graphics::Gdi::UpdateWindow;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateRoundRectRgn, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint,
     SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
 };
-use windows::Win32::Graphics::Gdi::UpdateWindow;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, PeekMessageW,
     RegisterClassW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TranslateMessage,
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, LWA_ALPHA, MSG, PM_REMOVE, SWP_NOACTIVATE,
-    SW_SHOWNOACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONDBLCLK,
+    SW_SHOWNOACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_MOUSEWHEEL, WM_PAINT, WM_SYSKEYDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
@@ -117,7 +117,10 @@ impl ListWindow {
         use std::sync::Once;
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
-            let name: Vec<u16> = CLASS_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+            let name: Vec<u16> = CLASS_NAME
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
             let wc = WNDCLASSW {
                 // 🔴 必须带 CS_DBLCLKS：不带的话系统只送两次 WM_LBUTTONDOWN，
                 //    永远不会有 WM_LBUTTONDBLCLK —— 双击确认功能会「代码写了但不生效」。
@@ -211,7 +214,10 @@ impl ListWindow {
         let h = Self::layout_height(&model);
         let (x, y) = Self::place_near((0, 0), theme::WIN_W, h);
 
-        let name: Vec<u16> = CLASS_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+        let name: Vec<u16> = CLASS_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         let ex_style = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
         let hwnd = self.hwnd.unwrap_or_else(|| unsafe {
             CreateWindowExW(
@@ -361,8 +367,8 @@ impl ListWindow {
             touch_activity();
             match c {
                 Some(vis_pos) => {
-                    let row_idx = with_state(|st| st.model.visible_indices().get(vis_pos).copied())
-                        .flatten();
+                    let row_idx =
+                        with_state(|st| st.model.visible_indices().get(vis_pos).copied()).flatten();
                     if let Some(idx) = row_idx {
                         return Some(Action::Confirm(idx));
                     }
@@ -392,10 +398,9 @@ impl ListWindow {
                     });
                 }
                 NavKey::Enter => {
-                    let row_idx = with_state(|st| {
-                        st.model.visible_indices().get(st.selected).copied()
-                    })
-                    .flatten();
+                    let row_idx =
+                        with_state(|st| st.model.visible_indices().get(st.selected).copied())
+                            .flatten();
                     if let Some(idx) = row_idx {
                         return Some(Action::Confirm(idx));
                     }
@@ -423,10 +428,8 @@ impl ListWindow {
                 }
                 NavKey::Digit(n) => {
                     let vis = if n == 0 { 9 } else { (n - 1) as usize };
-                    let row_idx = with_state(|st| {
-                        st.model.visible_indices().get(vis).copied()
-                    })
-                    .flatten();
+                    let row_idx =
+                        with_state(|st| st.model.visible_indices().get(vis).copied()).flatten();
                     if let Some(idx) = row_idx {
                         return Some(Action::Confirm(idx));
                     }
@@ -885,7 +888,13 @@ mod tests {
     }
     const ROW: i32 = 52;
 
-    fn hit(px: i32, py: i32, rows: usize, tab_bounds: &[(i32, i32)], close: Option<(i32, i32)>) -> Hit {
+    fn hit(
+        px: i32,
+        py: i32,
+        rows: usize,
+        tab_bounds: &[(i32, i32)],
+        close: Option<(i32, i32)>,
+    ) -> Hit {
         hit_test_at(px, py, rows, 5, lt(), tab_bounds, close)
     }
 
@@ -927,10 +936,26 @@ mod tests {
     fn row_hit_is_row_height_based() {
         assert_eq!(hit(100, lt() - 1, 8, &[], None), Hit::None, "列表上方");
         assert_eq!(hit(100, lt(), 8, &[], None), Hit::Row(0), "第 1 行顶端");
-        assert_eq!(hit(100, lt() + ROW - 1, 8, &[], None), Hit::Row(0), "第 1 行底端");
-        assert_eq!(hit(100, lt() + ROW, 8, &[], None), Hit::Row(1), "第 2 行顶端");
-        assert_eq!(hit(100, lt() + 7 * ROW, 8, &[], None), Hit::Row(7), "第 8 行");
-        assert_eq!(hit(100, lt() + 8 * ROW, 8, &[], None), Hit::Empty, "第 9 行位置无数据");
+        assert_eq!(
+            hit(100, lt() + ROW - 1, 8, &[], None),
+            Hit::Row(0),
+            "第 1 行底端"
+        );
+        assert_eq!(
+            hit(100, lt() + ROW, 8, &[], None),
+            Hit::Row(1),
+            "第 2 行顶端"
+        );
+        assert_eq!(
+            hit(100, lt() + 7 * ROW, 8, &[], None),
+            Hit::Row(7),
+            "第 8 行"
+        );
+        assert_eq!(
+            hit(100, lt() + 8 * ROW, 8, &[], None),
+            Hit::Empty,
+            "第 9 行位置无数据"
+        );
     }
 
     /// 空列表：列表区任何位置都是 Empty，不会 panic 或越界。
@@ -952,7 +977,11 @@ mod tests {
     fn below_tab_band_is_not_tab() {
         let tabs = [(18, 400)];
         let y = theme::TOP_H + theme::TABBAR_H;
-        assert_eq!(hit(100, y, 8, &tabs, None), Hit::None, "页签带下方应进入列表前判定");
+        assert_eq!(
+            hit(100, y, 8, &tabs, None),
+            Hit::None,
+            "页签带下方应进入列表前判定"
+        );
     }
 
     // ── 键盘与视口（2026-12-05 自查第 4 轮）──────────────────
@@ -1012,7 +1041,6 @@ mod tests {
     fn clock_going_backwards_does_not_timeout() {
         assert!(!is_idle_timeout(200, 100, 30));
     }
-
 
     /// 🔴 2026-12-05 自查第 1 轮：空列表的窗口高度必须装得下空状态提示。
     ///

@@ -37,7 +37,9 @@ fn http_post(timeout_ms: u64, req: &HttpRequest) -> Result<String, TranslateErro
         .build();
     let agent: ureq::Agent = config.into();
 
-    let mut request = agent.post(&req.url).header("Content-Type", &req.content_type);
+    let mut request = agent
+        .post(&req.url)
+        .header("Content-Type", &req.content_type);
     for (k, v) in &req.headers {
         request = request.header(k, v);
     }
@@ -79,7 +81,10 @@ mod tests {
     fn cfg() -> TranslateConfig {
         TranslateConfig {
             provider: Provider::Baidu,
-            baidu: BaiduConfig { appid: "a".to_string(), key: "k".to_string() },
+            baidu: BaiduConfig {
+                appid: "a".to_string(),
+                key: "k".to_string(),
+            },
             ..Default::default()
         }
     }

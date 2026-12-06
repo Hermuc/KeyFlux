@@ -106,8 +106,7 @@ pub(crate) static ESEARCH_HITS: std::sync::Mutex<Vec<crate::searchbridge::Hit>> 
 ///
 /// 每轮 `esearch_poll` 开头由 `fire_query_callback` 重新判定，
 /// 所以这个标志始终代表「当前这一轮归谁」。
-static SUGGEST_CLAIMED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static SUGGEST_CLAIMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 会话开始时调用：建/复位会话。
 pub(crate) fn esearch_begin() {
@@ -127,6 +126,7 @@ pub(crate) fn esearch_begin() {
     //   引擎由计划任务 `RunLevel=Highest` 启动，所以这是提权执行。
     //   「打完字立刻回车」是常见操作模式，窗口覆盖整个打字过程。
     crate::luahost::clear_suggest_actions();
+    crate::luahost::clear_suggest_rows();
     crate::luahost::clear_suggest_claimed();
     SUGGEST_CLAIMED.store(false, std::sync::atomic::Ordering::SeqCst);
     QUERIED_THIS_TEXT.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -136,6 +136,15 @@ pub(crate) fn esearch_begin() {
     if let Ok(mut g) = ESEARCH_SESSION.lock() {
         *g = Some(s);
     }
+
+    // 🔴 进入搜索模式就预热 QuickLook（2026-12-06）。
+    //
+    // 冷启动实测 4.5 秒才出窗。用户按触发键进搜索后还要打字，
+    // 到第一次按 ↓ 通常有几秒 —— 这段时间足够它起来。
+    //
+    // 放在这里而不是 `schedule`：`schedule` 与 `launch` 只隔 300ms，
+    // 两条 ShellExecute 挤在一起会让 QuickLook 弹多实例提示窗。
+    crate::previewwin::extern_preview::warm_up();
 }
 
 /// 会话结束时调用。
@@ -160,11 +169,25 @@ pub(crate) fn esearch_end() {
     //   残留动作会在下一次会话的「打字中途回车」时以管理员权限执行。
     //   在**结束**时也清是双保险 —— 引擎重启路径不走 esearch_begin。
     crate::luahost::clear_suggest_actions();
+    crate::luahost::clear_suggest_rows();
     crate::luahost::clear_suggest_claimed();
     SUGGEST_CLAIMED.store(false, std::sync::atomic::Ordering::SeqCst);
     QUERIED_THIS_TEXT.store(false, std::sync::atomic::Ordering::Relaxed);
     let _ = crate::commandbox::post(crate::commandbox::APP_RESULTS_CLEAR, 0, 0);
     let _ = crate::commandbox::post(crate::commandbox::APP_BADGE_HIDE, 0, 0);
+    // 预览窗随会话关闭：命令框没了，预览窗孤零零留着毫无意义，
+    // 而且它会挡住下面那个应用。
+    //
+    // 先通知插件「没有选中项」（让它可以收尾/清缓存），再关窗。
+    esearch_dispatch_select_none();
+    // 关闭 QuickLook 预览窗（引擎不自绘，唯一要关的就是它）。
+    //
+    // 🔴 只关**可见**窗口，不 taskkill 进程：QuickLook 是单例常驻的，
+    //    杀掉它下次预览要冷启动。详见 winexec::close_quicklook_preview 的注释。
+    let n = crate::winexec::close_quicklook_preview();
+    if n > 0 {
+        crate::hooklog::push(format!("  · [preview] 关闭 QuickLook 预览窗 {n} 个"));
+    }
 }
 
 /// 处理一个输入字符。返回 `Some(())` 表示搜索层消费了它（调用方应跳过缩写逻辑）。
@@ -240,6 +263,127 @@ pub(crate) fn handle_esearch_char(ch: char) -> Option<()> {
     }
 }
 
+/// 当前会话的 result_count（诊断用）。
+pub(crate) fn debug_result_count() -> usize {
+    ESEARCH_SESSION
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|s| s.result_count()))
+        .unwrap_or(0)
+}
+
+/// 派发「选中项变化」给插件（`kf.suggest.on_select`）。
+///
+/// # 🔴 调用前必须**不持有任何锁**
+///
+/// 回调会进 Lua，Lua 里可能再次调 `kf.everything.query` / `kf.suggest.show`，
+/// 那些路径会去拿 `ESEARCH_SESSION` / `ESEARCH_HITS`。若本函数在持锁时被调，
+/// 就是自死锁。所以签名只收**已取好的快照**，不碰全局。
+///
+/// # 🔴 不按 `SUGGEST_CLAIMED` 过滤（2026-12-05 设计纠偏）
+///
+/// 第一版写成「只在插件认领时派发」，那是错的。
+///
+/// 原因：命令框的实时文件搜索**由引擎内置查询负责**，不是插件认领的
+/// （`plugins/examples/everything_search/main.lua:38` 明写
+/// 「命令框里的实时文件搜索由引擎内置查询负责」）。
+/// 而文件预览要跟随的**正是内置查询的结果** —— 加了认领门槛，
+/// 插件永远收不到选中事件，预览功能整个失效。
+///
+/// 正确语义：只要**有插件注册了 on_select** 就派发。
+/// 内置结果在 `ESEARCH_HITS` 里带着完整 `path`，正好是预览需要的。
+pub(crate) fn esearch_dispatch_select(index: usize) {
+    if !crate::luahost::has_select_callback() {
+        return;
+    }
+    // 一次性诊断：确认主循环线程能拿到 Lua 宿主（thread_local 跨线程会失配）。
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static LOGGED: AtomicBool = AtomicBool::new(false);
+        if !LOGGED.swap(true, Ordering::Relaxed) {
+            crate::hooklog::push(format!(
+                "  · [preview] 首次派发选中 index={index}，宿主可用={}",
+                crate::luahost::current().is_some()
+            ));
+        }
+    }
+
+    // 🔴 数据来源分两路（2026-12-06 自查修正）
+    //
+    // # 原来的缺陷
+    //
+    // 第一版只从 `ESEARCH_HITS` 取。但插件认领候选时（`esearchcmd.rs:818`）
+    // 内置查询**根本没跑**，`ESEARCH_HITS` 是上一轮的旧命中，而 `set_results(n)`
+    // 已把选中范围改成**插件候选数** —— 索引错位。
+    //
+    // 实测后果：插件 5 条候选 + 旧命中 2 条时，按 ↓ 到第 3 条取不到数据，
+    // 预览窗空白。
+    //
+    // # 现在
+    //
+    // 先问插件候选表（`suggest_row`），取不到才回落内置命中表。
+    // 两者互斥：`SUGGEST_CLAIMED` 时只有插件表有数据，否则只有命中表有。
+    let (title, subtitle, path, is_folder) = if let Some(row) = crate::luahost::suggest_row(index) {
+        (row.title, row.subtitle, row.path, row.is_folder)
+    } else {
+        // 回落：内置 Everything 查询的命中。
+        // 取快照时锁 HITS 即可（不需要 SESSION：index 已由调用方给出）。
+        let hit = {
+            let hits = ESEARCH_HITS.lock().ok();
+            hits.and_then(|h| h.get(index).cloned())
+        };
+        match hit {
+            Some(h) => (h.name, h.path.clone(), h.path, h.is_folder),
+            None => (String::new(), String::new(), String::new(), false),
+        }
+    };
+    crate::hooklog::push(format!(
+        "  · [preview] 派发 index={index} title={title:?} path={path:?} is_folder={is_folder}"
+    ));
+    if let Some(err) =
+        crate::luahost::fire_select_callback(index as i32, &title, &subtitle, &path, is_folder)
+    {
+        crate::hooklog::push(format!("    · [lua err] on_select: {err}"));
+    }
+}
+
+/// 「待派发选中变化」标志（下标，-2 = 无待派发）。
+///
+/// # 🔴 为什么要延迟到主循环
+///
+/// `kf.suggest.show` 本身就跑在 Lua 回调里。若它投递成功后**立即**调
+/// `fire_select_callback`，就是「Lua 回调里再进 Lua」——
+/// `fire_select_callback` 会 `current()` 后 `borrow()` 宿主，
+/// 而宿主此刻已经被外层回调借走了 ⇒ `RefCell` 双重借用 panic。
+///
+/// 所以只记一个下标，由主循环的 `pump_pending_select()` 消费。
+static PENDING_SELECT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-2);
+
+/// 标记「待派发选中变化」（可在 Lua 回调里安全调用）。
+pub(crate) fn mark_select_pending(index: usize) {
+    PENDING_SELECT.store(index as i32, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// 主循环调用：若有待派发的选中变化，派发它。
+///
+/// 返回值无意义，纯副作用。
+pub(crate) fn pump_pending_select() {
+    let v = PENDING_SELECT.swap(-2, std::sync::atomic::Ordering::Relaxed);
+    if v >= 0 {
+        esearch_dispatch_select(v as usize);
+    }
+}
+
+/// 通知插件「选中被清空」（列表空了 / 会话结束）。
+pub(crate) fn esearch_dispatch_select_none() {
+    if !crate::luahost::has_select_callback() {
+        return;
+    }
+    if let Some(err) = crate::luahost::fire_select_callback(-1, "", "", "", false) {
+        crate::hooklog::push(format!("    · [lua err] on_select: {err}"));
+    }
+}
+
 /// 处理命令框的 `0x409` 回推（ESE-12）。
 ///
 /// # 协议
@@ -266,6 +410,9 @@ pub(crate) fn esearch_handle_notify(row: usize, kind: i32) {
     };
     // 会话不活跃时丢弃：回推可能晚于会话结束（命令框异步发）。
     if !ESEARCH_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
+        crate::hooklog::push(format!(
+            "  · [preview] 悬浮回推被丢弃（ESEARCH_ACTIVE=false）row={row} kind={kind}"
+        ));
         return;
     }
 
@@ -293,6 +440,8 @@ pub(crate) fn esearch_handle_notify(row: usize, kind: i32) {
     if delta != 0 {
         s.move_selection(delta);
     }
+    let moved = delta != 0;
+    let now_sel = s.selected();
 
     match kind {
         // 点选 → 打开。与键盘回车走**完全相同**的路径（`OpenSelected`），
@@ -302,7 +451,20 @@ pub(crate) fn esearch_handle_notify(row: usize, kind: i32) {
             esearch_open_selected();
         }
         // 高亮变化 → 只对齐 index，不打开。
-        2 => {}
+        2 => {
+            // 🔴 必须先 drop(g) 再派发：回调进 Lua 会去拿同一把锁。
+            drop(g);
+            crate::hooklog::push(format!(
+                "  · [preview] 悬浮回推到达 row={row} idx={idx} moved={moved} sel={now_sel} hits={} rc={} has_cb={} host={}",
+                ESEARCH_HITS.lock().map(|h| h.len()).unwrap_or(0),
+                debug_result_count(),
+                crate::luahost::has_select_callback(),
+                crate::luahost::current().is_some()
+            ));
+            if moved {
+                esearch_dispatch_select(now_sel);
+            }
+        }
         // 未知类型：忽略（协议未来可能扩展）。
         _ => {}
     }
@@ -439,15 +601,13 @@ mod push_backoff {
 }
 
 /// 文本最后一次变化的时刻（去抖用）。
-static LAST_TEXT_CHANGE: std::sync::Mutex<Option<std::time::Instant>> =
-    std::sync::Mutex::new(None);
+static LAST_TEXT_CHANGE: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
 
 /// 当前文本是否已经查过一次（去抖的「只查一次」闸门）。
 ///
 /// 🔴 必需（2026-12-05 自查）：没有它，停止打字后 ready 永远为 true，
 /// 每 40ms 轮询都会重查 —— 查询背靠背、命令框持续忙。文本变化时复位。
-static QUERIED_THIS_TEXT: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+static QUERIED_THIS_TEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 轮询命令框文本，检索词变了就重查。
 ///
@@ -587,7 +747,11 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
     //    用户会看到计算器结果被**空列表覆盖**。认领后跳过内置查询即可。
     // 每轮先清空上一轮的插件候选动作 —— 否则插件这次没 show（例如
     // 前缀已切走）时，回车会误用上一次残留的 `copy` 文本。
+    //
+    // 候选行同理：不清的话，插件这轮没 show 时 `on_select` 会拿到
+    // 上一轮的路径，预览窗显示**已经不在列表里**的文件。
     crate::luahost::clear_suggest_actions();
+    crate::luahost::clear_suggest_rows();
     crate::luahost::clear_suggest_claimed();
     if let Some(err) = crate::luahost::fire_query_callback(&text) {
         crate::hooklog::push(format!("    · [lua] on_query 失败: {err}"));
@@ -1123,6 +1287,9 @@ pub(crate) fn handle_esearch_key(vk: u16) -> bool {
                 .and_then(|g| g.as_ref().map(|s| s.selected()))
                 .unwrap_or(0);
             let _ = crate::commandbox::post(crate::commandbox::APP_RESULTS_SELECT, sel, 0);
+            // 🔴 在**所有锁释放之后**才派发给插件：回调会进 Lua，
+            //    Lua 可能再调 kf.everything.query（拿 SESSION/HITS）⇒ 持锁就是死锁。
+            esearch_dispatch_select(sel);
             true
         }
         kf_core::esession::Intent::OpenSelected => {

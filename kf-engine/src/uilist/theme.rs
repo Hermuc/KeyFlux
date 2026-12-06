@@ -54,7 +54,14 @@ pub const LIST_TOP_GAP: i32 = 22;
 ///
 /// 抽成一个函数后，改一处即三处同步，不可能再分叉。
 pub fn list_top_y(group_is_empty: bool) -> i32 {
-    TOP_H + TABBAR_H + 1 + if group_is_empty { LIST_TOP_GAP } else { GROUP_H }
+    TOP_H
+        + TABBAR_H
+        + 1
+        + if group_is_empty {
+            LIST_TOP_GAP
+        } else {
+            GROUP_H
+        }
 }
 
 /// 分组标题占的高度（有 group 时）。

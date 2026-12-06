@@ -49,7 +49,6 @@ macro_rules! elog {
     }};
 }
 
-
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -218,7 +217,10 @@ impl ClipCmd {
         let n = cards.iter().filter(|c| !c.is_group).count();
         elog!("[clip-show] refresh query={q:?} cards={n}");
         let r = self.win.update_cards(cards);
-        elog!("[clip-show] update_cards -> {}", if r.is_some() { "Some" } else { "None" });
+        elog!(
+            "[clip-show] update_cards -> {}",
+            if r.is_some() { "Some" } else { "None" }
+        );
     }
 
     /// 隐藏浮层。
@@ -227,7 +229,6 @@ impl ClipCmd {
         self.visible = false;
         self.items.clear();
     }
-
 
     /// 是否还在展示。
     pub fn is_visible(&self) -> bool {
@@ -306,8 +307,7 @@ static HOOK_KEY: AtomicU32 = AtomicU32::new(0);
 /// 128 个槽位。溢出时**丢弃最旧的**（覆盖写），因为用户更可能想看到
 /// 刚打的字。16ms 内打满 128 个字符在物理上不可能，这个上限只是防御。
 const CHAR_QUEUE_CAP: usize = 128;
-static CHAR_BUF: [AtomicU32; CHAR_QUEUE_CAP] =
-    [const { AtomicU32::new(0) }; CHAR_QUEUE_CAP];
+static CHAR_BUF: [AtomicU32; CHAR_QUEUE_CAP] = [const { AtomicU32::new(0) }; CHAR_QUEUE_CAP];
 /// 写入位置。**只有钩子线程写**（单写者）。
 static CHAR_HEAD: AtomicU32 = AtomicU32::new(0);
 /// 读取位置。**只有主循环写**（单写者）。
@@ -410,9 +410,7 @@ unsafe extern "system" fn keyboard_proc(
 ) -> windows::Win32::Foundation::LRESULT {
     // 🔴 KBDLLHOOKSTRUCT 与 WM_KEYDOWN 都在 WindowsAndMessaging 下，
     //    不在 KeyboardAndMouse —— 凭记忆写错过一次（2026-12-04 编译报 E0432）。
-    use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, KBDLLHOOKSTRUCT, WM_KEYDOWN,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{CallNextHookEx, KBDLLHOOKSTRUCT, WM_KEYDOWN};
 
     if code >= 0 && wparam.0 as u32 == WM_KEYDOWN {
         let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
@@ -430,10 +428,10 @@ unsafe extern "system" fn keyboard_proc(
         }
 
         let mapped = match kb.vkCode {
-            0x26 => HK_UP,     // VK_UP
-            0x28 => HK_DOWN,   // VK_DOWN
-            0x0D => HK_ENTER,  // VK_RETURN
-            0x1B => HK_ESC,    // VK_ESCAPE
+            0x26 => HK_UP,        // VK_UP
+            0x28 => HK_DOWN,      // VK_DOWN
+            0x0D => HK_ENTER,     // VK_RETURN
+            0x1B => HK_ESC,       // VK_ESCAPE
             0x08 => HK_BACKSPACE, // VK_BACK
             _ => 0,
         };
@@ -689,7 +687,6 @@ fn send_ctrl_v() -> bool {
     sent == inputs.len() as u32
 }
 
-
 pub(crate) fn dbg_log(msg: &str) {
     use std::io::Write;
     let path = std::path::Path::new(r"D:\PortableApps\_Temp\clip-debug.log");
@@ -807,7 +804,11 @@ mod ringbuf_tests {
             // 用可打印 ASCII 循环，避免 0
             push_char_lockfree(char::from(b'a' + (i % 26) as u8));
         }
-        assert_eq!(CHAR_OVERFLOW.load(Ordering::Relaxed), 10, "应记录 10 次溢出");
+        assert_eq!(
+            CHAR_OVERFLOW.load(Ordering::Relaxed),
+            10,
+            "应记录 10 次溢出"
+        );
 
         // 主循环应能拿到恰好 CAP 个字符，且是**最后** CAP 个
         let mut got = Vec::new();

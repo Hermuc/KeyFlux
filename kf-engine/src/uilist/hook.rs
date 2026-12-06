@@ -195,17 +195,83 @@ fn vk_to_char(vk: u32, shift: bool) -> Option<char> {
     // OEM 符号键（美式 104 键盘）
     let c = match vk {
         0x20 => ' ',
-        0xBD => if shift { '_' } else { '-' }, // OEM_MINUS
-        0xBE => if shift { '>' } else { '.' }, // OEM_PERIOD
-        0xBC => if shift { '<' } else { ',' }, // OEM_COMMA
-        0xBF => if shift { '?' } else { '/' }, // OEM_2
-        0xBA => if shift { ':' } else { ';' }, // OEM_1
-        0xDB => if shift { '{' } else { '[' }, // OEM_4
-        0xDD => if shift { '}' } else { ']' }, // OEM_6
-        0xDC => if shift { '|' } else { '\\' }, // OEM_5
-        0xDE => if shift { '"' } else { '\'' }, // OEM_7
-        0xBB => if shift { '+' } else { '=' }, // OEM_PLUS
-        0xC0 => if shift { '~' } else { '`' }, // OEM_3
+        0xBD => {
+            if shift {
+                '_'
+            } else {
+                '-'
+            }
+        } // OEM_MINUS
+        0xBE => {
+            if shift {
+                '>'
+            } else {
+                '.'
+            }
+        } // OEM_PERIOD
+        0xBC => {
+            if shift {
+                '<'
+            } else {
+                ','
+            }
+        } // OEM_COMMA
+        0xBF => {
+            if shift {
+                '?'
+            } else {
+                '/'
+            }
+        } // OEM_2
+        0xBA => {
+            if shift {
+                ':'
+            } else {
+                ';'
+            }
+        } // OEM_1
+        0xDB => {
+            if shift {
+                '{'
+            } else {
+                '['
+            }
+        } // OEM_4
+        0xDD => {
+            if shift {
+                '}'
+            } else {
+                ']'
+            }
+        } // OEM_6
+        0xDC => {
+            if shift {
+                '|'
+            } else {
+                '\\'
+            }
+        } // OEM_5
+        0xDE => {
+            if shift {
+                '"'
+            } else {
+                '\''
+            }
+        } // OEM_7
+        0xBB => {
+            if shift {
+                '+'
+            } else {
+                '='
+            }
+        } // OEM_PLUS
+        0xC0 => {
+            if shift {
+                '~'
+            } else {
+                '`'
+            }
+        } // OEM_3
         _ => return None,
     };
     Some(c)
@@ -226,8 +292,7 @@ unsafe extern "system" fn proc_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -
 
     // Ctrl+数字 → 直接选中
     let ctrl = unsafe {
-        (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(VK_CONTROL.0 as i32)
-            as u16)
+        (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(VK_CONTROL.0 as i32) as u16)
             & 0x8000
             != 0
     };
@@ -311,7 +376,6 @@ mod tests {
         reset();
         assert_eq!(take_key(), 0);
     }
-
 
     /// 串行化：这些用例都动全局环形缓冲。
     static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());

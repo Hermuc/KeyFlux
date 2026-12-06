@@ -641,6 +641,76 @@ impl LuaHost {
         crate::uilist::api::install(&self.lua, &ui, allowed_uilist)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.ui.list 失败: {e}")))?;
 
+        // ── kf.ui.preview：文件预览（交给 QuickLook）─────────────
+        //
+        // # 🔴 引擎不自绘（用户明确要求 2026-12-06）
+        //
+        // 「通过 quicklook 的窗口来实现预览，不要自绘的」
+        //
+        // 第一版做过自绘窗（GDI 双缓冲、行号、滚动条），按扩展名分流。
+        // 已全部移除 —— 见 `previewwin/mod.rs` 顶部记录的否决理由。
+        //
+        // # 只有一个 kind
+        //
+        // `external`：预约一次 QuickLook 预览。**不立即启动** ——
+        // 防抖在引擎主循环（Lua 没有定时器，`kf.now()` 只到秒）。
+        //
+        // 保留 `kind` 参数而不是删掉，是为了让旧调用点得到明确的
+        // 「未知 kind」日志，而不是静默失效。
+        //
+        // 权限同 kf.ui.list（Config）：能弹浮层的插件必须显式申请。
+        let allowed_preview = api.has(kf_core::apibridge::Namespace::Config);
+        let ui_preview = self
+            .lua
+            .create_function(move |_lua, opts: mlua::Table| {
+                if !allowed_preview {
+                    crate::hooklog::push(
+                        "    · [lua deny] ui.preview: 插件未申请 settings 权限".to_string(),
+                    );
+                    return Ok(false);
+                }
+                let kind: String = opts
+                    .get::<Option<String>>("kind")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+                let path: String = opts
+                    .get::<Option<String>>("path")
+                    .ok()
+                    .flatten()
+                    .unwrap_or_default();
+
+                if kind != "external" {
+                    crate::hooklog::push(format!(
+                        "    · [lua skip] ui.preview: 只支持 kind=\"external\"（引擎不自绘），收到 {kind:?}"
+                    ));
+                    return Ok(false);
+                }
+                if path.trim().is_empty() {
+                    crate::hooklog::push(
+                        "    · [lua skip] ui.preview: kind=external 需要 path".to_string(),
+                    );
+                    return Ok(false);
+                }
+                crate::previewwin::extern_preview::schedule(&path);
+                Ok(true)
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.ui.preview 失败: {e}")))?;
+        ui.set("preview", ui_preview)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.ui.preview 失败: {e}")))?;
+
+        let ui_preview_close = self
+            .lua
+            .create_function(|_lua, ()| {
+                // 撤掉排队的外部预览，并关掉已显示的 QuickLook 窗。
+                crate::previewwin::extern_preview::cancel();
+                crate::winexec::close_quicklook_preview();
+                Ok(true)
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.ui.preview_close 失败: {e}")))?;
+        ui.set("preview_close", ui_preview_close)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.ui.preview_close 失败: {e}")))?;
+
         kf.set("ui", ui)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.ui 失败: {e}")))?;
 
@@ -729,9 +799,7 @@ impl LuaHost {
         //    实测症状：「[tr] 取词入队失败」，按 RShift 毫无反应。
         let sel_take = self
             .lua
-            .create_function(|_lua, ()| {
-                Ok(kf_core::selection_capture::take_action_text())
-            })
+            .create_function(|_lua, ()| Ok(kf_core::selection_capture::take_action_text()))
             .map_err(|e| LuaError::Sandbox(format!("创建 take_action_text 失败: {e}")))?;
         sel.set("take_action_text", sel_take)
             .map_err(|e| LuaError::Sandbox(format!("挂载 take_action_text 失败: {e}")))?;
@@ -1147,31 +1215,29 @@ impl LuaHost {
         // 任意 env 读取会泄漏用户环境：API key、令牌、用户名、内网地址。
         // 而 paths 权限的语义是「读浏览器书签这类文件」，不是「读你的全部环境」。
         // 只放行拼路径真正需要的几个目录变量。
-        let paths_env = self.lua.create_function(move |lua, name: String| {
-            if !allowed_paths {
-                crate::hooklog::push(
-                    "    · [lua deny] paths.env: 插件未申请 paths 权限".to_string(),
-                );
-                return Ok(mlua::Value::Nil);
-            }
-            const ALLOWED_ENV: &[&str] = &[
-                "LOCALAPPDATA",
-                "APPDATA",
-                "USERPROFILE",
-                "PROGRAMDATA",
-            ];
-            if !ALLOWED_ENV.contains(&name.as_str()) {
-                crate::hooklog::push(format!(
-                    "    · [lua deny] paths.env: 不允许的变量名 {name}"
-                ));
-                return Ok(mlua::Value::Nil);
-            }
-            match std::env::var(&name) {
-                Ok(v) => Ok(mlua::Value::String(lua.create_string(&v)?)),
-                Err(_) => Ok(mlua::Value::Nil),
-            }
-        })
-        .map_err(|e| LuaError::Sandbox(format!("创建 kf.paths.env 失败: {e}")))?;
+        let paths_env = self
+            .lua
+            .create_function(move |lua, name: String| {
+                if !allowed_paths {
+                    crate::hooklog::push(
+                        "    · [lua deny] paths.env: 插件未申请 paths 权限".to_string(),
+                    );
+                    return Ok(mlua::Value::Nil);
+                }
+                const ALLOWED_ENV: &[&str] =
+                    &["LOCALAPPDATA", "APPDATA", "USERPROFILE", "PROGRAMDATA"];
+                if !ALLOWED_ENV.contains(&name.as_str()) {
+                    crate::hooklog::push(format!(
+                        "    · [lua deny] paths.env: 不允许的变量名 {name}"
+                    ));
+                    return Ok(mlua::Value::Nil);
+                }
+                match std::env::var(&name) {
+                    Ok(v) => Ok(mlua::Value::String(lua.create_string(&v)?)),
+                    Err(_) => Ok(mlua::Value::Nil),
+                }
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.paths.env 失败: {e}")))?;
         paths
             .set("env", paths_env)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.paths.env 失败: {e}")))?;
@@ -1359,7 +1425,6 @@ impl LuaHost {
         win.set("jump_to", w_jump)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.window.jump_to 失败: {e}")))?;
 
-
         // list(limit?)：枚举可见顶层窗口。
         //
         // 返回数组，每项 { title, class, exe }，顺序为系统枚举顺序。
@@ -1503,34 +1568,36 @@ impl LuaHost {
         let http_hosts3 = http_hosts.clone();
         let http_post = self
             .lua
-            .create_function(move |lua, (url, body, cb): (String, String, mlua::Function)| {
-                if !allowed_http {
-                    crate::hooklog::push(
-                        "    · [lua deny] http.post_async: 插件未申请 network 权限".to_string(),
-                    );
-                    return Ok(false);
-                }
-                match kf_core::httpclient::enqueue(
-                    &http_pid3,
-                    kf_core::httpclient::Method::Post,
-                    &url,
-                    &body,
-                    Vec::new(),
-                    8000,
-                    &http_hosts3,
-                ) {
-                    Ok(id) => {
-                        let key = lua.create_registry_value(cb)?;
-                        let kf_tbl: mlua::Table = lua.globals().get("kf")?;
-                        register_http_callback(id, &http_pid3, key, kf_tbl);
-                        Ok(true)
+            .create_function(
+                move |lua, (url, body, cb): (String, String, mlua::Function)| {
+                    if !allowed_http {
+                        crate::hooklog::push(
+                            "    · [lua deny] http.post_async: 插件未申请 network 权限".to_string(),
+                        );
+                        return Ok(false);
                     }
-                    Err(e) => {
-                        crate::hooklog::push(format!("    · [lua deny] http.post_async: {e}"));
-                        Ok(false)
+                    match kf_core::httpclient::enqueue(
+                        &http_pid3,
+                        kf_core::httpclient::Method::Post,
+                        &url,
+                        &body,
+                        Vec::new(),
+                        8000,
+                        &http_hosts3,
+                    ) {
+                        Ok(id) => {
+                            let key = lua.create_registry_value(cb)?;
+                            let kf_tbl: mlua::Table = lua.globals().get("kf")?;
+                            register_http_callback(id, &http_pid3, key, kf_tbl);
+                            Ok(true)
+                        }
+                        Err(e) => {
+                            crate::hooklog::push(format!("    · [lua deny] http.post_async: {e}"));
+                            Ok(false)
+                        }
                     }
-                }
-            })
+                },
+            )
             .map_err(|e| LuaError::Sandbox(format!("创建 kf.http.post_async 失败: {e}")))?;
         http.set("post_async", http_post)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.http.post_async 失败: {e}")))?;
@@ -1776,8 +1843,9 @@ impl LuaHost {
         //
         // 所以应用搜索这类需要「ext: + 关键词」的插件，必须走主通道。
         // 这个能力把 `searchbridge::query`（引擎已有的 0x40C 客户端）暴露给 Lua。
-        let evq_ipc = self.lua.create_function(
-            move |lua, (query, limit): (String, Option<u32>)| {
+        let evq_ipc = self
+            .lua
+            .create_function(move |lua, (query, limit): (String, Option<u32>)| {
                 if !allowed_ev {
                     crate::hooklog::push(
                         "    · [lua deny] everything.query_ipc: 插件未申请 run 权限".to_string(),
@@ -1825,9 +1893,8 @@ impl LuaHost {
                         ]))
                     }
                 }
-            },
-        )
-        .map_err(|e| LuaError::Sandbox(format!("创建 kf.everything.query_ipc 失败: {e}")))?;
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.everything.query_ipc 失败: {e}")))?;
         ev_tbl
             .set("query_ipc", evq_ipc)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.everything.query_ipc 失败: {e}")))?;
@@ -1924,6 +1991,8 @@ impl LuaHost {
 
                     let mut rows: Vec<Item> = Vec::new();
                     let mut actions: Vec<Option<SuggestAction>> = Vec::new();
+                    // 完整行（含路径）另存一份，供 `on_select` 派发预览用。
+                    let mut full_rows: Vec<SuggestRow> = Vec::new();
                     for pair in items.sequence_values::<mlua::Table>() {
                         let t = pair?;
                         let title: String = t.get("title").unwrap_or_default();
@@ -1961,6 +2030,22 @@ impl LuaHost {
                         } else {
                             None
                         });
+                        // 显式路径优先（`path` 字段）；未给时回落 subtitle。
+                        // 🔴 为什么允许插件显式给：subtitle 常被用来放备注，
+                        //    不一定是路径（缩写候选就是这样）。
+                        let explicit_path: String = t.get("path").unwrap_or_default();
+                        let explicit_folder: bool = t.get("isFolder").unwrap_or(false);
+                        let row_path = if explicit_path.is_empty() {
+                            sub.clone()
+                        } else {
+                            explicit_path
+                        };
+                        full_rows.push(SuggestRow {
+                            title: title.clone(),
+                            subtitle: sub.clone(),
+                            path: row_path,
+                            is_folder: explicit_folder,
+                        });
                         rows.push(Item {
                             title,
                             subtitle: sub,
@@ -1968,6 +2053,8 @@ impl LuaHost {
                     }
                     // 记下本轮每条候选的动作（回车时由 esearch_open_selected 消费）。
                     SUGGEST_ACTIONS.with(|c| *c.borrow_mut() = actions);
+                    // 完整行（含路径）—— 供 on_select 派发预览。
+                    set_suggest_rows(full_rows);
 
                     let (selected, style) = match opts {
                         Some(o) => {
@@ -2030,7 +2117,18 @@ impl LuaHost {
 
                     let payload = encode_payload(&rows, selected, style);
                     match crate::commandbox::post_results(&payload) {
-                        Ok(()) => Ok(true),
+                        Ok(()) => {
+                            // 🔴 投递成功后要派发一次「当前选中」，否则用户不动键盘时
+                            //    预览永远是空白（候选已经显示，但没有任何 on_select 事件）。
+                            //
+                            // 必须**延迟**：本函数就跑在 Lua 回调里，宿主已被 borrow，
+                            // 直接调 `fire_select_callback`（内部也 borrow）就是
+                            // RefCell 双重借用 panic。详见 `mark_select_pending`。
+                            if selected >= 0 {
+                                crate::esearchcmd::mark_select_pending(selected as usize);
+                            }
+                            Ok(true)
+                        }
                         Err(e) => {
                             crate::hooklog::push(format!("    · [lua err] suggest.show: {e}"));
                             Ok(false)
@@ -2097,6 +2195,32 @@ impl LuaHost {
         sg_tbl
             .set("on_query", on_query)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.suggest.on_query 失败: {e}")))?;
+
+        // ── kf.suggest.on_select：选中项变化时回调插件 ──────────────
+        //
+        // 与 on_query 的分工：
+        //   on_query  = 检索词变了（内置 Everything 查询负责这条链）
+        //   on_select = 高亮项变了（内置查询**不产生**这个通知，必须引擎派发）
+        //
+        // 回调签名：`function(index, opts)`
+        //   index: 0-based，-1 表示无选中（关窗）
+        //   opts : { title, subtitle, path, isFolder, plugin }
+        //
+        // 用表而不是五个位置参数：位置参数容易写错顺序，表字段名自解释。
+        let on_select_pid = api.plugin_id().to_string();
+        let on_select = self
+            .lua
+            .create_function(move |lua, f: mlua::Function| {
+                let reg = lua.create_registry_value(f)?;
+                let kf_tbl: mlua::Table = lua.globals().get("kf")?;
+                crate::luahost::set_select_callback(&on_select_pid, reg, kf_tbl);
+                Ok(())
+            })
+            .map_err(|e| LuaError::Sandbox(format!("创建 kf.suggest.on_select 失败: {e}")))?;
+        sg_tbl
+            .set("on_select", on_select)
+            .map_err(|e| LuaError::Sandbox(format!("挂载 kf.suggest.on_select 失败: {e}")))?;
+
         kf.set("suggest", sg_tbl)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.suggest 失败: {e}")))?;
 
@@ -2284,11 +2408,7 @@ impl LuaHost {
     ///
     /// # Errors
     /// 运行期错误或超出预算。
-    pub fn call_action(
-        &self,
-        key: &mlua::RegistryKey,
-        plugin_id: &str,
-    ) -> Result<(), LuaError> {
+    pub fn call_action(&self, key: &mlua::RegistryKey, plugin_id: &str) -> Result<(), LuaError> {
         self.reset_budget();
         let f: mlua::Function = self
             .lua
@@ -2405,7 +2525,9 @@ mod tests {
         );
         // 零权限：与 `permissions: []` 的插件等价。
         let api = ApiView::new(&[], "no_perm_policy");
-        host.borrow().run_script("no_perm_policy", &p, &api).unwrap();
+        host.borrow()
+            .run_script("no_perm_policy", &p, &api)
+            .unwrap();
 
         let ok: bool = host.borrow().lua.globals().get("POLICY_OK").unwrap();
         assert!(
@@ -2465,12 +2587,8 @@ mod tests {
         std::fs::write(&settings, r#"{"perm_with:someKey":"VISIBLE"}"#).unwrap();
 
         let host = Rc::new(RefCell::new(
-            LuaHost::with_settings_path(
-                DEFAULT_MAX_INSTRUCTIONS,
-                DEFAULT_MAX_MEMORY,
-                settings,
-            )
-            .unwrap(),
+            LuaHost::with_settings_path(DEFAULT_MAX_INSTRUCTIONS, DEFAULT_MAX_MEMORY, settings)
+                .unwrap(),
         ));
         install(Rc::clone(&host));
 
@@ -2484,10 +2602,7 @@ kf.action("probe", function()
 end)
 "#,
         );
-        let api_with = ApiView::new(
-            &[kf_core::apibridge::Permission::Settings],
-            "perm_with",
-        );
+        let api_with = ApiView::new(&[kf_core::apibridge::Permission::Settings], "perm_with");
         let loaded = host
             .borrow()
             .run_script("perm_with", &with_settings, &api_with)
@@ -2634,7 +2749,10 @@ end)
     /// 不必等用户输入一个算错的式子。
     #[test]
     fn calculator_eval_is_correct() {
-        const SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "\\..\\plugins\\examples\\calculator");
+        const SRC: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "\\..\\plugins\\examples\\calculator"
+        );
         let root = std::env::temp_dir().join("kf-lua-calc-eval");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("lua")).unwrap();
@@ -2684,7 +2802,9 @@ end)
 
         let g = host.borrow();
         let t: mlua::Table = g.lua_handle().globals().get("R").unwrap();
-        let got: Vec<String> = (1..=t.raw_len()).map(|i| t.get::<String>(i).unwrap()).collect();
+        let got: Vec<String> = (1..=t.raw_len())
+            .map(|i| t.get::<String>(i).unwrap())
+            .collect();
         let want = vec![
             "1+2*3 => 7",
             "(1+2)*3 => 9",
@@ -3302,7 +3422,23 @@ _G.R.co_t = type(coroutine)
         let marker: String = g.lua.globals().get("R_MARKER").unwrap();
         if ok {
             // 写成功 ⇒ 读回来必须是同一段文字（证明真的写进去了）
-            let back = crate::winexec::read_clipboard_text();
+            //
+            // 🔴 允许**短暂重读**（2026-12-06 实测）。
+            //
+            // 系统剪贴板是**全机共享**资源。引擎运行时 `clipwatch` 在监听
+            // 剪贴板变化，写入后它会立刻读一次 —— 与这里的读回竞争。
+            // 实测：引擎运行时该测试偶发失败（约 1/3），停掉引擎后 5/5 全过。
+            //
+            // 这不是代码缺陷，是「用共享全局资源做测试」的固有不确定性。
+            // 重读仍要求最终读到自己的内容 —— 真写失败时重读也读不到。
+            let mut back = crate::winexec::read_clipboard_text();
+            for _ in 0..5 {
+                if back.as_deref() == Some(marker.as_str()) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+                back = crate::winexec::read_clipboard_text();
+            }
             assert_eq!(
                 back.as_deref(),
                 Some(marker.as_str()),
@@ -4608,6 +4744,24 @@ thread_local! {
     static QUERY_CALLBACKS: std::cell::RefCell<Vec<QueryCallback>> =
         const { std::cell::RefCell::new(Vec::new()) };
 
+    /// 选中项变化回调表：`(plugin_id, RegistryKey, kf 表)`。
+    ///
+    /// # 与 `QUERY_CALLBACKS` 的区别
+    ///
+    /// `on_query` 是**检索词**变化，由内置 Everything 查询负责；
+    /// `on_select` 是**选中项**变化 —— 内置查询不产生这个通知，
+    /// 只能由引擎在 `Intent::Move` / 鼠标点选 / `suggest.show` 之后派发。
+    ///
+    /// 同样必须连 kf 表一起存（理由见上面 `QUERY_CALLBACKS` 的长注释）：
+    /// `install_kf_api` 每次 run_script 都重建全局 kf，后加载插件会覆盖
+    /// 先加载插件的闭包。
+    ///
+    /// 与 `QUERY_CALLBACKS` 另一个不同：**不按前缀路由过滤**。
+    /// 预览要跟随**任何**来源的选中项（内置查询结果、插件候选），
+    /// 按前缀过滤会让「非本插件的候选」永远没有预览。
+    static SELECT_CALLBACKS: std::cell::RefCell<Vec<(String, mlua::RegistryKey, mlua::Table)>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+
     /// 「本次 on_query 已有插件投递了候选」标志。
     ///
     /// # 为什么需要
@@ -4634,6 +4788,22 @@ thread_local! {
     ///
     /// `None` = 该条没有自定义动作（走原有「打开文件」逻辑）。
     static SUGGEST_ACTIONS: std::cell::RefCell<Vec<Option<SuggestAction>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+
+    /// 插件候选的**完整行**（title / subtitle / 路径 / 是否目录）。
+    ///
+    /// # 🔴 为什么需要它（2026-12-06 自查发现）
+    ///
+    /// `esearch_dispatch_select` 原本从 `ESEARCH_HITS` 取选中项数据。
+    /// 但插件认领候选时（`esearchcmd.rs:818`）内置查询**根本没跑**，
+    /// `ESEARCH_HITS` 里是上一轮的旧命中 —— 而 `set_results(n)` 已把
+    /// 选中范围改成了**插件候选数**。
+    ///
+    /// 于是索引错位：插件有 5 条候选、`ESEARCH_HITS` 只有 2 条旧命中时，
+    /// 按 ↓ 到第 3 条就取不到数据，预览窗显示空白。
+    ///
+    /// 修法：`suggest.show` 把候选行一起存下来，派发时优先查这张表。
+    static SUGGEST_ROWS: std::cell::RefCell<Vec<SuggestRow>> =
         const { std::cell::RefCell::new(Vec::new()) };
 
     /// 插件 → 前缀关键字。由 `pluginhost::load_all` 在加载每个插件时写入，
@@ -4771,7 +4941,10 @@ pub fn drain_capture_results() -> usize {
     }
 
     if !errors.is_empty() {
-        crate::hooklog::push(format!("    · [lua err] capture 回调: {}", errors.join("; ")));
+        crate::hooklog::push(format!(
+            "    · [lua err] capture 回调: {}",
+            errors.join("; ")
+        ));
     }
     n
 }
@@ -4857,8 +5030,7 @@ pub fn drain_translate_retries() -> usize {
 
     // 2) 逐条派发
     for (win_id, text) in requests {
-        let Some((pid, key, kf_tbl)) =
-            TRANSLATE_RETRY_CBS.with(|c| c.borrow_mut().remove(&win_id))
+        let Some((pid, key, kf_tbl)) = TRANSLATE_RETRY_CBS.with(|c| c.borrow_mut().remove(&win_id))
         else {
             // 没有回调：请求直接丢弃（留着只会每轮被取出来一次）
             crate::hooklog::push(format!(
@@ -4947,7 +5119,9 @@ pub fn drain_http_results() -> usize {
 
     for o in outcomes {
         let entry = HTTP_CALLBACKS.with(|c| c.borrow_mut().remove(&o.id));
-        let Some((pid, key, kf_tbl)) = entry else { continue };
+        let Some((pid, key, kf_tbl)) = entry else {
+            continue;
+        };
 
         let prev: mlua::Value = match host.lua.globals().get("kf") {
             Ok(v) => v,
@@ -5153,7 +5327,9 @@ pub fn fire_policy_callback(text: &str, source: Option<&str>) -> ClipPolicy {
         }
         let outcome = (|| -> Option<ClipPolicy> {
             let f: mlua::Function = host.lua.registry_value(key).ok()?;
-            let v: mlua::Value = f.call((text.to_string(), source.map(|s| s.to_string()))).ok()?;
+            let v: mlua::Value = f
+                .call((text.to_string(), source.map(|s| s.to_string())))
+                .ok()?;
             Some(parse_policy(v))
         })();
         let _ = host.lua.globals().set("kf", prev);
@@ -5202,7 +5378,41 @@ pub enum SuggestAction {
     ///
     /// 2026-12-05 补 `args`：进程结束插件需要 `taskkill /IM xxx /F`，
     /// 而原来的单字符串形态表达不了，只能交付一个「弹窗但不杀进程」的假功能。
-    Open { target: String, args: Option<String> },
+    Open {
+        target: String,
+        args: Option<String>,
+    },
+}
+
+/// 一条插件候选的完整信息（供 `on_select` 派发用）。
+///
+/// 与 `Item`（`kf_core::resultpayload`）的区别：多带 `path` 与 `is_folder`。
+/// `Item` 只有 title/subtitle 两个字符串，路径是**被塞进 subtitle 的**，
+/// 插件要靠「猜」才知道哪部分是路径。而预览需要**确定的路径**。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SuggestRow {
+    pub title: String,
+    pub subtitle: String,
+    /// 真实路径。插件可用 `path` 字段显式给出；未给时回落 subtitle。
+    pub path: String,
+    pub is_folder: bool,
+}
+
+/// 记录本轮 `suggest.show` 的候选行（供 `on_select` 使用）。
+pub(crate) fn set_suggest_rows(rows: Vec<SuggestRow>) {
+    SUGGEST_ROWS.with(|c| *c.borrow_mut() = rows);
+}
+
+/// 取第 `index` 条插件候选的完整信息。
+///
+/// 返回 `None` = 该下标不属于插件候选（可能是内置查询的结果）。
+pub fn suggest_row(index: usize) -> Option<SuggestRow> {
+    SUGGEST_ROWS.with(|c| c.borrow().get(index).cloned())
+}
+
+/// 清空候选行表。
+pub fn clear_suggest_rows() {
+    SUGGEST_ROWS.with(|c| c.borrow_mut().clear());
 }
 
 /// 取第 `index` 条候选的自定义动作。
@@ -5333,6 +5543,119 @@ pub(crate) fn set_query_callback(plugin_id: &str, key: mlua::RegistryKey, kf: ml
 /// 触发时会调到一个已失效的 RegistryKey。
 pub(crate) fn clear_query_callbacks() {
     QUERY_CALLBACKS.with(|c| c.borrow_mut().clear());
+}
+
+/// 注册选中项变化回调（`kf.suggest.on_select`）。
+///
+/// 同一插件重复注册 = 替换自己（与 `set_query_callback` 一致）。
+pub(crate) fn set_select_callback(plugin_id: &str, key: mlua::RegistryKey, kf_tbl: mlua::Table) {
+    SELECT_CALLBACKS.with(|c| {
+        let mut v = c.borrow_mut();
+        v.retain(|(id, _, _)| id != plugin_id);
+        v.push((plugin_id.to_string(), key, kf_tbl));
+    });
+}
+
+/// 清空选中回调（插件重载前调用）。
+pub(crate) fn clear_select_callbacks() {
+    SELECT_CALLBACKS.with(|c| c.borrow_mut().clear());
+}
+
+/// 是否有插件注册了 `on_select`。
+///
+/// 引擎每轮派发前先问这个 —— 没插件关心预览时不该做任何工作。
+pub fn has_select_callback() -> bool {
+    SELECT_CALLBACKS.with(|c| !c.borrow().is_empty())
+}
+
+/// 触发选中项变化回调。没有注册就什么也不做。
+///
+/// # 参数
+///
+/// `index` 是 0-based 下标，`-1` 表示「无选中」（关窗）。
+/// `path` 与 `subtitle` 分开传：`Item` 只有两个字符串字段，路径是被
+/// 塞进 subtitle 的（`searchbridge.rs`），插件不该靠猜。
+///
+/// # Errors
+///
+/// 回调执行失败时返回错误文本（不 panic —— 插件写错不该拖死引擎）。
+pub fn fire_select_callback(
+    index: i32,
+    title: &str,
+    subtitle: &str,
+    path: &str,
+    is_folder: bool,
+) -> Option<String> {
+    let host = current()?;
+    let host = host.borrow();
+
+    // 🔴 遍历期间不能持有 borrow：回调里可能再次注册/查询。
+    // 把整个 Vec 取出来（take），避免 clone —— RegistryKey 不实现 Clone。
+    let callbacks: Vec<(String, mlua::RegistryKey, mlua::Table)> =
+        SELECT_CALLBACKS.with(|c| std::mem::take(&mut *c.borrow_mut()));
+    if callbacks.is_empty() {
+        return None;
+    }
+
+    // 🔴 每个回调都必须看到**它注册时**那个 kf 表。
+    //
+    // `install_kf_api` 每次 run_script 都重建全局 kf，后加载插件会覆盖
+    // 先加载插件的闭包（实测症状见 `fire_query_callback` 的长注释）。
+    // 预览回调里会调 `kf.ui.preview` —— 若用错插件的 kf，权限判定就错了。
+    let mut err: Option<String> = None;
+    for (pid, key, kf_tbl) in &callbacks {
+        let prev: mlua::Value = match host.lua.globals().get("kf") {
+            Ok(v) => v,
+            Err(e) => {
+                err = Some(format!("[{pid}] 读 kf 失败: {e}"));
+                continue;
+            }
+        };
+        if let Err(e) = host.lua.globals().set("kf", kf_tbl.clone()) {
+            err = Some(format!("[{pid}] 切 kf 失败: {e}"));
+            continue;
+        }
+
+        let f: mlua::Function = match host.lua.registry_value(key) {
+            Ok(f) => f,
+            Err(e) => {
+                err = Some(format!("[{pid}] 取回调失败: {e}"));
+                let _ = host.lua.globals().set("kf", prev);
+                continue;
+            }
+        };
+        // 只传 **3 个** 参数：index + 一个 opts 表。
+        // 五个位置参数容易在插件侧写错顺序，而表字段名是自解释的。
+        let opts = match host.lua.create_table() {
+            Ok(t) => t,
+            Err(e) => {
+                err = Some(format!("[{pid}] create_table 失败: {e}"));
+                let _ = host.lua.globals().set("kf", prev);
+                continue;
+            }
+        };
+        let _ = opts.set("title", title);
+        let _ = opts.set("subtitle", subtitle);
+        let _ = opts.set("path", path);
+        let _ = opts.set("isFolder", is_folder);
+        let _ = opts.set("plugin", pid.as_str());
+
+        if let Err(e) = f.call::<()>((index, opts)) {
+            err = Some(format!("{pid}: {e}"));
+        }
+        // 还原上一个回调的 kf 环境。
+        let _ = host.lua.globals().set("kf", prev);
+    }
+
+    // 放回去（顺序不变）。
+    SELECT_CALLBACKS.with(|c| {
+        let mut v = c.borrow_mut();
+        for item in callbacks {
+            v.push(item);
+        }
+    });
+
+    err
 }
 
 /// 触发检索词变化回调。没有注册就什么也不做。
@@ -5530,7 +5853,9 @@ mod on_query_tests {
     fn seen(host: &Rc<RefCell<LuaHost>>, var: &str) -> Vec<String> {
         let g = host.borrow();
         let t: mlua::Table = g.lua_handle().globals().get(var).unwrap();
-        (1..=t.raw_len()).map(|i| t.get::<String>(i).unwrap()).collect()
+        (1..=t.raw_len())
+            .map(|i| t.get::<String>(i).unwrap())
+            .collect()
     }
 
     /// 🔴 前缀未命中 → **只有全局插件**收到原文；前缀插件完全不执行。
@@ -5545,7 +5870,11 @@ mod on_query_tests {
 
         assert!(fire_query_callback("hello world").is_none());
 
-        assert_eq!(seen(&host, "G_SEEN"), vec!["hello world"], "全局插件应收到原文");
+        assert_eq!(
+            seen(&host, "G_SEEN"),
+            vec!["hello world"],
+            "全局插件应收到原文"
+        );
         assert!(seen(&host, "C_SEEN").is_empty(), "前缀插件不该被调用");
     }
 
@@ -5563,7 +5892,11 @@ mod on_query_tests {
 
         assert!(fire_query_callback("=1+1").is_none());
 
-        assert_eq!(seen(&host, "C_SEEN"), vec!["1+1"], "前缀插件应收到剥离后的文本");
+        assert_eq!(
+            seen(&host, "C_SEEN"),
+            vec!["1+1"],
+            "前缀插件应收到剥离后的文本"
+        );
         assert!(seen(&host, "G_SEEN").is_empty(), "全局插件不该被调用");
     }
 
@@ -5653,7 +5986,10 @@ mod on_query_tests {
         // 不设前缀 = 全局插件
 
         fire_query_callback("abc");
-        assert!(!take_suggest_claimed(), "全局插件不该认领，否则文件搜索退化 10 倍");
+        assert!(
+            !take_suggest_claimed(),
+            "全局插件不该认领，否则文件搜索退化 10 倍"
+        );
     }
 
     // ── 真实插件的端到端路由 ───────────────────────────────
@@ -5685,7 +6021,8 @@ mod on_query_tests {
         }
 
         // 从真实 plugin.json 读 actionKeywords —— 这一步同时验证了解析器。
-        let calc_manifest = std::fs::read_to_string(root.join("calculator").join("plugin.json")).unwrap();
+        let calc_manifest =
+            std::fs::read_to_string(root.join("calculator").join("plugin.json")).unwrap();
         let calc = kf_core::pluginload::parse_manifest(&calc_manifest, "calc").unwrap();
         assert_eq!(
             calc.manifest.action_keywords,
@@ -5851,7 +6188,11 @@ mod on_query_tests {
         shower(&host, "es_like");
 
         fire_query_callback("abc");
-        assert_eq!(take_suggest_action(0), None, "无 copy/open 字段 = 无自定义动作");
+        assert_eq!(
+            take_suggest_action(0),
+            None,
+            "无 copy/open 字段 = 无自定义动作"
+        );
     }
 
     /// `open` 字段 → `SuggestAction::Open`（网页搜索用）。
@@ -5895,7 +6236,10 @@ mod on_query_tests {
     #[test]
     fn real_websearch_encodes_cjk_url() {
         let _g = route_guard();
-        const SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "\\..\\plugins\\examples\\websearch");
+        const SRC: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "\\..\\plugins\\examples\\websearch"
+        );
         let root = std::env::temp_dir().join("kf-web-e2e");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -5925,8 +6269,7 @@ mod on_query_tests {
         //   r=72 u=75 s=73 t=74 space=20
         //   教 = E6 95 99，程 = E7 A8 8B
         assert_eq!(
-            url,
-            "https://www.bing.com/search?q=rust%20%E6%95%99%E7%A8%8B",
+            url, "https://www.bing.com/search?q=rust%20%E6%95%99%E7%A8%8B",
             "中文必须逐字节 URL 编码（不是按字符）"
         );
     }
@@ -5935,7 +6278,10 @@ mod on_query_tests {
     #[test]
     fn real_syscmd_maps_alias_to_program() {
         let _g = route_guard();
-        const SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "\\..\\plugins\\examples\\syscmd");
+        const SRC: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "\\..\\plugins\\examples\\syscmd"
+        );
         let root = std::env::temp_dir().join("kf-sys-e2e");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -6104,7 +6450,10 @@ mod on_query_tests {
     #[test]
     fn real_unitconv_converts_correctly() {
         let _g = route_guard();
-        const SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "\\..\\plugins\\examples\\unitconv");
+        const SRC: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "\\..\\plugins\\examples\\unitconv"
+        );
         let root = std::env::temp_dir().join("kf-unit-e2e");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -6134,8 +6483,7 @@ mod on_query_tests {
         for (input, want) in cases {
             clear_suggest_actions();
             fire_query_callback(input);
-            let act = take_suggest_action(0)
-                .unwrap_or_else(|| panic!("{input} 应产出动作"));
+            let act = take_suggest_action(0).unwrap_or_else(|| panic!("{input} 应产出动作"));
             match act {
                 SuggestAction::Copy(v) => assert_eq!(v, want, "{input} 换算结果不对"),
                 other => panic!("{input} 期望 Copy，实际 {other:?}"),
@@ -6164,7 +6512,10 @@ mod on_query_tests {
     #[test]
     fn real_killproc_produces_taskkill_with_args() {
         let _g = route_guard();
-        const SRC: &str = concat!(env!("CARGO_MANIFEST_DIR"), "\\..\\plugins\\examples\\killproc");
+        const SRC: &str = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "\\..\\plugins\\examples\\killproc"
+        );
         let root = std::env::temp_dir().join("kf-kill-e2e");
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
@@ -6249,7 +6600,11 @@ mod on_query_tests {
                 kf_core::apibridge::Permission::Selection,
             ];
             let api = ApiView::new(&perms, id);
-            if host.borrow().run_script(id, &root.join("main.lua"), &api).is_err() {
+            if host
+                .borrow()
+                .run_script(id, &root.join("main.lua"), &api)
+                .is_err()
+            {
                 println!("{id:<14} 加载失败");
                 continue;
             }
@@ -6270,7 +6625,11 @@ mod on_query_tests {
             }
             samples.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
             let med = samples[samples.len() / 2];
-            println!("{id:<14} {:>10.2} {:>6}", med.0, if med.1 { "有" } else { "无" });
+            println!(
+                "{id:<14} {:>10.2} {:>6}",
+                med.0,
+                if med.1 { "有" } else { "无" }
+            );
         }
         println!();
     }
@@ -6285,7 +6644,11 @@ mod on_query_tests {
         set_plugin_action_keywords("calc2", vec!["=".to_string()]);
 
         fire_query_callback("=1");
-        assert_eq!(take_suggest_action(99), None, "越界应返回 None 而不是 panic");
+        assert_eq!(
+            take_suggest_action(99),
+            None,
+            "越界应返回 None 而不是 panic"
+        );
     }
 
     /// 没注册时触发不 panic、返回 None。
@@ -6496,7 +6859,6 @@ mod on_query_tests {
     }
 }
 
-
 #[cfg(test)]
 mod policy_tests {
     use super::*;
@@ -6526,5 +6888,272 @@ mod policy_tests {
     fn no_callback_when_none_registered() {
         clear_policy_callbacks();
         assert!(!has_policy_callback(), "清空后不应报告有回调");
+    }
+}
+
+// ── 选中变化回调（kf.suggest.on_select）────────────────────────────
+//
+// 这些测试与 on_query 的测试共享 thread_local 状态（SELECT_CALLBACKS /
+// QUERY_CALLBACKS 都是进程级唯一），所以同样必须串行。
+#[cfg(test)]
+mod on_select_tests {
+    use super::*;
+
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn guard() -> std::sync::MutexGuard<'static, ()> {
+        let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        clear_select_callbacks();
+        g
+    }
+
+    /// 注册后能被触发，opts 表里的字段都到位。
+    #[test]
+    fn select_callback_receives_opts() {
+        let _g = guard();
+        let p = super::tests::tmp_script(
+            "sel.lua",
+            r#"
+            _G.SEEN = {}
+            kf.suggest.on_select(function(index, opts)
+                _G.SEEN[#_G.SEEN + 1] = {
+                    index = index,
+                    title = opts.title,
+                    subtitle = opts.subtitle,
+                    path = opts.path,
+                    isFolder = opts.isFolder,
+                }
+            end)
+            "#,
+        );
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let api = ApiView::new(&[], "sel");
+        host.borrow().run_script("sel", &p, &api).unwrap();
+
+        assert!(has_select_callback(), "注册后应能检测到");
+        assert!(fire_select_callback(3, "a.txt", "D:\\a.txt", "D:\\a.txt", false).is_none());
+
+        let g = host.borrow();
+        let seen: mlua::Table = g.lua_handle().globals().get("SEEN").unwrap();
+        assert_eq!(seen.raw_len(), 1);
+        let row: mlua::Table = seen.get(1).unwrap();
+        assert_eq!(row.get::<i32>("index").unwrap(), 3);
+        assert_eq!(row.get::<String>("title").unwrap(), "a.txt");
+        assert_eq!(row.get::<String>("subtitle").unwrap(), "D:\\a.txt");
+        // 🔴 path 与 subtitle 分开传：Item 只有两个字符串字段，
+        //    路径是被塞进 subtitle 的，插件不该靠猜。
+        assert_eq!(row.get::<String>("path").unwrap(), "D:\\a.txt");
+        assert!(!row.get::<bool>("isFolder").unwrap());
+    }
+
+    /// 无选中时 index = -1。
+    #[test]
+    fn select_callback_handles_none_index() {
+        let _g = guard();
+        let p = super::tests::tmp_script(
+            "sel_none.lua",
+            r#"
+            _G.IDX = nil
+            kf.suggest.on_select(function(index) _G.IDX = index end)
+            "#,
+        );
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        let api = ApiView::new(&[], "sel_none");
+        host.borrow().run_script("sel_none", &p, &api).unwrap();
+
+        assert!(fire_select_callback(-1, "", "", "", false).is_none());
+        let g = host.borrow();
+        assert_eq!(g.lua_handle().globals().get::<i32>("IDX").unwrap(), -1);
+    }
+
+    /// 没注册时触发是安全的空操作（引擎每轮都可能调）。
+    #[test]
+    fn fire_without_registration_is_noop() {
+        let _g = guard();
+        assert!(!has_select_callback());
+        assert!(fire_select_callback(0, "x", "y", "z", false).is_none());
+    }
+
+    /// 🔴 多插件：后注册的不能吃掉先注册的。
+    ///
+    /// 这个缺陷在 on_query 上真实发生过：原实现是全局单槽，
+    /// 后者静默覆盖前者，而单测全绿（测试里只有一个插件）。
+    #[test]
+    fn two_plugins_both_fire() {
+        let _g = guard();
+        let pa = super::tests::tmp_script(
+            "pa.lua",
+            r#"
+            _G.A = 0
+            kf.suggest.on_select(function() _G.A = _G.A + 1 end)
+            "#,
+        );
+        let pb = super::tests::tmp_script(
+            "pb.lua",
+            r#"
+            _G.B = 0
+            kf.suggest.on_select(function() _G.B = _G.B + 1 end)
+            "#,
+        );
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        host.borrow()
+            .run_script("pa", &pa, &ApiView::new(&[], "pa"))
+            .unwrap();
+        host.borrow()
+            .run_script("pb", &pb, &ApiView::new(&[], "pb"))
+            .unwrap();
+
+        assert!(fire_select_callback(0, "t", "s", "p", false).is_none());
+
+        let g = host.borrow();
+        let a = g.lua_handle().globals().get::<i32>("A").unwrap();
+        let b = g.lua_handle().globals().get::<i32>("B").unwrap();
+        assert_eq!(a, 1, "插件 A 的回调必须被调用（不能被 B 覆盖）");
+        assert_eq!(b, 1, "插件 B 的回调必须被调用");
+    }
+
+    /// 同一插件重复注册 = 替换自己，不叠加。
+    #[test]
+    fn same_plugin_reregister_replaces() {
+        let _g = guard();
+        let p = super::tests::tmp_script(
+            "dup.lua",
+            r#"
+            _G.N = 0
+            kf.suggest.on_select(function() _G.N = _G.N + 1 end)
+            kf.suggest.on_select(function() _G.N = _G.N + 10 end)
+            "#,
+        );
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        host.borrow()
+            .run_script("dup", &p, &ApiView::new(&[], "dup"))
+            .unwrap();
+
+        assert!(fire_select_callback(0, "t", "s", "p", false).is_none());
+        let g = host.borrow();
+        // 只有第二个生效（+10），不是 +1 也不是 +11
+        assert_eq!(g.lua_handle().globals().get::<i32>("N").unwrap(), 10);
+    }
+
+    /// 回调报错不能拖死引擎 —— 返回错误文本而不是 panic。
+    #[test]
+    fn callback_error_is_reported_not_panicked() {
+        let _g = guard();
+        let p = super::tests::tmp_script(
+            "boom.lua",
+            r#"
+            kf.suggest.on_select(function() error("boom") end)
+            "#,
+        );
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        host.borrow()
+            .run_script("boom", &p, &ApiView::new(&[], "boom"))
+            .unwrap();
+
+        let err = fire_select_callback(0, "t", "s", "p", false);
+        assert!(err.is_some(), "必须返回错误文本");
+        assert!(err.unwrap().contains("boom"));
+    }
+
+    /// 清空后不再触发（插件重载路径）。
+    #[test]
+    fn clear_removes_callbacks() {
+        let _g = guard();
+        let p = super::tests::tmp_script(
+            "clr.lua",
+            r#"
+            _G.C = 0
+            kf.suggest.on_select(function() _G.C = _G.C + 1 end)
+            "#,
+        );
+        let host = Rc::new(RefCell::new(LuaHost::new().unwrap()));
+        install(Rc::clone(&host));
+        host.borrow()
+            .run_script("clr", &p, &ApiView::new(&[], "clr"))
+            .unwrap();
+        assert!(has_select_callback());
+
+        clear_select_callbacks();
+        assert!(!has_select_callback(), "清空后不应再有回调");
+        assert!(fire_select_callback(0, "t", "s", "p", false).is_none());
+    }
+}
+
+// ── 插件候选行的存取（供 on_select 派发预览）────────────────────────
+//
+// 守护 2026-12-06 自查发现的缺陷：esearch_dispatch_select 原本只从
+// ESEARCH_HITS 取数据，但插件认领候选时内置查询没跑，两边索引对不上。
+#[cfg(test)]
+mod suggest_row_tests {
+    use super::*;
+
+    static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn guard() -> std::sync::MutexGuard<'static, ()> {
+        let g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        clear_suggest_rows();
+        g
+    }
+
+    fn row(title: &str, sub: &str, path: &str, dir: bool) -> SuggestRow {
+        SuggestRow {
+            title: title.to_string(),
+            subtitle: sub.to_string(),
+            path: path.to_string(),
+            is_folder: dir,
+        }
+    }
+
+    #[test]
+    fn set_then_get_round_trips() {
+        let _g = guard();
+        set_suggest_rows(vec![
+            row("a.txt", "D:\\a.txt", "D:\\a.txt", false),
+            row("docs", "D:\\docs", "D:\\docs", true),
+        ]);
+        let r0 = suggest_row(0).unwrap();
+        assert_eq!(r0.title, "a.txt");
+        assert_eq!(r0.path, "D:\\a.txt");
+        assert!(!r0.is_folder);
+
+        let r1 = suggest_row(1).unwrap();
+        assert_eq!(r1.title, "docs");
+        assert!(r1.is_folder, "目录标志必须保留");
+    }
+
+    /// 越界必须返回 None，不能 panic（选中可能来自旧列表）。
+    #[test]
+    fn out_of_range_returns_none() {
+        let _g = guard();
+        set_suggest_rows(vec![row("a", "b", "c", false)]);
+        assert!(suggest_row(1).is_none());
+        assert!(suggest_row(999).is_none());
+    }
+
+    /// 清空后取不到 —— 这是「插件这轮没 show」时的正确语义。
+    #[test]
+    fn clear_removes_rows() {
+        let _g = guard();
+        set_suggest_rows(vec![row("a", "b", "c", false)]);
+        clear_suggest_rows();
+        assert!(suggest_row(0).is_none());
+    }
+
+    /// 🔴 新一轮 show 必须整体覆盖，不能追加。
+    ///
+    /// 追加会让下标与命令框显示的行错位 —— 用户看到第 1 行，
+    /// 引擎却取到上一轮的第 1 行。
+    #[test]
+    fn second_show_replaces_not_appends() {
+        let _g = guard();
+        set_suggest_rows(vec![row("old1", "", "", false), row("old2", "", "", false)]);
+        set_suggest_rows(vec![row("new1", "", "", false)]);
+        assert_eq!(suggest_row(0).unwrap().title, "new1");
+        assert!(suggest_row(1).is_none(), "旧数据必须被覆盖掉");
     }
 }

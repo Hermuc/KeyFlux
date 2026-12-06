@@ -34,20 +34,19 @@ use std::sync::Mutex;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, FillRect,
-    DeleteDC, DeleteObject, DrawTextW, EndPaint, GetMonitorInfoW, MonitorFromPoint,
-    SelectObject, SetBkMode, SetTextColor, CreateFontW, DT_END_ELLIPSIS,
-    DT_SINGLELINE, DT_WORDBREAK, DT_NOPREFIX, MONITORINFO, MONITOR_DEFAULTTONEAREST, SRCCOPY,
-    TRANSPARENT, DEFAULT_CHARSET, CLIP_DEFAULT_PRECIS, OUT_DEFAULT_PRECIS, FF_DONTCARE,
-    DEFAULT_PITCH, CLEARTYPE_QUALITY, PAINTSTRUCT,
+    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateSolidBrush,
+    DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, GetMonitorInfoW, MonitorFromPoint,
+    SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DT_END_ELLIPSIS, DT_NOPREFIX, DT_SINGLELINE, DT_WORDBREAK, FF_DONTCARE,
+    MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMessageW, GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW,
-    GWLP_USERDATA, HTCAPTION, HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOMOVE, SWP_NOSIZE, SW_SHOW,
-    WM_CHAR, WM_DESTROY, WM_IME_CHAR, WM_KEYDOWN, WM_MOUSEWHEEL, WM_NCHITTEST,
-    WM_PAINT, WM_SYSCHAR, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    GetMessageW, GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassW,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_DROPSHADOW, CS_HREDRAW,
+    CS_VREDRAW, GWLP_USERDATA, HTCAPTION, HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOMOVE, SWP_NOSIZE,
+    SW_SHOW, WM_CHAR, WM_DESTROY, WM_IME_CHAR, WM_KEYDOWN, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
+    WM_SYSCHAR, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 const CLASS_NAME: &str = "KeyFlux_PluginPanel";
@@ -85,7 +84,14 @@ unsafe fn make_font(size: i32, weight: i32) -> windows::Win32::Graphics::Gdi::HF
     let face = wide("Microsoft YaHei UI");
     unsafe {
         CreateFontW(
-            -size, 0, 0, 0, weight, 0, 0, 0,
+            -size,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
             DEFAULT_CHARSET,
             OUT_DEFAULT_PRECIS,
             CLIP_DEFAULT_PRECIS,
@@ -150,7 +156,13 @@ unsafe fn paint(hwnd: HWND, st: &mut PanelState) {
         };
         let title_font = make_font(17, 700);
         let old_font = SelectObject(mem, title_font.into());
-        text_block(mem, &st.panel.title, &mut title_rc, TEXT, DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+        text_block(
+            mem,
+            &st.panel.title,
+            &mut title_rc,
+            TEXT,
+            DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+        );
         let _ = SelectObject(mem, old_font);
         let _ = DeleteObject(title_font.into());
 
@@ -169,12 +181,23 @@ unsafe fn paint(hwnd: HWND, st: &mut PanelState) {
         // 裁剪到正文视口，防止滚动时画到标题上
         // 🔴 底部留 22px 给提示行：不留的话正文会盖住它（实测：提示只露出半行）。
         let body_bottom = rc.bottom - PAD - 22;
-        let clip = windows::Win32::Graphics::Gdi::CreateRectRgn(PAD, body_top, rc.right - PAD, body_bottom);
+        let clip = windows::Win32::Graphics::Gdi::CreateRectRgn(
+            PAD,
+            body_top,
+            rc.right - PAD,
+            body_bottom,
+        );
         let _ = windows::Win32::Graphics::Gdi::SelectClipRgn(mem, Some(clip));
 
         let body_font = make_font(14, 400);
         let old_bf = SelectObject(mem, body_font.into());
-        text_block(mem, &st.panel.body, &mut body_rc, TEXT, DT_WORDBREAK | DT_NOPREFIX);
+        text_block(
+            mem,
+            &st.panel.body,
+            &mut body_rc,
+            TEXT,
+            DT_WORDBREAK | DT_NOPREFIX,
+        );
         let _ = SelectObject(mem, old_bf);
         let _ = DeleteObject(body_font.into());
 
@@ -199,7 +222,12 @@ unsafe fn paint(hwnd: HWND, st: &mut PanelState) {
         let mf = make_font(14, 400);
         let om = SelectObject(mem, mf.into());
         let mut w: Vec<u16> = st.panel.body.encode_utf16().collect();
-        DrawTextW(mem, &mut w, &mut measure, DT_WORDBREAK | DT_NOPREFIX | windows::Win32::Graphics::Gdi::DT_CALCRECT);
+        DrawTextW(
+            mem,
+            &mut w,
+            &mut measure,
+            DT_WORDBREAK | DT_NOPREFIX | windows::Win32::Graphics::Gdi::DT_CALCRECT,
+        );
         let _ = SelectObject(mem, om);
         let _ = DeleteObject(mf.into());
         st.max_scroll = (measure.bottom - measure.top - view_h).max(0);
@@ -214,7 +242,13 @@ unsafe fn paint(hwnd: HWND, st: &mut PanelState) {
             right: rc.right - PAD,
             bottom: rc.bottom - PAD + 16,
         };
-        text_block(mem, "按 Esc 关闭", &mut hint_rc, MUTED, DT_SINGLELINE | DT_NOPREFIX);
+        text_block(
+            mem,
+            "按 Esc 关闭",
+            &mut hint_rc,
+            MUTED,
+            DT_SINGLELINE | DT_NOPREFIX,
+        );
 
         let _ = BitBlt(hdc, 0, 0, rc.right, rc.bottom, Some(mem), 0, 0, SRCCOPY);
         let _ = SelectObject(mem, old);
@@ -243,7 +277,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     //    它是 0 ⇒ clamp(0,0) 把滚动整个吃掉，用户第一次滚轮**毫无反应**。
                     //    这里先强制画一次把上界算出来，再滚。
                     if st.max_scroll == 0 {
-                        let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+                        let _ =
+                            windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
                         let _ = windows::Win32::Graphics::Gdi::UpdateWindow(hwnd);
                     }
                     st.scroll = (st.scroll - (delta / 120) * 48).clamp(0, st.max_scroll);
@@ -362,7 +397,15 @@ pub fn show(panel: Panel) {
         // 都在微软「永远不给圆角」的名单里）。
         crate::dwmround::apply_round_corners(hwnd);
         let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE,
+        );
 
         crate::hooklog::push("    · [panel] 进入消息循环".to_string());
         let mut msg = MSG::default();
@@ -426,7 +469,10 @@ mod tests {
     fn push_then_take_round_trips() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = take();
-        push(Panel { title: "T".into(), body: "B".into() });
+        push(Panel {
+            title: "T".into(),
+            body: "B".into(),
+        });
         let got = take();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].title, "T");
@@ -440,7 +486,10 @@ mod tests {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = take();
         for i in 0..(MAX_PENDING + 2) {
-            push(Panel { title: format!("t{i}"), body: String::new() });
+            push(Panel {
+                title: format!("t{i}"),
+                body: String::new(),
+            });
         }
         let got = take();
         assert_eq!(got.len(), MAX_PENDING, "不得超过上限");

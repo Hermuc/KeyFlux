@@ -34,6 +34,10 @@ windows = { version = "=0.62.2", features = [
     "Win32_Graphics_Dwm",
     # GDI+：剪贴板卡片的抗锯齿圆角（GDI 的 Region 是二值的，边缘有锯齿）
     "Win32_Graphics_GdiPlus",
+    # WIC：文件预览的图片解码（previewwin/content.rs）。
+    # 2026-12-05 U2 spike 实测可用：CreateDecoderFromFilename →
+    # CreateFormatConverter(32bppPBGRA) → CopyPixels，产出预乘 BGRA 可直接上屏。
+    "Win32_Graphics_Imaging",
     "Win32_Media_Audio",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
@@ -63,4 +67,8 @@ windows = { version = "=0.62.2", features = [
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
+    # WinEvent 钩子：QuickLook 预览窗一显示就收到 EVENT_OBJECT_SHOW，
+    # 赶在用户看清它停在屏幕中央之前完成摆位（见 previewwin/extern_preview.rs）。
+    # 实测轮询方案有 62ms 硬下限（密集轮询也是 62ms），钩子可以做到 0。
+    "Win32_UI_Accessibility",
 ] }

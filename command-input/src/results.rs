@@ -219,6 +219,65 @@ impl ResultsState {
         had
     }
 
+    /// 按滚轮滚动列表，并把高亮**钉在鼠标所在的那一行**（2026-12-06 新增）。
+    ///
+    /// # 为什么需要专门的方法
+    ///
+    /// `select()` 只保证「高亮行在可视窗口内」，高亮在窗口内时**不滚动**。
+    /// 而滚轮要的是「内容动、高亮跟着内容走」：
+    ///
+    /// ```text
+    /// 滚动前  scroll=0  可视 [0,5)  鼠标在第 3 行
+    /// 滚一格  scroll=3  可视 [3,8)  鼠标下变成第 6 行
+    /// ```
+    ///
+    /// 若只调 `select(3)`，3 已在窗口内 → 不滚动 → 滚轮毫无反应。
+    ///
+    /// # 参数
+    ///
+    /// - `delta`：正数向下滚，负数向上滚（单位：行）。
+    /// - `anchor_row`：鼠标当前指向的**绝对行号**（滚动前算出的）；
+    ///   滚动后高亮 = 该行 + delta，即「鼠标下仍然是同一屏位置的那一项」。
+    ///
+    /// @returns 是否发生了变化（滚动或高亮任一变化）。
+    pub fn wheel_scroll(&mut self, delta: i32, anchor_row: Option<usize>) -> bool {
+        let n = self.items.len();
+        if n == 0 {
+            return false;
+        }
+        let vis = self.visible_rows();
+        if vis == 0 {
+            return false;
+        }
+
+        let before_scroll = self.scroll;
+        let before_sel = self.selected;
+
+        // 1) 滚动窗口
+        let max_scroll = n.saturating_sub(vis) as i32;
+        let new_scroll = (self.scroll as i32 + delta).clamp(0, max_scroll);
+        self.scroll = new_scroll as usize;
+
+        // 2) 高亮跟随内容：鼠标下的那一项滚走了，它原来的屏幕位置现在
+        //    显示的是另一项 —— 高亮应当跟到那一项上，保持「鼠标下永远高亮」。
+        //
+        //    anchor_row 是滚动前的绝对行号；滚动 delta 行后，
+        //    同一个屏幕位置对应 anchor_row + delta。
+        if let Some(anchor) = anchor_row {
+            let target = (anchor as i32 + delta).clamp(0, n as i32 - 1);
+            self.selected = target;
+        } else if self.selected >= 0 {
+            // 鼠标不在列表上 → 高亮跟着内容一起滚，但不越界。
+            let t = (self.selected + delta).clamp(0, n as i32 - 1);
+            self.selected = t;
+        }
+
+        // 3) 收敛：确保高亮落在可视窗口内（正常情况下已经满足）。
+        self.clamp_scroll();
+
+        before_scroll != self.scroll || before_sel != self.selected
+    }
+
     /// 滚动收敛: 高亮行必需落在可视窗口内; 无高亮时保持在有效范围。
     /// @returns 是否移动了滚动窗口。
     fn clamp_scroll(&mut self) -> bool {
@@ -499,5 +558,101 @@ mod tests {
         assert!(r.is_empty());
         assert_eq!(r.selected(), NO_SELECTION);
         assert!(!r.clear());
+    }
+
+    // ── 滚轮滚动 + 高亮钉在鼠标下（2026-12-06）──────────────────
+
+    /// 造一个 n 项的列表，可视 vis 行。
+    fn wheel_fixture(n: usize, vis: usize, selected: i32) -> ResultsState {
+        let items: Vec<Item> = (0..n)
+            .map(|i| Item::new(format!("f{i}"), format!("C:\\f{i}")))
+            .collect();
+        let mut st = ResultsState::new(vis);
+        st.set_with(items, selected, RowStyle::Stacked);
+        st
+    }
+
+    /// 核心回归：滚轮向下滚，**高亮跟着内容走**（停在鼠标下）。
+    ///
+    /// 修复前是 `selected + 3`，只改高亮不改滚动，两者分离。
+    #[test]
+    fn wheel_scroll_keeps_highlight_under_cursor() {
+        let mut st = wheel_fixture(20, 5, 2);
+        assert_eq!(st.window(), (0, 5));
+
+        // 鼠标停在第 2 行，向下滚一格（3 行）
+        let changed = st.wheel_scroll(3, Some(2));
+        assert!(changed);
+        // 列表滚了 3 行
+        assert_eq!(st.scroll(), 3);
+        assert_eq!(st.window(), (3, 8));
+        // 高亮 = 鼠标下的那一项（原第 2 行 + 3 = 第 5 行）
+        assert_eq!(st.selected(), 5);
+    }
+
+    /// 向上滚同样保持高亮在鼠标下。
+    #[test]
+    fn wheel_scroll_up_keeps_highlight_under_cursor() {
+        let mut st = wheel_fixture(20, 5, 8);
+        st.wheel_scroll(3, Some(5));
+        let scroll_before = st.scroll();
+        let sel_before = st.selected();
+
+        let changed = st.wheel_scroll(-3, Some(sel_before as usize));
+        assert!(changed);
+        assert_eq!(st.scroll(), scroll_before - 3);
+        assert_eq!(st.selected(), sel_before - 3);
+    }
+
+    /// 滚到顶部/底部时夹紧，不会越界。
+    #[test]
+    fn wheel_scroll_clamps_at_both_ends() {
+        let mut st = wheel_fixture(6, 5, 0);
+        // 在顶部继续上滚 → 不动
+        st.wheel_scroll(-3, Some(0));
+        assert_eq!(st.scroll(), 0);
+        assert_eq!(st.selected(), 0);
+
+        // 滚到底
+        st.wheel_scroll(10, Some(0));
+        assert_eq!(st.scroll(), 1); // 6 项 - 5 可视 = 最大 1
+        assert!(st.selected() >= 0 && (st.selected() as usize) < 6);
+    }
+
+    /// 鼠标不在列表上（anchor=None）→ 滚轮仍然有效，高亮跟着内容滚。
+    ///
+    /// 用户常见做法：光标停在输入框里滚列表，不能让滚轮失效。
+    #[test]
+    fn wheel_scroll_without_anchor_still_scrolls() {
+        let mut st = wheel_fixture(20, 5, 2);
+        let changed = st.wheel_scroll(3, None);
+        assert!(changed);
+        assert_eq!(st.scroll(), 3);
+        assert_eq!(st.selected(), 5);
+    }
+
+    /// 空表滚轮不 panic、不变化。
+    #[test]
+    fn wheel_scroll_empty_is_noop() {
+        let mut st = ResultsState::new(5);
+        assert!(!st.wheel_scroll(3, Some(0)));
+        assert_eq!(st.scroll(), 0);
+        assert_eq!(st.selected(), NO_SELECTION);
+    }
+
+    /// 高亮在任何滚动位置都落在可视窗口内（不变量）。
+    #[test]
+    fn wheel_scroll_highlight_always_visible() {
+        let mut st = wheel_fixture(30, 5, 0);
+        for step in [3, 3, 3, -3, -3, 3, 3, 3, 3] {
+            let anchor = st.selected().max(0) as usize;
+            st.wheel_scroll(step, Some(anchor));
+            let (start, end) = st.window();
+            let sel = st.selected() as usize;
+            assert!(
+                sel >= start && sel < end,
+                "高亮 {sel} 不在可视窗口 [{start}, {end}) 内"
+            );
+        }
     }
 }

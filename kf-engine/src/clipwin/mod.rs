@@ -18,13 +18,15 @@ use std::sync::Mutex;
 use kf_core::clipboard_history::rank;
 use kf_core::clipboard_history::ClipItem;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, UpdateWindow, PAINTSTRUCT};
+use windows::Win32::Graphics::Gdi::{
+    BeginPaint, EndPaint, InvalidateRect, UpdateWindow, PAINTSTRUCT,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetClientRect, RegisterClassW, SetLayeredWindowAttributes, SetWindowPos,
-    ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, LWA_ALPHA, SWP_NOACTIVATE,
-    SW_SHOWNOACTIVATE, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP, SW_HIDE,
-    IsWindowVisible,
+    CreateWindowExW, DefWindowProcW, GetClientRect, IsWindowVisible, RegisterClassW,
+    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
+    LWA_ALPHA, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 const CLASS_NAME: &str = "KeyFlux_ClipboardHistory";
@@ -37,10 +39,8 @@ const CARD_H: i32 = 68;
 const CARD_GAP: i32 = 6;
 const MAX_WIN_H: i32 = 720;
 
-
 mod paint;
 use paint::paint_all;
-
 
 #[derive(Clone)]
 pub struct Card {
@@ -73,7 +73,10 @@ impl ClipWin {
         use std::sync::Once;
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
-            let name: Vec<u16> = CLASS_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+            let name: Vec<u16> = CLASS_NAME
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
             let wc = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(wndproc),
@@ -90,9 +93,15 @@ impl ClipWin {
     pub fn show(&mut self, cards: Vec<Card>, anchor: (i32, i32)) -> Option<(i32, i32, i32, i32)> {
         Self::ensure_class();
         let total_h = layout_height(&cards);
-        crate::clipcmd::dbg_log(&format!("clipwin::show cards={} h={}", cards.len(), total_h));
+        crate::clipcmd::dbg_log(&format!(
+            "clipwin::show cards={} h={}",
+            cards.len(),
+            total_h
+        ));
         let (x, y) = place_near(anchor, WIN_W, total_h);
-        crate::clipcmd::dbg_log(&format!("clipwin::show pos=({x},{y}) size={WIN_W}x{total_h}"));
+        crate::clipcmd::dbg_log(&format!(
+            "clipwin::show pos=({x},{y}) size={WIN_W}x{total_h}"
+        ));
 
         // 🔴 SELECTED 必须指向第一个**可选项**，不能固定 0。
         //    cards[0] 永远是分组标题（build_cards 保证第一条是 "今天"/"昨天"/"更早"），
@@ -114,7 +123,10 @@ impl ClipWin {
             *p = Some((x, y, WIN_W));
         }
 
-        let name: Vec<u16> = CLASS_NAME.encode_utf16().chain(std::iter::once(0)).collect();
+        let name: Vec<u16> = CLASS_NAME
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
         let ex_style = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
         // 🔴 已有 hwnd 时 CreateWindowExW 不会执行，窗口停在旧位置/旧尺寸。
         //    这个进程只显示一次窗口（run_selector 单次调用），但 ClipWin 若被复用
@@ -125,8 +137,14 @@ impl ClipWin {
                 windows::core::PCWSTR(name.as_ptr()),
                 windows::core::PCWSTR(name.as_ptr()),
                 WS_POPUP,
-                x, y, WIN_W, total_h,
-                None, None, None, None,
+                x,
+                y,
+                WIN_W,
+                total_h,
+                None,
+                None,
+                None,
+                None,
             )
             .unwrap_or(HWND(std::ptr::null_mut()))
         });
@@ -152,7 +170,15 @@ impl ClipWin {
             );
             let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(hwnd, Some(rgn), true);
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, WIN_W, total_h, SWP_NOACTIVATE);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                x,
+                y,
+                WIN_W,
+                total_h,
+                SWP_NOACTIVATE,
+            );
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             let _ = UpdateWindow(hwnd);
         }
@@ -204,9 +230,8 @@ impl ClipWin {
             let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, w, new_h, SWP_NOACTIVATE);
             // 🔴 高度变了必须重设圆角区域。SetWindowRgn 是「按当时尺寸」裁剪的，
             //    不重设的话搜索过滤后窗口变矮，底部圆角会消失（变成直角）。
-            let rgn = windows::Win32::Graphics::Gdi::CreateRoundRectRgn(
-                0, 0, w + 1, new_h + 1, 16, 16,
-            );
+            let rgn =
+                windows::Win32::Graphics::Gdi::CreateRoundRectRgn(0, 0, w + 1, new_h + 1, 16, 16);
             let _ = windows::Win32::Graphics::Gdi::SetWindowRgn(hwnd, Some(rgn), true);
             let _ = InvalidateRect(Some(hwnd), None, false);
         }
@@ -265,18 +290,29 @@ fn place_near(anchor: (i32, i32), w: i32, h: i32) -> (i32, i32) {
     let (ax, ay) = anchor;
     let mut x = ax + 12;
     let mut y = ay + 12;
-    if x + w > work.right { x = work.right - w - 8; }
-    if y + h > work.bottom { y = work.bottom - h - 8; }
-    if x < work.left { x = work.left + 8; }
-    if y < work.top { y = work.top + 8; }
+    if x + w > work.right {
+        x = work.right - w - 8;
+    }
+    if y + h > work.bottom {
+        y = work.bottom - h - 8;
+    }
+    if x < work.left {
+        x = work.left + 8;
+    }
+    if y < work.top {
+        y = work.top + 8;
+    }
     (x, y)
 }
 
-
 // ── 命中与滚动 ──────────────────────────────────────────────
 
-fn lo(l: LPARAM) -> i32 { (l.0 as i32) & 0xFFFF }
-fn hi(l: LPARAM) -> i32 { ((l.0 as i32) >> 16) & 0xFFFF }
+fn lo(l: LPARAM) -> i32 {
+    (l.0 as i32) & 0xFFFF
+}
+fn hi(l: LPARAM) -> i32 {
+    ((l.0 as i32) >> 16) & 0xFFFF
+}
 
 /// 最大滚动偏移：内容总高 - 可视区高（不小于 0）。
 fn max_scroll_offset() -> i32 {
@@ -619,14 +655,22 @@ mod tests {
         let today = noon_today - 60;
         let yesterday = noon_today - 86_400;
         let older = noon_today - 86_400 * 5;
-        let items = vec![item(1, "a", older), item(2, "b", yesterday), item(3, "c", today)];
+        let items = vec![
+            item(1, "a", older),
+            item(2, "b", yesterday),
+            item(3, "c", today),
+        ];
         let cards = build_cards(&items, "", noon_today);
         let groups: Vec<&str> = cards
             .iter()
             .filter(|c| c.is_group)
             .map(|c| c.group_label.as_str())
             .collect();
-        assert_eq!(groups, vec!["今天", "昨天", "更早"], "按 updated 倒序，分组顺序也是今天在前");
+        assert_eq!(
+            groups,
+            vec!["今天", "昨天", "更早"],
+            "按 updated 倒序，分组顺序也是今天在前"
+        );
     }
 
     #[test]
@@ -670,7 +714,10 @@ mod tests {
         assert!(cards[0].is_group, "build_cards 保证第一条是分组标题");
 
         let first = cards.iter().position(|c| !c.is_group).unwrap();
-        assert!(first > 0, "第一个可选项的下标必须 > 0，否则 SELECTED=0 会指向标题");
+        assert!(
+            first > 0,
+            "第一个可选项的下标必须 > 0，否则 SELECTED=0 会指向标题"
+        );
         assert!(!cards[first].is_group);
     }
 
@@ -725,7 +772,12 @@ mod tests {
         let cards = build_cards(&[item(1, "a", now)], "", now);
         let header = cards.iter().find(|c| c.is_group).unwrap();
         let card = cards.iter().find(|c| !c.is_group).unwrap();
-        assert!(header.h < card.h, "分组标题({})应矮于卡片({})", header.h, card.h);
+        assert!(
+            header.h < card.h,
+            "分组标题({})应矮于卡片({})",
+            header.h,
+            card.h
+        );
     }
 
     /// 守护（2026-12-04 实测发现）：日界必须按**本地时区**，不能按 UTC。
@@ -770,7 +822,7 @@ mod tests {
         // 取 now 所在本地日的正午前后，避开日界
         let offset = local_utc_offset_secs();
         let day_start = (now + offset).div_euclid(86_400) * 86_400 - offset;
-        let a = day_start + 3600;      // 本地 01:00
+        let a = day_start + 3600; // 本地 01:00
         let b = day_start + 20 * 3600; // 本地 20:00
         assert_eq!(
             day_group(a, now),

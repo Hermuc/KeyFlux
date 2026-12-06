@@ -209,9 +209,7 @@ pub fn result_table(lua: &Lua, model: &ListModel, idx: usize) -> mlua::Result<Ta
 pub fn install(lua: &Lua, ui: &Table, allowed: bool) -> mlua::Result<()> {
     let f = lua.create_function(move |lua, opts: Table| {
         if !allowed {
-            crate::hooklog::push(
-                "    · [lua deny] ui.list: 插件未申请 settings 权限".to_string(),
-            );
+            crate::hooklog::push("    · [lua deny] ui.list: 插件未申请 settings 权限".to_string());
             return Ok(Value::Nil);
         }
         let model = parse_model(&opts);
@@ -354,7 +352,11 @@ mod tests {
         let t: Table = l.load(code).eval().unwrap();
         let m = parse_model(&t);
         // 越界数字会被 mlua 转成字符串 "999"，匹配不到任何 id ⇒ 回落第一个页签。
-        assert_eq!(m.active_tab_id(), "all", "越界 activeTab 应回落到第一个页签");
+        assert_eq!(
+            m.active_tab_id(),
+            "all",
+            "越界 activeTab 应回落到第一个页签"
+        );
         assert_eq!(m.visible_indices(), vec![0], "越界页签不应把列表清空");
     }
 

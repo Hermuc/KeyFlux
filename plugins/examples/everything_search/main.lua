@@ -43,6 +43,18 @@ kf.action("open_path", function()
 end)
 kf.action("clear", actions.clear)
 
+-- ── 文件预览 ──────────────────────────────────────────────────
+--
+-- 跟随命令框的选中项：用户按 ↑/↓ 时右侧浮窗显示该文件的预览。
+-- 读文件由**引擎**负责（插件的 paths/fs 都读不了任意路径，见 preview.lua 顶部）。
+--
+-- 🔴 与上面「不注册 on_query」不矛盾：on_query 是**检索词**变化，
+--    那条路径确实由内置查询负责且更快；on_select 是**选中项**变化，
+--    引擎内置查询不产生这个通知，必须由插件接管。
+local preview = require("preview")
+kf.suggest.on_select(preview.on_select)
+kf.log("文件预览已注册：on_select 跟随选中项，文本/图片/文件夹内嵌，其余交外部预览器")
+
 local probes = actions.probe()
 kf.log(channel.summary(channel.resolve({}, probes)))
 kf.log("everything_search (Lua) 已加载：选中动作 search / open_path / clear（命令框实时搜索由引擎内置查询负责）")

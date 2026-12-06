@@ -7,9 +7,8 @@ use kf_core::clipboard_history::format;
 use kf_core::clipboard_history::SubKind;
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, SelectObject, SetBkMode,
-    SetTextColor, DRAW_TEXT_FORMAT, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_WORDBREAK, HDC,
-    TRANSPARENT,
+    CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, SelectObject, SetBkMode, SetTextColor,
+    DRAW_TEXT_FORMAT, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_WORDBREAK, HDC, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
@@ -33,7 +32,10 @@ use crate::gdi::fill_rect;
 
 // ── 绘制 ────────────────────────────────────────────────────
 
-#[expect(clippy::too_many_arguments, reason = "GDI 绘制 helper：参数就是坐标与颜色")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GDI 绘制 helper：参数就是坐标与颜色"
+)]
 unsafe fn round_rect(hdc: HDC, l: i32, t: i32, r: i32, b: i32, radius: i32, bg: u32, border: u32) {
     use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, FillRgn};
 
@@ -79,14 +81,7 @@ fn blend_bgr(outer: u32, inner: u32, t: f32) -> u32 {
 /// # 参数
 /// - `cx, cy`：圆角的圆心
 /// - `sx, sy`：象限方向（-1 或 1）
-unsafe fn paint_corner(
-    hdc: HDC,
-    x0: i32,
-    y0: i32,
-    radius: i32,
-    outer: u32,
-    inner: u32,
-) {
+unsafe fn paint_corner(hdc: HDC, x0: i32, y0: i32, radius: i32, outer: u32, inner: u32) {
     use windows::Win32::Graphics::Gdi::SetPixelV;
     let r = radius as f32;
     // 直接遍历 radius x radius 的方块区域（x0/y0 是区域左上角）。
@@ -127,7 +122,10 @@ unsafe fn paint_corner(
 ///
 /// 所以直接逐像素算覆盖率：中间用矩形快速填充，**只对四个角**做 10×10 的
 /// 浮点混合（每个卡片 4×100 像素，开销可忽略）。
-#[expect(clippy::too_many_arguments, reason = "GDI 抗锯齿圆角 helper：参数就是坐标/颜色/半径")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GDI 抗锯齿圆角 helper：参数就是坐标/颜色/半径"
+)]
 unsafe fn round_rect_aa(
     hdc: HDC,
     l: i32,
@@ -154,9 +152,19 @@ unsafe fn round_rect_aa(
 }
 
 unsafe fn make_font(size: i32, weight: i32) -> windows::Win32::Graphics::Gdi::HFONT {
-    let face: Vec<u16> = "Microsoft YaHei UI".encode_utf16().chain(std::iter::once(0)).collect();
+    let face: Vec<u16> = "Microsoft YaHei UI"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
     CreateFontW(
-        -size, 0, 0, 0, weight, 0, 0, 0,
+        -size,
+        0,
+        0,
+        0,
+        weight,
+        0,
+        0,
+        0,
         windows::Win32::Graphics::Gdi::DEFAULT_CHARSET,
         windows::Win32::Graphics::Gdi::OUT_DEFAULT_PRECIS,
         windows::Win32::Graphics::Gdi::CLIP_DEFAULT_PRECIS,
@@ -170,7 +178,10 @@ unsafe fn make_font(size: i32, weight: i32) -> windows::Win32::Graphics::Gdi::HF
     )
 }
 
-#[expect(clippy::too_many_arguments, reason = "GDI 绘制 helper：参数就是文本矩形与颜色")]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GDI 绘制 helper：参数就是文本矩形与颜色"
+)]
 unsafe fn draw_text(
     hdc: HDC,
     text: &str,
@@ -183,7 +194,12 @@ unsafe fn draw_text(
 ) {
     SetTextColor(hdc, COLORREF(color));
     let mut wide: Vec<u16> = text.encode_utf16().collect();
-    let mut rc = RECT { left: x, top: y, right: x + w, bottom: y + h };
+    let mut rc = RECT {
+        left: x,
+        top: y,
+        right: x + w,
+        bottom: y + h,
+    };
     let _ = DrawTextW(hdc, &mut wide, &mut rc, flags);
 }
 
@@ -242,11 +258,11 @@ pub(super) fn sub_label(sub: Option<SubKind>) -> &'static str {
 /// 类型对应的强调色（用于左侧竖条）。
 pub(super) fn sub_color(sub: Option<SubKind>) -> u32 {
     match sub {
-        Some(SubKind::Url) => 0x00DE_6000,     // 蓝
-        Some(SubKind::Email) => 0x00B0_6A00,   // 青
-        Some(SubKind::Color) => 0x0080_3FB8,   // 紫
-        Some(SubKind::Path) => 0x0055_8A2B,    // 绿
-        Some(SubKind::Code) => 0x00A0_5A2D,    // 橙
+        Some(SubKind::Url) => 0x00DE_6000,   // 蓝
+        Some(SubKind::Email) => 0x00B0_6A00, // 青
+        Some(SubKind::Color) => 0x0080_3FB8, // 紫
+        Some(SubKind::Path) => 0x0055_8A2B,  // 绿
+        Some(SubKind::Code) => 0x00A0_5A2D,  // 橙
         // 未知子类型用普通文本的灰色，避免给出误导性的分类色。
         Some(SubKind::Unknown) => 0x0099_9999, // 灰
         None => 0x0099_9999,                   // 灰
@@ -269,13 +285,38 @@ pub(super) unsafe fn paint_all(hdc: HDC, hwnd: HWND) {
     let sw = win_w - PAD * 2;
     // 搜索框：直角（只有窗口外壳才有圆角）
     fill_rect(hdc, sx, sy, sx + sw, sy + SEARCH_H - 8, SEARCH_BORDER);
-    fill_rect(hdc, sx + 1, sy + 1, sx + sw - 1, sy + SEARCH_H - 9, SEARCH_BG);
+    fill_rect(
+        hdc,
+        sx + 1,
+        sy + 1,
+        sx + sw - 1,
+        sy + SEARCH_H - 9,
+        SEARCH_BG,
+    );
     let font = make_font(15, 400);
     let old = SelectObject(hdc, font.into());
     if query.is_empty() {
-        draw_text(hdc, "搜索剪贴板历史…", sx + 14, sy + 8, sw - 28, 24, TEXT_SUB, DT_LEFT | DT_SINGLELINE);
+        draw_text(
+            hdc,
+            "搜索剪贴板历史…",
+            sx + 14,
+            sy + 8,
+            sw - 28,
+            24,
+            TEXT_SUB,
+            DT_LEFT | DT_SINGLELINE,
+        );
     } else {
-        draw_text(hdc, &query, sx + 14, sy + 8, sw - 28, 24, TEXT_MAIN, DT_LEFT | DT_SINGLELINE);
+        draw_text(
+            hdc,
+            &query,
+            sx + 14,
+            sy + 8,
+            sw - 28,
+            24,
+            TEXT_MAIN,
+            DT_LEFT | DT_SINGLELINE,
+        );
     }
     let _ = SelectObject(hdc, old);
     let _ = DeleteObject(font.into());
@@ -304,7 +345,16 @@ pub(super) unsafe fn paint_all(hdc: HDC, hwnd: HWND) {
         if c.is_group {
             let f = make_font(12, 600);
             let o = SelectObject(hdc, f.into());
-            draw_text(hdc, &c.group_label, PAD + 4, y + 6, win_w - PAD * 2, 20, TEXT_GROUP, DT_LEFT | DT_SINGLELINE);
+            draw_text(
+                hdc,
+                &c.group_label,
+                PAD + 4,
+                y + 6,
+                win_w - PAD * 2,
+                20,
+                TEXT_GROUP,
+                DT_LEFT | DT_SINGLELINE,
+            );
             let _ = SelectObject(hdc, o);
             let _ = DeleteObject(f.into());
             continue;
@@ -336,7 +386,16 @@ pub(super) unsafe fn paint_all(hdc: HDC, hwnd: HWND) {
         let f1 = make_font(14, 400);
         let o1 = SelectObject(hdc, f1.into());
         let preview: String = c.item.text.lines().take(2).collect::<Vec<_>>().join("\n");
-        draw_text(hdc, &preview, text_x, y + 8, cw - text_x + cx - 12, 38, TEXT_MAIN, DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS);
+        draw_text(
+            hdc,
+            &preview,
+            text_x,
+            y + 8,
+            cw - text_x + cx - 12,
+            38,
+            TEXT_MAIN,
+            DT_LEFT | DT_WORDBREAK | DT_END_ELLIPSIS,
+        );
         let _ = SelectObject(hdc, o1);
         let _ = DeleteObject(f1.into());
 
@@ -352,7 +411,16 @@ pub(super) unsafe fn paint_all(hdc: HDC, hwnd: HWND) {
             meta.push_str("  ·  ");
             meta.push_str(src);
         }
-        draw_text(hdc, &meta, text_x, y + c.h - 22, cw - text_x + cx - 12, 18, TEXT_SUB, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        draw_text(
+            hdc,
+            &meta,
+            text_x,
+            y + c.h - 22,
+            cw - text_x + cx - 12,
+            18,
+            TEXT_SUB,
+            DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS,
+        );
         let _ = SelectObject(hdc, o2);
         let _ = DeleteObject(f2.into());
     }

@@ -274,6 +274,40 @@ pub fn badge_stroke_px(dpi: f64) -> f64 {
     config::BADGE_STROKE_DIP * dpi / config::DIP_BASE_DPI
 }
 
+/// 查询文字的**可用右边界**（像素，左闭右开）。
+///
+/// # 🔴 为什么要它
+///
+/// 2026-12-05 用户反馈「搜索模式下输入字符过多会覆盖到徽标」。
+///
+/// 根因：查询文字以**整个查询区**的中心为轴向左展开，而徽标固定贴在查询区
+/// 右缘内侧。文字一长就向右越过徽标位置 —— 裁剪只到白框边缘，所以字直接画在
+/// 徽标底下的像素上（徽标是后画的 over 叠色，看起来像被文字顶穿）。
+///
+/// 有徽标时，文字区必须在**徽标左缘之前**结束，并留一个视觉间隙。
+///
+/// # 参数
+///
+/// - `frame_right`：白框内沿右边界（`draw` 里的 `frame.right`）
+/// - `has_badge`：当前是否绘制徽标（`FrameState::badge.is_some()`）
+///
+/// 无徽标时原样返回 `frame_right` —— 常态输入（含超长）行为完全不变。
+pub fn query_text_right_px(frame_right: i32, has_badge: bool, dpi: f64) -> i32 {
+    if !has_badge {
+        return frame_right;
+    }
+    let inset = band_inset_px(dpi);
+    let size = badge_size_px(dpi);
+    let margin = dip_px(config::BADGE_MARGIN_DIP, dpi);
+    // 徽标字形盒左缘 = 与 `badge_origin_px` 同一个式子（width − inset − margin − size）。
+    // 这里以 `frame_right` 为基准：frame_right = width − inset ⇒ 左缘 = frame_right − margin − size。
+    let badge_left = frame_right - margin - size;
+    // 文字与徽标之间的间隙：取徽标边长的 1/4（28 DIP × 0.25 = 7 DIP ≈ 9px @125%），
+    // 小于这个值文字会贴到放大镜的圆环上；大于它又浪费本就很窄的可视区。
+    let gap = (size / 4).max(4);
+    (badge_left - gap).max(inset)
+}
+
 /// 徽标字形盒左上角 (像素)。锚定 = **查询区**右缘内缩 `BADGE_MARGIN_DIP`、查询区垂直居中。
 /// 🔴 「固定位置不受布局变化影响」的机制: 查询区几何只依赖**基准高** (R11 创建期定案)
 /// 与窗口顶 (0x401 存值, 展开时顶边不动) ⇒ 列表展开/收起只向下长高, 本值恒不变。
@@ -294,6 +328,62 @@ mod tests {
 
     fn default_skin() -> Skin {
         crate::skin::DEFAULT
+    }
+
+    /// 🔴 有徽标时，查询文字的可用右边界必须在徽标左缘**之前**。
+    ///
+    /// # 这条测试守护什么
+    ///
+    /// 2026-12-05 用户反馈「搜索模式下输入字符过多会覆盖到徽标」。
+    /// 根因是文字以整个查询区中心为轴展开，右侧越过徽标位置，
+    /// 而 GDI 裁剪只到白框边缘 ⇒ 字直接画到徽标底下那块像素。
+    #[test]
+    fn query_text_right_stops_before_badge() {
+        let dpi = 120.0; // 用户显示器 125%
+        let width_px = 925;
+        let inset = band_inset_px(dpi);
+        let frame_right = width_px - inset;
+
+        // 无徽标：原样返回，常态行为不受影响
+        assert_eq!(
+            query_text_right_px(frame_right, false, dpi),
+            frame_right,
+            "无徽标时文字区必须等于白框内沿（不改变原有排版）"
+        );
+
+        // 有徽标：必须严格小于徽标左缘
+        let right = query_text_right_px(frame_right, true, dpi);
+        let (badge_left, _) = badge_origin_px(width_px, 200, dpi);
+        assert!(
+            right < badge_left,
+            "文字右边界 {right} 必须小于徽标左缘 {badge_left}，否则会盖住徽标"
+        );
+        // 且不能把可用区压得太窄（否则正常长度的输入也被截断）
+        assert!(
+            right > frame_right / 2,
+            "文字可用区 {right} 过窄，正常输入会被误截"
+        );
+    }
+
+    /// 96 DPI（100%）下同样成立 —— 不能只在 125% 下正确。
+    #[test]
+    fn query_text_right_stops_before_badge_at_96_dpi() {
+        let dpi = 96.0;
+        let width_px = 740;
+        let inset = band_inset_px(dpi);
+        let frame_right = width_px - inset;
+        let right = query_text_right_px(frame_right, true, dpi);
+        let (badge_left, _) = badge_origin_px(width_px, 160, dpi);
+        assert!(right < badge_left, "96 DPI 下也必须避开徽标");
+    }
+
+    /// 极小窗口宽度下不能算出负值 / 小于内缩的值（否则可用区反转）。
+    #[test]
+    fn query_text_right_never_inverts_on_narrow_window() {
+        let dpi = 120.0;
+        let inset = band_inset_px(dpi);
+        let right = query_text_right_px(inset + 10, true, dpi);
+        assert!(right >= inset, "可用右边界不能小于白框内沿");
     }
 
     /// R11 数值闭环: dpi=120、700、0.25、1920×1200 → 925/200/497/300 (spec.md:138)。

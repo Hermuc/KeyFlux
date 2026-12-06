@@ -73,11 +73,11 @@ mod audio;
 mod boxlifecycle;
 mod brightness;
 mod brightnesspanel;
-mod clockutil;
 mod clipcmd;
 mod clipstore;
-mod clipwin;
 mod clipwatch;
+mod clipwin;
+mod clockutil;
 mod uilist;
 
 /// 剪贴板历史：单条文本的字节上限。超过整条丢弃（不截断）。
@@ -107,8 +107,7 @@ const CLIPBOARD_CLEANUP_INTERVAL: std::time::Duration = std::time::Duration::fro
 ///
 /// 60 秒足够：`needs_compact` 的阈值是「行数 > 2×条数 且 > 64」，
 /// 正常使用一小时才勉强到，不会因为晚 60 秒而明显膨胀。
-const CLIPBOARD_COMPACT_CHECK_INTERVAL: std::time::Duration =
-    std::time::Duration::from_secs(60);
+const CLIPBOARD_COMPACT_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// 剪贴板历史的可配置项。
 ///
@@ -183,10 +182,13 @@ const CLIPBOARD_SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_m
 mod collecttext;
 mod commandbox;
 mod dialoginspector;
+mod dwmround;
 mod esearchcmd;
 mod folderdirs;
+mod gdi;
 mod hooklog;
 mod hosts;
+mod httphost;
 mod keychar;
 mod luahost;
 mod menusurface;
@@ -194,21 +196,19 @@ mod mousetip;
 mod msgwin;
 mod paniclog;
 mod pathresolve;
+mod pluginchan;
 mod pluginhost;
+mod pluginpanel;
+mod previewwin;
 mod quickswitchoverlay;
 mod quickswitchpoll;
 mod quickswitchui;
 mod regkey;
 mod sampleplay;
 mod searchbridge;
+mod selectionhost;
 mod selftest;
 mod subcommands;
-mod gdi;
-mod httphost;
-mod dwmround;
-mod pluginchan;
-mod pluginpanel;
-mod selectionhost;
 mod tiptqueue;
 mod translatehost;
 mod translatewin;
@@ -1858,89 +1858,118 @@ fn main() {
         // 必须在单实例检查之前：主引擎常驻时也要能起得来（它只是渲染一次）。
         // 不读配置、不碰全局 store —— 样例数据写死在 demo.rs。
         // 翻译窗自测：只验证命中几何与纯逻辑，**不创建窗口** ——
-    // 因此不需要停掉正在运行的引擎（不触发单实例检查）。
-    if early_args.iter().any(|a| a == "--translate-selftest") {
-        println!("{}", crate::translatewin::selftest_report());
-        std::process::exit(0);
-    }
+        // 因此不需要停掉正在运行的引擎（不触发单实例检查）。
+        if early_args.iter().any(|a| a == "--translate-selftest") {
+            println!("{}", crate::translatewin::selftest_report());
+            std::process::exit(0);
+        }
 
-    // 翻译窗样式演示（独立进程，与 --uilist-demo 同构）。
-    //
-    // 🔴 为什么需要它：翻译窗在 `std::thread::spawn` 里创建（mod.rs:508），
-    // 主线程不等待。所以任何「跑完脚本就退出」的入口（--lua-run）都会把窗口
-    // 一起带走 —— 想截一张图调样式就必须让主线程活着。
-    //
-    // `--hold` 保持 60 秒供截图/肉眼检查；不带则弹窗后立即返回。
-    // 数据写死，不读配置、不碰全局 store，与 --uilist-demo 一致。
-    if early_args.iter().any(|a| a == "--translate-demo") {
-        let hold = early_args.iter().any(|a| a == "--hold");
-        // 🔴 --light 强制浅色：调样式要在同一台机器上看两套主题，
-        //    而系统主题只有一个（且点击切换按钮会被 UIPI/坐标换算卡住）。
-        let light = early_args.iter().any(|a| a == "--light");
-        // 🔴 --retry：给一个假重译回调（同步路径），验证「编辑原文 → 回车 → 译文更新」。
-        let retry = early_args.iter().any(|a| a == "--retry");
-        // 🔴 --bridge：走插件桥路径（异步回填），验证跨线程链路。
-        let bridge = early_args.iter().any(|a| a == "--bridge");
-        // 语言切换回调：demo 里不落盘，点一下能验证列表交互即可。
-        let on_lang: Option<crate::translatewin::LangChange> =
-            Some(std::sync::Arc::new(|_lang: &str| true));
+        // 翻译窗样式演示（独立进程，与 --uilist-demo 同构）。
+        //
+        // 🔴 为什么需要它：翻译窗在 `std::thread::spawn` 里创建（mod.rs:508），
+        // 主线程不等待。所以任何「跑完脚本就退出」的入口（--lua-run）都会把窗口
+        // 一起带走 —— 想截一张图调样式就必须让主线程活着。
+        //
+        // `--hold` 保持 60 秒供截图/肉眼检查；不带则弹窗后立即返回。
+        // 数据写死，不读配置、不碰全局 store，与 --uilist-demo 一致。
+        if early_args.iter().any(|a| a == "--translate-demo") {
+            let hold = early_args.iter().any(|a| a == "--hold");
+            // 🔴 --light 强制浅色：调样式要在同一台机器上看两套主题，
+            //    而系统主题只有一个（且点击切换按钮会被 UIPI/坐标换算卡住）。
+            let light = early_args.iter().any(|a| a == "--light");
+            // 🔴 --retry：给一个假重译回调（同步路径），验证「编辑原文 → 回车 → 译文更新」。
+            let retry = early_args.iter().any(|a| a == "--retry");
+            // 🔴 --bridge：走插件桥路径（异步回填），验证跨线程链路。
+            let bridge = early_args.iter().any(|a| a == "--bridge");
+            // 语言切换回调：demo 里不落盘，点一下能验证列表交互即可。
+            let on_lang: Option<crate::translatewin::LangChange> =
+                Some(std::sync::Arc::new(|_lang: &str| true));
 
-        if bridge {
-            let win_id = crate::translatewin::show_result_bridged(
+            if bridge {
+                let win_id = crate::translatewin::show_result_bridged(
+                    "len".to_string(),
+                    "长度".to_string(),
+                    "group/never-stuck",
+                    Some("简体中文".to_string()),
+                    on_lang,
+                    Some(!light),
+                );
+                // 迷你主循环：扮演 luahost::drain_translate_retries 的角色
+                // （--lua-run 跑完脚本就退出，不跑主循环，桥路径只能在这里手动画一遍）。
+                let secs = if hold { 60 } else { 3 };
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+                while std::time::Instant::now() < deadline {
+                    for (id, text) in crate::translatewin::take_retry_requests() {
+                        if id == win_id {
+                            // 模拟 Lua 侧的异步 HTTP：延迟后回填译文
+                            std::thread::spawn(move || {
+                                std::thread::sleep(std::time::Duration::from_millis(150));
+                                crate::translatewin::deliver_translation(
+                                    id,
+                                    Ok(format!("【桥译】{text}")),
+                                );
+                            });
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(30));
+                }
+                std::process::exit(0);
+            }
+
+            let retranslate: Option<crate::translatewin::Retranslate> = if retry {
+                Some(std::sync::Arc::new(|s: &str| Ok(format!("【重译】{s}"))))
+            } else {
+                None
+            };
+            crate::translatewin::show_result_with_lang(
                 "len".to_string(),
                 "长度".to_string(),
                 "group/never-stuck",
+                retranslate,
                 Some("简体中文".to_string()),
                 on_lang,
+                // 🔴 参数是 dark 不是 light：--light 要传 !light。
+                //    第一版写成 Some(light)，结果 --light 反而强制了深色。
                 Some(!light),
             );
-            // 迷你主循环：扮演 luahost::drain_translate_retries 的角色
-            // （--lua-run 跑完脚本就退出，不跑主循环，桥路径只能在这里手动画一遍）。
-            let secs = if hold { 60 } else { 3 };
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
-            while std::time::Instant::now() < deadline {
-                for (id, text) in crate::translatewin::take_retry_requests() {
-                    if id == win_id {
-                        // 模拟 Lua 侧的异步 HTTP：延迟后回填译文
-                        std::thread::spawn(move || {
-                            std::thread::sleep(std::time::Duration::from_millis(150));
-                            crate::translatewin::deliver_translation(
-                                id,
-                                Ok(format!("【桥译】{text}")),
-                            );
-                        });
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(30));
+            if hold {
+                std::thread::sleep(std::time::Duration::from_secs(60));
             }
             std::process::exit(0);
         }
 
-        let retranslate: Option<crate::translatewin::Retranslate> = if retry {
-            Some(std::sync::Arc::new(|s: &str| Ok(format!("【重译】{s}"))))
-        } else {
-            None
-        };
-        crate::translatewin::show_result_with_lang(
-            "len".to_string(),
-            "长度".to_string(),
-            "group/never-stuck",
-            retranslate,
-            Some("简体中文".to_string()),
-            on_lang,
-            // 🔴 参数是 dark 不是 light：--light 要传 !light。
-            //    第一版写成 Some(light)，结果 --light 反而强制了深色。
-            Some(!light),
-        );
-        if hold {
-            std::thread::sleep(std::time::Duration::from_secs(60));
-        }
-        std::process::exit(0);
-    }
-
-    if early_args.iter().any(|a| a == "--uilist-demo") {
+        if early_args.iter().any(|a| a == "--uilist-demo") {
             let hold = early_args.iter().any(|a| a == "--hold");
             std::process::exit(uilist::demo::run(hold));
+        }
+
+        // 外部预览器（QuickLook）的验收入口。
+        //
+        // 用法：`kf-engine --external-demo <文件> [--hold]`
+        // 验证「预约 → 防抖 → 启动 → 关闭」整条链路。
+        //
+        // 🔴 与 `--lua-run` 同理：不装钩子、不读配置、不碰单实例锁，
+        //    主引擎常驻时也要能起得来。
+        if let Some(path) = arg_value(&early_args, "--external-demo") {
+            let hold = early_args.iter().any(|a| a == "--hold");
+            std::process::exit(run_external_demo(&path, hold));
+        }
+
+        // 单进程内连续切换多个文件（验证窗口复用）。
+        // 用法：--external-multi <f1> <f2> <f3> ...
+        if early_args.iter().any(|a| a == "--external-multi") {
+            let hold = early_args.iter().any(|a| a == "--hold");
+            let pos = early_args
+                .iter()
+                .position(|a| a == "--external-multi")
+                .unwrap();
+            let paths: Vec<String> = early_args
+                .iter()
+                .skip(pos + 1)
+                .filter(|a| !a.starts_with("--"))
+                .cloned()
+                .collect();
+            std::process::exit(run_external_multi(&paths, hold));
         }
 
         // 直接跑一个 Lua 脚本（独立进程，用于端到端验证插件）。
@@ -2627,13 +2656,11 @@ fn main() {
     let mut clip_last_sync = std::time::Instant::now();
     // 上一次清理的时间。初值设成「很久以前」让启动后立刻跑一次，
     // 把上次运行遗留的过期条目先清掉。
-    let mut clip_last_cleanup =
-        std::time::Instant::now() - CLIPBOARD_CLEANUP_INTERVAL;
+    let mut clip_last_cleanup = std::time::Instant::now() - CLIPBOARD_CLEANUP_INTERVAL;
     // 上一次「文件膨胀检查」的时间。同样设成很久以前，启动后立刻查一次 ——
     // 上次运行如果留下了一个膨胀的文件（比如崩溃前反复复制同一内容），
     // 应当尽早收敛，而不是等 60 秒。
-    let mut clip_last_compact_check =
-        std::time::Instant::now() - CLIPBOARD_COMPACT_CHECK_INTERVAL;
+    let mut clip_last_compact_check = std::time::Instant::now() - CLIPBOARD_COMPACT_CHECK_INTERVAL;
     // 🔴 启动时先把「当前剪贴板序号」记为已处理。
     //    不这么做的话，引擎一启动就会把用户在启动**之前**复制的旧内容
     //    当成一次新复制记进历史 —— 用户会看到一条凭空出现的记录。
@@ -2815,10 +2842,8 @@ fn main() {
         //    默认关闭（fail-closed：没有插件就不记录）。
         if clip_ok && clipstore::is_recording() {
             // 第一步：读 + 过滤 + 问插件（无锁、可调 Lua）
-            let decision = clipwatch::poll_and_decide(
-                clip_cfg.max_text_bytes,
-                !clip_cfg.exclude_sensitive,
-            );
+            let decision =
+                clipwatch::poll_and_decide(clip_cfg.max_text_bytes, !clip_cfg.exclude_sensitive);
             // 第二步：入库（持锁、不碰 Lua）
             if let Some(d) = decision {
                 let bytes = d.snap.text.len();
@@ -2870,9 +2895,7 @@ fn main() {
                         "    · [clip] 压缩历史：{} 行 → {} 条",
                         rows_before, len
                     )),
-                    Some(Some((_, Err(e)))) => {
-                        hooklog::push(format!("    · [clip] 压缩失败: {e}"))
-                    }
+                    Some(Some((_, Err(e)))) => hooklog::push(format!("    · [clip] 压缩失败: {e}")),
                     _ => {}
                 }
             }
@@ -4050,6 +4073,11 @@ fn main() {
         for panel in crate::pluginpanel::take() {
             crate::pluginpanel::show(panel);
         }
+        // 选中项变化 → 插件 on_select（延迟派发，见 esearchcmd::mark_select_pending）。
+        crate::esearchcmd::pump_pending_select();
+        // 外部预览器（QuickLook）的防抖派发：连按 ↓ 时只在停下 300ms 后启动一次。
+        // 🔴 必须在主循环 —— Lua 侧没有定时器，`kf.now()` 只到秒。
+        crate::previewwin::extern_preview::pump();
         for text in crate::tiptqueue::take() {
             let mut last = LAST_LUA_TIP.lock().unwrap_or_else(|e| e.into_inner());
             if last.as_deref() == Some(text.as_str()) {
@@ -4919,6 +4947,117 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
 ///
 /// 给全权限（`--lua-run` 是开发工具，不是生产路径）。生产路径的权限
 /// 由 `plugin.json` 的 `permissions` 决定。
+/// `--external-demo` 的实现：验证外部预览器的完整链路。
+///
+/// 刻意**模拟连按 ↓**（连续 schedule 3 次），验证防抖真的只启动一次。
+/// `--external-multi`：在**同一个进程内**连续切换多个文件，验证窗口复用。
+///
+/// 这是真实使用场景：用户按 ↓ 划过 N 个文件，引擎是一个常驻进程。
+/// `--external-demo` 每次起一个新进程，测不出复用（进程退出时
+/// QuickLook 也被清理）。
+fn run_external_multi(paths: &[String], hold: bool) -> i32 {
+    use crate::previewwin::extern_preview;
+
+    // 🔴 release 版是 `windows_subsystem = "windows"`，stdout 被丢弃。
+    //    诊断必须写文件（这个坑本项目已经踩过一次，见 DESIGN-FILE-PREVIEW）。
+    let log_path = std::env::temp_dir().join("kf-multi-result.txt");
+    let mut out = String::new();
+    macro_rules! say {
+        ($($a:tt)*) => {
+            out.push_str(&format!($($a)*));
+            out.push('\n');
+        };
+    }
+
+    say!("QuickLook 路径: {:?}", extern_preview::quicklook_path());
+
+    for (i, path) in paths.iter().enumerate() {
+        say!("--- 第 {i} 个: {path}");
+        extern_preview::schedule(path);
+
+        // 固定跑 3 秒，**不以 `is_placed()` 作为退出条件**。
+        //
+        // 🔴 `is_placed()` 只表示「某个窗口已摆到目标位置」，不表示
+        //    「本轮的新内容已经显示」。实测：`schedule` 重置 PLACED 后，
+        //    `place_window_once` 很快就用**旧窗口**的尺寸摆好并置位，
+        //    此时循环 break，新内容还没切换 —— 测出来「标题永远不变」的假象。
+        // 6 秒：QuickLook 冷启动实测 4.5 秒才出窗，3 秒等不到。
+        //
+        // 🔴 pump 间隔必须是 **5ms**（与生产主循环一致），不能是 20ms。
+        //    实测 20ms 间隔时「窗口可见 → 摆到右侧」延迟 **75ms**（约 4.5 帧，
+        //    用户能看清闪动）。主循环是 5ms，这里必须对齐才能测出真实表现。
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(6000);
+        while std::time::Instant::now() < deadline {
+            extern_preview::pump();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        say!("  已摆好: {}", extern_preview::is_placed());
+    }
+
+    if hold {
+        say!("等 6 秒供观察（期间持续 pump，模拟真实主循环）…");
+        // 🔴 等待期间**必须继续 pump**（2026-12-07 修正）。
+        //
+        // 之前这里是裸 `sleep(6)`：窗口在冷启动 4.5 秒后出现，而那时
+        // 循环已经睡了 —— 没人去摆它，于是窗口永远停在屏幕中央。
+        // 真实主循环每 5ms 都调 pump，测试工具必须模拟这一点。
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while std::time::Instant::now() < end {
+            extern_preview::pump();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        say!("  结束时已摆好: {}", extern_preview::is_placed());
+    }
+
+    let _ = std::fs::write(&log_path, out);
+    0
+}
+
+fn run_external_demo(path: &str, hold: bool) -> i32 {
+    use crate::previewwin::extern_preview;
+
+    println!("QuickLook 路径: {:?}", extern_preview::quicklook_path());
+
+    // 模拟用户连按 3 次 ↓（每次都是不同项，但只该启动最后一次）
+    for i in 0..3 {
+        extern_preview::schedule(path);
+        println!("  schedule #{i}");
+        std::thread::sleep(std::time::Duration::from_millis(80));
+    }
+
+    // 模拟主循环 pump（每 20ms 一轮）
+    //
+    // 🔴 循环必须持续到**窗口摆好**为止，不能拿到 fired 就退出：
+    //    QuickLook 冷启动要 1-3 秒才出窗，那时 `pump` 早已返回。
+    //    主循环里会一直重试，demo 也必须模拟这一点，否则验证不到定位。
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+    let mut fired = None;
+    while std::time::Instant::now() < deadline {
+        if let Some(p) = extern_preview::pump() {
+            if fired.is_none() {
+                println!("  pump 触发: {p}");
+                fired = Some(p);
+            }
+        }
+        if extern_preview::is_placed() {
+            println!("  位置已摆好");
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    println!("pump 结果: {fired:?}");
+
+    if hold {
+        println!("等 10 秒供截图…");
+        std::thread::sleep(std::time::Duration::from_secs(10));
+        println!("调用 close_quicklook_preview…");
+        let n = crate::winexec::close_quicklook_preview();
+        println!("关闭了 {n} 个窗口");
+        std::thread::sleep(std::time::Duration::from_millis(800));
+    }
+    0
+}
+
 fn run_lua_script(path: &str) -> i32 {
     let src = match std::fs::read_to_string(path) {
         Ok(s) => s,

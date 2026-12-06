@@ -238,7 +238,11 @@ mod tests {
             .collect();
         let m = ListModel {
             query: "band mp4".into(),
-            tabs: vec![Tab { id: "all".into(), label: "全部".into(), icon: String::new() }],
+            tabs: vec![Tab {
+                id: "all".into(),
+                label: "全部".into(),
+                icon: String::new(),
+            }],
             active_tab: 0,
             rows,
             ..Default::default()
@@ -265,9 +269,15 @@ mod tests {
     #[test]
     fn visible_indices_is_fast_on_empty_query() {
         let rows: Vec<Row> = (0..500)
-            .map(|i| Row { title: format!("row{i}"), ..Default::default() })
+            .map(|i| Row {
+                title: format!("row{i}"),
+                ..Default::default()
+            })
             .collect();
-        let m = ListModel { rows, ..Default::default() };
+        let m = ListModel {
+            rows,
+            ..Default::default()
+        };
         let _ = m.visible_indices();
         let t0 = std::time::Instant::now();
         for _ in 0..100 {
@@ -293,8 +303,14 @@ mod tests {
         let m = ListModel {
             query: "band mp4".into(),
             rows: vec![
-                Row { title: "bandicam 2026-04-24 09-30-39-713.mp4".into(), ..Default::default() },
-                Row { title: "bandicam 2026-04-24 09-30-39-713.avi".into(), ..Default::default() },
+                Row {
+                    title: "bandicam 2026-04-24 09-30-39-713.mp4".into(),
+                    ..Default::default()
+                },
+                Row {
+                    title: "bandicam 2026-04-24 09-30-39-713.avi".into(),
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         };
@@ -322,8 +338,14 @@ mod tests {
         let m = ListModel {
             query: "剪贴板".into(),
             rows: vec![
-                Row { title: "剪贴板历史备份.txt".into(), ..Default::default() },
-                Row { title: "other.txt".into(), ..Default::default() },
+                Row {
+                    title: "剪贴板历史备份.txt".into(),
+                    ..Default::default()
+                },
+                Row {
+                    title: "other.txt".into(),
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         };
@@ -336,8 +358,14 @@ mod tests {
         let m = ListModel {
             query: ".mp3".into(),
             rows: vec![
-                Row { title: "song.mp3".into(), ..Default::default() },
-                Row { title: "songXmp3".into(), ..Default::default() },
+                Row {
+                    title: "song.mp3".into(),
+                    ..Default::default()
+                },
+                Row {
+                    title: "songXmp3".into(),
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         };
@@ -349,7 +377,10 @@ mod tests {
     fn whitespace_only_query_shows_all() {
         let m = ListModel {
             query: "   ".into(),
-            rows: vec![Row { title: "a".into(), ..Default::default() }],
+            rows: vec![Row {
+                title: "a".into(),
+                ..Default::default()
+            }],
             ..Default::default()
         };
         assert_eq!(m.visible_indices(), vec![0]);
@@ -360,7 +391,10 @@ mod tests {
     fn consecutive_spaces_do_not_create_empty_terms() {
         let m = ListModel {
             query: "band   mp4".into(),
-            rows: vec![Row { title: "bandicam.mp4".into(), ..Default::default() }],
+            rows: vec![Row {
+                title: "bandicam.mp4".into(),
+                ..Default::default()
+            }],
             ..Default::default()
         };
         assert_eq!(m.visible_indices(), vec![0]);
@@ -379,9 +413,16 @@ mod tests {
     #[test]
     fn out_of_range_tab_shows_all() {
         let m = ListModel {
-            tabs: vec![Tab { id: "all".into(), label: String::new(), icon: String::new() }],
+            tabs: vec![Tab {
+                id: "all".into(),
+                label: String::new(),
+                icon: String::new(),
+            }],
             active_tab: 999,
-            rows: vec![Row { title: "a".into(), ..Default::default() }],
+            rows: vec![Row {
+                title: "a".into(),
+                ..Default::default()
+            }],
             ..Default::default()
         };
         assert_eq!(m.active_tab_id(), "");
@@ -408,7 +449,10 @@ mod tests {
         let long = "a".repeat(10_000);
         let m = ListModel {
             query: "aaa".into(),
-            rows: vec![Row { title: long, ..Default::default() }],
+            rows: vec![Row {
+                title: long,
+                ..Default::default()
+            }],
             ..Default::default()
         };
         assert_eq!(m.visible_indices(), vec![0]);
@@ -420,7 +464,11 @@ mod tests {
         let m = ListModel {
             tabs: vec![],
             active_tab: 3,
-            rows: vec![Row { title: "a".into(), tabs: vec!["file".into()], ..Default::default() }],
+            rows: vec![Row {
+                title: "a".into(),
+                tabs: vec!["file".into()],
+                ..Default::default()
+            }],
             ..Default::default()
         };
         assert_eq!(m.visible_indices(), vec![0], "没有页签声明时不该过滤");
@@ -430,11 +478,23 @@ mod tests {
     #[test]
     fn row_with_unknown_tab_is_hidden() {
         let m = ListModel {
-            tabs: vec![Tab { id: "image".into(), label: String::new(), icon: String::new() }],
+            tabs: vec![Tab {
+                id: "image".into(),
+                label: String::new(),
+                icon: String::new(),
+            }],
             active_tab: 0,
             rows: vec![
-                Row { title: "a".into(), tabs: vec!["file".into()], ..Default::default() },
-                Row { title: "b".into(), tabs: vec!["image".into()], ..Default::default() },
+                Row {
+                    title: "a".into(),
+                    tabs: vec!["file".into()],
+                    ..Default::default()
+                },
+                Row {
+                    title: "b".into(),
+                    tabs: vec!["image".into()],
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         };
@@ -449,15 +509,39 @@ mod tests {
     fn tab_switch_filters_rows() {
         let model = ListModel {
             tabs: vec![
-                Tab { id: "all".into(), label: "全部".into(), icon: String::new() },
-                Tab { id: "image".into(), label: "图像".into(), icon: String::new() },
-                Tab { id: "file".into(), label: "文件".into(), icon: String::new() },
+                Tab {
+                    id: "all".into(),
+                    label: "全部".into(),
+                    icon: String::new(),
+                },
+                Tab {
+                    id: "image".into(),
+                    label: "图像".into(),
+                    icon: String::new(),
+                },
+                Tab {
+                    id: "file".into(),
+                    label: "文件".into(),
+                    icon: String::new(),
+                },
             ],
             active_tab: 0,
             rows: vec![
-                Row { title: "a.png".into(), tabs: vec!["image".into(), "file".into()], ..Default::default() },
-                Row { title: "b.mp3".into(), tabs: vec!["file".into()], ..Default::default() },
-                Row { title: "c.txt".into(), tabs: vec![], ..Default::default() },
+                Row {
+                    title: "a.png".into(),
+                    tabs: vec!["image".into(), "file".into()],
+                    ..Default::default()
+                },
+                Row {
+                    title: "b.mp3".into(),
+                    tabs: vec!["file".into()],
+                    ..Default::default()
+                },
+                Row {
+                    title: "c.txt".into(),
+                    tabs: vec![],
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         };
@@ -469,13 +553,21 @@ mod tests {
         let mut m = model.clone();
         m.active_tab = 1;
         // 空 tabs 的行是「通用行」，在任何页签下都显示 —— 所以 c.txt（索引 2）也在。
-        assert_eq!(m.visible_indices(), vec![0, 2], "图像页签 = a.png + 通用行 c.txt");
+        assert_eq!(
+            m.visible_indices(),
+            vec![0, 2],
+            "图像页签 = a.png + 通用行 c.txt"
+        );
 
         // 文件：2 行（a.png + b.mp3）
         let mut m = model.clone();
         m.active_tab = 2;
         // 同样带上通用行 c.txt（索引 2）
-        assert_eq!(m.visible_indices(), vec![0, 1, 2], "文件页签 = png + mp3 + 通用行");
+        assert_eq!(
+            m.visible_indices(),
+            vec![0, 1, 2],
+            "文件页签 = png + mp3 + 通用行"
+        );
     }
 
     /// 页签过滤要与搜索词**同时**生效（不是二选一）。
@@ -483,14 +575,30 @@ mod tests {
     fn tab_and_query_filters_compose() {
         let model = ListModel {
             tabs: vec![
-                Tab { id: "all".into(), label: "全部".into(), icon: String::new() },
-                Tab { id: "file".into(), label: "文件".into(), icon: String::new() },
+                Tab {
+                    id: "all".into(),
+                    label: "全部".into(),
+                    icon: String::new(),
+                },
+                Tab {
+                    id: "file".into(),
+                    label: "文件".into(),
+                    icon: String::new(),
+                },
             ],
             active_tab: 1,
             query: "b.mp3".into(),
             rows: vec![
-                Row { title: "a.png".into(), tabs: vec!["file".into()], ..Default::default() },
-                Row { title: "b.mp3".into(), tabs: vec!["file".into()], ..Default::default() },
+                Row {
+                    title: "a.png".into(),
+                    tabs: vec!["file".into()],
+                    ..Default::default()
+                },
+                Row {
+                    title: "b.mp3".into(),
+                    tabs: vec!["file".into()],
+                    ..Default::default()
+                },
             ],
             ..Default::default()
         };

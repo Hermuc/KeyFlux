@@ -565,21 +565,69 @@ fn on_ipc_query(shell: &mut Shell, hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -
     LRESULT(1) // 非 0 = 已处理且镜像就绪
 }
 
-/// 滚轮换行目标行 (`None` = 空表, 交默认流程)。delta>0(上滚) = 减 3, 否则加 3, clamp 到 [0,n)。
-fn wheel_target(shell: &Shell, wparam: WPARAM) -> Option<usize> {
-    let n = shell.state.results.len();
-    if n == 0 {
-        return None;
+/// 滚轮滚动结果列表：**内容滚动，同时高亮钉在鼠标下**（2026-12-06 修复）。
+///
+/// # 原实现的问题
+///
+/// ```text
+/// let target = selected + 3;   // 高亮按行号加减
+/// ```
+///
+/// 高亮按**行号**移动，列表按 `scroll` 移动，两者互相独立。用户滚几格后
+/// 高亮就跑到别处，不再停在鼠标下 —— 这就是用户报的 bug。
+///
+/// # 现在的做法
+///
+/// 1. 算出鼠标当前指向的**绝对行号** `anchor`
+/// 2. 滚动 `WHEEL_STEP` 行（`ResultsState::wheel_scroll`）
+/// 3. 高亮 = `anchor + delta` —— 同一个屏幕位置上的那一项
+///
+/// 于是滚轮滚多少格，列表内容就滚多少行，而高亮**始终在鼠标指针下**。
+///
+/// # 鼠标不在列表上时
+///
+/// `anchor` 为 `None` → 高亮跟着内容一起滚。用户常见做法是光标停在
+/// 输入框里滚列表，这时不能让滚轮失效。
+///
+/// @returns 是否真的滚动了（决定要不要重绘）。
+fn wheel_scroll_list(shell: &mut Shell, hwnd: HWND, wparam: WPARAM) -> bool {
+    if shell.state.results.is_empty() {
+        return false;
     }
     let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
-    let step: i32 = if delta > 0 { -3 } else { 3 };
-    let cur = shell.state.results.selected();
-    let target = if cur < 0 {
-        0
-    } else {
-        (cur + step).clamp(0, n as i32 - 1)
-    };
-    Some(target.max(0) as usize)
+    // delta > 0 = 滚轮上滚（内容向下走 = scroll 减）
+    let step = if delta > 0 { -WHEEL_STEP } else { WHEEL_STEP };
+
+    let anchor = cursor_row_of(shell, hwnd);
+    shell.state.results.wheel_scroll(step, anchor)
+}
+
+/// 滚轮一次滚动几行（一格）。
+///
+/// 沿用修复前的值 3 —— 用户已习惯这个步长，本次只修高亮，不顺手改距离。
+const WHEEL_STEP: i32 = 3;
+
+/// 鼠标指针所在的绝对行号（0 基）；不在结果区 = None。
+///
+/// # 为什么用 GetCursorPos 而不是 lParam
+///
+/// `WM_MOUSEWHEEL` 的 lParam 是**屏幕坐标**，而 `hit_row` 要的是客户区坐标。
+/// 统一走 `GetCursorPos` + `ScreenToClient`，避免两种坐标系混淆。
+fn cursor_row_of(shell: &Shell, hwnd: HWND) -> Option<usize> {
+    use windows::Win32::Foundation::POINT;
+    // 🔴 `ScreenToClient` 在 Graphics::Gdi 下（不在 WindowsAndMessaging）。
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+    let mut pt = POINT::default();
+    // SAFETY: &mut pt 是本地栈变量，生命周期覆盖调用。
+    unsafe {
+        if GetCursorPos(&mut pt).is_err() {
+            return None;
+        }
+        let _ = ScreenToClient(hwnd, &mut pt);
+    }
+    hit_row(shell, pt.x, pt.y)
 }
 
 /// 窗口过程 (R3: 类注册的 lpfnWndProc)。
@@ -701,13 +749,35 @@ pub(crate) unsafe extern "system" fn wndproc(
             }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
-        WM_MOUSEWHEEL => match wheel_target(shell, wparam) {
-            Some(row) => {
-                move_selection(shell, hwnd, row);
+        // 滚轮: 内容滚动 + 高亮钉在鼠标下 (2026-12-06 修复)。
+        //
+        // 🔴 不能复用 `move_selection` —— 它只改高亮不滚动，
+        //    而滚轮要的是「滚动 + 高亮跟随内容」。见 `wheel_scroll_list`。
+        WM_MOUSEWHEEL => {
+            if shell.state.results.is_empty() {
+                DefWindowProcW(hwnd, msg, wparam, lparam)
+            } else {
+                let before_sel = shell.state.results.selected();
+                let before_win = shell.state.results.window();
+                if wheel_scroll_list(shell, hwnd, wparam) {
+                    let now_win = shell.state.results.window();
+                    // 行集变了（滚动了）→ 全量重绘；只是高亮变 → 增量重绘。
+                    // 增量路径只保证行集不变时的正确性（见 protocol.rs 注释）。
+                    let cmds = if now_win != before_win {
+                        vec![Command::Redraw { pre_show: false }]
+                    } else {
+                        vec![Command::RedrawRows { prev: before_sel }]
+                    };
+                    execute(shell, hwnd, cmds);
+                    // 回推引擎同步高亮（预览窗跟随）。
+                    let now = shell.state.results.selected();
+                    if now >= 0 && now != before_sel {
+                        notify_engine(shell, now as usize + 1, 2);
+                    }
+                }
                 LRESULT(0)
             }
-            None => DefWindowProcW(hwnd, msg, wparam, lparam),
-        },
+        }
 
         WM_PAINT => match on_paint(shell, hwnd) {
             Ok(()) => LRESULT(0),

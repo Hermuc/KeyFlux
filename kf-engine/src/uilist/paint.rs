@@ -13,10 +13,9 @@
 use windows::Win32::Foundation::{COLORREF, HWND, RECT};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, FillRgn,
-    SelectObject, SetBkMode,
-    SetTextColor, ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
-    FF_DONTCARE, HDC, TRANSPARENT,
+    SelectObject, SetBkMode, SetTextColor, ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS,
+    DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, HDC, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
 
@@ -128,7 +127,12 @@ unsafe fn text_width(hdc: HDC, s: &str) -> i32 {
         right: 0,
         bottom: 0,
     };
-    let _ = DrawTextW(hdc, &mut wide, &mut rc, DT_SINGLELINE | DT_LEFT | DT_CALCRECT);
+    let _ = DrawTextW(
+        hdc,
+        &mut wide,
+        &mut rc,
+        DT_SINGLELINE | DT_LEFT | DT_CALCRECT,
+    );
     rc.right - rc.left
 }
 
@@ -136,17 +140,11 @@ unsafe fn text_width(hdc: HDC, s: &str) -> i32 {
 ///
 /// 与 `clipwin/paint.rs::round_rect` 同实现，但那边是 `pub(super)` 拿不到。
 /// 复制 20 行比把它提升为跨模块公共 API 更划算 —— 后者要动已验证的剪贴板代码。
-#[expect(clippy::too_many_arguments, reason = "GDI 绘制 helper：参数就是坐标与颜色")]
-unsafe fn round_rect(
-    hdc: HDC,
-    l: i32,
-    t: i32,
-    r: i32,
-    b: i32,
-    radius: i32,
-    bg: u32,
-    border: u32,
-) {
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GDI 绘制 helper：参数就是坐标与颜色"
+)]
+unsafe fn round_rect(hdc: HDC, l: i32, t: i32, r: i32, b: i32, radius: i32, bg: u32, border: u32) {
     use windows::Win32::Graphics::Gdi::CreateRoundRectRgn;
 
     let outer = CreateRoundRectRgn(l, t, r + 1, b + 1, radius * 2, radius * 2);
@@ -176,13 +174,13 @@ unsafe fn round_rect(
 /// 返回：占用宽度（图标 + 间距）。
 unsafe fn draw_type_icon(hdc: HDC, x: i32, y: i32, size: i32, kind: &str, dimmed: bool) -> i32 {
     let (base, mark) = match kind {
-        "audio" => (0x00B4_5AC8u32, "♪"),  // 粉紫
-        "video" => (0x0060_6060u32, "▶"),  // 灰
-        "image" => (0x0000_A5E0u32, "▣"),  // 橙黄
-        "file" => (0x00C0_8A3Du32, "▤"),   // 蓝灰
-        "url" => (0x00DE_6000u32, "⌘"),    // 蓝
+        "audio" => (0x00B4_5AC8u32, "♪"), // 粉紫
+        "video" => (0x0060_6060u32, "▶"), // 灰
+        "image" => (0x0000_A5E0u32, "▣"), // 橙黄
+        "file" => (0x00C0_8A3Du32, "▤"),  // 蓝灰
+        "url" => (0x00DE_6000u32, "⌘"),   // 蓝
         "code" => (0x00A0_5A2Du32, "{ }"),
-        "text" => (0x0099_9999u32, "≡"),   // 灰
+        "text" => (0x0099_9999u32, "≡"), // 灰
         _ => (0x00B0_B0B0u32, "•"),
     };
     // 🔴 已删除行的图标要跟着整行一起淡化。
@@ -231,7 +229,16 @@ unsafe fn draw_caption_icon(hdc: HDC, x: i32, y: i32, w: i32, h: i32) {
     // 🔴 参考图放大 4 倍实测：图标是**竖长方形**（约 15×18，不是正方形），
     //    实心蓝底 + 顶部一条短横（剪贴板夹子）+ 内部两条长横线，都是白色。
     //    早先画成「白底蓝边正方形 + 两条线」，形状与重量都不对。
-    round_rect(hdc, x, y, x + w, y + h, 3, theme::TAB_CHIP_ICON, theme::TAB_CHIP_ICON);
+    round_rect(
+        hdc,
+        x,
+        y,
+        x + w,
+        y + h,
+        3,
+        theme::TAB_CHIP_ICON,
+        theme::TAB_CHIP_ICON,
+    );
     // 顶部夹子：居中短横（1px 细线 —— 参考图放大 4 倍后线宽约 4px，即 1px）
     let clip_w = w / 3;
     let cx = x + (w - clip_w) / 2;
@@ -312,7 +319,11 @@ unsafe fn draw_chip(
     let pad_x = 5;
     let h = font_size + 6;
     let natural = tw + pad_x * 2;
-    let w = if max_w > 0 { natural.min(max_w) } else { natural };
+    let w = if max_w > 0 {
+        natural.min(max_w)
+    } else {
+        natural
+    };
     round_rect(hdc, x, y, x + w, y + h, 3, bg, bg);
     // 文字可用宽度 = 徽章内宽；超长时用 END_ELLIPSIS 截断，不能溢出徽章。
     text(
@@ -331,7 +342,13 @@ unsafe fn draw_chip(
 }
 
 /// 画整窗。
-pub unsafe fn paint_all(hdc: HDC, hwnd: HWND, model: &ListModel, selected: Option<usize>, scroll: i32) {
+pub unsafe fn paint_all(
+    hdc: HDC,
+    hwnd: HWND,
+    model: &ListModel,
+    selected: Option<usize>,
+    scroll: i32,
+) {
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
     let win_w = rc.right;
@@ -670,8 +687,16 @@ pub unsafe fn paint_all(hdc: HDC, hwnd: HWND, model: &ListModel, selected: Optio
         let main_font = make_font(theme::FONT_MAIN, 400);
         let old_main = SelectObject(hdc, main_font.into());
 
-        let color_main = if dimmed { theme::TEXT_DIMMED } else { theme::TEXT_MAIN };
-        let color_sub = if dimmed { theme::TEXT_DIMMED } else { theme::TEXT_SUB };
+        let color_main = if dimmed {
+            theme::TEXT_DIMMED
+        } else {
+            theme::TEXT_MAIN
+        };
+        let color_sub = if dimmed {
+            theme::TEXT_DIMMED
+        } else {
+            theme::TEXT_SUB
+        };
 
         // 右侧徽章先算宽度，好给标题留出空间
         let mut right_w = 0;
@@ -798,7 +823,14 @@ pub unsafe fn paint_all(hdc: HDC, hwnd: HWND, model: &ListModel, selected: Optio
 
         // 置顶标记：标题前的小点
         if row.pinned {
-            fill_rect(hdc, inner_x - 6, ry + 10, inner_x - 3, ry + 13, theme::TAB_ACTIVE);
+            fill_rect(
+                hdc,
+                inner_x - 6,
+                ry + 10,
+                inner_x - 3,
+                ry + 13,
+                theme::TAB_ACTIVE,
+            );
         }
     }
 
@@ -870,7 +902,6 @@ mod tests {
         }
     }
 
-
     /// 🔴 2026-12-05 自查第 8 轮：连续绘制不能让 GDI 对象数持续增长。
     ///
     /// 每帧 paint_all 会创建一批 HFONT / HRGN / HBRUSH。任何一处漏删
@@ -880,11 +911,13 @@ mod tests {
     #[test]
     fn paint_all_does_not_leak_gdi_objects() {
         let _guard = GDI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::uilist::model::{Row, Tab};
         use windows::Win32::Graphics::Gdi::{
             CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetDC, ReleaseDC,
         };
-        use windows::Win32::System::Threading::{GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS};
-        use crate::uilist::model::{Row, Tab};
+        use windows::Win32::System::Threading::{
+            GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS,
+        };
         unsafe {
             // 🔴 必须画到**内存 DC**，不能用屏幕 DC：
             //    屏幕 DC 上每帧都会真的往显示器画，10 帧要 9 秒（实测），
@@ -901,8 +934,16 @@ mod tests {
                 caption: "剪贴板".into(),
                 caption_alt: "剪贴板".into(),
                 tabs: vec![
-                    Tab { id: "all".into(), label: "全部".into(), icon: "text".into() },
-                    Tab { id: "file".into(), label: "文件".into(), icon: "file".into() },
+                    Tab {
+                        id: "all".into(),
+                        label: "全部".into(),
+                        icon: "text".into(),
+                    },
+                    Tab {
+                        id: "file".into(),
+                        label: "文件".into(),
+                        icon: "file".into(),
+                    },
                 ],
                 rows: (0..3)
                     .map(|i| Row {
@@ -949,10 +990,10 @@ mod tests {
     #[test]
     fn paint_all_fits_in_one_frame() {
         let _guard = GDI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        use crate::uilist::model::{Row, Tab};
         use windows::Win32::Graphics::Gdi::{
             CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetDC, ReleaseDC,
         };
-        use crate::uilist::model::{Row, Tab};
         unsafe {
             let screen = GetDC(None);
             let hdc = CreateCompatibleDC(Some(screen));
@@ -973,7 +1014,11 @@ mod tests {
                     .map(|i| Row {
                         title: format!("PixPin 2026-04-24 09-25-{i:02}.png"),
                         time: "41 分钟前".into(),
-                        badge: if i % 3 == 0 { "已删除".into() } else { String::new() },
+                        badge: if i % 3 == 0 {
+                            "已删除".into()
+                        } else {
+                            String::new()
+                        },
                         source: "dopus.exe".into(),
                         sub: format!("[文件] PixPin 2026-04-24 09-25-{i:02}.png"),
                         icon: "image".into(),

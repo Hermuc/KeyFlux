@@ -306,11 +306,7 @@ pub fn poll(max_bytes: usize, collect_sensitive: bool) -> Option<ClipSnapshot> {
             }
             // 注意：这里**不**推进 LAST_SEEN。
             // 由 poll_and_record 在确认入库后再推进（见 advance_seen）。
-            Some(ClipSnapshot {
-                text,
-                seq,
-                source,
-            })
+            Some(ClipSnapshot { text, seq, source })
         }
         None => {
             // 读不到：可能是图片/文件，也可能是剪贴板被占用。
@@ -360,7 +356,6 @@ pub fn reset_for_test() {
         g.clear();
     }
 }
-
 
 /// 把「监听 → 过滤 → 入库」串起来，供主循环每轮调用。
 ///
@@ -434,7 +429,9 @@ pub fn poll_and_decide(max_bytes: usize, collect_sensitive: bool) -> Option<Clip
         }
         match reason {
             Reject::TooLong { bytes, max } => {
-                crate::hooklog::push(format!("    · [clip] 跳过超长内容 {bytes} 字节（上限 {max}）"));
+                crate::hooklog::push(format!(
+                    "    · [clip] 跳过超长内容 {bytes} 字节（上限 {max}）"
+                ));
             }
             Reject::Sensitive => {
                 crate::hooklog::push("    · [clip] 跳过疑似密钥内容".to_string());
@@ -519,7 +516,6 @@ pub fn unix_now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
-
 }
 
 #[cfg(test)]
@@ -542,7 +538,10 @@ mod tests {
         reset_for_test();
         suppress_writeback("hello");
         assert!(should_skip("hello"), "刚登记的内容应被跳过");
-        assert!(!should_skip("hello"), "登记被消费后，同内容的真实复制不再被吞");
+        assert!(
+            !should_skip("hello"),
+            "登记被消费后，同内容的真实复制不再被吞"
+        );
     }
 
     #[test]
@@ -569,9 +568,15 @@ mod tests {
         let long = "a".repeat(100);
         assert_eq!(
             accept_check(&long, 50, false),
-            Err(Reject::TooLong { bytes: 100, max: 50 })
+            Err(Reject::TooLong {
+                bytes: 100,
+                max: 50
+            })
         );
-        assert!(accept_check(&long, 100, false).is_ok(), "刚好等于上限应通过");
+        assert!(
+            accept_check(&long, 100, false).is_ok(),
+            "刚好等于上限应通过"
+        );
     }
 
     #[test]
@@ -645,7 +650,15 @@ mod tests {
 
         // 模拟：在 max=100 下拒绝了 seq=7
         if let Ok(mut r) = LAST_REJECTED.lock() {
-            *r = Some((7, Reject::TooLong { bytes: 200, max: 100 }, 100, false));
+            *r = Some((
+                7,
+                Reject::TooLong {
+                    bytes: 200,
+                    max: 100,
+                },
+                100,
+                false,
+            ));
         }
 
         // 同一限制 + 同一序号 → 应当跳过（不重复读剪贴板）
@@ -672,7 +685,15 @@ mod tests {
     /// 最终解法：只有「同 seq + 同限制」才跳过，任一变化都重新尝试。
     #[test]
     fn skip_rejected_matrix() {
-        let rec = Some((7u64, Reject::TooLong { bytes: 200, max: 100 }, 100usize, false));
+        let rec = Some((
+            7u64,
+            Reject::TooLong {
+                bytes: 200,
+                max: 100,
+            },
+            100usize,
+            false,
+        ));
 
         // 1) 同 seq + 同限制 → 跳过（避免每轮重复读剪贴板）
         assert!(

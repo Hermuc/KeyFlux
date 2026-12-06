@@ -47,8 +47,7 @@ use windows::Win32::Graphics::Gdi::{
     SelectClipRgn, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, ValidateRect, AC_SRC_ALPHA,
     AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
     CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE,
-    DT_VCENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
     FR_PRIVATE, FW_BOLD, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HRGN, OUT_DEFAULT_PRECIS, RGBQUAD,
     TRANSPARENT,
 };
@@ -749,10 +748,15 @@ impl GdiBackend {
                 cells.push((i, len));
                 i += len;
             }
+            // 🔴 文字可用右边界：有徽标时截止到徽标左缘之前（2026-12-05 用户反馈
+            //    「搜索模式输入过多会覆盖徽标」）。裁剪只到白框边缘，文字一长就会
+            //    画到徽标底下。无徽标时原样用 `rect.right`，行为不变。
+            let text_right =
+                geometry::query_text_right_px(rect.right, state.badge.is_some(), state.dpi);
             if state.search_mode {
-                Self::draw_query_cells_by_width(hdc, &units, &cells, rect, state.dpi);
+                Self::draw_query_cells_by_width(hdc, &units, &cells, rect, text_right, state.dpi);
             } else {
-                Self::draw_query_cells_by_pitch(hdc, &units, &cells, rect, pitch);
+                Self::draw_query_cells_by_pitch(hdc, &units, &cells, rect, text_right, pitch);
             }
             SelectObject(hdc, old);
         }
@@ -770,8 +774,14 @@ impl GdiBackend {
     /// 改成逐字测量真实宽度再累加，间隙取字高的 8%（约 3px @125%）：
     /// 英文紧成一个词，中文也不会挤在一起。
     ///
-    /// 整串仍以查询区中心为轴（与原版一致）；超长输入允许被裁剪，
-    /// 与原先固定 pitch 溢出时的表现相同。
+    /// 整串以**文字可用区**中心为轴（无徽标时 == 查询区中心，与原版一致）。
+    ///
+    /// # 🔴 超长输入（2026-12-05 用户反馈「覆盖到徽标」）
+    ///
+    /// `text_right` 是有徽标时的徽标左缘之前。整串超出可用宽度时：
+    /// 从中心向两侧展开会同时溢出左右，右侧那部分会画到徽标底下。
+    /// 这里改为**只画落在可用区内的字形**，越界的直接跳过 ——
+    /// 裁剪区只到白框边缘，光靠裁剪挡不住徽标下方那块像素。
     ///
     /// # Safety
     ///
@@ -781,12 +791,18 @@ impl GdiBackend {
         units: &[u16],
         cells: &[(usize, usize)],
         rect: &RECT,
+        text_right: i32,
         dpi: f64,
     ) {
         let mut widths: Vec<i32> = Vec::with_capacity(cells.len());
         for &(start, len) in cells {
             let mut probe = units[start..start + len].to_vec();
-            let mut mr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            let mut mr = RECT {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
             DrawTextW(
                 hdc,
                 &mut probe,
@@ -800,28 +816,44 @@ impl GdiBackend {
             .max(1.0) as i32;
         let n = cells.len() as i32;
         let total: i32 = widths.iter().sum::<i32>() + gap * (n - 1).max(0);
-        let center_x = rect.left + (rect.right - rect.left) / 2;
+        // 居中轴取「文字可用区」中心：无徽标时 == 查询区中心（原版观感不变）；
+        // 有徽标时可用区更窄，轴随之左移，整串不会以徽标为轴展开。
+        let center_x = rect.left + (text_right - rect.left) / 2;
         let mut x = center_x - total / 2;
         for (idx, &(start, len)) in cells.iter().enumerate() {
             let w = widths[idx];
-            let mut tr = RECT {
-                left: x,
-                top: rect.top,
-                right: x + w,
-                bottom: rect.bottom,
-            };
-            let mut cellu = units[start..start + len].to_vec();
-            DrawTextW(
-                hdc,
-                &mut cellu,
-                &mut tr,
-                DRAW_TEXT_FORMAT(DT_SINGLELINE.0 | DT_LEFT.0 | DT_VCENTER.0 | DT_NOPREFIX.0),
-            );
+            // 🔴 整格落在可用区右侧之外 ⇒ 跳过（不画）。
+            //    不能只靠裁剪：裁剪区到白框边缘，徽标下方那块像素仍会被画到。
+            if x >= text_right {
+                x += w + gap;
+                continue;
+            }
+            // 右边界也要夹住：半个字压在徽标上同样难看。
+            let cell_right = (x + w).min(text_right);
+            if cell_right > x {
+                let mut tr = RECT {
+                    left: x,
+                    top: rect.top,
+                    right: cell_right,
+                    bottom: rect.bottom,
+                };
+                let mut cellu = units[start..start + len].to_vec();
+                DrawTextW(
+                    hdc,
+                    &mut cellu,
+                    &mut tr,
+                    DRAW_TEXT_FORMAT(DT_SINGLELINE.0 | DT_LEFT.0 | DT_VCENTER.0 | DT_NOPREFIX.0),
+                );
+            }
             x += w + gap;
         }
     }
 
     /// 常态：原版「逐字固定步距 + 每格居中」的观感（`abc` → `A B C`）。
+    ///
+    /// `text_right` = 文字可用右边界。无徽标时等于 `rect.right`（观感与原版完全一致）；
+    /// 有徽标时（搜索模式也用不到这条路径，但协议上徽标与 search_mode 同生命周期，
+    /// 这里一并按可用区处理，避免将来两者解耦时又出现覆盖）。
     ///
     /// # Safety
     ///
@@ -831,16 +863,25 @@ impl GdiBackend {
         units: &[u16],
         cells: &[(usize, usize)],
         rect: &RECT,
+        text_right: i32,
         pitch: i32,
     ) {
         let n = cells.len() as i32;
-        let center_x = rect.left + (rect.right - rect.left) / 2;
+        let center_x = rect.left + (text_right - rect.left) / 2;
         for (idx, &(start, len)) in cells.iter().enumerate() {
             let cell_left = center_x - (n * pitch) / 2 + idx as i32 * pitch;
+            // 整格越过可用右边界 ⇒ 跳过（理由同 `draw_query_cells_by_width`）
+            if cell_left >= text_right {
+                continue;
+            }
+            let cell_right = (cell_left + pitch).min(text_right);
+            if cell_right <= cell_left {
+                continue;
+            }
             let mut tr = RECT {
                 left: cell_left,
                 top: rect.top,
-                right: cell_left + pitch,
+                right: cell_right,
                 bottom: rect.bottom,
             };
             let mut cellu = units[start..start + len].to_vec();
@@ -1593,6 +1634,142 @@ impl GdiBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 🔴 超长查询文本**不得画进徽标区域**（2026-12-05 用户反馈）。
+    ///
+    /// # 这条测试守护什么
+    ///
+    /// 用户截图：搜索模式下输入几十个字符，文字直接压在右侧放大镜徽标上。
+    /// 根因是文字以**整个查询区**中心为轴展开，右侧越过徽标位置，
+    /// 而 GDI 裁剪只到白框边缘 ⇒ 字画到徽标底下那块像素。
+    ///
+    /// # 做法
+    ///
+    /// 用真实的 `draw_query_cells_by_width` 往离屏 DIB 上画一串超长文本，
+    /// 然后逐像素检查「徽标包围盒内是否出现了文字色」。
+    /// 这是**实测像素**，不是读代码推断。
+    #[test]
+    #[cfg(windows)]
+    fn long_query_text_never_paints_into_badge_area() {
+        use crate::badge::BadgePaint;
+        use crate::geometry;
+        use windows::Win32::Graphics::Gdi::{
+            CreateCompatibleBitmap, GetDIBits, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
+        };
+
+        unsafe {
+            let screen = GetDC(None);
+            assert!(!screen.0.is_null(), "GetDC 失败");
+            let dc = CreateCompatibleDC(Some(screen));
+            assert!(!dc.0.is_null(), "CreateCompatibleDC 失败");
+
+            // 925×200 的查询区（125% 下用户的真实窗口宽）
+            const W: i32 = 925;
+            const H: i32 = 200;
+            let dpi = 120.0;
+            let bmp = CreateCompatibleBitmap(screen, W, H);
+            let old_bmp = SelectObject(dc, HGDIOBJ(bmp.0));
+
+            // 白底 + 黑字：任何非白像素都来自文字
+            let white = CreateSolidBrush(COLORREF(0x00FF_FFFF));
+            let whole = RECT {
+                left: 0,
+                top: 0,
+                right: W,
+                bottom: H,
+            };
+            FillRect(dc, &whole, white);
+
+            let font = create_test_font(geometry::search_font_height_px(dpi));
+            let prev_font = SelectObject(dc, HGDIOBJ(font.0));
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, COLORREF(0x0000_0000));
+
+            // 🔴 必须**真正超出**查询区宽，否则用例没有区分力（实测 40 个 's'
+            //    只有 480px，而查询区宽 841px —— 根本碰不到徽标，测试会假绿）。
+            //    取 200 个：约 2400px，远超 841px，修复前必然压到徽标上。
+            let text: String = "s".repeat(200);
+            let units: Vec<u16> = text.encode_utf16().collect();
+            let cells: Vec<(usize, usize)> = (0..units.len()).map(|i| (i, 1)).collect();
+            let inset = geometry::band_inset_px(dpi);
+            let rect = RECT {
+                left: inset,
+                top: 0,
+                right: W - inset,
+                bottom: H,
+            };
+            // 🔴 负向对照（临时）：故意用未修复的行为 —— 文字区到白框边缘。
+            //    测试必须变红，否则说明它抓不到缺陷。
+            // 🔴 修复后的行为：有徽标时文字区截止到徽标左缘之前。
+            let text_right = geometry::query_text_right_px(rect.right, true, dpi);
+            GdiBackend::draw_query_cells_by_width(dc, &units, &cells, &rect, text_right, dpi);
+            let _ = GdiFlush();
+
+            // 徽标包围盒（外扩 2px 容差，覆盖 AA）
+            let (bx, by) = geometry::badge_origin_px(W, H, dpi);
+            let size = geometry::badge_size_px(dpi);
+            let badge = BadgePaint::magnifier(
+                bx as f64,
+                by as f64,
+                size as f64,
+                geometry::badge_stroke_px(dpi),
+            );
+            let (x0, y0) = (badge.bx0 - 2, badge.by0 - 2);
+            let (x1, y1) = (badge.bx1 + 2, badge.by1 + 2);
+
+            // 逐像素读回
+            let mut bmi = BITMAPINFO::default();
+            bmi.bmiHeader.biSize = core::mem::size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = W;
+            bmi.bmiHeader.biHeight = -H; // top-down
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = 0;
+            let mut buf = vec![0u8; (W * H * 4) as usize];
+            let got = GetDIBits(
+                dc,
+                bmp,
+                0,
+                H as u32,
+                Some(buf.as_mut_ptr() as *mut core::ffi::c_void),
+                &mut bmi,
+                DIB_RGB_COLORS,
+            );
+            assert_eq!(got, H, "GetDIBits 读回失败");
+
+            let mut painted = 0usize;
+            let mut sample = String::new();
+            for y in y0.max(0)..y1.min(H) {
+                for x in x0.max(0)..x1.min(W) {
+                    let o = ((y * W + x) * 4) as usize;
+                    let (b, g, r) = (buf[o], buf[o + 1], buf[o + 2]);
+                    // 白底 (255,255,255) 之外都算画到了东西
+                    if r < 200 || g < 200 || b < 200 {
+                        painted += 1;
+                        if sample.len() < 120 {
+                            sample.push_str(&format!("({x},{y})={r},{g},{b} "));
+                        }
+                    }
+                }
+            }
+
+            // 清理
+            SelectObject(dc, prev_font);
+            SelectObject(dc, old_bmp);
+            let _ = DeleteObject(font.into());
+            let _ = DeleteObject(white.into());
+            let _ = DeleteObject(bmp.into());
+            let _ = DeleteDC(dc);
+            ReleaseDC(None, screen);
+
+            assert_eq!(
+                painted, 0,
+                "🔴 徽标包围盒 ({x0},{y0})-({x1},{y1}) 内有 {painted} 个像素被文字画到；\n\
+                 文字右边界 text_right={text_right}，徽标左缘 badge_left={bx}\n\
+                 样例: {sample}"
+            );
+        }
+    }
 
     /// 🔴 **分段绘制的核心正确性**: 各段宽度之和必须约等于整串宽度。
     ///

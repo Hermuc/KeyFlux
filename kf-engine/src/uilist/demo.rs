@@ -290,7 +290,13 @@ mod tests {
             m.active_tab = i;
             counts.push((m.tabs[i].id.clone(), m.visible_indices().len()));
         }
-        let get = |id: &str| counts.iter().find(|(k, _)| k == id).map(|(_, v)| *v).unwrap();
+        let get = |id: &str| {
+            counts
+                .iter()
+                .find(|(k, _)| k == id)
+                .map(|(_, v)| *v)
+                .unwrap()
+        };
         assert_eq!(get("all"), 8, "全部应 8 行");
         assert_eq!(get("image"), 2, "图像应 2 行 png");
         assert_eq!(get("file"), 8, "文件应 8 行（含 png）");

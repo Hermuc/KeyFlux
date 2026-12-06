@@ -65,11 +65,7 @@ fn send(req: &HttpRequest) -> HttpOutcome {
         let rb = add_headers(agent.get(&req.url), &req.headers, false);
         rb.call()
     } else {
-        let rb = add_headers(
-            agent.post(&req.url),
-            &req.headers,
-            !has_ct,
-        );
+        let rb = add_headers(agent.post(&req.url), &req.headers, !has_ct);
         rb.send(req.body.clone())
     };
     let mut response = match sent {
@@ -138,9 +134,7 @@ mod tests {
     /// 而这里能守住的是「有人把 max_redirects 改回默认 10」这种回归。
     #[test]
     fn agent_config_disables_redirects() {
-        let config = ureq::Agent::config_builder()
-            .max_redirects(0)
-            .build();
+        let config = ureq::Agent::config_builder().max_redirects(0).build();
         assert_eq!(
             config.max_redirects(),
             0,

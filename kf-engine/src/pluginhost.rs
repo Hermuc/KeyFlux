@@ -847,6 +847,7 @@ pub fn load_all(
     //    它的回调仍留在表里，触发时会调到一个已失效的 RegistryKey。
     //    见 luahost::clear_query_callbacks 的文档。
     crate::luahost::clear_query_callbacks();
+    crate::luahost::clear_select_callbacks();
     crate::luahost::clear_plugin_action_keywords();
     crate::luahost::clear_policy_callbacks();
     // 取词回调同理：插件重载后旧 RegistryKey 失效，不清会让 drain 调到野指针。
@@ -854,6 +855,8 @@ pub fn load_all(
     crate::luahost::clear_http_callbacks();
     // 翻译窗口的重译回调同理：插件重载后旧 RegistryKey 失效。
     crate::luahost::clear_translate_retry_cbs();
+    // 选中变化回调（kf.suggest.on_select）同理 —— 不清会让预览窗去调失效的 RegistryKey。
+    crate::luahost::clear_select_callbacks();
     // 🔴 动作的 kf 表映射同理要清（见 LuaHost::clear_plugin_kf 的文档）。
     //    Lua 实例是懒创建的：还没建过就无需清理。
     if let Some(lua) = &host.lua {
