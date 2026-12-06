@@ -186,13 +186,13 @@ pub(crate) fn run_qs_overlay_test() {
             // 🔴 写标记文件供外部抓屏同步：
             //    单纯 sleep 无法与外部脚本对齐（谁先谁后不确定），
             //    标记文件出现 = 浮层已经在屏幕上。
-            let _ = std::fs::write(
-                "D:\\PortableApps\\_Temp\\qs_overlay_ready.flag",
-                format!("{} {} {} {}", p.x, p.y, p.w, p.h),
-            );
+            // 用 temp_dir() 而非硬编码盘符：外部抓屏脚本按同名文件等待，
+            // 路径在哪不重要，能跨机器跑才重要。
+            let flag = std::env::temp_dir().join("qs_overlay_ready.flag");
+            let _ = std::fs::write(&flag, format!("{} {} {} {}", p.x, p.y, p.w, p.h));
             println!("  浮层保持显示 6 秒供截图...");
             std::thread::sleep(std::time::Duration::from_millis(6000));
-            let _ = std::fs::remove_file("D:\\PortableApps\\_Temp\\qs_overlay_ready.flag");
+            let _ = std::fs::remove_file(&flag);
             ow.hide();
             println!("=== 自检结束 ===");
         }

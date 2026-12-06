@@ -687,13 +687,34 @@ fn send_ctrl_v() -> bool {
     sent == inputs.len() as u32
 }
 
+/// 调试日志：**只在环境变量开启时**写文件。
+///
+/// # 🔴 曾经的问题（2026-12-06 排查发现）
+///
+/// 原实现硬编码 `D:\PortableApps\_Temp\clip-debug.log`，且**没有开关**：
+///
+/// 1. 本机每次用剪贴板都在写文件（实测累积 1175 B），release 版也照写；
+/// 2. 换台机器后父目录不存在 ⇒ `OpenOptions` 返回 Err ⇒ 静默跳过，
+///    排查问题时「日志看起来没输出」，实际是路径写不进去。
+///
+/// # 现在的写法
+///
+/// 与 `previewwin::window::pv_dbg` 保持一致（同项目内两种实现分叉过，
+/// 新写的对了、旧的没回头改，这里是补齐）：
+///
+/// - 路径用 `std::env::temp_dir()`，不假设任何盘符；
+/// - 用 `KF_CLIP_DEBUG` 环境变量开关，未设置时**立即返回**，零开销。
+///
+/// 用法：`set KF_CLIP_DEBUG=1` 后启动引擎。
 pub(crate) fn dbg_log(msg: &str) {
-    use std::io::Write;
-    let path = std::path::Path::new(r"D:\PortableApps\_Temp\clip-debug.log");
+    use std::io::Write as _;
+    if std::env::var("KF_CLIP_DEBUG").is_err() {
+        return;
+    }
     if let Ok(mut f) = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
-        .open(path)
+        .open(std::env::temp_dir().join("kf-clip-debug.log"))
     {
         let _ = writeln!(f, "{msg}");
     }
