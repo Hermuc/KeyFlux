@@ -51,3 +51,10 @@ pub fn close() {
 pub fn is_visible() -> bool {
     window::is_visible()
 }
+
+/// 钩子侧按键处理（见 `window::hook_key`）。
+///
+/// 返回 `true` = 已消费，调用方应吞掉该键。
+pub fn hook_key(vk: u16, down: bool) -> bool {
+    window::hook_key(vk, down)
+}

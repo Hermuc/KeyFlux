@@ -481,6 +481,17 @@ mod win_impl {
                     //    见 `is_key_down` 的文档（`GetAsyncKeyState` 实测恒为 false）。
                     set_key_down(vk, down);
 
+                    // ── 预览窗按键转发（2026-12-06）
+                    //
+                    // 预览窗是 WS_EX_NOACTIVATE，永远不是前台，它的 WM_KEYDOWN
+                    // 永不触发（实测前台窗口 != 预览窗）。所以翻页键只能在这里接。
+                    //
+                    // 放在看门狗**之前**：PageUp/PageDown 与 Esc 无冲突，
+                    // 而 Esc 不在这里消费（hook_key 对它返回 false）。
+                    if super::previewwin::hook_key(vk, down) {
+                        return LRESULT(1); // 吞掉，不传给系统
+                    }
+
                     // ── 看门狗：Esc 按住超过阈值 → 直接退出进程（系统自动卸载钩子）
                     //
                     // 🔴 这是「键盘被自己的钩子锁死」的唯一逃生通道。

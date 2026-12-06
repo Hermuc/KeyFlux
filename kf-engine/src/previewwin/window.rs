@@ -13,16 +13,17 @@
 use std::sync::Mutex;
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetWindowLongPtrW, LoadCursorW,
-    PostQuitMessage, RegisterClassW, SetWindowLongPtrW, SetWindowPos, ShowWindow, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, SWP_NOACTIVATE, SWP_NOZORDER, SW_SHOWNOACTIVATE,
-    WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetWindowLongPtrW,
+    GetWindowRect, LoadCursorW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, IDC_ARROW, SWP_NOACTIVATE, SWP_NOSIZE,
+    SWP_NOZORDER, SW_SHOWNOACTIVATE, WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use super::content;
@@ -41,7 +42,11 @@ struct State {
     scroll_first: usize,
     dark: bool,
     place: Placement,
-    dragging: bool,
+    /// 拖动状态：按下时的鼠标屏幕坐标 + 当时的窗口左上角。
+    ///
+    /// `None` = 未在拖动。用「起始锚点 + 累计位移」而不是「上一帧增量」，
+    /// 避免累计误差（快速拖动时 `WM_MOUSEMOVE` 会丢帧）。
+    dragging: Option<((i32, i32), (i32, i32))>,
     /// 系统预览处理器（PDF 等）。`None` = 当前内容不需要/无法用 COM 渲染。
     handler: Option<super::handler::ActiveHandler>,
 }
@@ -154,7 +159,7 @@ pub fn show_or_update(path: &str, is_folder: bool, box_rect: Option<(i32, i32, i
         scroll_first: 0,
         dark,
         place,
-        dragging: false,
+        dragging: None,
         handler: None,
     });
 
@@ -399,26 +404,48 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 LRESULT(0)
             }
             WM_LBUTTONDOWN => {
+                // 🔴 必须取**屏幕坐标**做锚点（GetCursorPos），不能用 lParam。
+                //
+                // lParam 是**客户区**坐标，拖动时窗口在动，客户区原点跟着动，
+                // 用它算位移会形成正反馈（窗口越拖越快）。
                 if let Some(st) = state_of(hwnd) {
-                    st.dragging = true;
+                    let mut p = POINT::default();
+                    if GetCursorPos(&mut p).is_ok() {
+                        let mut rc = RECT::default();
+                        let _ = GetWindowRect(hwnd, &mut rc);
+                        st.dragging = Some(((p.x, p.y), (rc.left, rc.top)));
+                    }
                 }
                 let _ = SetCapture(hwnd);
                 LRESULT(0)
             }
             WM_MOUSEMOVE => {
                 if let Some(st) = state_of(hwnd) {
-                    if st.dragging {
-                        // 让用户可以拖走预览窗（自建窗的一大好处：位置完全由用户/我们控制）
-                        let x = (lp.0 & 0xFFFF) as i16 as i32;
-                        let y = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
-                        let _ = (x, y);
+                    if let Some(((sx, sy), (wx, wy))) = st.dragging {
+                        let mut p = POINT::default();
+                        if GetCursorPos(&mut p).is_ok() {
+                            let nx = wx + (p.x - sx);
+                            let ny = wy + (p.y - sy);
+                            let _ = SetWindowPos(
+                                hwnd,
+                                None,
+                                nx,
+                                ny,
+                                0,
+                                0,
+                                SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+                            );
+                            // 同步 place，避免后续 WM_PAINT 用旧尺寸
+                            st.place.x = nx;
+                            st.place.y = ny;
+                        }
                     }
                 }
                 LRESULT(0)
             }
             WM_LBUTTONUP => {
                 if let Some(st) = state_of(hwnd) {
-                    st.dragging = false;
+                    st.dragging = None;
                 }
                 let _ = ReleaseCapture();
                 LRESULT(0)
@@ -440,6 +467,83 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
+}
+
+/// 钩子侧按键处理：预览窗可见时接管翻页键。
+///
+/// # 为什么必须在钩子里
+///
+/// 预览窗是 `WS_EX_NOACTIVATE`（不抢焦点是硬需求），永远不是前台窗口，
+/// 因此它的 `WM_KEYDOWN` **永远不会被触发** —— 实测前台窗口 != 预览窗，
+/// 那段处理是死代码。
+///
+/// 引擎本来就有 `WH_KEYBOARD_LL` 全局钩子，在这里判断并转发是最小改动。
+///
+/// # 返回
+///
+/// `true` = 已消费，钩子应吞掉这个键（不再传给系统）。
+///
+/// # 🔴 不能吞 Esc
+///
+/// Esc 是命令框自己的关闭键（`APP_CANCEL`）。这里返回 false 让事件继续，
+/// 由命令框处理 —— 它会连带关闭预览窗。
+///
+/// # 安全性
+///
+/// 钩子回调有 300ms 硬超时（`LowLevelHooksTimeout`），所以这里：
+/// - 只读一个原子量判断窗口是否存在；
+/// - 不分配、不加锁、不做 `EnumWindows`。
+pub fn hook_key(vk: u16, down: bool) -> bool {
+    if !down {
+        return false;
+    }
+    // 快速路径：窗口不存在就立刻返回（绝大多数按键走这条）
+    let h = { *PREVIEW_HWND.lock().unwrap_or_else(|e| e.into_inner()) };
+    if h == 0 {
+        return false;
+    }
+    let hwnd = HWND(h as *mut std::ffi::c_void);
+
+    const VK_NEXT: u16 = 0x22; // PageDown
+    const VK_PRIOR: u16 = 0x21; // PageUp
+    const VK_HOME: u16 = 0x24;
+    const VK_END: u16 = 0x23;
+
+    let action = match vk {
+        VK_NEXT => 1,
+        VK_PRIOR => -1,
+        VK_HOME => i32::MIN, // 标记：跳到首
+        VK_END => i32::MAX,  // 标记：跳到尾
+        _ => return false,
+    };
+
+    // SAFETY: hwnd 来自本模块创建；state_of 只读指针。
+    unsafe {
+        if let Some(st) = state_of(hwnd) {
+            let total = item_count(&st.content);
+            let vis = layout::visible_lines(
+                st.place.h,
+                super::theme::METRICS.header_h,
+                super::theme::METRICS.pad,
+                super::theme::METRICS.line_h,
+            );
+            let next = match action {
+                i32::MIN => 0usize,
+                i32::MAX => total.saturating_sub(vis),
+                d => {
+                    let cur = st.scroll_first as i32 + d * (vis as i32).max(1);
+                    cur.max(0) as usize
+                }
+            };
+            let clamped = layout::clamp_first(next, total, vis);
+            if clamped != st.scroll_first {
+                st.scroll_first = clamped;
+                let _ = InvalidateRect(Some(hwnd), None, false);
+            }
+            return true; // 已消费
+        }
+    }
+    false
 }
 
 fn item_count(c: &PreviewContent) -> usize {
