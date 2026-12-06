@@ -18,8 +18,33 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
-/// Go `behaviors.BuiltinActionIDs`：内置基础动作保留 ID 集（逐字搬运）。
-pub const BUILTIN_ACTION_IDS: [&str; 10] = [
+/// 内置基础动作的保留 ID 集。
+///
+/// # 历史
+///
+/// 前 10 个是 Go `behaviors.BuiltinActionIDs` 的逐字搬运（2026-10-06 Go 退役时冻结）。
+///
+/// # 为什么要加 `translate`
+///
+/// `bin/behaviors/translate/behavior.json` 声明 `entry.action = "translate"`，
+/// 而引擎侧 `kf-core/src/selectedaction.rs:568` 早已实现该分支。
+/// 白名单漏同步的后果是**该行为包被静默拒绝加载**：
+///
+/// ```text
+/// errors: ["translate: 行为「translate」的 entry.action \"translate\" 不是内置基础动作或插件动作引用"]
+/// ```
+///
+/// 这条错误只在 `GET /api/behaviors` 的 `errors` 字段里出现，UI 不会红屏，
+/// 所以从 2026-12-05 引入一直没被发现 —— 直到 api-parity 重录基线时
+/// 我注意到「基线里居然有一条错误」，才挖出来。
+///
+/// # 加新内置动作时
+///
+/// 三处必须同时改，缺一处就静默失效：
+/// 1. 本白名单（服务端校验）
+/// 2. `kf-core/src/selectedaction.rs` 的执行分支（引擎）
+/// 3. `bin/behaviors/<id>/behavior.json`（行为包声明）
+pub const BUILTIN_ACTION_IDS: [&str; 11] = [
     "open_url",
     "open_path",
     "open_folder",
@@ -30,6 +55,8 @@ pub const BUILTIN_ACTION_IDS: [&str; 10] = [
     "send_keys",
     "script",
     "copy",
+    // 2026-12-06 补：划词翻译（引擎侧早已实现，此前白名单漏同步）
+    "translate",
 ];
 
 #[derive(Debug, Clone, Default, Deserialize)]
