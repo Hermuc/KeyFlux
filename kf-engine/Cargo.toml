@@ -66,6 +66,9 @@ windows = { version = "=0.62.2", features = [
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_Shell",
+    # IInitializeWithFile：系统预览处理器按文件初始化（自建预览窗用，
+    # 见 previewwin/handler.rs）。只是打开已有依赖的 feature，不新增 crate。
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
     # WinEvent 钩子：QuickLook 预览窗一显示就收到 EVENT_OBJECT_SHOW，
     # 赶在用户看清它停在屏幕中央之前完成摆位（见 previewwin/extern_preview.rs）。

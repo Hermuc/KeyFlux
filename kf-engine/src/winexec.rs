@@ -1076,11 +1076,6 @@ pub fn close_process_and_wait(name: &str, timeout_ms: u64) -> bool {
 ///
 /// 返回 `None` 表示枚举本身失败（拿不到快照），与「没有匹配进程」（`Some(vec![])`）
 /// 区分开。
-/// [`pids_by_name`] 的公开版本，供 `previewwin::extern_preview` 找 QuickLook 进程。
-pub(crate) fn pids_by_name_pub(name: &str) -> Option<Vec<u32>> {
-    pids_by_name(name)
-}
-
 fn pids_by_name(name: &str) -> Option<Vec<u32>> {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Diagnostics::ToolHelp::{

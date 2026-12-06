@@ -117,6 +117,7 @@ pub mod runpolicy;
 pub mod sadispatch;
 pub mod sahandlers;
 pub mod samenu;
+pub mod preview;
 pub mod sampleplay;
 pub mod scripthost;
 pub mod selectedaction;

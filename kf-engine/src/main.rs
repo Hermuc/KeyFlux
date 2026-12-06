@@ -1943,25 +1943,24 @@ fn main() {
             std::process::exit(uilist::demo::run(hold));
         }
 
-        // 外部预览器（QuickLook）的验收入口。
+        // 自建预览窗的验收入口（2026-12-06 改版，原 --external-demo）。
         //
-        // 用法：`kf-engine --external-demo <文件> [--hold]`
-        // 验证「预约 → 防抖 → 启动 → 关闭」整条链路。
+        // 用法：`kf-engine --preview-demo <文件> [--hold]`
         //
         // 🔴 与 `--lua-run` 同理：不装钩子、不读配置、不碰单实例锁，
         //    主引擎常驻时也要能起得来。
-        if let Some(path) = arg_value(&early_args, "--external-demo") {
+        if let Some(path) = arg_value(&early_args, "--preview-demo") {
             let hold = early_args.iter().any(|a| a == "--hold");
-            std::process::exit(run_external_demo(&path, hold));
+            std::process::exit(run_preview_demo(&path, hold));
         }
 
-        // 单进程内连续切换多个文件（验证窗口复用）。
-        // 用法：--external-multi <f1> <f2> <f3> ...
-        if early_args.iter().any(|a| a == "--external-multi") {
+        // 单进程内连续切换多个文件（验证窗口复用与位置稳定）。
+        // 用法：--preview-multi <f1> <f2> <f3> ...
+        if early_args.iter().any(|a| a == "--preview-multi") {
             let hold = early_args.iter().any(|a| a == "--hold");
             let pos = early_args
                 .iter()
-                .position(|a| a == "--external-multi")
+                .position(|a| a == "--preview-multi")
                 .unwrap();
             let paths: Vec<String> = early_args
                 .iter()
@@ -1969,7 +1968,7 @@ fn main() {
                 .filter(|a| !a.starts_with("--"))
                 .cloned()
                 .collect();
-            std::process::exit(run_external_multi(&paths, hold));
+            std::process::exit(run_preview_multi(&paths, hold));
         }
 
         // 直接跑一个 Lua 脚本（独立进程，用于端到端验证插件）。
@@ -4075,9 +4074,8 @@ fn main() {
         }
         // 选中项变化 → 插件 on_select（延迟派发，见 esearchcmd::mark_select_pending）。
         crate::esearchcmd::pump_pending_select();
-        // 外部预览器（QuickLook）的防抖派发：连按 ↓ 时只在停下 300ms 后启动一次。
-        // 🔴 必须在主循环 —— Lua 侧没有定时器，`kf.now()` 只到秒。
-        crate::previewwin::extern_preview::pump();
+        // 自建预览窗不需要主循环 pump（2026-12-06 改版）：
+        // 内容在 `kf.ui.preview` 调用时同步加载，窗口由自己的消息循环驱动。
         for text in crate::tiptqueue::take() {
             let mut last = LAST_LUA_TIP.lock().unwrap_or_else(|e| e.into_inner());
             if last.as_deref() == Some(text.as_str()) {
@@ -4947,20 +4945,26 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
 ///
 /// 给全权限（`--lua-run` 是开发工具，不是生产路径）。生产路径的权限
 /// 由 `plugin.json` 的 `permissions` 决定。
-/// `--external-demo` 的实现：验证外部预览器的完整链路。
+/// `--preview-demo` 的实现：验证自建预览窗。
 ///
-/// 刻意**模拟连按 ↓**（连续 schedule 3 次），验证防抖真的只启动一次。
-/// `--external-multi`：在**同一个进程内**连续切换多个文件，验证窗口复用。
+/// # 用法
 ///
-/// 这是真实使用场景：用户按 ↓ 划过 N 个文件，引擎是一个常驻进程。
-/// `--external-demo` 每次起一个新进程，测不出复用（进程退出时
-/// QuickLook 也被清理）。
-fn run_external_multi(paths: &[String], hold: bool) -> i32 {
-    use crate::previewwin::extern_preview;
-
-    // 🔴 release 版是 `windows_subsystem = "windows"`，stdout 被丢弃。
-    //    诊断必须写文件（这个坑本项目已经踩过一次，见 DESIGN-FILE-PREVIEW）。
-    let log_path = std::env::temp_dir().join("kf-multi-result.txt");
+/// ```text
+/// kf-engine --preview-demo <文件或文件夹> [--hold]
+/// kf-engine --preview-multi <f1> <f2> ...   # 连续切换，验证窗口复用
+/// ```
+///
+/// # 为什么写文件而不是 println
+///
+/// release 版是 `windows_subsystem = "windows"`，stdout 被丢弃。
+/// 诊断必须落盘（这个坑本项目已踩过一次）。
+///
+/// # 为什么 hold 期间要跑消息循环
+///
+/// 窗口的 WM_PAINT 由消息循环驱动。裸 `sleep` 会让窗口画不出来，
+/// 测出「一片白」的假象。真实引擎主循环每 5ms 一轮，这里必须模拟。
+fn run_preview_multi(paths: &[String], hold: bool) -> i32 {
+    let log_path = std::env::temp_dir().join("kf-preview-result.txt");
     let mut out = String::new();
     macro_rules! say {
         ($($a:tt)*) => {
@@ -4969,93 +4973,83 @@ fn run_external_multi(paths: &[String], hold: bool) -> i32 {
         };
     }
 
-    say!("QuickLook 路径: {:?}", extern_preview::quicklook_path());
+    say!("自建预览窗自检：{} 个路径", paths.len());
+    say!("窗口类: {}", crate::previewwin::window::CLASS_NAME);
 
     for (i, path) in paths.iter().enumerate() {
+        let is_folder = std::path::Path::new(path).is_dir();
+        let kind = kf_core::preview::classify(path, is_folder);
         say!("--- 第 {i} 个: {path}");
-        extern_preview::schedule(path);
+        say!("    classify => {kind:?}");
 
-        // 固定跑 3 秒，**不以 `is_placed()` 作为退出条件**。
-        //
-        // 🔴 `is_placed()` 只表示「某个窗口已摆到目标位置」，不表示
-        //    「本轮的新内容已经显示」。实测：`schedule` 重置 PLACED 后，
-        //    `place_window_once` 很快就用**旧窗口**的尺寸摆好并置位，
-        //    此时循环 break，新内容还没切换 —— 测出来「标题永远不变」的假象。
-        // 6 秒：QuickLook 冷启动实测 4.5 秒才出窗，3 秒等不到。
-        //
-        // 🔴 pump 间隔必须是 **5ms**（与生产主循环一致），不能是 20ms。
-        //    实测 20ms 间隔时「窗口可见 → 摆到右侧」延迟 **75ms**（约 4.5 帧，
-        //    用户能看清闪动）。主循环是 5ms，这里必须对齐才能测出真实表现。
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(6000);
+        crate::previewwin::preview(path, is_folder);
+
+        // 跑 2 秒消息循环（让 WM_PAINT 发生）
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
         while std::time::Instant::now() < deadline {
-            extern_preview::pump();
+            pump_messages_once();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        say!("  已摆好: {}", extern_preview::is_placed());
+        say!("    可见: {}", crate::previewwin::is_visible());
     }
 
     if hold {
-        say!("等 6 秒供观察（期间持续 pump，模拟真实主循环）…");
-        // 🔴 等待期间**必须继续 pump**（2026-12-07 修正）。
-        //
-        // 之前这里是裸 `sleep(6)`：窗口在冷启动 4.5 秒后出现，而那时
-        // 循环已经睡了 —— 没人去摆它，于是窗口永远停在屏幕中央。
-        // 真实主循环每 5ms 都调 pump，测试工具必须模拟这一点。
-        let end = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        say!("等 10 秒供观察…");
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
         while std::time::Instant::now() < end {
-            extern_preview::pump();
+            pump_messages_once();
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
-        say!("  结束时已摆好: {}", extern_preview::is_placed());
+        say!("结束时可见: {}", crate::previewwin::is_visible());
     }
 
     let _ = std::fs::write(&log_path, out);
     0
 }
 
-fn run_external_demo(path: &str, hold: bool) -> i32 {
-    use crate::previewwin::extern_preview;
+/// `--preview-demo`：单文件预览，验证贴位与渲染。
+fn run_preview_demo(path: &str, hold: bool) -> i32 {
+    println!("=== 自建预览窗自检 ===");
+    let is_folder = std::path::Path::new(path).is_dir();
+    let kind = kf_core::preview::classify(path, is_folder);
+    println!("  path   : {path}");
+    println!("  folder : {is_folder}");
+    println!("  kind   : {kind:?}");
 
-    println!("QuickLook 路径: {:?}", extern_preview::quicklook_path());
+    crate::previewwin::preview(path, is_folder);
 
-    // 模拟用户连按 3 次 ↓（每次都是不同项，但只该启动最后一次）
-    for i in 0..3 {
-        extern_preview::schedule(path);
-        println!("  schedule #{i}");
-        std::thread::sleep(std::time::Duration::from_millis(80));
-    }
-
-    // 模拟主循环 pump（每 20ms 一轮）
-    //
-    // 🔴 循环必须持续到**窗口摆好**为止，不能拿到 fired 就退出：
-    //    QuickLook 冷启动要 1-3 秒才出窗，那时 `pump` 早已返回。
-    //    主循环里会一直重试，demo 也必须模拟这一点，否则验证不到定位。
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
-    let mut fired = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(2000);
     while std::time::Instant::now() < deadline {
-        if let Some(p) = extern_preview::pump() {
-            if fired.is_none() {
-                println!("  pump 触发: {p}");
-                fired = Some(p);
-            }
-        }
-        if extern_preview::is_placed() {
-            println!("  位置已摆好");
-            break;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(20));
+        pump_messages_once();
+        std::thread::sleep(std::time::Duration::from_millis(5));
     }
-    println!("pump 结果: {fired:?}");
+    println!("  可见   : {}", crate::previewwin::is_visible());
 
     if hold {
         println!("等 10 秒供截图…");
-        std::thread::sleep(std::time::Duration::from_secs(10));
-        println!("调用 close_quicklook_preview…");
-        let n = crate::winexec::close_quicklook_preview();
-        println!("关闭了 {n} 个窗口");
-        std::thread::sleep(std::time::Duration::from_millis(800));
+        let end = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < end {
+            pump_messages_once();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        crate::previewwin::close();
     }
     0
+}
+
+/// 抽一次本线程的消息队列（自检用）。
+fn pump_messages_once() {
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
+    };
+    let mut msg = MSG::default();
+    // SAFETY: 标准消息泵；msg 是本栈帧局部值。
+    unsafe {
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
 }
 
 fn run_lua_script(path: &str) -> i32 {

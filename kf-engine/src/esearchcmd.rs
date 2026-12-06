@@ -137,14 +137,11 @@ pub(crate) fn esearch_begin() {
         *g = Some(s);
     }
 
-    // 🔴 进入搜索模式就预热 QuickLook（2026-12-06）。
+    // 进入搜索模式不再需要预热外部预览器（2026-12-06 自建窗改版）。
     //
-    // 冷启动实测 4.5 秒才出窗。用户按触发键进搜索后还要打字，
-    // 到第一次按 ↓ 通常有几秒 —— 这段时间足够它起来。
-    //
-    // 放在这里而不是 `schedule`：`schedule` 与 `launch` 只隔 300ms，
-    // 两条 ShellExecute 挤在一起会让 QuickLook 弹多实例提示窗。
-    crate::previewwin::extern_preview::warm_up();
+    // 旧方案要预热 QuickLook（冷启动实测 4.5 秒才出窗）。自建窗没有
+    // 跨进程冷启动：窗口类已在引擎进程里注册，首次 `CreateWindowExW`
+    // 是毫秒级。预热反而会让用户进搜索就看到一个空窗。
 }
 
 /// 会话结束时调用。

@@ -1,35 +1,53 @@
-//! 文件预览：外部预览器（QuickLook）。
+//! 文件预览：自建独立窗口。
 //!
-//! # 🔴 引擎不自绘预览窗（用户明确要求 2026-12-06）
+//! # 为什么不再用 QuickLook（2026-12-06 用户决定）
 //!
-//! 「通过 quicklook 的窗口来实现预览，不要自绘的」
+//! 旧方案把预览交给外部 QuickLook，遇到三个无法在外部解决的缺陷
+//! （详见 `docs/PREVIEW-DEFECT-AND-FIX.md`）：
 //!
-//! 本模块最初叫 `previewwin`，含七个文件：自绘窗（model/layout/theme/
-//! paint/window）+ 内容加载（content）+ 外部预览器（extern_preview）。
-//! 自绘部分已全部移除 —— 不是留着不用，是删掉。
+//! 1. 位置被 QuickLook 的 `PositionWindow` 覆盖；
+//! 2. 防抖 900ms 导致有效率仅 6.6%；
+//! 3. `Switch` 换内容后必然漂移（R 分支重算）。
 //!
-//! 留下的只有 [`extern_preview`]：预约 + 防抖 + 启动 QuickLook + **摆位置** + 关闭。
+//! 自建窗由我们自己 `SetWindowPos`，三个问题从根上消失。
 //!
-//! # 窗口位置
+//! # 分层
 //!
-//! QuickLook 默认把窗放在屏幕中央，会盖住命令框。所以启动后由主循环
-//! 把它摆到**命令框右侧**（`place_beside_box`）：左缘贴命令框右缘 + 8px、
-//! 顶部对齐、右侧不够宽时退到左侧。实测命令框 `(497,300)-(1422,500)` 时
-//! QuickLook 落在 `(1430,300)`，不重叠。
+//! | 文件 | 职责 | 碰 Win32 |
+//! |---|---|---|
+//! | `model.rs` | 内容枚举 | 否 |
+//! | `theme.rs` | 配色 | 是（读注册表） |
+//! | `layout.rs` | 几何纯函数 | 否 |
+//! | `content.rs` | 读文件/列目录 | 是（文件系统） |
+//! | `wic.rs` | 图片解码 | 是（COM） |
+//! | `paint.rs` | GDI 绘制 | 是 |
+//! | `handler.rs` | 系统预览处理器 | 是（COM） |
+//! | `window.rs` | 窗口与消息循环 | 是 |
 //!
-//! # 为什么自绘方案被否决
-//!
-//! 1. **统一**：预览就该是 QuickLook 的样子，不是引擎模仿的样子。
-//! 2. **闪跳**：两套窗口视觉与交互都不同。用户在列表里上下移动时，
-//!    选中项跨类型就会来回换窗口 —— 从自绘窗跳到 QuickLook 再跳回来。
-//!    全部走 QuickLook 后窗口只有一个，内容原地换。
-//!
-//! # 实测（2026-12-06）QuickLook 三种类型都支持
-//!
-//! | 类型 | 结果 |
-//! |---|---|
-//! | 文本 CONTRACTS.md | 1252×792 窗，正常渲染 |
-//! | 图片 icon.png | 500×362 窗，标题带 `256×256: icon.png` |
-//! | 文件夹 previewwin/ | 569×258 窗，列出目录项 |
+//! 纯逻辑判定在 `kf_core::preview`（零 Win32，可跨平台单测）。
 
-pub mod extern_preview;
+pub mod content;
+pub mod handler;
+pub mod layout;
+pub mod model;
+pub mod paint;
+pub mod theme;
+pub mod wic;
+pub mod window;
+
+/// 显示或更新预览（供引擎与插件桥调用）。
+pub fn preview(path: &str, is_folder: bool) {
+    let box_rect =
+        crate::commandbox::command_box_rect().map(|r| (r.left, r.top, r.right, r.bottom));
+    window::show_or_update(path, is_folder, box_rect);
+}
+
+/// 关闭预览窗。
+pub fn close() {
+    window::close();
+}
+
+/// 预览窗是否可见。
+pub fn is_visible() -> bool {
+    window::is_visible()
+}

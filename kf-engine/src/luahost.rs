@@ -641,22 +641,24 @@ impl LuaHost {
         crate::uilist::api::install(&self.lua, &ui, allowed_uilist)
             .map_err(|e| LuaError::Sandbox(format!("挂载 kf.ui.list 失败: {e}")))?;
 
-        // ── kf.ui.preview：文件预览（交给 QuickLook）─────────────
+        // ── kf.ui.preview：文件预览（自建独立窗口）─────────────
         //
-        // # 🔴 引擎不自绘（用户明确要求 2026-12-06）
+        // # 2026-12-06 改版：不再调用 QuickLook
         //
-        // 「通过 quicklook 的窗口来实现预览，不要自绘的」
+        // 旧方案把预览交给外部 QuickLook，有三个无法在外部解决的缺陷
+        // （位置被覆盖 / 防抖有效率 6.6% / Switch 后漂移，详见
+        // `docs/PREVIEW-DEFECT-AND-FIX.md`）。用户决定改为自建窗。
         //
-        // 第一版做过自绘窗（GDI 双缓冲、行号、滚动条），按扩展名分流。
-        // 已全部移除 —— 见 `previewwin/mod.rs` 顶部记录的否决理由。
+        // # 参数
         //
-        // # 只有一个 kind
+        // `path` 必需；`kind` 保留兼容（旧调用点传 `"external"`），
+        // 但**不再有语义** —— 用哪种渲染由引擎按扩展名决定
+        // （`kf_core::preview::classify`）。
         //
-        // `external`：预约一次 QuickLook 预览。**不立即启动** ——
-        // 防抖在引擎主循环（Lua 没有定时器，`kf.now()` 只到秒）。
+        // # 为什么保留 `kind` 而不删
         //
-        // 保留 `kind` 参数而不是删掉，是为了让旧调用点得到明确的
-        // 「未知 kind」日志，而不是静默失效。
+        // 删掉会让旧插件调用直接报「未知参数」错误。保留并忽略，
+        // 旧插件无需改动即可获得新预览。
         //
         // 权限同 kf.ui.list（Config）：能弹浮层的插件必须显式申请。
         let allowed_preview = api.has(kf_core::apibridge::Namespace::Config);
@@ -680,19 +682,15 @@ impl LuaHost {
                     .flatten()
                     .unwrap_or_default();
 
-                if kind != "external" {
-                    crate::hooklog::push(format!(
-                        "    · [lua skip] ui.preview: 只支持 kind=\"external\"（引擎不自绘），收到 {kind:?}"
-                    ));
-                    return Ok(false);
-                }
+                // kind 仅作兼容保留，不再参与判定（见上方注释）。
+                let _ = kind;
                 if path.trim().is_empty() {
-                    crate::hooklog::push(
-                        "    · [lua skip] ui.preview: kind=external 需要 path".to_string(),
-                    );
+                    crate::hooklog::push("    · [lua skip] ui.preview: 需要 path".to_string());
                     return Ok(false);
                 }
-                crate::previewwin::extern_preview::schedule(&path);
+                // 文件夹判定由引擎自己看文件系统，不信任插件传入
+                let is_folder = std::path::Path::new(&path).is_dir();
+                crate::previewwin::preview(&path, is_folder);
                 Ok(true)
             })
             .map_err(|e| LuaError::Sandbox(format!("创建 kf.ui.preview 失败: {e}")))?;
@@ -702,9 +700,8 @@ impl LuaHost {
         let ui_preview_close = self
             .lua
             .create_function(|_lua, ()| {
-                // 撤掉排队的外部预览，并关掉已显示的 QuickLook 窗。
-                crate::previewwin::extern_preview::cancel();
-                crate::winexec::close_quicklook_preview();
+                // 关掉自建预览窗（不再需要清理 QuickLook）。
+                crate::previewwin::close();
                 Ok(true)
             })
             .map_err(|e| LuaError::Sandbox(format!("创建 kf.ui.preview_close 失败: {e}")))?;
