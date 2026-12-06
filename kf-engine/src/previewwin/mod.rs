@@ -43,10 +43,15 @@ pub mod window;
 /// 门必须设在**弹窗之前**：弹出来再说「不支持」本身就是干扰，
 /// 用户要的是「别弹」。
 ///
-/// # 两道判据
+/// # 三道判据（全部在弹窗**之前**）
 ///
-/// 1. `kf_core::preview::looks_like_fs_path` —— 纯字符串，排除协议/相对路径
-/// 2. 文件系统上真实存在 —— 不存在的路径没有可预览的内容
+/// 1. `looks_like_fs_path` —— 纯字符串，排除协议/虚拟命名空间/相对路径
+/// 2. 文件系统上真实存在
+/// 3. **扩展名在常见白名单内**（`classify` 不给 `None`）
+///
+/// 第 3 道是用户 2026-12-06 的要求：「预览窗口应仅在常见的扩展名时才出现」。
+/// 没有它的话，`.xyz` / `.db` / `.bin` 会弹出窗口然后显示一句
+/// 「系统未注册处理器」—— 那正是要避免的无意义干扰。
 pub fn preview(path: &str, is_folder: bool) -> bool {
     if !kf_core::preview::looks_like_fs_path(path) {
         crate::hooklog::push(format!("  · [preview skip] 非文件系统路径: {path}"));
@@ -55,6 +60,12 @@ pub fn preview(path: &str, is_folder: bool) -> bool {
     let p = std::path::Path::new(path);
     if !p.exists() {
         crate::hooklog::push(format!("  · [preview skip] 路径不存在: {path}"));
+        return false;
+    }
+    // 罕见/未知扩展名不预览（classify 返回 None）
+    let kind = kf_core::preview::classify(path, is_folder);
+    if kind == kf_core::preview::PreviewKind::None {
+        crate::hooklog::push(format!("  · [preview skip] 非常见格式，不预览: {path}"));
         return false;
     }
 

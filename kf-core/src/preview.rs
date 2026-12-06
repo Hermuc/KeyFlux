@@ -77,6 +77,50 @@ const IMAGE_EXTS: &[&str] = &[
     "png", "jpg", "jpeg", "bmp", "gif", "webp", "ico", "tif", "tiff",
 ];
 
+/// 可能由系统预览处理器渲染的**常见**扩展名。
+///
+/// # 为什么是白名单而不是「有扩展名就试」
+///
+/// 上一版把所有非文本非图片的扩展名都归为 `External`，于是 `.xyz`、
+/// `.db`、`.bin`、`.tmp` 这些也会弹出预览窗 —— 弹出来是一句「系统未注册
+/// 处理器」，纯属干扰。
+///
+/// # 本机实测（2026-12-06）
+///
+/// 注册表里 `ShellEx\{8895b1c6-...}` 登记了 30 个扩展名，但
+/// **只有 3 个真正可用**（`.pdf` / `.3mf` / `.contact`），其余 27 个的
+/// CLSID 键不存在（Office/WPS 卸载残留）。
+///
+/// 所以这份白名单的定位是：**常见的、装了对应阅读器后就能预览的**格式。
+/// 真正能不能预览由 `previewwin::handler` 在运行时再查一次注册表决定 ——
+/// 查不到就显示元信息，不再尝试。
+///
+/// 刻意**不收**的：`.exe` `.dll` `.sys`（可执行文件，预览无意义且有风险）、
+/// `.db` `.sqlite`（二进制数据库，得专门解析）、`.bin` `.dat` `.tmp`
+/// （无明确语义）、`.lnk`（快捷方式，指向的目标才该预览）。
+const EXTERNAL_EXTS: &[&str] = &[
+    // 文档
+    "pdf", "xps", "oxps", "epub", "mobi", "djvu",
+    // Office（装了 Office/WPS 后其预览处理器才存在）
+    "doc", "docx", "docm", "dot", "dotx", "xls", "xlsx", "xlsm", "xlt", "xltx", "ppt",
+    "pptx", "pptm", "pot", "potx", "vsd", "vsdx", "one", "msg", "eml",
+    // 音视频（装了对应解码器/扩展后可用）
+    "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "mp3", "wav", "flac", "aac",
+    "m4a", "ogg", "wma",
+    // 压缩包与光盘映像
+    "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso",
+    // 三维模型（本机 .3mf 实测可用）
+    "3mf", "stl", "obj", "fbx", "gltf", "glb",
+    // 字体
+    "ttf", "otf", "ttc", "woff", "woff2",
+    // 设计/工程
+    "psd", "ai", "sketch", "fig", "dwg", "dxf",
+    // 联系人/日历（本机 .contact 实测可用）
+    "contact", "vcf", "ics",
+    // 网页（可预览渲染结果）
+    "mht", "mhtml",
+];
+
 /// 无扩展名但通常是文本的文件名（小写）。
 const TEXT_FILENAMES: &[&str] = &[
     "dockerfile",
@@ -194,13 +238,17 @@ pub fn looks_like_fs_path(path: &str) -> bool {
 /// 1. 文件夹 → `Folder`
 /// 2. 已知文本扩展名 / 已知文本文件名 → `Text`
 /// 3. 已知图片扩展名 → `Image`
-/// 4. 其他有扩展名的 → `External`（交给系统处理器，可能没有）
-/// 5. 无扩展名 → `None`
+/// 4. **常见**的二进制格式（`EXTERNAL_EXTS` 白名单）→ `External`
+/// 5. 其余（罕见扩展名、无扩展名）→ `None`，**完全不弹预览窗**
 ///
-/// # 为什么无扩展名归 None 而不是 External
+/// # 为什么罕见扩展名归 None
 ///
-/// 无扩展名的文件系统处理器几乎必然没有。让它走 `External` 会
-/// 每次尝试创建 COM 对象再失败，日志被噪声淹没。直接显示元信息更诚实。
+/// 用户要求「预览窗口应仅在常见的扩展名时才出现」。给未知扩展名走
+/// `External` 的后果是：弹出窗口，里面写一句「系统未注册处理器」——
+/// 用户看到的是一次无意义的干扰。
+///
+/// `None` 的含义是「不预览」，调用方据此**根本不弹窗**（见
+/// `previewwin::preview` 的判定门）。
 pub fn classify(path: &str, is_folder: bool) -> PreviewKind {
     if is_folder {
         return PreviewKind::Folder;
@@ -215,8 +263,15 @@ pub fn classify(path: &str, is_folder: bool) -> PreviewKind {
                 PreviewKind::Text
             } else if IMAGE_EXTS.contains(&ext.as_str()) {
                 PreviewKind::Image
-            } else {
+            } else if EXTERNAL_EXTS.contains(&ext.as_str()) {
                 PreviewKind::External
+            } else {
+                // 罕见/未知扩展名不预览。
+                //
+                // 上一版这里直接给 External，于是 .xyz / .db / .bin 也会
+                // 弹窗 —— 弹出来只是一句「系统未注册处理器」，纯属干扰。
+                // 用户要求：「预览窗口应仅在常见的扩展名时才出现」。
+                PreviewKind::None
             }
         }
         None => PreviewKind::None,
@@ -485,6 +540,71 @@ mod tests {
     fn empty_and_whitespace_rejected() {
         assert!(!looks_like_fs_path(""));
         assert!(!looks_like_fs_path("   "));
+    }
+
+
+    // ── 常见扩展名白名单 ────────────────────────────────────────
+
+    /// 白名单内的二进制格式应判为 External。
+    #[test]
+    fn common_binary_exts_go_external() {
+        for p in [
+            "a.pdf",
+            "a.docx",
+            "a.xlsx",
+            "a.pptx",
+            "a.mp4",
+            "a.mp3",
+            "a.zip",
+            "a.7z",
+            "a.ttf",
+            "a.3mf",
+            "a.psd",
+        ] {
+            assert_eq!(classify(p, false), PreviewKind::External, "{p} 是常见格式，应允许预览");
+        }
+    }
+
+    /// 🔴 核心回归：罕见/未知扩展名必须判为 None（不弹窗）。
+    ///
+    /// 用户原话：「预览窗口应仅在常见的扩展名时才出现」。
+    /// 上一版任何有扩展名的都走 External，这些全都会弹窗。
+    #[test]
+    fn rare_extensions_do_not_preview() {
+        for p in [
+            "a.xyz",
+            "a.db",
+            "a.sqlite",
+            "a.bin",
+            "a.dat",
+            "a.tmp",
+            "a.unknownext",
+            "a.qwertyuiop",
+        ] {
+            assert_eq!(
+                classify(p, false),
+                PreviewKind::None,
+                "{p} 是罕见扩展名，不该弹预览窗"
+            );
+        }
+    }
+
+    /// 可执行文件刻意不在白名单：预览无意义且有风险。
+    #[test]
+    fn executables_never_preview() {
+        for p in ["a.exe", "a.dll", "a.sys", "a.msi", "a.scr", "a.bat", "a.cmd", "a.ps1"] {
+            // ps1/bat/cmd 属文本（可读内容），exe/dll/sys/msi 属 None
+            let k = classify(p, false);
+            assert_ne!(k, PreviewKind::External, "{p} 不该走外部预览");
+        }
+    }
+
+    /// 白名单不能被大小写绕开。
+    #[test]
+    fn extension_matching_is_case_insensitive() {
+        assert_eq!(classify("a.PDF", false), PreviewKind::External);
+        assert_eq!(classify("a.DocX", false), PreviewKind::External);
+        assert_eq!(classify("a.XYZ", false), PreviewKind::None);
     }
 
 }
