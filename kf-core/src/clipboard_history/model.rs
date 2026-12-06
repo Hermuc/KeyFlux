@@ -304,7 +304,8 @@ mod compat_tests {
     /// `#[serde(default)]` 只处理「字段缺失」，**不处理「值不认识」**。
     #[test]
     fn unknown_sub_degrades_not_fails() {
-        let future = r#"{"seq":4,"text":"x","kind":"text","sub":"qrcode","bytes":1,"created":4000}"#;
+        let future =
+            r#"{"seq":4,"text":"x","kind":"text","sub":"qrcode","bytes":1,"created":4000}"#;
         let it: ClipItem = serde_json::from_str(future).expect("未知 sub 不应导致整行失败");
         assert_eq!(it.sub, Some(SubKind::Unknown));
         assert_eq!(it.text, "x");
@@ -316,7 +317,8 @@ mod compat_tests {
     /// → 新版本再也认不出它是图片。一次「打开旧版本又关掉」就永久丢类型。
     #[test]
     fn unknown_kind_is_not_serialized() {
-        let future = r#"{"seq":1,"text":"keep","kind":"image","sub":"qrcode","bytes":7,"created":100}"#;
+        let future =
+            r#"{"seq":1,"text":"keep","kind":"image","sub":"qrcode","bytes":7,"created":100}"#;
         let it: ClipItem = serde_json::from_str(future).unwrap();
         let back = serde_json::to_string(&it).unwrap();
         assert!(back.contains("keep"), "文本必须保留");
@@ -330,6 +332,9 @@ mod compat_tests {
         let normal = r#"{"seq":6,"text":"z","kind":"text","sub":"url","bytes":1,"created":6000}"#;
         let it: ClipItem = serde_json::from_str(normal).unwrap();
         let back = serde_json::to_string(&it).unwrap();
-        assert!(back.contains("\"sub\":\"url\""), "正常 sub 必须保留：{back}");
+        assert!(
+            back.contains("\"sub\":\"url\""),
+            "正常 sub 必须保留：{back}"
+        );
     }
 }

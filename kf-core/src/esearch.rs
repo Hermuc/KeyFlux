@@ -963,7 +963,10 @@ mod tests {
             1,
             "检索词只能出现一次：{a:?}"
         );
-        assert!(!a[..a.len() - 1].contains(&"-- -setup".to_string()), "检索词之前不得有它");
+        assert!(
+            !a[..a.len() - 1].contains(&"-- -setup".to_string()),
+            "检索词之前不得有它"
+        );
 
         let b = build_es_args(100, None, "普通词");
         assert_eq!(b.last().unwrap(), "普通词");

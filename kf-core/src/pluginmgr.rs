@@ -480,8 +480,8 @@ impl PluginManager {
             }
         }
 
-        let api = ApiView::new(&permissions, id.clone())
-            .with_http_hosts(manifest.http_hosts.clone());
+        let api =
+            ApiView::new(&permissions, id.clone()).with_http_hosts(manifest.http_hosts.clone());
         self.plugins.insert(id.clone(), PluginRecord { entry, api });
 
         // 成功路径不写日志（见模块文档）。事件总线是观察层，发不出也不影响注册结果。

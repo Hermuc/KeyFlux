@@ -24,7 +24,11 @@ pub fn contains_secret(text: &str) -> bool {
     if v.is_empty() {
         return false;
     }
-    has_private_key_block(v) || has_prefixed_token(v) || has_aws_access_key(v) || has_jwt(v) || has_labeled_secret(v)
+    has_private_key_block(v)
+        || has_prefixed_token(v)
+        || has_aws_access_key(v)
+        || has_jwt(v)
+        || has_labeled_secret(v)
 }
 
 /// PEM / OpenSSH 私钥块。
@@ -61,7 +65,12 @@ fn has_prefixed_token(text: &str) -> bool {
         }
     }
     // *_token_<>=24>：api_token_ / access_token_ / refresh_token_ / secret_token_
-    for label in ["api_token_", "access_token_", "refresh_token_", "secret_token_"] {
+    for label in [
+        "api_token_",
+        "access_token_",
+        "refresh_token_",
+        "secret_token_",
+    ] {
         if has_prefix_with_run(text, label, 24) {
             return true;
         }
@@ -96,7 +105,9 @@ fn has_aws_access_key(text: &str) -> bool {
             let after = &text[abs + 4..];
             let run: String = after.chars().take(16).collect();
             let ok = run.chars().count() == 16
-                && run.chars().all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
+                && run
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
             if ok {
                 // 第 17 位必须是边界（非字母数字），避免命中更长的标识符
                 let next = after.chars().nth(16);
@@ -120,7 +131,10 @@ fn has_jwt(text: &str) -> bool {
         if parts.len() == 3
             && parts[0].starts_with("eyJ")
             && parts.iter().all(|p| p.len() >= 8)
-            && parts.iter().all(|p| p.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+            && parts.iter().all(|p| {
+                p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+            })
         {
             return true;
         }
@@ -177,7 +191,9 @@ fn value_after_label(rest: &str) -> bool {
     let tail = tail.trim_start_matches(['"', '\'']);
     let run = tail
         .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | '+' | '/' | '=' | '-'))
+        .take_while(|c| {
+            c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '~' | '+' | '/' | '=' | '-')
+        })
         .count();
     run >= 24
 }
@@ -200,7 +216,10 @@ mod tests {
         assert!(contains_secret(&format!("github_pat_{}", "A".repeat(40))));
         assert!(contains_secret(&format!("sk-{}", "b".repeat(32))));
         assert!(contains_secret(&format!("xoxb-{}", "1".repeat(20))));
-        assert!(!contains_secret(&format!("ghp_{}", "a".repeat(10))), "长度不足不报");
+        assert!(
+            !contains_secret(&format!("ghp_{}", "a".repeat(10))),
+            "长度不足不报"
+        );
     }
 
     #[test]
@@ -214,13 +233,17 @@ mod tests {
 
     #[test]
     fn jwt_detected() {
-        assert!(contains_secret("eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop"));
+        assert!(contains_secret(
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.abcdefghijklmnop"
+        ));
         assert!(!contains_secret("eyJhbGci.only.two"), "段数不足");
     }
 
     #[test]
     fn labeled_secret_detected() {
-        assert!(contains_secret("{\"api_key\": \"abcdefghijklmnopqrstuvwx\"}"));
+        assert!(contains_secret(
+            "{\"api_key\": \"abcdefghijklmnopqrstuvwx\"}"
+        ));
         assert!(contains_secret("secret_key=abcdefghijklmnopqrstuvwx"));
         assert!(!contains_secret("api_key: short"));
     }

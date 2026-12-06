@@ -256,7 +256,10 @@ pub fn build_request(
     }
     let len = text.chars().count();
     if len > cfg.max_chars {
-        return Err(TranslateError::TextTooLong { len, max: cfg.max_chars });
+        return Err(TranslateError::TextTooLong {
+            len,
+            max: cfg.max_chars,
+        });
     }
     if !is_configured(cfg) {
         return Err(TranslateError::NotConfigured);
@@ -349,10 +352,7 @@ fn build_openai(c: &OpenAiConfig, text: &str) -> HttpRequest {
     .to_string();
     HttpRequest {
         url,
-        headers: vec![(
-            "Authorization".to_string(),
-            format!("Bearer {}", c.api_key),
-        )],
+        headers: vec![("Authorization".to_string(), format!("Bearer {}", c.api_key))],
         body,
         content_type: "application/json".to_string(),
     }
@@ -377,7 +377,10 @@ pub fn parse_response(provider: Provider, body: &str) -> Result<String, Translat
             if let Some(code) = v.get("error_code").and_then(Value::as_str) {
                 if code != "0" {
                     let msg = v.get("error_msg").and_then(Value::as_str).unwrap_or("");
-                    return Err(TranslateError::Api { code: code.to_string(), message: msg.to_string() });
+                    return Err(TranslateError::Api {
+                        code: code.to_string(),
+                        message: msg.to_string(),
+                    });
                 }
             }
             let arr = v
@@ -401,7 +404,10 @@ pub fn parse_response(provider: Provider, body: &str) -> Result<String, Translat
         Provider::Youdao => {
             if let Some(code) = v.get("errorCode").and_then(Value::as_str) {
                 if code != "0" {
-                    return Err(TranslateError::Api { code: code.to_string(), message: String::new() });
+                    return Err(TranslateError::Api {
+                        code: code.to_string(),
+                        message: String::new(),
+                    });
                 }
             }
             let arr = v
@@ -488,7 +494,9 @@ mod tests {
     fn caiyun_cfg() -> TranslateConfig {
         TranslateConfig {
             provider: Provider::Caiyun,
-            caiyun: CaiyunConfig { token: "tk".to_string() },
+            caiyun: CaiyunConfig {
+                token: "tk".to_string(),
+            },
             ..Default::default()
         }
     }
@@ -518,7 +526,10 @@ mod tests {
     #[test]
     fn baidu_request_shape() {
         let req = build_request(&baidu_cfg(), "hello world", "1", 0).unwrap();
-        assert_eq!(req.url, "https://fanyi-api.baidu.com/api/trans/vip/translate");
+        assert_eq!(
+            req.url,
+            "https://fanyi-api.baidu.com/api/trans/vip/translate"
+        );
         assert_eq!(req.content_type, "application/x-www-form-urlencoded");
         assert!(req.body.contains("q=hello%20world"), "{}", req.body);
         assert!(req.body.contains("from=auto"));
@@ -528,7 +539,10 @@ mod tests {
     #[test]
     fn caiyun_request_shape() {
         let req = build_request(&caiyun_cfg(), "hello", "1", 0).unwrap();
-        assert_eq!(req.url, "https://api.interpreter.caiyunai.com/v1/translator");
+        assert_eq!(
+            req.url,
+            "https://api.interpreter.caiyunai.com/v1/translator"
+        );
         assert_eq!(req.content_type, "application/json");
         assert_eq!(req.headers[0].0, "x-authorization");
         assert_eq!(req.headers[0].1, "token tk");
@@ -541,7 +555,10 @@ mod tests {
     fn youdao_truncate_rule() {
         assert_eq!(truncate_youdao("short"), "short");
         // 恰好 20 字符：不截断
-        assert_eq!(truncate_youdao("0123456789abcdefghij"), "0123456789abcdefghij");
+        assert_eq!(
+            truncate_youdao("0123456789abcdefghij"),
+            "0123456789abcdefghij"
+        );
         // 25 字符：前 10 + 长度 + 后 10
         let q = "0123456789abcdefghijKLMNO"; // 10 + 10 + 5 = 25
         assert_eq!(truncate_youdao(q), "012345678925fghijKLMNO");
@@ -555,7 +572,14 @@ mod tests {
         assert!(req.body.contains("curtime=1700000000"));
         assert!(req.body.contains("to=zh-CHS"));
         // 签名是 64 位十六进制
-        let sign = req.body.split("sign=").nth(1).unwrap().split('&').next().unwrap();
+        let sign = req
+            .body
+            .split("sign=")
+            .nth(1)
+            .unwrap()
+            .split('&')
+            .next()
+            .unwrap();
         assert_eq!(sign.len(), 64, "sign={sign}");
     }
 
@@ -601,7 +625,10 @@ mod tests {
 
     #[test]
     fn empty_and_too_long_are_rejected() {
-        assert_eq!(build_request(&baidu_cfg(), "   ", "1", 0), Err(TranslateError::Empty));
+        assert_eq!(
+            build_request(&baidu_cfg(), "   ", "1", 0),
+            Err(TranslateError::Empty)
+        );
         let long = "a".repeat(10);
         let mut cfg = baidu_cfg();
         cfg.max_chars = 5;
@@ -613,8 +640,14 @@ mod tests {
 
     #[test]
     fn missing_credentials_is_not_configured() {
-        let cfg = TranslateConfig { provider: Provider::Baidu, ..Default::default() };
-        assert_eq!(build_request(&cfg, "hello", "1", 0), Err(TranslateError::NotConfigured));
+        let cfg = TranslateConfig {
+            provider: Provider::Baidu,
+            ..Default::default()
+        };
+        assert_eq!(
+            build_request(&cfg, "hello", "1", 0),
+            Err(TranslateError::NotConfigured)
+        );
     }
 
     #[test]
@@ -642,7 +675,10 @@ mod tests {
     #[test]
     fn openai_response_parses_content() {
         let body = r#"{"choices":[{"message":{"role":"assistant","content":"你好，世界"}}]}"#;
-        assert_eq!(parse_response(Provider::OpenAi, body).unwrap(), "你好，世界");
+        assert_eq!(
+            parse_response(Provider::OpenAi, body).unwrap(),
+            "你好，世界"
+        );
     }
 
     #[test]
@@ -684,7 +720,8 @@ mod tests {
 
     #[test]
     fn parse_config_reads_all_fields() {
-        let v: Value = serde_json::from_str(r#"{
+        let v: Value = serde_json::from_str(
+            r#"{
             "translate": {
                 "provider": "caiyun",
                 "maxChars": 3000,
@@ -693,7 +730,9 @@ mod tests {
                 "caiyun": {"token": "t"},
                 "youdao": {"appKey": "ak", "appSecret": "as"}
             }
-        }"#).unwrap();
+        }"#,
+        )
+        .unwrap();
         let cfg = parse_config(&v).unwrap();
         assert_eq!(cfg.provider, Provider::Caiyun);
         assert_eq!(cfg.max_chars, 3000);

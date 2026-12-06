@@ -74,7 +74,6 @@ pub fn is_noise_name(name: &str) -> bool {
     NOISE_DIRS.iter().any(|n| lower == *n)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;

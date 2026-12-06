@@ -54,7 +54,14 @@ pub fn filter<'a>(items: &'a [ClipItem], keyword: &str) -> Vec<&'a ClipItem> {
 mod tests {
     use super::*;
 
-    fn item(seq: u64, text: &str, created: i64, updated: i64, count: u32, pinned: bool) -> ClipItem {
+    fn item(
+        seq: u64,
+        text: &str,
+        created: i64,
+        updated: i64,
+        count: u32,
+        pinned: bool,
+    ) -> ClipItem {
         let mut it = ClipItem::new(seq, text, created);
         it.updated = updated;
         it.count = count;

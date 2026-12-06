@@ -455,8 +455,16 @@ fn atomic_replace(src: &Path, dst: &Path) -> io::Result<()> {
         MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH,
     };
 
-    let src_w: Vec<u16> = src.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
-    let dst_w: Vec<u16> = dst.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+    let src_w: Vec<u16> = src
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
     let ok = unsafe {
         MoveFileExW(
             PCWSTR(src_w.as_ptr()),
@@ -603,7 +611,11 @@ mod tests {
     #[test]
     fn corrupt_file_is_quarantined() {
         let t = TempDir::new("corrupt");
-        fs::write(t.path().join(HISTORY_FILE), "not json\nnot json\nnot json\n").unwrap();
+        fs::write(
+            t.path().join(HISTORY_FILE),
+            "not json\nnot json\nnot json\n",
+        )
+        .unwrap();
         let s = ClipStore::open(t.path()).unwrap();
         assert!(s.is_empty(), "整文件损坏应从空开始");
         let backups: Vec<_> = fs::read_dir(t.path())
@@ -760,7 +772,11 @@ mod tests {
     fn load_keeps_existing_bytes() {
         let t = TempDir::new("keep-bytes");
         let path = t.path().join(HISTORY_FILE);
-        fs::write(&path, r#"{"seq":1,"text":"abc","bytes":999,"created":1000}"#).unwrap();
+        fs::write(
+            &path,
+            r#"{"seq":1,"text":"abc","bytes":999,"created":1000}"#,
+        )
+        .unwrap();
 
         let s = ClipStore::open(t.path()).unwrap();
         assert_eq!(s.items()[0].bytes, 999, "非零值不应被重算覆盖");
