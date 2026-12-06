@@ -30,10 +30,38 @@ pub mod wic;
 pub mod window;
 
 /// 显示或更新预览（供引擎与插件桥调用）。
-pub fn preview(path: &str, is_folder: bool) {
+///
+/// # 返回
+///
+/// `true` = 已弹出预览；`false` = 该目标不值得预览，**没有弹窗**。
+///
+/// # 为什么在这里设门
+///
+/// 搜索结果的 `path` 不保证是文件 —— `ms-settings:`、`shell:`、
+/// `steam://`、URL、裸命令、不存在的路径都会传进来（实测全部会弹窗）。
+///
+/// 门必须设在**弹窗之前**：弹出来再说「不支持」本身就是干扰，
+/// 用户要的是「别弹」。
+///
+/// # 两道判据
+///
+/// 1. `kf_core::preview::looks_like_fs_path` —— 纯字符串，排除协议/相对路径
+/// 2. 文件系统上真实存在 —— 不存在的路径没有可预览的内容
+pub fn preview(path: &str, is_folder: bool) -> bool {
+    if !kf_core::preview::looks_like_fs_path(path) {
+        crate::hooklog::push(format!("  · [preview skip] 非文件系统路径: {path}"));
+        return false;
+    }
+    let p = std::path::Path::new(path);
+    if !p.exists() {
+        crate::hooklog::push(format!("  · [preview skip] 路径不存在: {path}"));
+        return false;
+    }
+
     let box_rect =
         crate::commandbox::command_box_rect().map(|r| (r.left, r.top, r.right, r.bottom));
     window::show_or_update(path, is_folder, box_rect);
+    true
 }
 
 /// 关闭预览窗。

@@ -118,6 +118,75 @@ fn name_of(path: &str) -> String {
         .to_ascii_lowercase()
 }
 
+/// 是否值得为这个目标弹出预览窗。
+///
+/// # 为什么需要这道门
+///
+/// 搜索结果的 `path` 字段**不保证是文件系统路径**。实测（2026-12-06）
+/// 当前实现会对下列全部弹窗：
+///
+/// | 目标 | 弹窗 | 有预览意义 |
+/// |---|---|---|
+/// | `ms-settings:` / `ms-settings:display` | 是 | 否：系统设置 |
+/// | `shell:AppsFolder` | 是 | 否：虚拟文件夹 |
+/// | `steam://run/730` | 是 | 否：协议 |
+/// | `https://example.com` | 是 | 否：URL |
+/// | `calc.exe`（裸命令） | 是 | 否：不是路径 |
+/// | `D:\no\such\file.txt` | 是 | 否：不存在 |
+///
+/// 用户原话：「预览框不应该在任何情况下都能弹出，像系统设置之类的，
+/// 预览没有意义」。所以判定必须发生在**弹窗之前** —— 弹出本身就已经
+/// 是干扰，弹出来再说「不支持」并不解决问题。
+///
+/// # 判据
+///
+/// 只认**绝对的文件系统路径**：
+///
+/// 1. 排除协议（`ms-settings:`、`steam://`、`https://`…）
+/// 2. 排除虚拟 shell 命名空间（`shell:`、`::{GUID}`）
+/// 3. 必须是盘符绝对路径（`X:\` / `X:/`）或 UNC（`\\server\share`）
+///
+/// 本函数**只做字符串判定**，不碰文件系统（保持可跨平台单测）。
+/// 「是否真实存在」由调用方查。
+pub fn looks_like_fs_path(path: &str) -> bool {
+    let p = path.trim();
+    if p.is_empty() {
+        return false;
+    }
+
+    // 1. 协议：`ms-settings:`、`steam://`、`https://`、`mailto:` …
+    //
+    //    判据：冒号前是纯字母数字，且**不是**「单字母盘符 + 分隔符」。
+    //    这样 `D:\a.txt` 不会被误判为协议。
+    if let Some(colon) = p.find(':') {
+        let head = &p[..colon];
+        let after = p[colon + 1..].chars().next();
+        let head_ok = !head.is_empty()
+            && head
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '+' || c == '-' || c == '.');
+        // 盘符：单字母 + 紧跟分隔符 → 是路径，不是协议
+        let is_drive = head.len() == 1 && matches!(after, Some('\\') | Some('/'));
+        if head_ok && !is_drive {
+            return false;
+        }
+    }
+
+    // 2. 虚拟 shell 命名空间
+    if p.starts_with("::") {
+        return false;
+    }
+
+    // 3. 绝对路径
+    let bytes = p.as_bytes();
+    let is_drive_abs = bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/');
+    let is_unc = p.starts_with("\\\\");
+    is_drive_abs || is_unc
+}
+
 /// 判定该用哪种预览方式。
 ///
 /// # 优先级
@@ -352,4 +421,70 @@ mod tests {
         .collect();
         assert!(kinds.len() >= 4, "classify 必须能产出多种结果（实际 {} 种）", kinds.len());
     }
+
+    // ── looks_like_fs_path：只认真实文件系统路径 ──────────────────
+
+    #[test]
+    fn rejects_system_settings_protocols() {
+        for p in [
+            "ms-settings:",
+            "ms-settings:display",
+            "ms-settings:windowsupdate",
+            "shell:AppsFolder",
+            "shell:startup",
+        ] {
+            assert!(!looks_like_fs_path(p), "{p} 是系统设置/虚拟命名空间，不该预览");
+        }
+    }
+
+    #[test]
+    fn rejects_urls_and_custom_protocols() {
+        for p in [
+            "https://example.com",
+            "http://localhost:8080/a",
+            "steam://run/730",
+            "mailto:a@b.c",
+            "ftp://x/y",
+        ] {
+            assert!(!looks_like_fs_path(p), "{p} 是 URL/协议，不该预览");
+        }
+    }
+
+    #[test]
+    fn rejects_relative_and_bare_commands() {
+        for p in ["calc.exe", "notepad", "shortcuts\\x.lnk", "..\\a.txt", "a\\b.txt"] {
+            assert!(!looks_like_fs_path(p), "{p} 不是绝对路径，不该预览");
+        }
+    }
+
+    #[test]
+    fn accepts_absolute_windows_paths() {
+        for p in [
+            r"D:\Repos\KeyFlux-source\readme.md",
+            r"C:\Windows\notepad.exe",
+            "D:/PortableApps/x.txt",
+            r"\\server\share\a.txt",
+        ] {
+            assert!(looks_like_fs_path(p), "{p} 是绝对路径，应该允许预览");
+        }
+    }
+
+    /// 负向对照：盘符不能被当成协议。
+    ///
+    /// 这条是核心陷阱 —— 盘符后面也有冒号，如果协议判定写成
+    /// 「有冒号就是协议」，所有 Windows 路径都会被拒绝。
+    #[test]
+    fn drive_letter_is_not_a_scheme() {
+        assert!(looks_like_fs_path(r"C:\a.txt"));
+        assert!(looks_like_fs_path(r"Z:\"));
+        // 但单字母 + 无分隔符仍是协议（理论上少见，防误判）
+        assert!(!looks_like_fs_path("c:relative"));
+    }
+
+    #[test]
+    fn empty_and_whitespace_rejected() {
+        assert!(!looks_like_fs_path(""));
+        assert!(!looks_like_fs_path("   "));
+    }
+
 }

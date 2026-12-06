@@ -684,8 +684,8 @@ impl LuaHost {
                 }
                 // 文件夹判定由引擎自己看文件系统，不信任插件传入
                 let is_folder = std::path::Path::new(&path).is_dir();
-                crate::previewwin::preview(&path, is_folder);
-                Ok(true)
+                // 返回 false = 该目标不值得预览（系统设置/协议/不存在），没有弹窗
+                Ok(crate::previewwin::preview(&path, is_folder))
             })
             .map_err(|e| LuaError::Sandbox(format!("创建 kf.ui.preview 失败: {e}")))?;
         ui.set("preview", ui_preview)
