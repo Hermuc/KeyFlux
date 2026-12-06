@@ -321,3 +321,279 @@ Start-ScheduledTask -TaskName KeyFlux
 - **Switch 后的短暂漂移**（见 4.x 节）：内容尺寸剧变时 QuickLook 会「保持中心点」
   缩放，短暂偏离右侧，几秒后收敛。属 QuickLook 内部行为。
 - **快速滑动时仍会丢中间项**：QuickLook 管道 838ms/次的硬上限，非 KeyFlux 可控。
+
+---
+
+# 附录 A：自查与深调研（2026-12-06 第二轮）
+
+## A.1 自查：上一轮有两处结论不成立
+
+### ❌ 幻觉 1：「生产日志已确认摆到 (1430,300)」
+
+上一轮我把日志里 922 次「窗已摆到 (1430,300)」当成修复生效的证据。**这是错的**：
+
+| 检查 | 结果 |
+|---|---|
+| 新引擎启动段（从 `Everything 搜索就绪` 起）行数 | 仅 32 行 |
+| 该段内预览活动 | **0 次** |
+| 旧引擎段出现同样日志文本 | **927 次** |
+
+日志文本无法区分新旧引擎 —— 我引用的是旧引擎留下的历史记录。
+
+### ❌ 幻觉 2：端到端验证「做不下去」的真实原因
+
+我上一轮说「端到端操作不方便自动化」，但没查清原因。实测原因：
+
+```text
+当前 PowerShell 完整性: 非管理员（Medium）
+命令框完整性        : High（计划任务启动）
+PostMessage(0x401)  : 返回 False, lastError=5 (拒绝访问)
+```
+
+**UIPI 阻断**：普通权限进程无法向高权限窗口发消息。
+所以我根本没触发过搜索，生产段自然没有预览活动。
+
+### ✅ 仍然成立的证据
+
+`--external-demo` 的 A/B 实测有效，因为：
+
+| 项 | 生产 | --external-demo |
+|---|---|---|
+| pump 循环间隔 | 5ms（`main.rs:4115`） | 5ms |
+| 调用链 | schedule → pump → place_window_once | 同 |
+| 跑的是哪个 exe | 生产 exe | **新编译的 exe** |
+
+两者走同一份代码、同一节奏，只有入口不同。
+
+### ❌ 幻觉 3：旧设计文档的「插件拿不到完整路径」
+
+`DESIGN-FILE-PREVIEW.md:26` 断言「插件能拿到选中项的完整路径 → 不成立」。
+**该结论已过期**：`esearchcmd.rs:326` 现在优先从 `suggest_row` 取，
+`SuggestRow` 直接带 `path` 字段。插件确实能拿到完整路径了。
+
+### ❌ 幻觉 4：插件日志措辞是假的
+
+`plugins/examples/everything_search/main.lua:56` 打印：
+
+```lua
+kf.log("文件预览已注册：on_select 跟随选中项，文本/图片/文件夹内嵌，其余交外部预览器")
+```
+
+但 `preview.lua:67` 实际是 `kf.ui.preview({ kind = "external", ... })` —— **一律外部**。
+「内嵌」二字与事实不符（引擎的自绘窗已被删除）。**这是误导性日志，应修正。**
+
+---
+
+## A.2 深调研：存在比我们更好的解法
+
+### 发现：QuickLook.Plugin.StickyPosition
+
+[GitHub](https://github.com/bencsmartucph/QuickLook.Plugin.StickyPosition) ——
+一个 QuickLook 插件，专门解决「预览窗总在屏幕中央」这个问题。
+
+**它的手法**（`Plugin.cs:7-9` 原注释）：
+
+> QuickLook sizes and places its viewer window (PositionWindow) *before* it
+> calls Show(), so rewriting `WM_WINDOWPOSCHANGING` on the viewer's HWND makes
+> that placement land where we want: **the window is never drawn anywhere else.**
+
+关键代码（`Plugin.cs:236-239`）：
+
+```csharp
+case WM_WINDOWPOSCHANGING:
+    if (!Moving.ContainsKey(hwnd))
+        Place(hwnd, lParam);
+    break;
+```
+
+它在**位置生效之前**改写 `WINDOWPOS` 结构，窗口从未在别处画过。
+
+**作者对「事后摆位」的评价**（README）：
+
+> Plugins that move the window afterwards always show a visible jump.
+
+### 这对我们意味着什么
+
+| 方案 | 位置正确 | 有无跳变 | 可行性 |
+|---|---|---|---|
+| 我们现在的修复（事后 SetWindowPos） | ✅ | ❌ 先在中央出现再跳 | 已实现 |
+| StickyPosition 的手法（事前改写） | ✅ | ✅ 零跳变 | **外部进程做不到** |
+
+**为什么外部进程做不到**：
+- `SetWindowLongPtr(GWLP_WNDPROC)` 只能改**本进程**创建的窗口；
+- 跨进程改窗口过程要 `SetWindowsHookEx` + **DLL 注入**；
+- `SetWinEventHook` 能跨进程监听 `EVENT_OBJECT_LOCATIONCHANGE`，
+  但那是**位置已变之后**的通知，改不回来。
+
+所以：**「零跳变」只有进程内插件能做到**。
+
+### 可选的第三条路：直接让用户装这个插件
+
+```text
+QuickLook.Plugin.StickyPosition 支持 DefaultPosition 配置：
+<DefaultPosition>0.545,0.03,0.42,0.92</DefaultPosition>
+（按工作区比例，右侧一列）
+```
+
+装好之后：
+- 位置由 QuickLook 自己在 `PositionWindow` 阶段决定，零跳变；
+- KeyFlux 可以**完全删掉摆位代码**（省掉每 5ms 一次 `EnumWindows`）；
+- 代价：多一个第三方插件依赖，且它靠反射读 QuickLook 内部字段
+  （README 的 Caveats 明确写了这一点，QuickLook 改版可能失效）。
+
+---
+
+## A.3 待决问题（需用户定夺）
+
+1. **是否引入 StickyPosition 依赖？**
+   - 引入 → 零跳变，KeyFlux 可删摆位代码，但多一个第三方依赖
+   - 不引入 → 保留现有事后摆位（位置对，但有短暂跳变）
+
+2. **是否修正那条误导性日志？**（`main.lua:56` 的「内嵌」措辞）
+
+---
+
+# 附录 B：漂移根因（源码级复算，**修正版**）
+
+## B.0 先纠正本节第一版的两个错误
+
+第一版我用「漂移后观测到的 1002 宽」反推原因 —— **循环论证**。
+且实测证明「压宽度导致漂移」不成立：
+
+| 第一版说法 | 实测 | 结论 |
+|---|---|---|
+| 压到 482 触发漂移 | 压到 482 后 QuickLook 自己回到 500 | ❌ 推翻 |
+| 不压宽度会跑出屏幕 | 设 1002 宽成功落在 (1430,300) | ❌ 推翻（Windows 允许超出）|
+
+下面是**用实测输入**重做的复算。
+
+## B.1 现象（每 150ms 采样，2 文件）
+
+```text
+3.75s  @(459,174)  1002x792  「QuickLook」            ← 空壳，QuickLook 默认居中
+4.05s  @(1430,300)  500x792  「QuickLook - commandbox.rs」  ← 摆位成功
+5.25s  @(918,300)  1002x792  「QuickLook - esearchcmd.rs」  ← Switch 后漂移
+```
+
+注意 4.05s 的实际宽度是 **500**，不是我们设的 482 —— QuickLook 有自己的最小宽度。
+
+## B.2 复算（输入全部来自实测，差 0px）
+
+`ViewerWindow.Actions.cs:169-224` `ResizeAndCentreExistingWindow`：
+
+| 步骤 | 公式 | 代入 |
+|---|---|---|
+| 旧矩形 | 实测 | L=1430 R=1930 W=500 |
+| 目标宽度 | 新文件内容固有宽 | 1002 |
+| 保持中心缩放 | `Inflate(old, (1002-500)/2, 0)` | dx=251 → L=1179 R=2181 |
+| 右边界 | `desktop.Right - 10%` | 1728 |
+| 分支 | `oldL>192 && oldR>1728` | 1430>192 ✓ 1930>1728 ✓ → **R 分支** |
+| 重定位 | `min(oldR, 1920) - 1002` | min(1930,1920) - 1002 = **918** |
+
+**实测 918，复算 918，差 0px。根因确认。**
+
+## B.3 真实的触发条件
+
+不是「我们压了宽度」，而是：
+
+```text
+Switch 换文件时，QuickLook 按【新内容的固有宽度】重算位置。
+只要 当前窗口右缘 > 屏幕右侧 10% 界限（1728），
+就必然走 R 分支 → 把右缘贴到屏幕边 → 左缘 = 1920 - 新宽度。
+```
+
+我们把窗口摆在 1430（右缘 1930 > 1728）→ **必然触发 R 分支**。
+这与是否压缩宽度无关；**任何贴在命令框右侧的位置都会触发**。
+
+## B.4 这是几何约束
+
+```text
+屏幕 1920，命令框 (497 → 1422)
+「命令框右侧」意味着 x ≥ 1430，右缘 ≥ 1430 + 最小宽 500 = 1930 > 1728
+→ 必然触发 R 分支
+→ QuickLook 把窗口右缘贴到 1920，左缘 = 1920 - 内容宽度
+```
+
+**结论：只要坚持「放命令框右侧」，Switch 后的漂移就无法避免**（除非装进程内插件）。
+
+## B.5 可选解法
+
+| 方案 | 位置正确 | 无漂移 | 代价 |
+|---|---|---|---|
+| 现状（事后摆位） | ✅ | ❌ 每次 Switch 漂一次，约 5 秒收敛 | 无 |
+| 装 QuickLook.Plugin.StickyPosition | ✅ | ✅ | 第三方依赖，反射读内部字段 |
+| 摆到命令框**下方** | ✅ | ✅ | 改变用户要求的布局 |
+| 缩窄命令框 | ✅ | 视几何而定 | 改变既有布局 |
+
+---
+
+# 附录 C：第二轮自查与漂移修复（2026-12-06）
+
+## C.1 自查发现的 4 个问题
+
+| # | 问题 | 判定 | 处理 |
+|---|---|---|---|
+| 1 | 「生产日志已确认摆位」引用旧引擎的 927 行 | ❌ 幻觉 | 已纠正 |
+| 2 | 「漂移源于宽度压缩」循环论证 | ❌ 幻觉 | 已纠正（附录 B 重写）|
+| 3 | Switch 后 5 秒未摆回 | ✅ **真实缺陷** | 已修复 |
+| 4 | 插件日志「内嵌」措辞失实 | ✅ 真实缺陷 | 已修正 |
+
+## C.2 问题 3 的根因（诊断日志实锤）
+
+给 `place_window_once` 加临时日志（`KF_PV_DEBUG`）后跑 2 文件切换：
+
+```text
+[pv] found=1 keep_hwnd=3279350 last=0       placed=false rect=(459,174)  1002x792
+[pv] found=1 keep_hwnd=3279350 last=3279350 placed=true  rect=(1430,300) 500x792
+...
+[pv] found=1 keep_hwnd=3279350 last=3279350 placed=true  rect=(918,300)  1002x792
+```
+
+第三行是关键：**hwnd 没变、placed 仍为 true，位置却已经漂了**。
+旧判据：
+
+```rust
+if last == hwnd && placed { return true; }   // ← 永远命中，永不纠正
+```
+
+`Switch` 换内容时 QuickLook 复用同一个 hwnd，所以 `hwnd` 判据**完全失效**。
+
+## C.3 修复
+
+判据增加「当前矩形是否仍在目标位置」：
+
+```rust
+let target = place_beside_box(..., cur_w, cur_h, 240);
+let same_hwnd = last == hwnd.0 as isize;
+let at_target = (cur_rect.left - target.x).abs() <= 2
+             && (cur_rect.top  - target.y).abs() <= 2;
+if same_hwnd && placed && at_target {
+    return true;   // 只有「同一个窗 + 已在目标位置」才跳过
+}
+```
+
+容差 2px 吸收边框差异。
+
+## C.4 实测对比
+
+同一测试（2 文件 Switch，50ms 采样）：
+
+| 指标 | 修复前 | 修复后 |
+|---|---|---|
+| 采样次数 | 102 | 235 |
+| 偏离次数 | 21 | **0** |
+| 正确率 | 79.4% | **100%** |
+| 位置序列 | 1430 → 918 → 1430 | 1430 → 1430 |
+
+## C.5 附带发现：单文件场景本来就稳定
+
+`--external-demo` 单文件跑 15 秒，位置恒定 `(1430,300)` 无变化。
+说明问题只在 **Switch 换内容**时触发，不是持续性抖动。
+
+## C.6 仍存在的局限
+
+1. **首次出窗有一次跳变**：空壳窗先在 `(459,174)` 出现（QuickLook 默认居中），
+   内容就绪后我们才摆到 1430。约 0.3 秒可见。
+   彻底消除需要进程内插件（见附录 A.2 的 StickyPosition）。
+2. **快速连续切换**：每次 Switch 都会触发一次 QuickLook 重算，
+   我们的纠正有最多 5ms 延迟，极端快速滑动时可能看到轻微抖动。

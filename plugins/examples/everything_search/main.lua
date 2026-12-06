@@ -53,7 +53,10 @@ kf.action("clear", actions.clear)
 --    引擎内置查询不产生这个通知，必须由插件接管。
 local preview = require("preview")
 kf.suggest.on_select(preview.on_select)
-kf.log("文件预览已注册：on_select 跟随选中项，文本/图片/文件夹内嵌，其余交外部预览器")
+-- 🔴 措辞必须准确（2026-12-06 自查）：引擎**不自绘**任何预览窗，
+--    文本/图片/文件夹/PDF/Office 全部交给 QuickLook。原日志写
+--    「文本/图片/文件夹内嵌」与事实不符（自绘窗已按用户要求删除）。
+kf.log("文件预览已注册：on_select 跟随选中项，全部类型交 QuickLook 外部预览")
 
 local probes = actions.probe()
 kf.log(channel.summary(channel.resolve({}, probes)))

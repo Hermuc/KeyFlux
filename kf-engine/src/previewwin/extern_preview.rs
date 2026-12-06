@@ -735,6 +735,7 @@ pub fn place_window_once() -> bool {
     let Some(box_rect) = crate::commandbox::command_box_rect() else {
         // 命令框不在 → 没得对齐，保持 QuickLook 原位。
         // 不置位：等下轮命令框出现时再摆。
+
         return false;
     };
     let Some(screen) = screen_work_area() else {
@@ -748,7 +749,43 @@ pub fn place_window_once() -> bool {
     // 🔴 同一个窗口已摆过 → 不再动（否则用户手动拖走会被拽回来）。
     //    但如果是**新窗口**（hwnd 变了），必须重摆 —— 它会回到屏幕中央。
     let last = PLACED_HWND.load(std::sync::atomic::Ordering::SeqCst);
-    if last == hwnd.0 as isize && PLACED.load(std::sync::atomic::Ordering::SeqCst) {
+    let placed = PLACED.load(std::sync::atomic::Ordering::SeqCst);
+
+    // 🔴 判据必须包含「位置是否仍然正确」（2026-12-06 诊断日志实锤）。
+    //
+    // # 只看 hwnd 的致命缺陷
+    //
+    // 上一版：`if last == hwnd && placed { return true; }`
+    //
+    // 诊断日志（KF_PV_DEBUG）实测：
+    //
+    // ```text
+    // last=0       placed=false rect=(459,174) 1002x792   ← 首次，去摆
+    // last=3279350 placed=true  rect=(1430,300) 500x792   ← 摆好，之后提前 return
+    // last=3279350 placed=true  rect=(918,300)  1002x792  ← 已漂移，但 hwnd 没变
+    // ```
+    //
+    // 第三行是关键：**Switch 换内容时 hwnd 不变**，QuickLook 却按新内容
+    // 宽度重算了位置（`ResizeAndCentreExistingWindow` 的 R 分支，
+    // 见 docs/PREVIEW-DEFECT-AND-FIX.md 附录 B）。此时 hwnd 相同、
+    // placed 仍为 true ⇒ 永远提前 return ⇒ **一次都不纠正**。
+    //
+    // 用户看到的就是「预览窗跳到左边就再也不回来了」。
+    //
+    // # 现在的判据
+    //
+    // 除了 hwnd，还要求**当前矩形与目标位置吻合**（容差 2px，吸收边框差异）。
+    // 不吻合 ⇒ 重摆。这样 Switch 造成的漂移会在下一轮（5ms 内）被纠正。
+    let target = place_beside_box(
+        (box_rect.left, box_rect.top, box_rect.right, box_rect.bottom),
+        screen,
+        cur_rect.right - cur_rect.left,
+        cur_rect.bottom - cur_rect.top,
+        240,
+    );
+    let same_hwnd = last == hwnd.0 as isize;
+    let at_target = (cur_rect.left - target.x).abs() <= 2 && (cur_rect.top - target.y).abs() <= 2;
+    if same_hwnd && placed && at_target {
         return true;
     }
 
@@ -785,15 +822,8 @@ pub fn place_window_once() -> bool {
     // 只 `SetWindowPos`，不碰可见性。62ms 的「闪一下」是可接受的代价 ——
     // 而且它只发生在**冷启动的首个窗口**；换内容走管道 `Switch`
     // （见 `launch`），窗口原地变化，不闪。
-    let cur_w = cur_rect.right - cur_rect.left;
-    let cur_h = cur_rect.bottom - cur_rect.top;
-    let place = place_beside_box(
-        (box_rect.left, box_rect.top, box_rect.right, box_rect.bottom),
-        screen,
-        cur_w,
-        cur_h,
-        240,
-    );
+    // 复用上面已经算好的 target（同一份输入，避免算两次）
+    let place = target;
 
     // SAFETY: hwnd 来自 EnumWindows 且已校验非空。
     let ok = unsafe {
@@ -1055,6 +1085,25 @@ mod place_tests {
         let p = place_beside_box((497, 300, 1422, 500), real_screen(), 400, 300, 240);
         assert_eq!(p.w, 400, "右侧够宽时应采用请求宽度");
         assert_eq!(p.h, 300);
+    }
+
+    /// 目标位置计算必须稳定（回归：Switch 换内容后漂移）。
+    ///
+    /// # 守什么
+    ///
+    /// 2026-12-06 诊断日志实锤：Switch 换文件时 hwnd 不变，但 QuickLook
+    /// 按新内容宽度重算位置（R 分支，右缘贴屏幕），窗口从 1430 滑到 918。
+    /// 旧判据只看 hwnd，于是永远不再纠正。
+    ///
+    /// 修复后 `place_window_once` 会比较「当前矩形 vs 目标矩形」。
+    /// 这里锁定纯逻辑部分：**相同输入必须产出相同目标**，
+    /// 否则「比较是否在目标位置」永远不成立，会退化成每轮都重摆。
+    #[test]
+    fn placement_is_deterministic_for_same_input() {
+        let box_rect = (497, 300, 1422, 500);
+        let a = place_beside_box(box_rect, real_screen(), 500, 792, 240);
+        let b = place_beside_box(box_rect, real_screen(), 500, 792, 240);
+        assert_eq!(a, b, "同一输入必须得到同一目标，否则位置比较永不成立");
     }
 
     /// 摆位目标必须落在命令框右侧（回归：2026-12-06 实测窗口停在屏幕中央）。
