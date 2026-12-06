@@ -21,27 +21,41 @@ use std::time::{Duration, Instant};
 
 /// 防抖时长。
 ///
-/// # 为什么是 900ms（2026-12-07 实测）
+/// # 从 900ms 降到 250ms（2026-12-06 实测纠偏）
 ///
-/// QuickLook 处理一次管道 `Switch` 要 **838ms**（实测），期间新消息会被
-/// `PipeServerManager.cs:134` 的 `_lastOperation.Abort()` 取消。
+/// ## 上一版为什么定 900ms
 ///
-/// 实测不同悬浮间隔下 4 次切换的生效数：
+/// QuickLook 处理一次管道 `Switch` 要 **838ms**，期间新消息会被
+/// `PipeServerManager.cs` 的 `_lastOperation.Abort()` 取消。上一版据此
+/// 推出「必须等满 838ms 才发」，于是定了 900ms。
 ///
-/// | 间隔 | 生效 |
-/// |---|---|
-/// | 0.4s | 1 / 4 |
-/// | 0.5s | 2 / 4 |
-/// | 0.7s | 3 / 4 |
-/// | 0.9s | 3 / 4 |
-/// | **1.0s** | **4 / 4** |
+/// ## 这个推理错在哪
 ///
-/// 所以 300ms 远远不够 —— 用户看到的「窗口闪一下但内容不变」就是
-/// 上一个 Switch 还没完成就被下一个 abort 掉。
+/// 900ms 防抖解决的是「**同一时刻挤进多条 Switch**」，但代价是：
+/// 用户连按 ↓ 的间隔通常 100-300ms，**永远等不满 900ms**，
+/// 每次 `schedule` 都把上一次覆盖掉 —— 最终一次都发不出去。
 ///
-/// 900ms：留出 838ms 处理时间 + 余量，保证每次切换都能完成。
-/// 代价是预览比「停下就切」慢半秒，但换来内容必定正确。
-pub const DEBOUNCE: Duration = Duration::from_millis(900);
+/// 生产日志实测（3629 行 `[preview]`，17 次完整会话）：
+///
+/// ```text
+/// 选中变化 973 次  →  实际 Switch 仅 64 次  =  有效率 6.6%
+/// 17 次会话中 8 次有效率 0%（预览完全没动过）
+/// 最好的一个会话也只有 16%
+/// ```
+///
+/// ## 现在为什么敢降到 250ms
+///
+/// 因为「管道忙」有**独立的处理路径**（见 `pump` 的
+/// `count_visible_preview_windows() > 0 && !pipe_switch(&due)` 分支）：
+/// 管道忙时请求被放回 `PENDING`，下一轮 5ms 后重试。
+///
+/// 也就是说：**防抖只负责「别在用户还在滑时反复起进程」，
+/// 不负责「等管道空闲」** —— 后者已经有人管了。两者职责重叠是上一版的错误。
+///
+/// 250ms 的取舍：
+/// - 大于用户按键间隔的常见下限（~100ms），避免每键都触发；
+/// - 远小于旧值，滑动停手后约 0.25s 就开始换内容。
+pub const DEBOUNCE: Duration = Duration::from_millis(250);
 
 /// 待办的一次外部预览。
 struct Pending {
@@ -134,16 +148,23 @@ pub fn pump() -> Option<String> {
     // 所以：窗口已存在时，管道失败就**保留 PENDING**，让主循环下一轮
     // （5ms 后）再试 —— 那时上一个 Switch 通常已完成，管道空出来了。
     //
-    // # 为什么 `due` 要放回 PENDING
+    // # 为什么 `due` 要放回 PENDING，且**不能**重置防抖计时
     //
-    // 防抖已经等满 300ms，这一轮不处理就丢了；放回去（重置时刻为现在）
-    // 会再等一个 300ms，但总比「内容不变」或「堆叠窗口」好。
+    // 🔴 2026-12-06 纠偏：上一版放回时写的是 `at: Instant::now()`，
+    //    等于「重试还要再等一个完整防抖周期」。配合 900ms 防抖，
+    //    一次管道忙就多等 0.9 秒 —— 连按几下，请求永远追不上。
+    //
+    //    现在改回**保留原时刻**（`due_at`）：防抖早已满足过，
+    //    下一轮 5ms 后就会再试，不再额外等待。
+    //
+    //    这也是防抖能降到 250ms 的前提：重试路径不吃防抖配额。
     if count_visible_preview_windows() > 0 && !pipe_switch(&due) {
         crate::hooklog::push(format!("  · [preview] 管道忙，保留请求下轮重试: {due}"));
         if let Ok(mut g) = PENDING.lock() {
             *g = Some(Pending {
                 path: due,
-                at: Instant::now(),
+                // 🔴 用「已经过期的时刻」，下一轮立即重试，不再等防抖。
+                at: Instant::now() - DEBOUNCE,
             });
         }
         return None;
@@ -593,21 +614,36 @@ pub fn place_window_once() -> bool {
         // SAFETY: lparam 是 Ctx 指针，生命周期覆盖 EnumWindows 调用。
         let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
 
-        // 🔴 **不过滤可见性**（2026-12-07 实测修正）。
+        // 🔴 **必须等窗口可见**（2026-12-06 实测纠偏，推翻上一版）。
         //
-        // # 实测的窗口创建时序（逐帧 30ms 采样）
+        // # 上一版为什么错
+        //
+        // 上一版写的是「不过滤可见性，在它显示之前就 SetWindowPos 到位」。
+        // 逐 100ms 采样证明这条路**走不通**：
         //
         // ```text
-        // +4.14s  窗口创建, vis=false, @(102,102) 1152x664
-        // +4.26s  位置调整到 (267,139), 1002x634
-        // +4.38s  vis=true, @(267,139)   ← 这时才显示，已在屏幕中央
+        // 3.9s  vis=false  (192,192) 1440x830   QuickLook 建窗
+        // 4.0s  vis=false  (1430,300)  500x830  ← 外部 SetWindowPos 成功
+        // 4.1s  vis=true   (459,174) 1002x792   ← 变可见瞬间被重置回中央
+        // 4.5s  vis=true   (459,174)            ← 永久停在中央
         // ```
         //
-        // 中间有约 **0.12 秒**的「已创建但未显示」窗口期。第一版在这里
-        // `IsWindowVisible` 就 return，等于放过了唯一的黄金时机 ——
-        // 等窗口可见时它已经在屏幕中央，用户看到「闪一下」。
+        // # 根因（QuickLook 源码）
         //
-        // 现在把未显示的也纳入，在它显示之前就 SetWindowPos 到位。
+        // `ViewerWindow.Actions.cs:156` 的 `PositionWindow` 在 `BeginShow` 之后
+        // （`:324`）被调用，走 `ResizeAndCentreNewWindow`（`:226-238`）
+        // **把窗口居中到桌面**，然后 `MoveWindow` 覆盖外部摆的位置。
+        //
+        // 也就是说：显示前摆的位置**一定会被 QuickLook 自己覆盖**。
+        //
+        // # 正确时机
+        //
+        // 等 `IsWindowVisible == true` **且**标题已变成
+        // `QuickLook - <文件名>`（= 内容加载完成 = `PositionWindow` 已跑完），
+        // 这时再摆位才留得住。实测摆到 (1430,300) 后 3 秒不回弹。
+        if !unsafe { windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool() } {
+            return BOOL(1);
+        }
 
         // 🔴 先按类名过滤到 QuickLook（pids 可能为空 = 不过滤 PID）。
         //    QuickLook 的窗口类名实测形如
@@ -653,14 +689,29 @@ pub fn place_window_once() -> bool {
         //
         // 判定方式：预览窗标题恒为 `QuickLook` 或 `QuickLook - <文件名>`；
         // 提示窗标题是一句完整的话。用「以 QuickLook 开头」判断即可。
+        //
+        // 🔴 现在**必须带文件名**（`QuickLook - <文件名>`），不再接受裸
+        //    `QuickLook`（2026-12-06 实测）。
+        //
+        // 裸标题 = 窗口已显示但**内容还没加载**。实测时序：
+        //
+        // ```text
+        // 4.1s  vis=true   (459,174)  「QuickLook」          ← 空壳
+        // 4.5s  vis=true   (459,174)  「QuickLook - main.rs」 ← 内容到位
+        // ```
+        //
+        // 在空壳阶段摆位会被后续的 `PositionWindow` 再覆盖一次，
+        // 所以判据必须是「标题含文件名」—— 它同时证明
+        // 「`PositionWindow` 已跑完」和「内容已渲染」。
         let mut buf = [0u16; 256];
         let n = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(hwnd, &mut buf) };
         if n > 0 {
             let title = String::from_utf16_lossy(&buf[..n as usize]);
-            let looks_like_preview = title == "QuickLook" || title.starts_with("QuickLook - ");
-            if !looks_like_preview {
+            if !title.starts_with("QuickLook - ") {
                 return BOOL(1);
             }
+        } else {
+            return BOOL(1);
         }
 
         ctx.found.push((hwnd, r));
@@ -1004,5 +1055,24 @@ mod place_tests {
         let p = place_beside_box((497, 300, 1422, 500), real_screen(), 400, 300, 240);
         assert_eq!(p.w, 400, "右侧够宽时应采用请求宽度");
         assert_eq!(p.h, 300);
+    }
+
+    /// 摆位目标必须落在命令框右侧（回归：2026-12-06 实测窗口停在屏幕中央）。
+    ///
+    /// # 这个测试守什么
+    ///
+    /// 修复前的症状：预览窗恒定停在屏幕中央 `(459,174)`，日志却报告
+    /// 「窗已摆到 (1430,300)」922 次。根因是摆位时机太早，被 QuickLook
+    /// 自己的 `PositionWindow` 覆盖（`ViewerWindow.Actions.cs:156`）。
+    ///
+    /// 这里锁定「算出来的位置确实在右侧」这一半 —— 纯逻辑层。
+    /// 「什么时机调用」那一半靠 `--external-demo` 实测验收。
+    #[test]
+    fn placement_targets_right_of_box() {
+        let box_rect = (497, 300, 1422, 500);
+        let p = place_beside_box(box_rect, real_screen(), 1002, 792, 240);
+        assert_eq!(p.x, box_rect.2 + GAP, "左缘必须贴命令框右缘 + GAP");
+        assert!(p.x > box_rect.2, "预览窗必须整体在命令框右侧");
+        assert_eq!(p.y, box_rect.1, "顶部与命令框对齐");
     }
 }
