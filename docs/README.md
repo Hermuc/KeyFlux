@@ -82,8 +82,7 @@
 | [TECH-DEBT.md](./TECH-DEBT.md) | **权威** | **技术债台账**：已知未解决的问题、影响、现状证据。改相关模块前先查这里有没有待办 |
 | [GAP-AUDIT.md](./GAP-AUDIT.md) | 决策 | 全项目缺口审计：按严重性分级列出「写了没接 / 行为不符 / 死代码」及其证据 |
 | [DEAD-CODE-CLEANUP.md](./DEAD-CODE-CLEANUP.md) | 决策 | 死代码清理清单、判定证据与未决项（含为什么某些"死代码"必须保留） |
-| [PARITY-AUDIT-AHK-VS-RUST.md](./PARITY-AUDIT-AHK-VS-RUST.md) | 决策 | AHK↔Rust 全量对照审计的**问题清单**（T9-02 等编号在此定义，代码注释会引用） |
-| [parity-audit/](./parity-audit/) | 决策 | 上述审计的 5 篇分册：hotkey-system / abbr-input / actions / plugins / ui-build |
+| [PARITY-AUDIT-AHK-VS-RUST.md](./PARITY-AUDIT-AHK-VS-RUST.md) | 索引 | **审计编号索引**（T\*-\* / HK-\* / SA-\* / ESE-\* 共 118 条）。代码注释引用了其中 57 个编号，查含义看这里。原 221 KB 全量对照已于 2026-12-06 精简（AHK 已移除，长篇对照无实际用途） |
 
 > 历史流水（逐文件对照表、三轮复刻核对全文）已于 2026-12-03 合并进 TECH-DEBT.md 后删除，
 > 只保留仍未解决的项与已闭环项的证据。需要原文时用 `git log --diff-filter=D -- docs/` 找回。

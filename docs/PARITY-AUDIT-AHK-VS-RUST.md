@@ -1,601 +1,185 @@
-# KeyFlux：AHK 旧版 ↔ Rust 重构版 一一对应核对报告
+# 审计编号索引（T9 / HK / SA / ESE）
 
-> ## ⚠️ 这是一份**历史快照**，不是当前状态
+> 2026-12-06 精简版。原文件是 AHK↔Rust 全量对照审计（221 KB）。
+> AHK 已全部移除，长篇对照与代码引用不再有用，但**编号仍被代码注释引用**
+> （实测 282 处），所以保留编号 → 症状的映射。
 >
-> 生成于 2026-11-29。**只读审计，未改动任何源码、未构建、未部署。**
->
-> **第一章「高危清单」的 11 条已全部修复**（2026-12-02 逐条复核）：
->
-> | 条目 | 现状 | 复核证据 |
-> |---|---|---|
-> | T6-01 修饰键永久按下 | ✅ 已修 | `winexec.rs:2585` 有 `release_modifier`，8 处引用 |
-> | T4-02 鼠标双倍位移 | ✅ 已修 | `main.rs:2395` 移动类动作经 `hold_kind_of` 判定后跳过 ACTIONS 通道 |
-> | T9-01 LegacyAction 缺 actionId | ✅ 已修 | `app/messages.rs:142` 有 `action_id`；`generator/actions.rs:405` 生成 `PluginAction(pid, aid)` |
-> | SA-01 选中动作 4/11 | ✅ 已修 | `selectedaction.rs:483` 支持 open_url/open_path/magnet_download/open_bilibili |
-> | SA-02 路径不加引号 | ✅ 已修 | `selectedaction.rs:508` 过 `quote_if_space` |
-> | SA-03 `%selected%` 传空串 | ✅ 已修 | `selectedaction.rs:528` `substitute_selected` |
-> | HK-11 命令框不能输中文 | ✅ 已修 | `unlock_for_search` 4 处引用 |
-> | HK-16 提示窗浅青 | ✅ 已修 | `tipwin.rs:63` 统一用 `TIP_BACK_COLOR` |
-> | HK-26 动作 panic 静默死 | ✅ 已修 | `paniclog.rs:82` 有 `set_panic_hook` |
-> | HK-03 候选列表纯展示 | ✅ 已修 | `esession.rs:246-249` 有 `OpenSelected` / `Move(±1)` 的键映射 |
-> | ESE-02 seed 采集缺失 | ✅ 已修 | `esearchcmd.rs:603` `seed_from_selection` |
->
-> **第二章的 191 条差异表同理 —— 但「已修若干」这个说法严重低估了实情。**
->
-> 2026-12-02 抽查第二章 47 条去重 MISSING 中带标识符的 11 条：
->
-> | 条目 | 关键词 | 代码中 |
-> |---|---|---|
-> | HK-06 | `DisabledAt` | ✅ 7 处（`hosts.rs:237`） |
-> | HK-07 | `conditionType` | ✅ 33 处 |
-> | HK-09 | `MouseToActiveWindowCenter` | ✅ 4 处 |
-> | HK-13 | `NotActiveWin` | ✅ 7 处 |
-> | HK-14 | `IsShellWindow` | ✅ 2 处（`winexec.rs:1194`） |
-> | HK-15 | `ActivateDesktop` | ✅ 7 处 |
-> | HK-16 | `run_in_background` | ✅ 39 处 |
-> | HK-17 | `detectHiddenWindow` | ✅ 6 处 |
-> | HK-18 | `WindowSpy` | ✅ 10 处 |
-> | HK-21 | `KeyFluxExit` | ✅ 4 处 |
-> | HK-02 | `taskswitch` | ✅ 51 处（`main.rs:2077`） |
->
-> **11/11 全部已有实现** —— 抽样命中率 100%。
->
-> 也就是说：这张表里标 `MISSING` 的条目，**绝大多数在今天已经实现**，
-> 表里的状态列是 2026-11-29 的快照，与当前代码**基本无关**。
->
-> 🔴 **不要把这张表的 `MISSING`/`SEMANTIC`/`DEAD` 当成待办清单。**
-> 想知道某功能是否实现，只能读代码或跑测试。
->
-> **2026-12-02 已修的 3 条**（此前列为「仍未修」）：
->
-> | 条目 | 修复 | 提交 |
-> |---|---|---|
-> | HK-27 | `leader_wildcard` 接入判断，Shift+F 不再被吞 | `07e477c` |
-> | HK-26 | Tip 改走 `tiptqueue`，用户能看到提示 | `0ab2761` |
-> | HK-22 | DDC/CI 完整实现（dxva2 动态加载） | `accbbb2` |
->
-> 仍未修的：
->
-> | 条目 | 内容 | 证据 |
-> |---|---|---|
-> | HK-28 | `translation` 引擎侧零消费 | `kf-engine/src` grep 仅 2 处注释 |
->
-> 保留这份报告的价值在于：它记录了「当时哪里不对、为什么不对」，
-> 而不是「现在哪里还不对」。
-> 判据：用户要求「**绝对的一一对应**」—— 找的是 MISSING / SEMANTIC / EXTRA / DEAD，不是「有没有实现」。
-> 与仓库已有的 `docs/GAP-AUDIT.md` 的分工：那份回答「Rust 有没有实现」，本报告回答「两边行为是否等价」。
+> 查某个编号的含义就在这里找。原分册（docs/parity-audit/）已删除。
 
-## 零、怎么读这份报告
+## T1（7 条）
 
-1. **先看第一章的高危清单**（11 条），这些会直接让功能失效或让系统不可用。
-2. 第二章是按域的完整差异表（**191 条**，已去重 12 条跨域重复）。
-3. 第三章是修复顺序建议，按「改动量 ÷ 收益」排。
-4. 每条差异都带**两侧文件:行号**；「影响」写用户可见后果，「风险」写改动可能破坏什么。
-
-### 类型定义
-
-| 类型 | 含义 |
+| 编号 | 问题 |
 |---|---|
-| **MISSING** | AHK 有、Rust 没有（含只有空实现/桩/永远返回 Err） |
-| **SEMANTIC** | 两边都有，但行为语义不同（阈值、顺序、边界、默认值、时序） |
-| **EXTRA** | Rust 有、AHK 没有（自创，违反一一对应） |
-| **DEAD** | 写了但生产路径上无调用方 |
-
-### 总体统计
-
-| 域 | 条目 | MISSING | SEMANTIC | DEAD | EXTRA | 对齐度（评估，仅作相对排序） |
-|---|---|---|---|---|---|---|
-| 热键引擎 + 窗口/系统 | 35 | 17 | 13 | 4 | 1 | ~70% |
-| 缩写 + 命令框输入链 | 25 | 12 | 9 | 3 | 1 | ~62% |
-| 动作系统 + 选中动作 | 67 | 24 | 37 | 4 | 2 | ~71% |
-| 插件宿主 + 两插件 | 44 | 18 | 19 | 1 | 6 | ~45% |
-| 命令框 exe + 构建部署 | 19 | 4 | 10 | 4 | 1 | ~78% |
-| **合计** | **191** | **75** | **88** | **16** | **11** | — |
-
-### 一句话结论
-
-**「纯逻辑层」几乎完美对齐，「接线层」大面积缺失。**
-
-三层缩写判定、编辑距离、排序规则、KFR3 载荷、窗口动作 16 项映射、动作类型 1-9 映射表、选中动作的匹配/菜单纯逻辑 —— 这些都有完整实现和测试，与 AHK 逐条对得上。
-
-但大量模块**有实现、有单测、生产路径却从不调用**：`imeguard.rs`(713 行)、`imehost.rs`(290 行)、`inputtip.rs`(1448 行)、`echo_terminal_char`、`decide_step`、`split_chain_hotkey`、`ChainMatcher`、`is_main_key_repeat`、`exit_and_forward`、`restore_from_tray`、`ddc_probe`。测试全绿掩盖了这一点 —— 因为测的是模块，不是接线。
-
----
-
-## 一、高危清单
-
-### A. 会让系统不可用或功能整体失效（6 条）
-
-| # | 条目 | 症状 | 根因 |
-|---|---|---|---|
-| 1 | **T6-01** | 按住类动作（HoldShift/Ctrl/Alt/Win）执行后**修饰键永久按下**，之后所有按键都带修饰符，系统近乎不可用 | `winexec.rs:1632` 注释写「抬起由调用方调 `release_modifier`」，该函数**全仓不存在**（仅 3 处命中：本条注释 + `dialoginspector.rs` 里另一个无关函数）。生产配置 4 条此类动作 |
-| 2 | **T4-02** | 鼠标移动**双倍位移**：按一次 `*i` 移动 220px 而非 110px，微调失控 | `main.rs:680-693` 的 `ms_proc` 命中后**同时**发 `ACTIONS`（动作路径）与 `MOUSE_DOWN`（长按路径），主循环 `:2394-2428` 与 `:2437` 各发一次位移。AHK 只有 `_moveMouse` 一条实现 |
-| 3 | **T9-01** | 用户配的插件动作**静默失效**，热键完全没反应 | `LegacyAction` 缺 `actionId` 字段（全仓 grep = 0）⇒ serde 静默丢弃 ⇒ `from_value_id(9)` 返回 None |
-| 4 | **SA-01** | 选中动作只有 4/11 种能执行，其余静默失败 | `selectedaction.rs` 的 `_Execute` 只实现 4 种 action |
-| 5 | **HK-11** | 命令框**永远不能输入中文**（搜索模式组合不上屏） | `unlock_for_search` 在 kf-engine **零调用**；`imeguard.rs` 的 `on_session_begin` 恒返回 `suppress_keycap: false` ⇒ 透传形态不可达 |
-| 6 | **HK-26** | 任一动作线程 panic 会**静默死掉**，用户看到「某热键突然永久失效」，日志零线索 | 无 `std::panic::set_hook`，无 `catch_unwind`；AHK 有 `OnError(EngineOnError)` 兜底 |
-
-### B. 用户会立刻察觉（5 条）
-
-| # | 条目 | 症状 | 根因 |
-|---|---|---|---|
-| 7 | **HK-16** | 提示窗底色是**浅青**不是浅黄 —— **正是用户抱怨的「天蓝色列表」** | `tipwin.rs:136,306` 绕过 `inputtip::BACK_COLOR` 硬编码 `0x00FF_FFE0`（COLORREF 里是 B=FF,G=FF,R=E0 = 浅青）。注释却写「浅黄」。`inputtip.rs` 的单测因绕过而测不出来 |
-| 8 | **SA-03** | 选中动作菜单里选中的内容**是错的** | `main.rs:3303` 的 `execute(rule, "", host)` 传空串，所有含 `%selected%` 的菜单项打开错误内容 |
-| 9 | **SA-02** | `Program Files` 下的文件**打不开**（多文件路径不加引号） | `selectedaction.rs:474-486` 未过 `quote_if_space` |
-| 10 | **ESE-02** | 选中文件名按空格 → AHK 立刻用该文件名搜索；**Rust 得到空检索词，什么都不出** | 种子采集完全未实现（`grep seed` 零命中）。这是 Everything 插件的主打交互 |
-| 11 | **HK-03** | 候选列表是纯展示：↑↓ 无反应、回车不执行、鼠标点不动 | 三条通道全缺（AHK 的 `AbbrSuggest` 是一套完整可选中列表） |
-
-### C. 构建链实测证据（比静态阅读更硬）
-
-审计过程中实测了两侧二进制，发现**仓库与部署树已经分叉**：
-
-| 文件 | 仓库 | 部署树 | 结论 |
-|---|---|---|---|
-| `KeyFlux-CommandInput.exe` | 310,784 B / 2026-10-31 22:54 / md5 `97F841EA…` | 370,688 B / 2026-11-29 16:33 / md5 `5D785692…` | **已分叉**，仓库版落后近一个月 |
-| `kf-engine.exe` | **不存在** | 1,486,336 B / 2026-11-29 16:27 / md5 `3AF4244A…` | 仓库**根本没有**引擎产物 |
-
-后果：
-
-1. `release.yml:105` 打包 `cp -r bin` ⇒ **发版会带 10-31 的旧命令框**，用户装到的命令框不含 11 月修的全部内容。
-2. `Makefile` 全文无 `kf-engine` 构建/部署目标 ⇒ 引擎靠手工 `cargo build` 落地，任何一次 `make deploy` 都不会更新它。
-3. `Assert-KfEngineStopped` 的进程名单（`tools/lib/kf-tools.ps1:186`）**不含 `kf-engine`** ⇒ 引擎运行时 `make sync-out` 会因 robocopy 无限重试而**静默卡死**（不是报错，是挂住）。
-
-**这条比任何单个功能差异都更该先修** —— 它让后面所有修复无法可靠地到达用户。
-
----
-
-## 二、按域的完整差异表
-
-
-### 2.1 热键引擎 + 窗口/系统功能（35 条）
-
-| ID | 功能点 | AHK 位置 | Rust 位置 | 类型 | 影响 | 建议改法 | 风险 |
-|---|---|---|---|---|---|---|---|
-| HK-01 | **模式锁定是三态状态机，Rust 只有一个 bool** | `KeymapManager.ahk:18`（`L := {toLock, locked, show, toggle}`）、`:98-138`（`_postHandler` 四分支）、`:150-172`（`_lock`/`Unlock`）、`:327-333`（`_lockOrUnlock` 置 `toggle=true`） | `hosts.rs:176`（`LOCKED: AtomicBool`）、`:224-237`（`toggle_lock` 取反）、`main.rs:586-591`（锁定时只放行免疫动作） | SEMANTIC | AHK 的锁定是「**松开引导键才生效**」（`_postHandler` 检查 `Stack.Length == 1`），且支持「锁 A 后按 B → 从 A 切到 B」与「`toggle` 语义下再按一次解锁」。Rust 一旦锁定就**立即**生效，且锁定后 `gate.decide` 的结果被整个丢弃（只放行 `ToggleLock`/`Reload`）⇒ **按子热键毫无反应**。用户锁上 CapsLock 后想按 `*a` 居中窗口，什么都不会发生；且无法从「锁定 A」直接切到「锁定 B」，只能先解锁再锁 | 新增 `kf-core/src/lockstate.rs`：`enum Lock { None, Locked(usize), PendingToLock{target, toggle, show} }`，`Gate` 持有实例；引导键释放后才 `commit_lock()`。`hosts::LOCKED` 降级为只读镜像。**注意**：`KeymapManager.ahk:105` 的注释「锁定后模式表不再响应子热键」与 `:81` 的 `Enable(parent)` 实际行为矛盾，须先实测确认 | 改动面覆盖钩子热路径。锁定提交时机若接错，会出现「锁不上」或「一按就锁」两种相反故障。**必须先澄清 AHK 锁定时子热键语义**（两侧注释互相矛盾） |
-| HK-02 | **TaskSwitchKeymap 完全缺失**（Alt+Tab 联动解锁） | `KeymapManager.ahk:623-650`：`TaskSwitchKeymap(up,down,left,right,delete,enter)` 注册 `x/↑↓←→/del/enter` 六个 SendKeys；`:634` `AfterLocked := DeactivateTaskSwitch`；`:635-636` 注册 `MultitaskingViewFrame` / `XamlExplorerHostIslandWindow` 两个窗口组；`:639-649` 等 AltTab 窗出现再等消失然后解锁 | `winaction.rs:41,75,152` 有 `WindowActionId::TaskSwitch`（valueID 4），但 `:157-165` 的 `hotkey_sequence()` **没有 TaskSwitch 分支** → 返回 `None` → `winexec.rs:1840-1843` 直接 `Err(NotImplemented("hotkey_sequence")) | MISSING | 生产配置 `data/config.json:84-91` 的 CapsLock `*e` 是 `actionTypeID 3 / actionValueID 4` = TaskSwitch。用户按 CapsLock→e **报 NotImplemented，什么都不发生**。AHK 里这是「Alt+Tab 切窗口并让模式跟随任务视图」的核心功能 | `winaction.rs:157` 给 `TaskSwitch => Some("^!{tab}")`。同时补 `kf-core::taskswitch`：锁定后起后台轮询线程，`FindWindowW("MultitaskingViewFrame")`/`("XamlExplorerHostIslandWindow")` 出现→等消失→`commit_unlock()`。AHK 用 `WinWaitActive` 0.5s 超时 + `WinWaitNotActive` 无超时 | 只补 `hotkey_sequence` 会让「切过去了但模式不解锁」，比现在更怪。两项必须同批做。轮询线程若无超时会永久挂住 |
-| HK-03 | **鼠标模式的 fast/slow 双档语义丢失** | `KeymapManager.ahk:469-499` `MouseKeymap`：`slow` 与 `fast` 是两个**独立 Keymap 实例**，同一键各绑一次（`KeyFlux.ahk:166-177` 的 `km.Map("*i", fast.MoveMouseUp, slow), slow.Map("*i", slow.MoveMouseUp)`）；`:501-514` `_moveMouse` 用**自己的** `single`/`repeat` | `winexec.rs:1973` 硬编码 `MouseSpeed::FAST.single_px`；`:2019-2029` 滚动同理。`kf-core/src/mouse.rs:115-120` 的 `MouseSpeed::SLOW` **全仓零生产调用**（只有 `mouse.rs:179-180` 两个测试断言） | SEMANTIC | 生产配置 `options.mouse` 实测 fast=110/70、slow=10/13（差 10 倍）。Rust 只有 fast 一档 ⇒ **慢速精细移动档位完全失效**，用户按 CapsLock+i 每次跳 110px 而不是 10px，无法微调 | `winexec.rs:1973` 改为按 `self.repeat.single_px` 取值；在 `run_action_by_id`（`main.rs:2862-2871`）按「该键绑了几档」决定注入了哪一档。更贴合 AHK 的做法：动作 id 加档位后缀（`CapsLock:*i#slow`），`BindingPlan` 对同一键注册两条绑定 | `Binding.action_id` 是用户可见契约（`--exec-test` 参数），改格式会破坏 `binding.rs:39` 的既有断言与文档 |
-| HK-04 | **鼠标模式「按任意键退出」+ `exit_and_forward` 生产未接线** | `KeymapManager.ahk:493-499`：`MouseKeymap.__New` 里 `for k in "a..z"` 全部 `this.Map("*" k, this.ExitAndSendThisKey())`；`:613-619` 先 `clearOrUnlock(false)` 再 `Send("{blind}{该键}")` | `gate.rs:157` 有 `exit_and_forward` 字段，`hotkey.rs:297-299` 有 `set_exit_and_forward`，但**全仓仅 `hotkey.rs:1333,1347` 两个测试调用**；`binding.rs:238-261` 的 `load_into` 从不设置它 | DEAD | 机制写了但生产路径永不启用。当前生产配置里没有鼠标模式（`data/config.json` 无 `slow mouse`/`fast mouse`），所以**今天没有可见后果**；但用户一旦在设置面板启用鼠标模式，AHK 的「按字母键退出鼠标模式并把该字母发出去」不会发生 ⇒ 按 `q` 会卡在鼠标模式里且丢掉这个 `q` | `binding.rs:214` 构造 `LoadedMode` 时判定「模式名是 `slow mouse`/`fast mouse`」→ `set_exit_and_forward(idx, true)`（这两个名由 `template.rs:154,165` 硬编码生成，判据可靠） | 判据若写宽（例如「有鼠标键就开」），会让 CapsLock 模式按到未绑定键时误退出 —— `gate.rs:153-156` 的注释明确警告过这个坑 |
-| HK-05 | **`_handleDelay` 的取消分支语义不同**：AHK 一次补发两个键，Rust 分两个变体且顺序可能反 | `KeymapManager.ahk:46-66`：窗口内按下别的键 → `Send("{blind}{" WaitKey "}{" ih.EndKey "}")` **一次补发两个键**；窗口内松开 → `Send("{blind}{" WaitKey "}")` | `hotkey.rs:597-603` `PassAndReplay{vk: leader_vk}`（只补引导键，当前键靠「放行本事件」到前台）；`:644-652` `SwallowAndReplay{vk: leader_vk}` | SEMANTIC | AHK 是「**吞掉**当前键 + 一次 `Send` 投两个键」；Rust 是「**放行**当前键 + 投引导键」。多数情况下前台收到的字符序列相同。差异在**顺序**：AHK 一次 Send 保证「引导键先、当前键后」；Rust 的引导键经 `REPLAY` 队列异步注入（`main.rs:600-605`），**可能晚于被放行的当前键** ⇒ 用户打 `fo` 可能得到 `of` | `main.rs:600-605`：`PassAndReplay` 时改为「先注入引导键，再放行当前键」。当前注入在 `d.blocks()` 判断之后，需提前 | 在钩子回调里同步注入会推高回调耗时（`LowLevelHooksTimeout` 300ms），有卸载钩子的风险。`main.rs:597-599` 记着「同线程注入实测卡 844ms」 |
-| HK-06 | **AHK 的 `DisabledAt`（按窗口组禁用整个 KeyFlux）未实现** | `KeymapManager.ahk:27-32`：`winTitle := this.GlobalKeymap.DisabledAt`，非空则 `conditionType := 3`（`!WinActive`）挂到引导键上；`KeyFlux.ahk:145` `GlobalKeymap.DisabledAt := "ahk_group MY_WINDOW_GROUP__1"`；生产值 `data/config.json:2202-2207` 的 `id:-1` 组（Stardew Valley / Rune Factory 3） | `kf-core/src/config/legacy.rs:51-52` 解析了 `disable_at`，但 `kf-engine/src` **零消费**（grep 命中 0）；`hotkey.rs`/`gate.rs` 无任何窗口条件判定 | MISSING | 用户在「星露谷 / 符文工房 3」里玩时，CapsLock 键会被 KeyFlux 吞掉并进模式，**游戏内 CapsLock 原本功能失效**，且可能误触发窗口动作。AHK 版在这两个游戏里完全让路 | `build_mode_tables`（`main.rs:1066`）读 `cfg.options.window_groups` 里 `id == -1` 的组，把 `value` 按行拆成多个 `WinMatch`；`gate.decide` 开头先判「前台窗口命中任一 Exclude 组」→ 直接 `Decision::Pass`。判定要缓存（钩子回调不能枚举窗口），在钩子线程外定时刷新（如每 200ms） | 前台窗口变化检测滞后会漏判/误判。AHK 用 `HotIfWinNotActive` 由系统判定、零延迟；Rust 自己轮询必然有窗口期 |
-| HK-07 | **`conditionType` 窗口守卫在生产路径无消费** | `KeymapManager.ahk:184-219` `ActionList`：`conditionMap` 5 种条件 + `:192-210` 按序取**第一个命中**的 fn；`Keymap._Hotkey.hotifContext` `:275-286` 用 `HotIfWinactive` 等 5 种上下文 | `legacy.rs:117-118` 解析了 `condition_type`（并有 `tests/condition_type.rs` 锁定「不丢」），但 `kf-engine/src` **零消费**（grep 命中 0）；`commandresolver.rs:122` 的 `ConditionType` 只用于**缩写命令**，与热键动作无关 | MISSING | 设置面板给某动作设「仅 Chrome 生效」后：AHK 只在 Chrome 里触发；Rust **在所有窗口触发**。当前生产配置 259 个动作的 `windowGroupID` 全为 0，今天无后果 —— 但用户改一次设置就踩到，且是「多做」（更难察觉） | `actionplan.rs` 或 `binding.rs` 把 `condition_type`+`win_title` 带进 `Binding`；`gate.decide` 命中后先判条件。窗口判定同 HK-06 需缓存 | 同 HK-06 的轮询窗口期。另外 `ActionList` 的「取第一个命中」语义（不是「全部执行」）必须照抄，否则同名键多条件时会全跑 |
-| HK-08 | **`{selected}` 的 URL 编码分支缺失** | `Functions.ahk:207-229` `ReplaceSelectedText`：`:214-220` 若 target/args 以 `https://` 开头且选中内容是 URL → **直接把整段 URL 当参数**（不编码）；`:222-224` 若含 `://` → `text := URIEncode(text)`；`:250-265` `URIEncode` 按 UTF-8 字节逐字节 `%XX` | `kf-core/src/execctx.rs:401,497,556` 只做占位符替换；`main.rs:2669-2697` 文档明确写「`{selected}` 绑定为空字符串」；grep `URIEncode`/`uri_encode` 在 `execctx.rs` **零命中** | MISSING | 生产配置 `data/config.json:1778` 的 `*d`（Bing 词典）`args = "--app=https://www.bing.com/dict/search?q={selected}"`。选中中文按热键时，AHK 发 `%E4%B8%AD%E6%96%87`，Rust 直接塞原始中文进 URL ⇒ **Bing 词典打不开或搜错词** | `execctx.rs` 的展开器加一步：若模板含 `://`，对 `selected` 值做 UTF-8 百分号编码（保留集**只有** `[0-9A-Za-z]`，不含 `-_.~`，见 `winexec.rs:364-375` 已有可复用的 `uri_encode_utf8`）。再补 `https://` 前缀短路分支 | 编码范围写错会让所有含 `{selected}` 的动作行为变化。`winexec.rs:361-363` 记着「保留集必须与 AHK 一致，否则同一段文本两边产生不同 URL」 |
-| HK-09 | **`MouseToActiveWindowCenter` 兜底缺失** | `type4_mouse.ahk:17-27` `MoveMouseToCaret`：取不到 caret 位置时 `MouseToActiveWindowCenter()`；`type4_mouse.ahk:9-12` 是其实现（移到**活动窗口中心**） | `winexec.rs:1335-1385` `move_to_caret_impl`：`hwndCaret` 为空直接 `Err(NotImplemented("应用使用自绘光标..."))`；grep `MouseToActiveWindowCenter` 在 Rust 侧**零命中** | MISSING | 生产配置 CapsLock `*/`（`data/config.json:28-34`，`actionValueID 13`）= 移到光标。在 Chrome/VS Code/Electron 系（自绘光标）按 CapsLock+/，AHK 把鼠标移到**窗口中心**，Rust **报错什么都不做**。用户体感「这个键时好时坏」 | `move_to_caret_impl` 的 `hwndCaret.is_null()` 分支改为：`GetWindowRect(前台窗口)` → `SetCursorPos(中心)`。`:1362-1366` 注释说「不猜位置」，这条设计决定需按 AHK 原义推翻 | 对全屏/多屏窗口，中心点可能落在另一块屏或屏幕外。AHK 直接 `MouseMove(x+w/2, y+h/2)` 不做钳制 —— 照抄即可，但要多屏下验证一次 |
-| HK-10 | **`SmartCloseWindow` 的 VS 判据不同** | `type3_window.ahk:29`：`WinActive("- Microsoft Visual Studio ahk_exe devenv.exe")` —— 标题**含** `- Microsoft Visual Studio` **且** exe 是 devenv.exe | `winexec.rs:1275`：`exe.eq_ignore_ascii_case("devenv.exe")` —— **只看 exe** | SEMANTIC | AHK 只在「主窗口标题带 - Microsoft Visual Studio」时发 `Ctrl+F4`（关当前文档）；Rust 对 devenv.exe 的**任何**窗口都发 `Ctrl+F4`。差异场景：VS 的「选项/工具箱/独立窗口」标题不含该串，AHK 走 `WM_SYSCOMMAND/SC_CLOSE`（正常关闭），Rust 发 `Ctrl+F4`（在非文档窗口上可能无效或误关） | `winexec.rs:1275` 补标题判定：`GetWindowTextW(hwnd)` 含 `"- Microsoft Visual Studio"` **且** exe 是 devenv.exe 才走 `^{F4}` | 标题是本地化字符串，中文 VS 可能不含该英文串。AHK 原实现也是硬编码英文串，照抄即保持同款局限 |
-| HK-11 | **`LoopRelatedWindows` 的单窗口分支不同** | `type1_activate_or_run.ahk:93-97`：`hwnds.Length = 1` → **只 `WinActivate`**，不最小化 | `winexec.rs:1475-1487`：只有一个且已在前台 → `ShowWindow(SW_MINIMIZE)`；否则激活 | SEMANTIC | 用户按 CapsLock+r 想「切到该应用」，只有一个窗口且已在前台时：AHK 保持原样（等于无操作）；Rust **把窗口最小化** —— 用户按一下想切回来，结果窗口消失了 | `winexec.rs:1477-1482` 删掉 `SW_MINIMIZE` 分支，改为无条件 `activate_hwnd(only)`（与 `type1:94-97` 一致） | `ActivateWindow`（`WindowUtils.ahk:74-81`）里确实有「已激活则最小化」，但那是 **TypeID 1 的激活**，不是 `LoopRelatedWindows`。两处语义不同，改错会让「切窗口」变成「关窗口」体感 |
-| HK-12 | **`MinimizeWindow` 缺 Rainmeter 特判** | `type3_window.ahk:97-102`：`if (NotActiveWin() &#124;&#124; WinGetProcessName("A") == "Rainmeter.exe") return` | `winexec.rs:1855-1862`：只有 `hwnd.0.is_null()` 判空，无进程名特判 | SEMANTIC | 用户用 Rainmeter 做桌面小组件时，按 CapsLock+b 会把 Rainmeter 面板最小化（小组件消失）。AHK 版明确跳过 | `winexec.rs:1855` 分支加 `if process_exe_name(hwnd).eq_ignore_ascii_case("Rainmeter.exe") { return Ok(()) }` | 极低。仅影响装了 Rainmeter 的用户 |
-| HK-13 | **`NotActiveWin`/`IsDesktop` 前置判定缺失** | `type3_window.ahk` 里 6 处 `if NotActiveWin() return`（`:23,47,83,98,122,184`）；`WindowUtils.ahk:196-198` `IsDesktop` = `WinActive("Program Manager ahk_class Progman")` 或 `WinActive("ahk_class WorkerW")`；`:261-263` `NotActiveWin` = `IsDesktop() &#124;&#124; !WinExist("A")` | `winexec.rs:1849-1852` 只判 `hwnd.0.is_null()`；grep `Progman`/`WorkerW`/`is_desktop` 在 `kf-engine/src` **零命中** | MISSING | 焦点在桌面（点一下桌面空白处）时按 CapsLock+a（居中 1370x930）：AHK 什么都不做；Rust 会把**桌面窗口**（Progman，全屏）`SetWindowPos` 到 1370x930 ⇒ 桌面壁纸区变小、图标重排，视觉上像「桌面坏了」 | `winexec.rs:1849` 之后加 `is_desktop_window(hwnd)` 判定（类名 `Progman`/`WorkerW`，或与 `GetShellWindow()` 相等）→ 直接 `Ok(())`。该判定要给 Minimize/Maximize/Center/SmartClose/CloseProcesses/CloseSameClass 共用 | 桌面窗口在某些系统上类名不同（`WorkerW` 有多个实例）。用 `GetShellWindow()` 比对更稳 |
-| HK-14 | **`IsShellWindow` 的 8 类壳窗口排除完全缺失** | `WindowUtils.ahk:19-32` `ShellWindowClasses()` 单一真源：`Progman/WorkerW/Shell_TrayWnd/Shell_SecondaryTrayWnd/TopLevelWindowForOverflowXamlIsland/SystemTray_Main/XamlExplorerHostIslandWindow_WASDK/ForegroundStaging`；`:58` `ActivateWindow` 谓词 `WinGetTitle != "" && !IsShellWindow(hwnd)` | `winexec.rs:545-595` `find_window`：只判 `IsWindowVisible` + `WinMatch.matches`，**无壳窗口排除**；grep 上述 8 个类名在 `kf-engine/src` **零命中** | MISSING | `WindowUtils.ahk:54-57` 记录了这个 bug 的原始症状：`ahk_exe explorer.exe` 这类宽泛匹配会把「系统托盘溢出窗口」当成已打开窗口 → 激活的是托盘而不是资源管理器。生产配置 `*e` → `ahk_class CabinetWClass ahk_exe Explorer.EXE`（`config.json:289-296`）已带 class，风险低；但用户自加的 `ahk_exe explorer.exe` 会踩 | 在 `winexec.rs` 加 `fn is_shell_window(class: &str) -> bool`，类名表照抄 `WindowUtils.ahk:20`；`find_window` 的 `cb` 里在 `matches` 之前先排除 | 排除过宽会让「真的想操作任务栏」的场景失效（AHK 里也没有这种用法，风险低） |
-| HK-15 | **`ActivateDesktop`（先让出焦点）缺失** | `WindowUtils.ahk:34-44`：`DetectHiddenWindows true` → `WinExist("ahk_class ForegroundStaging")` → `WinActivate`；被 `Programs.ahk:146-148` `RunPrograms` 在**非后台启动**时调用 | `runenv.rs:63-69` `run` 直接 `shell_execute`；grep `ActivateDesktop`/`ForegroundStaging` 在 `kf-engine/src` **零命中** | MISSING | AHK 在启动新程序前先把焦点让给桌面壳窗口，目的是「避免新程序抢不到焦点」（`Programs.ahk:135` 注释）。Rust 直接 ShellExecute ⇒ 从管理员权限引擎启动的程序**可能不获得焦点**，用户按完热键要手动点任务栏 | `runpolicy.rs:114` 的 `env.run` 之前加 `env.yield_focus()`；`RealRunEnv` 实现为「找 `ForegroundStaging` 窗口并 `SetForegroundWindow`」。后台运行时跳过（`Programs.ahk:146`） | `ForegroundStaging` 不是所有系统版本都有；找不到时须静默跳过（AHK 也是 `if WinExist` 才动）。误把用户窗口让掉会造成焦点闪烁 |
-| HK-16 | **`run_in_background` 与 `admin` 两个动作字段零消费** | `Programs.ahk:142-180` `RunPrograms(target, args, workingDir, admin, runInBackground)`：`:146-148` 非后台则 `ActivateDesktop()`；`:163-164` `admin` → `runAsAdmin`；`:168` `runInBackground ? 0 : unset` 传给 ShellRun | `legacy.rs:96-100` 解析了 `detect_hidden_window`/`run_in_background`；grep 这两个字段在 `kf-engine/src` **零命中**；`runpolicy.rs:70-116` 的 `activate_or_run` 签名**没有** admin/background 参数 | MISSING | 用户在设置面板勾「以管理员启动」的动作会**降权启动**（AHK 的 `*RunAs` 显式提权并弹 UAC，语义不同）；勾「后台运行」的动作会**弹窗口**。生产配置 `*fc`（FlClash）用了 `admin=true`（`KeyFlux.ahk:91`） | `runpolicy::activate_or_run` 加两个参数；`RealRunEnv::run` 按 `admin` 选 `ShellExecuteW(lpVerb="runas")`，按 `run_in_background` 选 `SW_HIDE`。`ActionPlan` 要把两个字段带下去 | `runas` 会弹 UAC，在热键上下文里弹窗可能抢焦点。AHK 也是同样行为（`Programs.ahk:127`），照抄即可 |
-| HK-17 | **`detectHiddenWindow` 零消费** | `WindowUtils.ahk:52-66` `ActivateWindow(winTitle, isHide)`：主查找失败且 `isHide` 真 → `FindHiddenWindows`（`:143-168`，谓词要求「标题非空 + 有 WS_MINIMIZEBOX」）→ `WinShow` + `WinActivate` | `legacy.rs:95-97` 解析 `detect_hidden_window`；`runpolicy.rs` 无此参数；`find_window`（`winexec.rs:562`）第一句就 `if !IsWindowVisible { continue }` | MISSING | 动作指向「已隐藏/最小化到托盘的窗口」时，AHK 能把它 `WinShow` 出来；Rust 只看可见窗口，永远找不到 ⇒ 走「进程在但唤不出」分支 ⇒ 提示「程序在后台运行」。用户体感「有些程序按热键唤不出来」 | `find_window` 加 `include_hidden: bool` 参数；`activate_or_run` 在第一次失败后用 `include_hidden=true` 重试一次，命中则先 `ShowWindow(SW_SHOW)` 再激活 | 枚举隐藏窗口数量巨大（`EnumWindows` 遍历所有），性能与误匹配风险都上升。AHK 用 `DetectHiddenWindows` 全局开关，作用域更窄 |
-| HK-18 | **托盘菜单缺 `WindowSpy` 项** | `KeyFlux.ahk:274-286` `InitTrayMenu`：5 项（暂停/退出/重载/设置/**WindowSpy**）+ `Default := menu_pause` + `ClickCount := 1`；`Functions.ahk:27-28` `run("KeyFlux.exe /script bin\WindowSpy.ahk")` | `tray.rs:70-74` 只有 4 个 ID（`ID_PAUSE/ID_RELOAD/ID_SETTINGS/ID_EXIT`）；`:213-217` 只 Append 4 项 + 1 分隔线 | MISSING | 用户在托盘右键找不到「WindowSpy」（窗口探测器，用来查窗口类名/标题以便写窗口条件）。`config-ui-reactor` 侧仍保留 `WindowSpy` 消息（`app/messages.rs:145`、`server/mod.rs:265`），说明该工具仍是产品的一部分，只是托盘入口没了 | `tray.rs` 加 `ID_WINDOWSPY = 1005` + `TrayCommand::WindowSpy`；`main.rs:2175` 的 match 加分支，复用 `config-ui-reactor` 的 `WINDOWSPY_ARGS` | `bin\WindowSpy.ahk` **不在本仓库**（glob 确认缺失，与 `ChangeBrightness.ahk` 等一样是部署树独有）。补入口前须确认部署树里有该文件，否则点了报错 |
-| HK-19 | **托盘左键：AHK 是 `ClickCount=1` 的默认项，Rust 硬编码 TogglePause** | `KeyFlux.ahk:281-282` `A_TrayMenu.Default := Translation().menu_pause` + `ClickCount := 1` —— 单击托盘 = 执行**默认项**（当前配为暂停，但用户可在 AHK 里改 `Default`） | `tray.rs:169-171`：`WM_LBUTTONUP` → `send(TrayCommand::TogglePause)` **硬编码** | SEMANTIC | 行为当前等价（默认项就是暂停）。但 AHK 的 `Default` 可配，`ClickCount` 语义是「双击才触发」的开关。Rust 把「左键=暂停」写死，将来若 `Default` 改成别的项会不一致 | `tray.rs` 加 `static DEFAULT_ITEM: AtomicUsize`（初值 `ID_PAUSE`）；`WM_LBUTTONUP` 读它分发。完全对齐还需处理 `WM_LBUTTONDBLCLK`（`ClickCount=2` 时单击不触发） | 极低。当前生产行为一致，属预防性对齐 |
-| HK-20 | **托盘图标 `logo2.ico`（暂停态换图标）缺失** | `Functions.ahk:101` 暂停时 `TraySetIcon("./bin/icons/logo2.ico")`；`:105` 恢复时 `TraySetIcon("./bin/icons/logo.ico")` | `tray.rs:328-348` `set_paused` 只改 `NIF_TIP`（提示文字「KeyFlux（已暂停）」），**图标不变** | SEMANTIC | 用户暂停 KeyFlux 后，AHK 托盘图标换成另一个（视觉上一眼能看出「关着」）；Rust 图标不变，只有悬停看 tooltip 才知道。用户体感「不知道它是不是在跑」 | `tray.rs` 加 `load_tray_icon_named("logo2.ico")`（复用 `:96-145` 的候选路径逻辑），`set_paused` 里 `NIM_MODIFY` 带 `NIF_ICON` | `logo2.ico` 须存在于部署树 `bin\icons\`。缺失时须回落到 `logo.ico`（`:307-311` 已有回落模式） |
-| HK-21 | **`KeyFluxExit` 的收尾（杀命令框 + 复位 IME）缺失** | `Functions.ahk:37-43`：`ProcessClose("KeyFlux-CommandInput.exe")` → `CommandDisplay.Reset()` → `ImeInputHost.Disable()` → `ExitApp`；注册于 `KeyFlux.ahk:66` `OnExit(KeyFluxExit)` | `main.rs:2229-2237`：`TrayCommand::Exit` → `log.flush_all()` → `std::process::exit(0)`。grep `KeyFlux-CommandInput` 在 `kf-engine/src` 只命中 `commandbox.rs:206`（常量定义）与注释 | MISSING | 用户从托盘退出 KeyFlux 后，**命令框进程残留**（下次启动靠 `single_instance` 接管，但残留窗口可能闪一下）；更实际的是 IME 状态可能停在「已禁用/透传」态，用户切回其他程序发现输入法不工作 | `main.rs:2229` 分支加：`close_process_and_wait("KeyFlux-CommandInput.exe", 2000)`（`winexec.rs:454` 已有）+ `end_ime_session(&mut ime_host, &mut ime_guard)`（`main.rs:1040` 已有）再 `exit(0)` | `std::process::exit` 会跳过 Drop；`:2231-2235` 的注释说明这是**故意**的（避免托盘图标残留）。加清理时要放在 `exit` 之前，不能改成 `break`。须先确认引擎是否已自行启动命令框（`commandbox.rs` 有相关逻辑） |
-| HK-22 | **DDC/CI 后端是空实现，且 `BrightnessControl` 动作只列举不调节** | `Monitor.ahk:471-476` `GetMonitorBrightness`（`dxva2!GetMonitorBrightness`）、`:183` `SetBrightness` → `SetSetting`（`:370-395`，含 min/max 钳制）；`Monitor.ahk:318-338` `GetNumberOfPhysicalMonitorsFromHMONITOR`/`GetPhysicalMonitorsFromHMONITOR`/`DestroyPhysicalMonitors` 全套 dxva2 绑定；消费链 `type2_system.ahk:45-47` → `ChangeBrightness.ahk` | `kf-engine/src/brightness.rs:85-94` `ddc_probe()` **直接 `Err("DDC/CI 尚未实现")`**；`winexec.rs:2118-2129` `A::BrightnessControl` **只 `detect()` + 打印**，不写亮度；`main.rs:955-958` `Backend::DdcCi => eprintln!("DDC/CI 写入尚未实现")` | MISSING | ① 外接显示器（只支持 DDC/CI，WMI 看不到）**完全无法调亮度**。② 更严重：生产配置里「显示器亮度调节」动作（`actionValueID 6`）在 Rust 下**只是打印一行日志**，用户按了没任何反应，也不报错 | ① 按 `Monitor.ahk:318-338,471-476` 补 `dxva2` 四个绑定（`windows` crate 无 `dxva2` 绑定，需 `#[link(name="dxva2")]` 手写 `extern`）。② `A::BrightnessControl` 改为真正调 `SetBrightness`（AHK 是拉起 440px 面板，Rust 至少要能加减） | `dxva2` 手写 extern 有 ABI 风险（`PHYSICAL_MONITOR` 是 260 字节结构）。本机无外接屏**无法验证** —— 这是 `brightness.rs:91-92` 自承的「已知功能缺口」。② 依赖 ①，若 ① 无法验证则 ② 只能对 WMI 生效 |
-| HK-23 | **亮度 next/prev 显示器语义被有意改为循环** | `Monitor.ahk` 无 next/prev；AHK 侧 `ChangeBrightness.ahk:89-95`（**不在本仓库**）`if (this.currentIndex < this.monCount)` —— **到头就停** | `kf-core/src/brightness.rs:56-69` `next_monitor`/`prev_monitor` 用 `% count` **循环**；`:50-55` 注释明确写「改为循环，是有意的行为差异」 | EXTRA | 单屏用户无感。多屏用户在最后一块屏继续按「下一块」：AHK 停住（用户知道到底了），Rust 跳回第一块 ⇒ **可能误调另一块屏的亮度** | 若要严格一一对应，改回「到头就停」：`if current + 1 >= count { return current }`。同时删掉 `:50-55` 的「有意差异」注释（它会误导后来者） | 这条是**用户裁决过的**（注释写「面板上只有 WR 两个键，到头停住会让用户以为按键坏了」）。改回前须确认该裁决是否仍有效 |
-| HK-24 | **`SetWindowPositionAndSize` 的 `default` 尺寸回填缺失** | `type3_window.ahk:224-241`：`width`/`height` 为 `"default"` 时用 `GetWindowPositionOffset(hwnd)`（`WindowUtils.ahk:230-256`，DWM `DWMWA_EXTENDED_FRAME_BOUNDS` + `GetWindowRect` 兜底）取当前尺寸 | Rust 侧 grep `SetWindowPositionAndSize`/`GetWindowPositionOffset`/`DwmGetWindowAttribute` 在 `kf-core`/`kf-engine` **全部零命中** | MISSING | 该函数**只被 TypeID 8 的 `ahkCode` 调用**，而 TypeID 8 走 `builtincode.rs` 识别 —— 当前只识别 `CenterAndResize`/`ProcessExistSendKeyOrRun`/`AlignComment`/`CollectText` 四种（`executor.rs:180-204`），其余落 `Unrecognized` → 报错。生产配置**没有**用它的动作，今天无可见后果 | 若将来有配置用它，需在 `builtincode.rs` 加变体并实现 DWM 偏移读取。当前建议**只在 `Unrecognized` 的错误信息里点名**「该 ahkCode 未移植」 | 无生产用例，实现等于无验证代码。优先级最低 |
-| HK-25 | **`EngineOnError` 全局未捕获异常兜底无等价物** | `Functions.ahk:59-69` `EngineOnError(err, mode)` —— `Suspend(false)` 复位 → 写 `logs\engine_error.log`（时间+mode+Type+Message+File+Line+Stack）→ `Tip`；注册于 `KeyFlux.ahk:49` `OnError(EngineOnError)` | grep `catch_unwind` 在 `kf-engine/src` **零命中**（只在 `kf-core/src/eventbus.rs:205`、`inject.rs:88` 与 reactor 里）；`panic!` 只在 `main.rs:3699`（自检脚本）；无 `std::panic::set_hook` 落地日志 | MISSING | `Functions.ahk:46-58` 记录了这个兜底的真实价值：无 OnError 时「热键/Timer 线程的未捕获异常 = AHK 错误对话框 + 线程死亡」，若发生在命令框会话中「全部热键随之失效」。Rust 侧任一动作线程 panic 会**静默死掉**（`main.rs:613-616` 只 `send` 到通道，无 join/无错误回传），用户看到「某个热键突然永久失效」，日志零线索 | `main()` 开头加 `std::panic::set_hook`：取 `PanicHookInfo` 的 `payload`/`location`，追加写 `logs\engine_error.log`（复用 `LogSink`，`main.rs:1289`）。动作线程的 `join` 结果要检查并记录。同时把 `hosts::SUSPENDED` 在钩子里复位 —— `main.rs:572-578` 的挂起判定若因 panic 卡在 true，会永久只放行免疫动作 | `set_hook` 是全局的，会影响 `kf-core/src/inject.rs:87` 那段「静默预期 panic」的临时 hook（它保存/恢复 `prev`，能共存但顺序敏感）。日志写入必须在 panic hook 里做**最简**操作，避免二次 panic |
-| HK-26 | **用户提示（Tip）通道整体缺失 —— 本域 26 处反馈全部消失** | 本域内 26 处 `Tip(...)`：`KeymapManager.ahk:106,121,128`（锁定提示 `"Lock <模式名>"` / `"Lock: Off"` / `"从 A 切换到 B"`）、`:260`（`"热键无效, 已跳过"`）、`type3_window.ahk:111,113`（置顶开/关）、`:150`（`"已绑定当前窗口"`）、`:173`（`"请长按绑定窗口"`）、`type2_system.ahk:53,57`（复制成功/失败）、`:63-65`（静音三态）、`type1_activate_or_run.ahk:64`（`app_running_in_background`，2500ms）、`Functions.ahk:103,107`（暂停/恢复）、`:197`（`"Reload"`）、`Programs.ahk:130,173`（启动失败）；实现 `Utils.ahk:12-15` `Tip(msg, time := -1500)` = `ToolTip` + `SetTimer` 自动关 | `winexec.rs:1548,1583,1590,1936,2137,2141` 全是 `println!`；`runenv.rs:71-73` `fn tip` 也是 `println!`；`winexec.rs:1785-1788` 注释明确写「Rust 侧没有轻量的 Tip 通道（`tipwin` 要建窗口）」；`tipwin.rs` 存在但只用于缩写候选（`main.rs:2331`） | MISSING | 用户在**所有需要即时反馈的操作上都是「按了没反应」**：① 按 CapsLock 锁定模式 → 无提示，不知道锁没锁上；② 按 CapsLock+t 绑定窗口 → 无「已绑定当前窗口」；③ 长按未绑定键 → 无「请长按绑定窗口」，以为键坏了；④ 按 CapsLock+g 置顶 → 无「置顶/取消置顶」；⑤ 复制纯文本失败 → 无「复制失败」，以为复制成功了；⑥ 暂停/恢复 KeyFlux → 无提示。**这是本域用户感知最强的系统性差异** | `kf-engine` 加 `tipchannel.rs`：复用 `tipwin::WinTipRenderer`（`:1-40` 已有分层窗口 + GDI 自绘），但位置固定在**屏幕中下方**（AHK `ToolTip` 默认位置）而非跟随鼠标。提供 `fn tip(msg: &str, ms: i64)`，负数=定时关（AHK 语义：`Tip(msg, -1500)` 的负号是「1500ms 后关」）。把 `winexec.rs` 那 6 处 `println!` 与 `runenv.rs:71` 全部改调它 | `tipwin` 建窗在动作线程里调用要保证线程安全（`tipwin.rs` 用模块级状态 + 锁）。`SetTimer` 的自动关闭要换成主循环 tick 驱动。多显示器下 `ToolTip` 默认位置与 `tipwin` 的锚点算法不同，需对齐 |
-| HK-27 | **`leader_wildcard` 解析出来但从未消费 —— F 模式的裸 `f` 语义失真** | `KeymapManager.ahk:36` `waitKey := ExtractWaitKey(hk)` + `:42` `parent.Map(hk, handler, , winTitle, conditionType)` —— AHK 把**原始热键串**（含或不含 `*`）整串交给 `Hotkey()`，由 AHK 自己按修饰符语义匹配；`:652-659` `ExtractWaitKey` 只剥前缀用于 `KeyWait` | `binding.rs:68-72` 定义 `leader_wildcard: bool`，`:220` 赋值为 `km.hotkey.starts_with('*')`；但 `main.rs:1083` 调 `leader.bind_leader_with_delay(l.vk, *idx, m.delay_ms)` —— 该函数（`hotkey.rs:495-497`）**硬编码 `wildcard = true`**，`leader_wildcard` 全仓只有定义与赋值两处，**零读取** | DEAD | `binding.rs:68-71` 的注释明确写：「F 模式 `hotkey='f'` → false → Shift+F 不触发（AHK 行为）」。但生产配置 `data/config.json:657-661` 的 F 模式 `enable: false`，今天无后果。用户一旦启用：AHK 下 Shift+F **不进** F 模式；Rust 下因硬编码 `wildcard=true`，Shift+F **会进** F 模式 ⇒ 想打大写 F 时被吞掉并进模式，全部重映射生效 | `hotkey.rs` 的 `bind_leader_with_delay` 加 `wildcard` 参数，或 `main.rs:1083` 改调 `bind_leader_with_wildcard(l.vk, *idx, m.delay_ms, m.leader_wildcard)`；`hotkey.rs:561` 的 `Some((mode, delay_ms, _wildcard))` 把 `_wildcard` 真正用于「修饰符不匹配则不触发」 | 改成 false 后，**没写 `*` 的引导键在按住任意修饰符时都不触发**。生产配置里 CapsLock 是 `*CapsLock`（安全），但用户自加的裸键模式会变「时灵时不灵」。须同时更新 `binding.rs:68-71` 的注释（它描述的行为当前**并不存在**） |
-| HK-28 | **`translation` 模块有 100+ 文案但本域零消费** | `translation.ahk`（103 行）被 `Functions.ahk:18,102,107`、`type3_window.ahk:111,113`、`type2_system.ahk:53,57,63-65`、`type1_activate_or_run.ahk:64` 使用 | `kf-core/src/translation.rs`（400+ 行，`:99-100` 含 `always_on_top_on/off` 等本域文案）；但 `kf_core::translation` 在 `kf-engine/src` **零调用**（grep 命中 0），只在 `sahandlers.rs:26,92` 的**注释**里被提及 | DEAD | 文案表写了但引擎从不取用。与 HK-26 是同一根因的两面：没有 Tip 通道，文案无处可去。即使补了 Tip，若不接 `translation`，中文用户也会看到英文 | 与 HK-26 同批：Tip 接收**文案键**而非成品字符串，内部调 `Translation::get(key, lang)`。语言判定用 `translation.rs:63` `is_chinese_lang_id` + `GetUserDefaultUILanguage` | `translation.rs:36-38` 记录「首次调用后固定，不随运行中变化」是有意设计，别改成每次读系统语言 |
-| HK-29 | **`SoundControl` 动作语义被改为「列举音频会话」** | `type2_system.ahk:36-43` `SoundControl()`：取前台窗口 → `ActivateOrRun(, "bin\SoundControl.exe", "PreviousWindow " wnd)` —— 拉起**音量面板 GUI**，并把前一个窗口句柄传进去（面板关掉后焦点回到该窗口） | `winexec.rs:2147-2158` `A::SoundControl`：`audio::enumerate_sessions()` + `println!` 逐条打印，**不弹任何 UI** | SEMANTIC | 用户按「音量面板」热键：AHK 弹出可拖动的音量/静音面板；Rust **什么都不显示**（只往日志写几行）。`sysaction.rs:70` 标注该动作是「第三方 exe」，`:95-97` 说已改用 Core Audio COM —— 但 COM 只实现了「静音」（`MuteActiveApp`），「面板」没有替代实现 | 要么补一个 Rust 音量面板窗口（`tipwin`/`menusurface` 的路子），要么明确记录「该动作在 Rust 版不可用」并在 `is_implemented()` 里返回 `false`（`sysaction.rs:77-91` 当前返回 `true`，会误导调用方） | 面板是交互式 UI，工作量远超本域其他条目。短期至少让 `is_implemented()` 诚实返回 `false`，让 `NotImplemented` 显式报错而不是静默打印 |
-| HK-30 | **`MuteActiveApp` 的返回值语义丢失（三态 → 二态）** | `type2_system.ahk:60-67`：`RunWait("bin\SoundControl.exe ToggleMute <procname>")` 拿**退出码**，`1`→`mute_on`、`2`→`mute_off`、其它→`mute_falied`。三态可区分「成功静音 / 成功取消 / 失败」 | `winexec.rs:2130-2146`：`toggle_mute_for_pid(pid)` 返回 `Ok(true)`/`Ok(false)`/`Err`，两个 `Ok` 分支都返回 `Ok(())` | SEMANTIC | 逻辑上三态都还在，但**两个成功分支都被吞成 `Ok(())`**，且没有 Tip（HK-26）⇒ 用户无法区分「静音了」和「取消静音了」。与 HK-26 叠加后完全无反馈 | 补 `tipchannel` 后（HK-26），在 `Ok(true)` 分支调 `tip(mute_on)`、`Ok(false)` 调 `tip(mute_off)`、`Err` 调 `tip(mute_falied)`，文案取 `translation.rs` | 依赖 HK-26 先落地 |
-| HK-31 | **`CopySelectedAsPlainText` 的失败分支不提示** | `type2_system.ahk:49-58`：`ClipWait(1)` 超时 → `Tip(copy_failed)` 并 `return`；成功 → `Tip(copy_ok)` | `winexec.rs:1093-1115`：超时返回 `Err("复制超时（目标程序没有响应 Ctrl+C）")`；成功返回 `Ok(())`。两处都无 Tip | SEMANTIC | 用户按 CapsLock+z（复制纯文本）在无选区/程序不响应时：AHK 明确弹「复制失败」；Rust 只有日志，用户以为复制成功了，去粘贴时发现剪贴板是空的（`clear_clipboard()` 已清空） | 同 HK-26/30：`Err` 分支调 `tip(copy_failed)`、成功调 `tip(copy_ok)` | 依赖 HK-26。注意 `clear_clipboard()`（`:1099`）在失败时**已清空用户剪贴板** —— AHK 也一样（`A_Clipboard := ""`），属同款行为 |
-| HK-32 | **`MaximizeWindow` 丢失 toggle 语义（只最大化、不还原）** | `type3_window.ahk:82-92`：`if WindowMaxOrMin() { WinRestore("A") } else { WinMaximize("A") }` —— **已最大化则还原** | `winexec.rs:1863-1870`：`ShowWindow(hwnd, SW_MAXIMIZE)`，无任何状态判断 | SEMANTIC | 用户按 CapsLock+q（最大化）：窗口未最大化 → 最大化（一致）；**窗口已最大化 → AHK 还原成原尺寸，Rust 什么也不变**。用户按第二下想还原时「按了没反应」，只能手动双击标题栏 | `winexec.rs:1863` 改为：先 `IsZoomed(hwnd)` → 真则 `ShowWindow(SW_RESTORE)`，假则 `SW_MAXIMIZE`。`IsZoomed` 已在 `:900` 的 `center_window` 里用过，直接复用 | 极低。`center_window`:1874-1876` 的注释警告过「误调 SW_RESTORE 会把最大化窗口打回原尺寸」—— 这里是**按 AHK 原义**要这么做，别和那条警告混淆 |
-| HK-33 | **`MakeWindowDraggable` 的还原判据不同** | `type3_window.ahk:9-17`：`if (WindowMaxOrMin()) WinRestore("A")` —— `WindowMaxOrMin` = `WinGetMinMax()`（`WindowUtils.ahk:222-224`），返回 **1=最大化 / -1=最小化 / 0=普通**，非零即还原 | `winexec.rs:1404`：`if IsIconic(hwnd)` —— 只判**最小化** | SEMANTIC | 窗口**已最大化**时按 CapsLock+. （拖动窗口）：AHK 先 `WinRestore` 再进入拖动（最大化窗口本来不能拖）；Rust 不还原，直接 `PostMessage(SC_MOVE)` —— 最大化窗口收到 `SC_MOVE` 通常**无反应**，用户按了拖不动 | `winexec.rs:1404` 改为 `if IsIconic(hwnd) &#124;&#124; IsZoomed(hwnd)` 都 `SW_RESTORE` | 极低。`IsZoomed` 已在同文件 `:905` 用过 |
-| HK-34 | **`RealHost::call` 的两个宿主函数是纯打印桩（DEAD）** | 无对应（AHK 里这两个是**真函数**：`type3_window.ahk:46` `CenterAndResizeWindow`、`type1_activate_or_run.ahk:139-145` `ProcessExistSendKeyOrRun`） | `hosts.rs:76-83`：`"CenterAndResizeWindow" => { println!("    [host] ..."); Ok(Value::Str(String::new())) }`、`"ProcessExistSendKeyOrRun" => { println!(...); Ok(...) }` —— **只打印，不执行** | DEAD | 这两个桩在生产路径上**不可达**：`actionplan.rs:244-252` 的 TypeID 8 分支直接走 `builtincode::parse_builtin_code`（`:89-110` 能识别这两个函数名）→ `executor.rs:180-198` 真正执行。`resolve_ahk_code`（`migrate.rs:120`）只在 `tests/real_config.rs:127` 与 `migrate.rs:296,315` 的测试里被调。**无用户可见后果**，但保留它有害：`hosts.rs:73-74` 的注释写「阶段 2 只**记录**调用」，读代码的人会以为 TypeID 8 只是打印 —— 实际早已内建化 | 删除 `hosts.rs:76-83` 两个分支，改为 `Err(EvalError::UnknownFunc(name))`（与 `:84` 的兜底一致）。同时在 `:73-74` 的注释里指向 `builtincode.rs`，说明「TypeID 8 的 ahkCode 由 builtincode 执行，不走本宿主」 | 若真有未发现的调用方，删掉会让它从「静默打印」变成「显式报错」—— 这正是想要的，但需跑 `cargo test -p kf-core --test real_config` 确认 |
-| HK-35 | **`Launcher.ahk` 的引导职责在 Rust 侧无代码对应（架构上已被计划任务取代）** | `Launcher.ahk`（94 行）：`:11-30` 自提权（`Run '*RunAs' ... /restart`，失败则 ToolTip 提示降权运行）；`:39-41` `NeedsRegenerate`（mtime 比较 config/template/plugins 目录，决定是否 `RunWait settings.exe GenerateScripts`）；`:43-45` 首次运行生成 shortcuts；`:50` `MiscTools.ahk RepairStartupTask`；`:3` `#SingleInstance Force` | 引擎侧：自提权靠**计划任务** `RunLevel=Highest`（`AGENTS.md` §3.1：「只能这样启动，普通权限会降级并被 UIPI 挡」）；`NeedsRegenerate`/`RepairStartupTask` 全仓 grep **零命中**；`main.rs:1229-1268` 有 Mutex 单实例 | MISSING（但**已被系统机制取代**） | `Launcher.ahk` 是 AHK 时代的「自提权 + 产物再生 + 自启修复」三合一引导器。Rust 引擎由计划任务以 Highest 启动，**提权与自启已被系统机制接管**，属合理替代。真正的缺口只有 `NeedsRegenerate`，但 AHK 退场后运行时不再生成产物（`docs/GAP-AUDIT.md:196-199`），这条职责**本就不需要**了 | 无需移植提权与自启。建议在 `docs` 补一行「`Launcher.ahk` 的职责由计划任务 + `settings.exe` 承担」，避免下一个审计者把它记成缺口 | 若将来引擎改回非计划任务启动，`UIPI` 会静默挡掉所有向高权限窗口的操作。这是**部署约束**而非代码缺口，须写进运维文档 |
-
-
-### 2.2 缩写命令 + 命令框输入链（25 条）
-
-| ID | 功能点 | AHK 位置 | Rust 位置 | 类型 | 影响 | 建议改法 | 风险 |
-|---|---|---|---|---|---|---|---|
-| HK-01 | 候选备注（`abbr-hints.gen.txt` 侧车） | `bin/lib/core/AbbrHints.ahk:37-59`（`Ensure` 读文件）、`:27-34`（`Note` 按系统语言取 zh/en 列）、`bin/lib/commands/AbbrSuggest.ahk:81`（`AbbrHints.Note(scope, cmd)` 填第二列） | `kf-engine/src/main.rs:1147` 硬编码 `note: String::new()`；全仓 grep `abbr-hints`/`abbr_hints` 在 `kf-core`/`kf-engine` **零读取点**（唯一命中是 `abbrsuggest.rs:28` 的注释） | MISSING | 命令框候选列表右侧备注列**永远为空**。AHK 版每条候选后面跟着「关闭窗口 / 打开设置」这类说明，Rust 版只有裸命令名，用户看不出 `cw` 是什么 | 在 `kf-core` 新增 `abbrhints.rs`：`pub fn load(path: &Path) -> BTreeMap<(String,String),(String,String)>`（按 `\t` 切 4 列，缺失/损坏返回空表不报错，对齐 `AbbrHints.ahk:18-19`）；`kf-engine/src/main.rs:1147` 改为 `note: hints.get(&(scope, cmd)).map( | p |
-| HK-02 | 候选词显示大写化 | `bin/lib/commands/AbbrSuggest.ahk:150-155` `_ViewOf`：推给命令框的那份 `StrUpper(it[1])`，`this.Items` 保留原始小写供执行查表 | `kf-core/src/resultpayload.rs:110-117` `candidates_to_payload` 直接 `title: c.command.clone()`，无大写化；命令框侧 `command-input/src/win/backend_gdi.rs:1021` 列表项 `encode_utf16` 后直接绘制（**只有** query 区 `:709` 做 `CharUpperW`） | MISSING | 候选列表显示小写 `cw`/`se`，AHK 版显示大写 `CW`/`SE`。与命令框查询区（恒大写）风格割裂 | `resultpayload.rs:110-117` 内加 `title: c.command.to_uppercase()`；**不要**改 `abbrsuggest::Candidate.command`（执行仍要小写查表，与 `_ViewOf` 的「显示副本」分工一致） | 中文/非 ASCII 命令名经 `to_uppercase` 可能变长（如 ß→SS），若将来允许非 ASCII 缩写会错位；建议只对 `is_ascii()` 生效 |
-| HK-03 | 候选列表键盘导航（↑↓）+ 回车执行 + 高亮同步（0x407）+ 鼠标点选/悬停回推（0x409） | `bin/lib/commands/AbbrSuggest.ahk:175-198`（`OnKey` 处理 0x26/0x28/0x0D）、`:211-218`（`OnRow` 点选 kind=1 / 悬停 kind=2）、`:224-235`（`Move` 不环绕 + `ResultList.Select`）、`bin/lib/core/ResultList.ahk:104-118`（`Select` → 0x407）、`:181-197`（`InstallNotify`/`_Dispatch` 收 0x409） | `kf-engine/src/main.rs` 全文件 grep `0x26`/`0x28`/`0x0D`/`0x407`/`0x409`/`APP_RESULTS_SELECT` **全部零命中**；`commandbox.rs:53` 定义了 `APP_RESULTS_SELECT` 但只有 `esearchcmd.rs:336` 用（Everything 搜索）；无 0x409 接收器（`ResultList.InstallNotify` 的对应物缺失） | MISSING | 候选列表是**纯展示**：用户按 ↑↓ 无反应、按回车不执行、鼠标点候选也没反应。AHK 版这三条都是通的（↑↓ 不环绕、回车走 `_Fire` 写 Pending 停钩） | 在 `kf-engine` 新增 `abbrnav.rs`：`struct Nav { items: Vec<Candidate>, index: usize }`，`on_key(vk) -> Option<NavAction>`（0x26→Move(-1)、0x28→Move(1)、0x0D→Fire，边界夹紧不环绕，对齐 `Move` 的 `:230`）；主循环 `main.rs:2316` 的 `ShowCandidates` 分支保存 items 并把 index 置 0，`0x407` 走 `commandbox::post(APP_RESULTS_SELECT, idx, 0)`；0x409 需在 `win_impl` 注册 `WM_APP+0x09` 窗口消息（AHK 用 `OnMessage` 挂函数对象，Rust 需自建隐藏消息窗或在主循环 `PeekMessage` 里接） | 0x409 的 `wParam` 是「1 基行号」、`lParam` 是 kind（`ResultList.ahk:17`），与 0x407 的「0 基下标」相反 —— 写反会点第 2 行执行第 1 条；另需处理「点选后命令框已收起」的竞态 |
-| HK-04 | 无匹配时清空列表的方式 | `bin/lib/commands/AbbrSuggest.ahk:123-126`：`items.Length = 0` → `this.Hide()` → `ResultList.Hide()` 发 **0x408**（`ResultList.ahk:121-134`），窗口回落到基准高；且 `Hide()` 有 `if (!this.Active) return` 幂等守卫（`:158-165`） | `kf-core/src/session.rs:200` 把 `AbbrOutcome::Nothing` 映射成 `CharEffect::ShowCandidates(Vec::new())` → `main.rs:2318` 发一条 **count=0 的 KFR3** → 命令框 `protocol.rs:127-128` `set_with([])` + `Relayout` | SEMANTIC | 视觉结果接近（都收起），但协议路径不同：Rust 每输入一个不匹配字符都发一次 0x406（AHK 仅在原本有列表时发一次 0x408）。命令框侧多一轮 `Relayout`（重排窗口几何） | 在 `main.rs:2318` 分支加判据：`cands.is_empty()` 且上一次非空 → 改发 `commandbox::post(APP_RESULTS_CLEAR, 0, 0)`；需在 `AbbrBox` 增 `results_shown: AtomicBool` 记录列表是否在显示（对齐 AHK 的 `Active`） | `Relayout` 与 `ClearResults` 对窗口高度的处理需实测比对，否则可能「该收起却留着空面板」；`main.rs:2334` 的注释显示历史上这里是错过的 |
-| HK-05 | 命令框收不下时的纯文本兜底 | `bin/lib/commands/AbbrSuggest.ahk:131-137`：`ResultList.Show` 返回 false → `this._FallbackTip(items)` 用 `Tip(text, -2000)` 一行一条，**仍返回 true**（算接管，不让容错层再冒一个 Tip） | `kf-engine/src/main.rs:2318-2321`：`post_results` 失败只 `println!("✗ 显示候选失败")`，无兜底 | MISSING | 命令框进程没起来 / 被 UIPI 挡住时，候选**完全不显示**，用户按 CapsLock 打字看不到任何提示（AHK 至少有个系统小窗） | `main.rs:2319` 的 `Err` 分支改为调 `show_tip(&mut tip, &mut tip_renderer, &fallback_text(&cands), false)`（`show_tip` 已存在，`main.rs:1006`），文本按 `_FallbackTip` 格式：`UPPER(abbr) + "    " + note` 换行拼接 | `show_tip` 目前被刻意停用（`main.rs:2325-2336` 注释记录用户抱怨「天蓝色列表」）；若恢复会引入同类投诉 —— 必须先修 HK-16 的底色，且只在 `post_results` 失败时走，不能每字符都弹 |
-| HK-06 | 模糊层多候选提示（InputTipWindow + 2s 自动隐藏） | `bin/lib/commands/FuzzyStrategy.ahk:305-327` `ShowHints`（`InputTipWindow("", 12, 4, 2, 12, 8)` + `SetTimer(..., -HintShowMs)`，`:48` `HintShowMs := 2000`）、`:330-338` `HideHints` | `kf-core/src/session.rs:203` `AbbrOutcome::FuzzyHint { .. } => CharEffect::Continue`；`kf-engine` grep `HintOnly`/`FuzzyHint` **零命中**；`fuzzy.rs` 无 `hint_show_ms` 字段 | DEAD | 模糊层即使被显式打开，多候选也只静默无动作 —— 用户打错字后既没执行也没提示，完全无反馈。AHK 开启时会给 2s 候选浮窗 | 在 `FuzzyOptions` 增 `hint_show_ms: u64 = 2000`；`session.rs:203` 改为 `CharEffect::FuzzyHint(candidates)`（需扩 `CharEffect` 枚举）；`main.rs` 加 `fuzzy_hint_until: Option<Instant>`，命中即 `show_tip` 并按 `hint_show_ms` 到点 `hide_tip` | 与 HK-05 同一显示面冲突：AHK 里 `AbbrSuggest` 与 `FuzzyStrategy` 是**互斥**的两条通道（`FuzzyStrategy.ahk:15`「本层说接了才 return」），两者同时显示会打架 |
-| HK-07 | RAlt→LCtrl 映射下的 LCtrl 卡住兜底 | `bin/lib/core/AbbrInput.ahk:34-37`：`if GetKeyState("LCtrl") Send("{LCtrl Up}")`（`StartInputHook` 内、`ih.Start()` 之前） | `kf-engine` 全目录 grep `LCtrl` **零命中**；`main.rs:2040-2073` 的会话开启段无任何修饰键复位 | MISSING | 把 RAlt 映射成 Ctrl 的用户（AHK 的 `RAlt`→`LCtrl` 映射）按 CapsLock 弹命令框后，Ctrl 逻辑上一直处于按下态 —— 之后单击变多选、拖拽变复制。用户只能按一下 Ctrl 才能恢复 | 在 `main.rs:2040` `take_open` 分支内、`commandbox::show()` 之前加：`if key_state_down(0xA2) { send_key_up(0xA2) }`（`0xA2` = VK_LCONTROL）；`winexec` 已有发键能力可复用 | 若用户**真的**按着 Ctrl+CapsLock 想组合，这里会把 Ctrl 松开 —— AHK 也是这个行为（注释说「会导致 LCtrl 一直处于按下状态」），保持一致即可；需确认 Rust 的 RAlt→LCtrl 映射确实存在，否则这条是空转 |
-| HK-08 | 会话结束后把前台还给原窗口（`ActivateBackend`） | `bin/lib/core/CommandInputHooks.ahk:113-124` `ActivateBackend`（`WinActive("ahk_class MyKeymap_Command_Input")` 时 `WinActivate(BackendWindow)`）；调用点 `bin/lib/actions/builtins/type9_keyflux.ahk:79`（EndKey 分支）、`:96`（普通收尾）、`:131`（模糊命中后） | `kf-core/src/session.rs:65` 存了 `backend_hwnd: isize`、`:122` 写入，但 `kf-engine` 全目录 grep `backend_hwnd` **零命中** —— 存而不用；`main.rs:2076-2087` 的 cancel/close 分支无前台归还 | MISSING | 搜索模式（命令框会抢前台）结束后，焦点留在已隐藏的命令框上 —— 用户以为在原来的输入框里打字，实际字符全丢。AHK 版会话结束必归还 | 在 `kf-core/src/session.rs` 加 `pub fn backend(&self) -> Option<isize>`（从 `Active` 取 `backend_hwnd`，非 0 才返回）；`main.rs` 三处收尾（`2077` cancel、`2083` close、`2377` 命中执行后）统一调一个 `restore_backend(&abbr_session)`：`if commandbox::is_foreground() { SetForegroundWindow(backend) }` | `SetForegroundWindow` 有前台锁，主循环里调用可能静默失败（与 `main.rs:381-415` 记录的同类问题）。AHK 在热键线程里调，Rust 收尾在主循环 —— 可能需改到钩子回调或接受偶发失败 |
-| HK-09 | 搜索模式下退格的显示删除 | `bin/lib/core/CommandDisplay.ahk:155-157` `EchoBackspace` **恒投**（无 `SuppressKeycap` 分支，`:129-153` 有反汇编证据）；`bin/lib/core/CommandInputHooks.ahk:253-261` `CommandInputOnKeyDown` 按 vk=0x08 分流后恒投，**不区分是否搜索模式** | `kf-engine/src/main.rs:2458`：退格请求写在 `else if !esearchcmd::esearch_is_active()` 分支内 → 搜索模式下**不置** `request_backspace()`；`kf-core/src/esession.rs:234` 搜索态 0x08 → `Intent::Swallow`（只消费不投递）；`main.rs:2275-2276` 的投递还额外要求 `abbr_session.is_active()` | SEMANTIC | 搜索模式（按空格触发 Everything）里按退格，命令框**文字删不掉** —— 只有引擎侧检索词回退了。AHK 版搜索模式退格能删（它靠恒投 `WM_CHAR(0x08)`，因为命令框对 `WM_KEYDOWN` 零分支，见 `CommandDisplay.ahk:135-143`） | `main.rs:2467` 的 `if raw.vk == 0x08 { abbrbox::ABBR.request_backspace() }` 从 `else if !esearch_is_active()` 块内**提到外面**（搜索态与缩写态都置位）；`main.rs:2275` 去掉 `&& abbr_session.is_active()`（AHK 的 `EchoBackspace` 无此条件），改为 `if abbrbox::ABBR.is_visible()` | `esession.rs:234` 的 `Swallow` 必须保留（防止退格被当成检索词字符）；重复投递风险低（命令框空串退格是 no-op，`protocol.rs:156-159` 已测） |
-| HK-10 | 终止字符补投（`EchoTerminalChar`）与透传形态 | `bin/lib/core/CommandDisplay.ahk:122-127`（唯一绕过 `ShouldEcho` 的通道）；调用点 `bin/lib/actions/builtins/type9_keyflux.ahk:68`（Match 分支，两形态都投）、`bin/lib/commands/CommandResolver.ahk:204-208`（模糊分支，仅透传模式投）、`bin/lib/commands/FuzzyStrategy.ahk:231-235`（容错命中，仅透传） | `kf-core/src/echo.rs:176-179` 有完整实现 + 3 个测试，但 `kf-engine` 全目录 grep `echo_terminal_char` **零命中** —— 生产路径从不调用 | MISSING（且 DEAD） | 当前 Rust 的 `echo_mode` 恒为 `Deliver`（见 HK-11），而 `main.rs:2310` 在 `push_char` **之前**已投过该字符，所以暂时不丢字。一旦有人接上透传形态（HK-11 修好），命中那一击的字符就会**永不显示** —— AHK 记录的「最后一个字母不显示」缺陷会原样复发 | 在 `main.rs:2338` 的 `CharEffect::Pending` 分支内、写 `pending_abbr` 之前加：`if echo_mode == EchoMode::PassThrough { if let Some(e) = kf_core::echo::echo_terminal_char(ch) { let _ = commandbox::echo(e); } }`（对应 `CommandResolver.ahk:204-208` 的 `if (SuppressKeycap)` 守卫） | 在 `Deliver` 形态下**绝不能**调（会双显，`CommandDisplay.ahk:117-119` 明写）；判据必须是 `echo_mode` 而非「是否命中」 |
-| HK-11 | 透传形态（PassThrough）整体不可达 + `UnlockForSearch` 零调用 | `bin/lib/core/CommandImeGuard.ahk:85-98` `UnlockForSearch`（`ih.KeyOpt(TEXT_KEYS, "V")` + `SuppressKeycap := true`）；调用点 `plugins/examples/everything_search/src/EverythingSession.ahk:188`（空格触发时） | `kf-core/src/imeguard.rs:375-399` 有完整实现 + 15 个测试，但 `kf-engine` 全目录 grep `unlock_for_search` **零命中**；`main.rs:2059-2060` 的 `echo_mode` 只取 `ime_guard.on_session_begin()` 的返回值，而该函数**恒返回** `suppress_keycap: false`（`imeguard.rs:299-305`）⇒ `echo_mode` 恒 `Deliver` | MISSING | 命令框**永远不能输入中文**。用户按空格进搜索后想打中文检索词，输入法组合不上屏（物理键被钩子吞掉走投递，投递的只有 ASCII）。AHK 版搜索模式会切 V 形态让 IME 原生组合 | `main.rs:2047` `esearchcmd::esearch_begin()` 之后、`commandbox::show()` 之前，把 `CommandImeGuard::unlock_for_search` 接到搜索触发点：`esearchcmd` 里空格命中时调 `ime_guard.unlock_for_search(Some(&mut |  |
-| HK-12 | `ImeInputHost` 启用（`Enable()`） | `templates/keyflux.tmpl:51-52`：`CommandInputHooks.Register(ImeInputHost)` + `ImeInputHost.Enable()`（`bin/KeyFlux.ahk:57-58` 同） | `kf-core/src/imehost.rs:87-89` 有 `enable()`，但 `kf-engine` 全目录 grep `ime_host.enable`/`.enable()` **零命中**；`main.rs:1782` 只 `ImeInputHost::new()`（默认 `enabled=false`）⇒ `:2051` `on_session_begin()` 恒返回 `None`、`:1046` `on_session_end()` 恒 `None` | DEAD | 与 HK-11 同源但独立：整条 `ImeInputHost` 链在 Rust 生产路径上**从未激活**。日志里 `main.rs:1048-1049` 恒走「未启用，无效应」分支 —— 排查 IME 问题时这条日志会误导人 | `main.rs:1782` 改 `let mut ime_host = { let mut h = kf_core::imehost::ImeInputHost::new(); h.enable(); h };`；或更贴合 AHK 形态：在 `build_mode_tables` 之后、事件循环之前显式 `ime_host.enable()` 一行并加注释指向 `keyflux.tmpl:52` | 启用后 `on_session_begin` 会返回 `Some{suppress_keycap:true}`，但紧接的 `ime_guard.on_session_begin()` 覆盖为 false（`main.rs:2051-2052` 顺序正确）—— 若顺序被改会静默变中文输入。建议加一条集成测试钉住顺序（`imeguard.rs:630-654` 已有同类测试可参照） |
-| HK-13 | 命中收尾的「会话边界保护」 | `bin/lib/actions/builtins/type9_keyflux.ahk:132-133`：`if (!CommandInputHooks.SessionActive) HideCapsAbbr()` —— 30ms 延迟期间用户若又开了新会话，不隐藏 | `kf-engine/src/main.rs:2377`：无条件 `let _ = commandbox::hide();` | SEMANTIC | 30ms 窗口内用户连按两次 CapsLock（命中后立刻重开），第二个会话的命令框会被前一次收尾**误关**。表现为「按了没反应 / 框一闪就没」 | `main.rs:2377` 改为 `if !abbr_session.is_active() { let _ = commandbox::hide(); }`（`is_active()` 对应 AHK 的 `SessionActive`，`session.rs:108-110`） | `abbr_session.end()` 在 `:2378` 已把状态置 `Idle`，判据必须放在 `end()` **之前**；顺序写反则恒为 true，等于没改 |
-| HK-14 | `abbr_submit` 事件（命中与否都发） | `bin/lib/commands/CommandResolver.ahk:70`（未命中 `matched:false`）、`:78`（命中 `matched:true`），字段 `{source:"caps"/"semi", command, matched, fuzzy}`；契约见 `bin/lib/core/IKeyEventBus.ahk:17-20` | `kf-core/src/eventbus.rs:50/65/77/89` 定义了 `EventType::AbbrSubmit` 与名字映射，但 `kf-engine` 全目录 grep `AbbrSubmit` **零命中**（只发 `ModeEnter`/`ModeExit`/`SelectionAction`/`PluginLoaded`） | MISSING | 依赖缩写提交事件的观察者/插件收不到任何通知。目前 `eventbus.rs:340` 的测试只验证名字映射，掩盖了「生产从不发」 | 在 `main.rs:2366` 取到 `ids` 之后加：`events.publish(EventType::AbbrSubmit, &EventData::new().with("source", if scope=="capslock" {"caps"} else {"semi"}).with("command", cmd.clone()).with("matched", (!ids.is_empty()).to_string()).with("fuzzy", "false"))`；未命中也发一条（`ids.is_empty()` 分支，`main.rs:2368-2369`） | `EventData` 的值类型是字符串（`with` 签名），布尔要转 `"true"/"false"`，否则订阅方拿到空串；`fuzzy` 标记需从 `CharEffect` 带下来（当前 `Pending` 无此字段，见 `session.rs:82`） |
-| HK-16 | 提示窗背景色（浅黄 `#FFFFE0`） | `bin/lib/core/InputTipWindow.ahk:12` `BackColor := "ffffe0"`（AHK 的 `BackColor` 收 RGB 串） | `kf-core/src/inputtip.rs:124` `BACK_COLOR: u32 = 0x00E0_FFFF`（**正确**，注释 `:116-123` 详细解释了 COLORREF 是 `0x00BBGGRR`）；但 `kf-engine/src/tipwin.rs:136` 与 `:306` 硬编码 `CreateSolidBrush(COLORREF(0x00FF_FFE0))` —— **绕过了常量**，且正是 `inputtip.rs:119` 警告的那个错误写法（B=FF,G=FF,R=E0 = `#E0FFFF` 浅青） | SEMANTIC | 提示窗底色是**浅青**而不是浅黄。`inputtip.rs:124` 的常量与单测（`:921-928`）都是对的，所以测试全绿但窗口颜色错 —— 用户看到的正是「天蓝色列表」 | `tipwin.rs:136` 与 `:306` 改为 `COLORREF(kf_core::inputtip::BACK_COLOR)`；`menusurface.rs:223` 同样硬编码了 `0x00FF_FFE0`，需一并确认它是否也该用同一常量 | `BACK_COLOR` 是 `u32` 而 `COLORREF` 是 newtype，需 `COLORREF(BACK_COLOR)` 而非直接传；改完必须用 `--tip-test` 截图比对（`main.rs:971-993` 就是为此存在的） |
-| HK-17 | 分号域（semicolon）是否走三层缩写链路 | `bin/lib/commands/FuzzyStrategy.ahk:35-36`：**「分号域未接（`semiHook.OnChar` 不经 `CommandInputOnChar` → `FuzzySuffixFire` 链路，接线需改模板）：本策略当前只在 capslock 域生效，分号域行为不变」**；`templates/keyflux.tmpl:74-81` 分号 hook 只做 `semiHookAbbrWindow.Show(char, true)` + `ExecSemicolonAbbr(semiHook.Match)` | `kf-engine/src/main.rs:2043`：`abbr_session = InputSession::new(scope)`，semicolon 与 capslock 走**完全同一套** `push_char` → `abbrchain::decide` 三层链路 | EXTRA | 分号域多出建议层（候选列表）与容错层（编辑距离）—— AHK 版分号只有「全串命中」+「跟随小窗累加显示」。用户在分号域打字会看到 AHK 里不存在的候选列表 | `main.rs:2316` 的 `push_char` 前加分支：`if abbr_session.scope() == SCOPE_SEMICOLON` 时只做全串匹配（`table.get(scope, &buffer)`），不调 `decide`；或给 `InputSession` 加 `layers: Layers` 字段，semicolon 构造时置 `ExactOnly` | 分号域的跟随小窗（`InputTipWindow`）Rust 也没接 —— 若按「一一对应」严格对齐，分号域整体应退回「只显示 + 全串执行」，但用户可能已习惯 Rust 的候选列表，需先确认是否算回归 |
-| HK-18 | `CommandInputHooks` provider 派发链（插件扩展点） | `bin/lib/core/CommandInputHooks.ahk:52-72`（`Register`/`Unregister`）、`:127-150`（`DispatchChar`/`DispatchKey` 逐 provider 调用、异常隔离）、`:78-94`（`BeginSession`/`EndSession` 通知）；`templates/keyflux.tmpl:132-133` 的 `ih.OnChar/OnKeyDown` 绑到 `CommandInputOnChar/CommandInputOnKeyDown` | `kf-core` 全目录 grep `provider` 只在 `imeguard.rs:14/74/316` 与 `imehost.rs:141-142/266` 的**注释**里出现，无任何 `trait Provider` 或注册表；`kf-engine` 零命中。everything_search 的等价能力由 `esearchcmd` 在 `main.rs:2305`（`handle_esearch_char`）与 `:2456`（`handle_esearch_key`）**硬接** | MISSING | 第三方插件无法注册 `OnChar`/`OnKey` 拦截命令框输入 —— AHK 的插件生态（everything_search 就是靠这个工作的）在 Rust 里无处挂载。当前唯一插件被硬编码进主循环 | 在 `kf-core` 新增 `inputhooks.rs`：`pub trait InputProvider { fn on_session_begin(&mut self) {} fn on_session_end(&mut self) {} fn on_char(&mut self, ch: char, scope: &str) -> bool { false } fn on_key(&mut self, vk: u16, scope: &str) -> bool { false } }` + `struct Hooks { providers: Vec<Box<dyn InputProvider>> }`，`dispatch_char` 逐个调用（返回 true 即短路，对齐 `CommandInputHooks.ahk:127-137`）；`esearchcmd` 改为实现该 trait 注册进去 | Rust 的 `&mut` 借用会让「provider 在回调里注册/注销自己」编译不过（AHK 用 `_Snapshot` 复制一份遍历，`:183-188`）；建议 dispatch 时先 `Vec<*mut dyn>` 快照或改用 `Rc<RefCell>`，否则会引入 `main.rs:2020-2033` 那类借用冲突 |
-| HK-19 | 命令表查找的大小写敏感性 | `bin/lib/commands/CommandResolver.ahk:24` `Table := Map()`，`:47` `.Has(key)` / `:69` `.Has(key)` —— AHK v2 的 `Map` 键比较**大小写不敏感**；`bin/lib/commands/FuzzyStrategy.ahk:62-63` 注释明写「比较用 AHK `=`（大小写不敏感）」 | `kf-core/src/commandresolver.rs:186-188` `key()` 用 `format!("{scope}:{command}")`，`:207-213` `get()` 用 `*key == k`（`String` 的 `==` **大小写敏感**）；`abbrchain.rs:79` `table.get(scope, &suffix)` 直接传原始输入 | SEMANTIC | CapsLock 灯亮着（大写锁定）或按住 Shift 输入 `CW` 时，Rust 查不到 `cw` —— 命令**静默不执行**。AHK 版能命中 | `commandresolver.rs:186-188` 改为 `format!("{scope}:{}", command.to_lowercase())`（`register`/`get`/`action_ids_for` 三处统一走该函数）；`abbrchain.rs:78` 的 `suffix` 也需 `to_lowercase()` 后查表，但**返回值**要保留原样供 `action_ids_for` 匹配 | `action_ids_for`（`:264-277`）用的是 `actions` 里的原始键 `capslock:cw:0`，若查表时小写化而执行时用原输入，两者会错位 —— 必须让 `match_suffix` 返回**表里的规范形式**而不是输入片段 |
-| HK-20 | 钩子回调内的「夺焦点重试」段 | `bin/lib/core/CommandDisplay.ahk:178-206` `ActivateCommandWindow`（`WinWait` 500ms → `WinActivate` → 20×20ms 轮询 → `AttachThreadInput`+`SetFocus` 兜底 → 10×20ms 再轮询）；调用点 `type9_keyflux.ahk:46-47` **仅当** `CommandDisplay.SuppressKeycap`（透传形态） | `kf-engine/src/main.rs:393-415`（`needs_focus() && is_visible()` → `bring_to_foreground` → 6 次上限）与 `:2068` `mark_visible(echo_mode == PassThrough)` | DEAD | 整段焦点逻辑**永不执行**：`echo_mode` 恒 `Deliver`（见 HK-11）⇒ `mark_visible(false)` ⇒ `needs_focus` 恒 false（`abbrbox.rs:167-175`）。所以 `main.rs:381-415` 这 35 行注释详尽的重试逻辑是死代码 —— 一旦修好 HK-11 就会突然生效，届时未经验证 | 保留代码但**先修 HK-11 并实测**；或在 `main.rs:2068` 加断言日志：`if needs_focus { hooklog::push("[focus] 登记夺焦点") }`，让「这段有没有跑」在日志里可判 | `bring_to_foreground`（`commandbox.rs:366-409`）在钩子回调里最多阻塞 180ms，而 `LowLevelHooksTimeout` 默认 300ms —— 一旦真的执行，键盘可能被系统判定超时卸载钩子。AHK 的 `ActivateCommandWindow` 跑在热键线程（非钩子回调），阻塞代价不同 |
-| HK-22 | 退格时收起陈旧候选列表 | `bin/lib/commands/AbbrSuggest.ahk:175-179`：`if (vk = 0x08) { this.Hide(); return false }` —— 退格**不消费**，但**立即收起列表**（注释：「退格不经 OnChar，不会有 OnInput 来刷新它」） | `kf-engine/src/main.rs:2275-2289`：退格时先投 `echo_backspace`，再 `abbr_session.backspace(...)`，只有返回 `ShowCandidates` 才刷列表；`session.rs:244-245` 的 `backspace` 在 `AbbrOutcome::Exact/FuzzyExecute/Nothing` 时返回 `Continue` ⇒ **列表不动** | SEMANTIC | 退格删到某个长度后若该输入无任何候选，列表**继续挂着上一批候选**。AHK 版退格必收起（下一字符输入时 `OnInput` 再重新算）。用户会看到「框里是 `c`，列表却列着 `cwx/cwy`」 | `session.rs:244` 的 `match` 补一支：`AbbrOutcome::Nothing => CharEffect::ShowCandidates(Vec::new())`（与 `push_char` 的 `:200` 同口径）；或更贴近 AHK：`backspace` 恒返回「刷新」语义，由调用方决定发空载荷还是 0x408 | 与 HK-04 同一处协议分歧 —— 若 HK-04 改成发 0x408，这里也要跟着改；两处必须同批处理否则行为不一致 |
-| HK-23 | 输入前的 `Trim`（剥掉回车/换行/制表） | `bin/lib/commands/AbbrSuggest.ahk:117`：`input := Trim(input, "`r`n`t")`，注释明写「回车在 OnChar 里以换行（Ord=10）出现，不剥掉的话 `cw\`n` 一条都匹配不上，列表会在回车那一下莫名消失」 | `kf-core/src/session.rs:157` `buffer.push(ch)` 无任何过滤；`kf-engine/src/keychar.rs:80` 的 `if u < 0x20 |  | u == 0x7F { return None }` 已经在 `vk_to_char` 层挡掉控制字符 ⇒ 回车进不了缓冲 | 一致（结论：Rust 用更早的拦截达成同一效果，无需改） | — |
-| HK-24 | 命令框不在时的用户可见告警 | `bin/lib/core/AbbrInput.ahk:64-68`：`if WinExist(...) PostMessage(...) else Tip("无法找到命令框, 可能需要重启 KeyFlux", -3000)` | `kf-engine/src/commandbox.rs:92` `post()` 返回 `Err("命令框未运行")`；但 4 个调用点**全部丢弃错误**：`main.rs:2077` `let _ = commandbox::cancel()`、`:2083` `let _ = hide()`、`:2158` `let _ = cancel()`、`:2377` `let _ = hide()` | SEMANTIC | 命令框进程崩溃/被杀后，用户按 CapsLock **什么都不会发生**（无框、无提示、无日志到文件）。AHK 版会弹 3 秒提示告诉用户「可能需要重启 KeyFlux」 | `main.rs` 四处 `let _ =` 改为 `if let Err(e) = ... { crate::hooklog::push(format!("✗ 命令框操作失败: {e}")); show_tip(&mut tip, &mut tip_renderer, "命令框未运行，可能需要重启 KeyFlux", false); }`（`show_tip` 已存在）；或至少在 `take_open` 分支（`:2064`）失败时调 `ensure_running()` 重试一次 | `show_tip` 依赖 HK-16 修好（否则弹浅青窗）；`main.rs:2064` 已有 `println!("✗ 打开命令框失败")` 但 GUI 子系统下 `println!` **不落文件**（`:2312-2313` 的注释明确记录过这个坑） |
-| HK-25 | 模糊 `Resolve` 委托（会话结束后对完整输入做容错） | `bin/lib/commands/CommandResolver.ahk:73-76`：未命中时 `if (this.Strategy != "") this.Strategy.Resolve(scope, command, hook)`；`FuzzyStrategy.ahk:255-276` `Resolve`：候选集用 `includeSubsequence := true`（子序列并入），唯一候选 → `Tip` + 真身执行，多候选 → `Tip` 列出 | `kf-core/src/commandresolver.rs` 全文件无 `resolve` 函数（grep `pub fn resolve`/`fn resolve` 零命中）；`fuzzy.rs:140-181` `candidates` 有 `include_subsequence` 参数但`kf-engine` 从不以 `true` 调用（`abbrchain.rs:129` 的 `fuzzy::decide` 内部恒传 `false`，见 `fuzzy.rs:245`） | MISSING | 用户打完一整个不存在的命令（如 `dfc`）后松开 CapsLock，AHK（开启时）会容错执行并提示「未命中 dfc，已执行容错匹配 fc」；Rust 静默无动作。注：**AHK 部署版也没开启**（见已核对项），所以这是「实现层面的缺失」而非「部署行为差异」 | 若要对齐实现：`kf-core` 加 `pub fn resolve(scope, command, table, registry, opts) -> ResolveOutcome`（`Matched(steps)` / `FuzzyExecuted(cmd)` / `HintOnly(Vec)` / `Nothing`），在 `main.rs` 的 `abbr_session.end()` 之后（非命中路径）调用；`include_subsequence` 传 `true` | 会改变「打错字后松手」的行为 —— 用户可能已经习惯「打错就重打」。且 `include_subsequence=true` 的候选集会明显变大（`cw` 是 `closewin` 的子序列），唯一候选条件更难满足，实际触发率低 |
-| HK-26 | 0x406 的 `wParam`（回推目标窗口） | `bin/lib/core/ResultList.ahk:90-92`：`SendMessageTimeoutW(hwnd, MSG_DATA, **A_ScriptHwnd**, ...)` —— wParam 传**本脚本窗口句柄**，命令框据此记下回推目标（`:14-15` 注释「wParam = 本脚本窗口 —— 命令框记下它作为回推目标」） | `kf-engine/src/commandbox.rs:186`：`SendMessageW(hwnd, WM_COPYDATA, Some(WPARAM(**0**)), ...)` —— **传 0**；命令框侧 `wndproc.rs:435-438` `if !sender.0.is_null() { shell.notify_target = sender }` ⇒ `notify_target` **永远保持 null** | SEMANTIC（当前被 HK-03 掩盖） | 即使将来接上 0x409 回推，命令框也无处可发 —— `notify_engine`（`wndproc.rs:321-334`）第一行 `if shell.notify_target.0.is_null() { return }` 直接丢弃。这是 HK-03 的**前置阻塞项** | `kf-engine` 需先有一个能收消息的窗口句柄（当前主循环只有 `PeekMessage`，无自建窗口）。方案：`kf-engine` 建一个隐藏消息窗（`CreateWindowExW` + `WS_EX_TOOLWINDOW`），把它的 HWND 作为 `wParam` 传入；`commandbox::post_results` 签名加 `owner: HWND` 参数 | 与 HK-03 强耦合：必须先有消息窗才能收 0x409，而建消息窗又要在钩子线程之外（避免钩子回调里收消息）。建议与 HK-03 同批实现 |
-| HK-27 | 分号域的跟随小窗（`InputTipWindow`） | `templates/keyflux.tmpl:78-80`：`semiHook.OnChar := (ih, char) => semiHookAbbrWindow.Show(char, true)`（**追加**显示）+ `:79` `OnKeyDown` → `.Backspace()`；`bin/lib/actions/builtins/type9_keyflux.ahk:139-152` `EnterSemicolonAbbr`：`Show(" ")` 开场、命中时 `Show(char, true)` + 100ms 后 `Hide()` | `kf-engine/src/main.rs:2043` `InputSession::new(scope)` 后走**同一套**候选列表链路，无任何跟随小窗；`tip`/`tip_renderer` 只在 `:2381` 被 `hide_tip` 调用 | MISSING | 分号缩写（`;ab` 形式）在 AHK 里是「鼠标旁小窗跟着显示已输入内容」，Rust 里改成命令框内联候选列表 —— 交互形态完全不同 | 若严格对齐：`main.rs:2043` 分支按 scope 分流，semicolon 走「`show_tip(char, addition=true)` 追加 + 退格 `tip.backspace()` + 会话结束 `hide_tip`」；但这与 HK-17（分号域不该有候选列表）是同一决策的两面 | 需要用户裁决：Rust 的分号域现在比 AHK **功能更强**（有候选列表），退回小窗是功能退化。建议先问「分号域要保持 AHK 原样还是沿用 Rust 现行为」 |
-
-
-### 2.3 动作系统 + 选中动作（67 条）
-
-| ID | 功能点 | AHK 位置 | Rust 位置 | 类型 | 影响 | 建议改法 | 风险 |
-|---|---|---|---|---|---|---|---|
-| FW-01 | 动作注册表零生产调用 | `bin/lib/actions/ActionRegistry.ahk:78-90`（统一 Execute 入口）；生产调用点 `bin/lib/rules/SelectedAction/Execute.ahk:53-55`（未知动作委托注册表） | `kf-core/src/action.rs:95-151`（完整实现）但 `kf-engine` 对 `ActionRegistry` 的引用数为 **0** | DEAD + MISSING | 插件经 `ActionRegistry.Register` 注册的 `plugin:<id>:<name>` 动作在 Rust 引擎里无法执行；选中动作里配了插件行为的条目一律落到「未知动作: xxx」气泡 | 在 `kf-engine/src/main.rs` 启动段建 `ActionRegistry` 单例并在线程间共享；插件加载成功后调 `register`；`kf-core/src/selectedaction.rs:503` 的 `other =>` 分支改为查表执行；`main.rs:2816-2826` 的插件分支改为先查表、未命中再走通道 | 插件动作需要 `ActionContext`（selected/isFile/params）；与现有 `pluginaction` 通道可能重复分派，须只保留一条 |
-| FW-02 | `IAction.Preview` 未移植 | `bin/lib/actions/IAction.ahk:34-36` | `kf-core/src/action.rs:73-89`（trait 只有 type_id / can_run_in_abbr / validate / execute） | MISSING | 设置面板「模拟测试」无法预览动作效果（AHK 侧也只有默认空实现、无实现方，故用户当前无感） | 在 `action.rs` 的 trait 注释里显式记录「Preview 未移植，AHK 侧亦无实现方」，不要留空缺口让人误判 | 无（纯文档） |
-| FW-03 | `Unregister` 与内置类型白名单缺失 | `ActionRegistry.ahk:13-23`（`BuiltinTypes` 9 项词表）+ `:54-65`（内置禁止注销） | `kf-core/src/action.rs:99-151`（无 `unregister`、无内置白名单） | MISSING | 插件卸载时动作无法注销（重载插件后旧动作仍可命中）；插件可抢注 `activateOrRun` 等内置 id，抢注成功后内置行为被静默替换 | `action.rs` 加 `pub const BUILTIN_TYPES: [&str; 9]` 与 `unregister(&mut self, id: &str) -> Result<(), String>`，内置 id 返回 `Err` | 低。但若已有插件用了内置 id，加白名单后会开始报错 |
-| T1-01 | `ActivateOrRun` 丢 4 个参数（workingDir / runAsAdmin / detectHiddenWindow / runInBackground） | `bin/lib/actions/builtins/type1_activate_or_run.ahk:16`（7 参签名）；`:73-74`（`workingDir` 缺省回 `A_WorkingDir`、传给 `RunPrograms`） | `kf-core/src/actionplan.rs:37-44`（只有 target / args / win_match）；`kf-engine/src/winexec.rs:1677-1714` 的 `run()` 只调 `ShellExecuteW`，工作目录传 `PCWSTR::null()` | MISSING | 配置里这 4 个字段被静默丢弃。实测 `Abbreviation/dq` 的 `runInBackground:true` 失效（原本后台跑 AlignComment 不闪窗）；任何带 `workingDir` 的动作会在引擎 cwd 下启动，相对路径资源找不到 | `actionplan.rs` 的 `ActivateOrRun` 增 `working_dir: Option<String>`、`run_as_admin: bool`、`detect_hidden_window: bool`、`run_in_background: bool`；`from_legacy` 从 `LegacyAction` 透传（`kf-core/src/config/legacy.rs:64-119` 已建模后两个，需补 `working_dir`/`run_as_admin`）；`winexec.rs:1677` 改用已存在的 `shell_execute_in`（`winexec.rs:397`），admin 时 verb 传 `runas` | 改结构会波及 `planexpand.rs:76-97`、`executor.rs:144-158` 及 20+ 测试；`runas` 会弹 UAC，与「引擎以最高权限运行」叠加可能被拒 |
-| T1-02 | 托盘导航唤起缺失 | `type1_activate_or_run.ahk:49-55`（`TryTrayRestoreByNav`）；实现 `bin/lib/core/WindowUtils.ahk:99` | `kf-engine/src/runenv.rs:57-61`：`restore_from_tray` **恒返回 false**（注释自承「Windows 没有通用托盘枚举 API」） | MISSING | 微信/QQ/网易云关主窗驻留托盘时，AHK 能自动点托盘图标唤出，Rust 只能提示「程序在后台运行」—— 用户按热键后还得自己去点托盘，与 AHK 体感完全不同 | 实现 `restore_from_tray`：用 `IUIAutomation` 遍历 `Shell_TrayWnd` → `NotifyIconOverflowWindow` 找匹配 `Name` 的按钮并 `Invoke`；成功后按 AHK v10 的做法轮询 `MainWindowHandle != 0` 验证 | UIA 托盘导航版本相关且脆弱（Win11 托盘结构变过）；必须保留「失败即回落提示」，否则会把「唤不出」变成「卡住」 |
-| T1-03 | 最后兜底等待用 `win_match` 而非进程名 | `type1_activate_or_run.ahk:59-62`：`WinWait("ahk_exe " processName, , 2)` | `kf-core/src/runpolicy.rs:99-102`：`env.wait_window(win_match, 2000)` | SEMANTIC | `winTitle` 写标题（如「微信」）而真实窗口标题是用户昵称时，这 2 秒等待恒失败 ⇒ 落到「提示后台运行」；AHK 用进程名能等到并激活 | `RunEnv` 增 `wait_window_by_process(&mut self, process: &str, ms: u64) -> bool`；`runpolicy.rs:100` 改调它；`runenv.rs` 用 `EnumWindows` + `process_exe_name` 轮询实现 | 需新增平台函数；轮询实现若用 `sleep` 会阻塞动作线程 2 秒（AHK 同样阻塞，但 Rust 侧在动作线程上，需确认不挡钩子） |
-| T1-04 | `RunPrograms` 的「先显示桌面」「失败还原焦点」缺失 | `bin/lib/core/Programs.ahk:146-148`（`if !runInBackground ActivateDesktop()`）、`:171-178`（catch 里 `WinActivate(currentHwnd)`） | `kf-engine/src/winexec.rs:1677-1714`（直接 `ShellExecuteW`，无前置/无回滚） | MISSING | 从最大化窗口启动新程序时，新窗口可能起在后台不抢焦点（AHK 靠先最小化全部窗口规避）；启动失败时焦点留在半途状态 | `winexec.rs:1677` 的 `run()` 前置 `activate_desktop()`（`SendMessage(HWND_BROADCAST, WM_SYSCOMMAND, SC_MINIMIZEALL)`），失败分支 `force_foreground(prev)` | 「显示桌面」会闪一下所有窗口，用户可能反感；需要按 `run_in_background` 决定是否执行 |
-| T1-05 | 空 `{selected}` 展开后的参数处理不同 | `bin/lib/core/Functions.ahk:207-229`：`ReplaceSelectedText` **恒返回 1**（`type1:20` 的 `if not (...) return` 实际永不成立），空选中时把 `{selected}` 替换成空串后照常执行 ⇒ `wt.exe -d "{selected}"` 变成 `wt.exe -d ""` | `kf-core/src/planexpand.rs:148-163`（`drop_if_empty_arg`）：展开后若形如 `<开关> ""` 就**丢掉整个参数** ⇒ `wt.exe` 不带 `-d` | SEMANTIC | 没选中任何内容时按 `CapsLock+W`：AHK 传 `-d ""` 给 wt.exe（实测该组合会让 wt.exe 立即退出、终端不打开，用户以为键坏了）；Rust 丢掉 `-d`，终端在当前目录打开。**Rust 的行为更符合用户意图**，但与 AHK 不同 | 保留 Rust 行为；把 `type1_activate_or_run.ahk:19` 的注释「没有获取到文字直接返回」改正（代码恒返回 1，注释失真），并在 `planexpand.rs:112-147` 已有的说明里补一句「这是有意偏离 AHK」 | 无（已是有意改进，只需把 AHK 侧失真注释纠正） |
-| T1-06 | `{selected}` 的 URL 编码分支缺失 | `bin/lib/core/Functions.ahk:213-226`：target/args 含 `://` 时先 `URIEncode(text)` 再替换；含 `https://` 且选中内容是链接时**直接替换成该链接**（划词搜索跳转） | `kf-core/src/planexpand.rs:76-97`：只做 `ctx.expand` + `quote_if_space`，**无 URI 编码、无链接跳转**；`uri_encode_utf8` 只在 `kf-engine/src/winexec.rs:364` 且仅 `align_comment` 用 | SEMANTIC | 实测配置 `Command/gg`（`https://bing.com/search?q={selected}`）、`Command/bb`（`bing.com/dict/search?q={selected}`）、`Command/cc`。选中「中文 空格」后按热键：AHK 打开的是正确转义的搜索页；Rust 把**原始中文与空格**直接拼进 URL ⇒ 浏览器多半能容错，但含 `&`、`#`、`+` 的选中内容会被 URL 语法吃掉，搜出来是错的内容 | `planexpand.rs` 的 `ActivateOrRun` 分支：展开后若 target/args 含 `://`，对替换值先 `uri_encode_utf8` 再拼（与 AHK 顺序一致：**先编码后替换**）；把 `uri_encode_utf8` 从 `kf-engine` 提到 `kf-core`（如 `textfeature.rs` 旁） | 编码顺序错会让已含 `%20` 的模板被二次编码；`https://` 的链接跳转分支若也照抄，会把「搜索选中链接」变成「直接打开该链接」，属行为改变，需与用户确认 |
-| T1-07 | `runInBackground` 的 `Hide` 语义缺失 | `bin/lib/core/Programs.ahk:164` 与 `:168`：`runInBackground` 为真时 `runAsAdmin(..., "Hide")` / `ShellRun(..., runInBackground ? 0 : unset)`（SW_HIDE = 0） | `kf-engine/src/winec ec.rs:1696-1705`：`ShellExecuteW` 的 `nShowCmd` 恒为 `SW_SHOWNORMAL` | MISSING | 实测配置 `Abbreviation/dq`（对齐代码注释）带 `runInBackground:true`。AHK 下这个动作启动的进程**不显示窗口**；Rust 会按普通窗口显示。当前该动作已改走内建 `AlignComment`（不启进程），所以暂不可见；但任何用户配了「后台运行」的动作都会闪窗 | `Executor::run` 增 `show: RunShow` 参数（Normal/Hidden），`winec ec.rs:1703` 按它选 `SW_SHOWNORMAL`/`SW_HIDE` | 与 T1-01 同一批改动；`SW_HIDE` 对某些启动器（如 `start`）无效 |
-| T2-01 | `SoundControl` 无面板 | `bin/lib/actions/builtins/type2_system.ahk:36-43`：`ActivateOrRun(, "bin\SoundControl.exe", "PreviousWindow <hwnd>")`（拉起音量混音面板，并把前一窗口句柄传给 exe） | `kf-engine/src/winexec.rs:2147-2158`：只 `println!` 枚举音频会话到 stdout | MISSING | 按音量键后**什么都不出现**（控制台输出用户看不见）。AHK 会弹出每应用音量面板 | 用 Core Audio（`kf-engine/src/audio.rs` 已有 `enumerate_sessions`）自建一个无焦点面板窗；或先接 `sndvol.exe`（系统自带混音器）作过渡 | 自建面板是新增 UI（工作量最大项之一）；`sndvol` 在新系统上已被移除，需实测 |
-| T2-02 | `BrightnessControl` 无面板 | `type2_system.ahk:45-47`：`Run("KeyFlux.exe /script bin\ChangeBrightness.ahk")`（440px 滑块面板） | `winexec.rs:2118-2129`：`brightness::detect()` 后只打印后端名与百分比 | MISSING | 按亮度键后没有滑块可调，亮度**不会改变**（只打印一行日志） | 复用 `kf-engine/src/brightness.rs` 的 WMI 写通道，建一个 `WS_EX_NOACTIVATE` 的滑块浮层（可参照 `quickswitchoverlay.rs`） | 新 UI；WMI 写亮度在部分面板上无效（`brightness.rs` 已记录 DDC/CI 不可用） |
-| T2-03 | `CopySelectedAsPlainText` 无用户提示 | `type2_system.ahk:49-58`：失败 `Tip(copy_failed)`、成功 `Tip(copy_ok)` | `winexec.rs:1093-1115`：成功返回 `Ok`、超时返回 `Err`，无 Tip | SEMANTIC | 用户按下后**没有任何反馈**，不知道是否复制成功；超时失败也只落日志 | `tipwin` 已有实现，调用方补 `Tip(Translation::copy_ok/copy_failed)`；`translation.rs` 已有键 | 需要动作执行期能访问 tip 渲染器（当前 `WinExecutor` 无此字段），要加一条注入通道 |
-| T2-04 | `MuteActiveApp` 三态提示丢失 | `type2_system.ahk:60-67`：`RunWait` 退出码 1/2/其他 → `mute_on`/`mute_off`/`mute_falied` | `winec ec.rs:2130-2146`：`toggle_mute_for_pid` 返回 bool，只 `println!` | SEMANTIC | 静音/取消静音**没有任何提示**，用户无法确认状态（尤其「本来就没声音」时） | 同 T2-03，接 `tipwin`；`translation.rs` 的 `mute_on/mute_off/mute_falied` 已存在 | 同 T2-03 |
-| T2-05 | 重启带了强制标志 | `type2_system.ahk:24-26`：`Shutdown(2)`（= `ExitWindowsEx(EWX_REBOOT)`，**不带** force） | `winec ec.rs:71-90`：`flags.0 \\| EWX_FORCEIFHUNG.0` | SEMANTIC | 有挂起（hung）应用时，AHK 的重启会**被系统拦住**并提示「有程序阻止重启」，Rust 会强制关掉它们直接重启 —— 用户可能丢失未保存内容 | `winec ec.rs:81` 去掉 `EWX_FORCEIFHUNG`；若担心卡住，改为 `EWX_REBOOT` 并在失败时提示 | 去掉 force 后若真有挂起应用，重启会被静默拒绝（返回成功但没重启）—— 需要加失败提示 |
-| T3-03 | `MakeWindowDraggable` 不还原最大化窗口 | `type3_window.ahk:9-17`：`if (WindowMaxOrMin()) WinRestore("A")`（最大/最小都还原） | `winec ec.rs:1398-1420`：只 `IsIconic`（最小化）时 `SW_RESTORE` | SEMANTIC | 对**最大化**窗口按拖动键：AHK 先还原再进入拖动；Rust 直接对最大化窗口发 `SC_MOVE`，窗口不动或跳变 —— 拖动功能在最大化窗口上失效 | `winec ec.rs:1404` 的判定改为 `IsIconic(hwnd) \\|\\| IsZoomed(hwnd)` | 低 |
-| T3-04 | `CenterAndResizeWindow` 无 DPI 上下文切换 | `type3_window.ahk:51-56`：先 `SetThreadDpiAwarenessContext(-1)`（UNAWARE），`:73-76` 再切回 `-3` | `winec ec.rs:889-935`（`center_window`）：全程无 `SetThreadDpiAwarenessContext` | SEMANTIC | 本机 125% 缩放（`AGENTS.md` 记录）。AHK 靠 UNAWARE 让系统按「逻辑像素」缩放 1200x800；Rust 用物理像素 ⇒ 窗口比 AHK 版**小 20%**（1200 逻辑 = 1500 物理）。用户看到「居中后窗口变小了」 | `center_window` 进入时 `SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE)`，`SetWindowPos` 后恢复 `PER_MONITOR_AWARE`；或在计算 `win_w/win_h` 时按 `GetDpiForWindow` 折算 | DPI 上下文是线程级全局状态，动作在动作线程执行；切错会让同线程后续的鼠标坐标漂移（AHK 注释里正是这个坑） |
-| T3-05 | `SmartClose` 的 VS 判定被放宽 | `type3_window.ahk:29`：`WinActive("- Microsoft Visual Studio ahk_exe devenv.exe")`（标题**含**该串） | `winec ec.rs:1275`：`if exe.eq_ignore_ascii_case("devenv.exe")` | SEMANTIC | devenv 的**任何**窗口（如「打开项目」对话框、输出窗口）都会走 `Ctrl+F4`；AHK 只对主文档窗口这么做。用户在对话框上按关闭键会得到「关掉一个文档」而不是「关对话框」 | `winec ec.rs:1275` 加标题条件：`exe == devenv.exe && title.contains("- Microsoft Visual Studio")` | 低。标题本地化风险（中文版 VS 标题可能不同，AHK 同样脆弱） |
-| T3-06 | `LoopRelatedWindows` 对 explorer 不按类过滤 | `type1_activate_or_run.ahk:85-91`：explorer 时 `predicate := (hwnd) => WinGetClass(hwnd) = "CabinetWClass"` | `winec ec.rs:1432-1495`：只按进程名 `explorer.exe` 枚举可见窗口 | SEMANTIC | 资源管理器场景下，桌面窗口（`Progman`/`WorkerW`）、任务栏都可能被计入候选 ⇒ 轮换到「桌面」而不是下一个文件夹窗口 | `loop_related_windows` 的 `cb` 里对 explorer 追加 `GetClassNameW == "CabinetWClass"` 过滤 | 低。Win11 的文件夹窗口类名仍是 `CabinetWClass`（需实测确认） |
-| T3-07 | `SetWindowPositionAndSize` 在 AHK 侧无调用方 | `type3_window.ahk:215-241`（完整实现） | 无（`winaction.rs:70-90` 的 valueID 1..=16 里没有它；生成端 `actions.rs:160-176` 也不渲染） | DEAD（AHK 侧） | 无用户可见后果 —— 这段 AHK 代码永远不会被执行。但它会误导「AHK 有 17 个窗口动作、Rust 只有 16 个」的判断 | 在 AHK 文件里标注「未被生成端引用」；Rust 侧**不要**补第 17 个变体 | 无。补了反而是 EXTRA |
-| T4-01 | 鼠标慢速档整套缺失 | `templates/keyflux.tmpl:67-68`：生成 `slow := MouseKeymap(...SlowSingle, SlowRepeat...)` 与 `fast := MouseKeymap(...)` 两个键位图；`bin/lib/core/KeymapManager.ahk:471-482`（`slowKeymap` 标志） | `kf-core/src/mouse.rs:106-121`（`FAST`/`SLOW` 常量都在，但 `SLOW` **零生产引用**）；`kf-engine/src/winec ec.rs:1973`：`let step = MouseSpeed::FAST.single_px;` 写死 | MISSING | 配置里每个鼠标动作在 AHK 下注册**两行**（fast 与 slow 各一套，slow 用于「锁定慢速」状态）。Rust 只有 fast ⇒ 慢速精确微调能力完全消失；用户按住修饰键切换慢速档的用法失效 | `mouse_action` 增 `slow: bool` 参数（由调用方按当前鼠标模式状态传入），`step` 与 `repeat` 从 `MouseSpeed::SLOW`/`FAST` 取；`executor.rs:87` 的 trait 签名同步改 | 改 trait 签名波及 `MockExecutor` 与 4 处测试；鼠标模式状态机（`clearOrUnlock`/`locked`）本身也未移植，单加参数不完整 |
-| T4-02 | 鼠标移动**双倍位移**（长按路径与动作路径同时生效）（**高危**） | `KeymapManager.ahk:484-491`：type4 valueID 1-4 在生成端被绑到 `fast.MoveMouseUp`/`slow.MoveMouseUp`（`generator/actions.rs:201-209`），**只有** `_moveMouse` 这一条实现（`:501-514`），不存在「另有一条动作路径」 | `kf-engine/src/main.rs:680-693`：`ms_proc` 命中后**同时**做两件事 —— `ACTIONS.send(action_id)`（走动作执行）+ `MOUSE_DOWN.send((vk, action_id))`（走长按）；主循环 `:2394-2428` 先处理 `mrx` 调 `holds.press` **立即发一次位移**（`mouserepeat.rs:212-217` 的 `press` 内 `tick(now)`），随后 `:2437` 起处理 `rx` 调 `run_action_by_id` → `mouse_action`（`winec ec.rs:1980-2078`）**再发一次位移** | SEMANTIC（高危） | 实测配置 type4 valueID 1-4（上/下/左/右）共 **4 条**。用户按一次 CapsLock 模式的 `*i`：AHK 移动 110px，Rust 移动 **220px**（长按首步 + 动作各一次）。按住时更长按加速继续叠加，鼠标速度是 AHK 的两倍，方向键微调完全失控 | 二选一：①`mouse_action` 对 valueID 1-8 直接返回 `Ok(())`（长按路径已负责），把移动/滚轮交给 `HoldTracker`；②`ms_proc` 只在 `hold_kind_of` 返回 `None`（点击类）时才 `ACTIONS.send`。推荐 ①，与 AHK「只有 `_moveMouse` 一条实现」一致 | 改成 ① 后，非钩子路径（`--exec-test`）的鼠标动作会变成空操作，需要保留一条显式「单步」入口；滚轮同理 |
-| T4-03 | 鼠标模式状态机未移植 | `KeymapManager.ahk:516-519`（`if this.slowKeymap { this.clearOrUnlock(false) }`）、`:545-570`（`clearOrUnlock`/`locked`）、`:577-593`（三个出口） | `kf-core/src/config/legacy.rs:163-164` 只建模了 `keepMouseMode` 字段，**零消费方**；`kf-core/src/mouse.rs:83-84` 的注释把 AHK 语义写反（说「fast 模式退出」，实际是 `slowKeymap` 为真即 slow 模式退出） | MISSING + 注释错误 | `options.mouse.keepMouseMode` 配置无效：AHK 下滚动后是否退出鼠标模式由它决定，Rust 下根本无「鼠标模式」概念 ⇒ 滚轮/点击后模式不退出，后续按键行为与 AHK 不同 | 先修正 `mouse.rs:83-84` 注释；再在 `gate.rs` 增鼠标模式状态（`locked` + `keep`），滚动出口按 `slow` 判定是否 `clearOrUnlock` | 鼠标模式与键盘模式表（`gate.rs` 的 `ModeRegistry`）耦合，改动面比看起来大 |
-| T4-04 | `MoveMouseToCaret` 取光标的方式不同 | `bin/lib/core/Utils.ahk:36-...`：优先 **UIA2**（`TextPatternElement2` → `GetCaretRange`），再退回 **oleacc** `AccessibleObjectFromWindow(OBJID_CARET)` | `winec ec.rs:1335-1385`：只用 `GetGUIThreadInfo` 的 `hwndCaret`/`rcCaret` | SEMANTIC | Chrome / VS Code / Electron 等自绘光标的程序：AHK 能通过 UIA 拿到坐标并移过去；Rust 拿不到 `hwndCaret` ⇒ 返回 `NotImplemented`，**鼠标不动**。而这类程序正是最常用的 | `move_to_caret_impl` 增加 UIA 回退：`IUIAutomation::GetFocusedElement` → `CurrentBoundingRectangle` → `TextPattern2::GetCaretRange`；oleacc 作为第三级 | UIA 需 `CoInitialize`（动作线程可能未初始化 COM）；UIA 调用可能阻塞数百毫秒 |
-| T4-05 | `MoveMouseToCaret` 失败无回退 | `type4_mouse.ahk:17-27`：取不到坐标时 `MouseToActiveWindowCenter()` | `winec ec.rs:1362-1366`：`return Err(NotImplemented(...))` | MISSING | 自绘光标程序里按该键**完全无反应**；AHK 会至少把鼠标移到窗口中心（可用的降级） | `move_to_caret_impl` 的失败分支改调窗口中心：`GetForegroundWindow` + `GetWindowRect` 中点 `SetCursorPos` | 低 |
-| T4-06 | `MoveMouseToCaret` 无平滑移动 | `type4_mouse.ahk:21-23`：`SendMode("Event")` + `CoordMode("Mouse","Screen")` + `MouseMove(x, y, 100)`（100ms 平滑） | `winec ec.rs:1383`：`SetCursorPos(pt.x, pt.y)` 瞬移 | SEMANTIC | AHK 下鼠标是「滑过去」（用户能看清落点）；Rust 是「瞬移」，视觉上突兀，且在需要悬停触发 tooltip 的场景下行为不同 | `SetCursorPos` 改为分 6~8 帧插值（每帧 `SendInput(MOUSEEVENTF_MOVE \\| MOUSEEVENTF_ABSOLUTE)`，间隔 ~15ms） | 插值期间若用户动鼠标会打架；AHK 的 `MouseMove(...,100)` 内部也处理了这个，自实现需谨慎 |
-| T4-07 | 鼠标提示窗缺失 | `KeymapManager.ahk:504`、`:511`：`(this.mouseTip && this.mouseTip.Show())` | `kf-engine` 对 `mouseTip`/`mouse_tip` 的引用数 **0** | MISSING | AHK 下进入鼠标模式会在光标旁显示提示（当前档位）；Rust 无任何指示，用户不知道自己在鼠标模式里、也不知道是 fast 还是 slow | 复用 `inputtip.rs` 的 `TipRenderer`，在鼠标模式进入/切换档位时 `show` | 与 T4-01/T4-03 同批做才有意义（没有鼠标模式就没有提示内容） |
-| T4-08 | 滚轮键无法作为热键；`Device::Mouse` 的键一律被跳过 | `bin/lib/core/KeymapManager.ahk:469-499`（`MouseKeymap` 继承 `Keymap`，滚轮键与普通键一样注册）+ `:516-543`（`_scrollWheel`） | `kf-core/src/binding.rs:140-144` 与 `:194-200`：`Ok(p) if p.device == Device::Mouse => plan.skipped.push(SkipReason::MouseKey)` —— **所有鼠标键都被跳过、不进任何模式表**；`kf-core/src/chord.rs:165-166`：`WHEELUP`/`WHEELDOWN` 的 vk 被写成 **0x00**；`kf-engine` 对 `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL` 的引用数 **0**（`ms_proc` 只处理 L/R/M/XBUTTON 的按下与 L/R/M 的抬起） | MISSING（高危） | 实测配置 type4 有 **13 条**，其中 valueID 5/6/7/8（滚轮上下左右）共 **4 条**挂在 `CapsLock` 模式（`*u`/`*o`/`*;`/`*h`）。用户在 CapsLock 模式下按这些键：`binding.rs` 把 `*u` 等当作可解析键插入表（`*` 前缀被剥掉后是 `u`，不是鼠标键）—— 所以**键盘侧能触发**；但 `鼠标侧键(Back)` 模式里的 `*WheelUp`/`*WheelDown` 会被 `SkipReason::MouseKey` 丢弃 ⇒ 该模式的两个滚轮动作**永不触发**（好在该模式 `enable=false`）。真正的缺口是：滚轮**不能**作为热键在任何模式里用，且 `decide_mouse` 永远收不到滚轮事件 | `chord.rs:165-166` 的 vk 改为真实值（滚轮无 vk，需另立 `Device::Wheel` 变体）；`binding.rs` 不再跳过滚轮键而是插入一张**鼠标专用表**；`main.rs:658` 的 `ms_proc` 增 `WM_MOUSEWHEEL`/`WM_MOUSEHWHEEL` 分支（读 `mouseData` 高字判方向） | 滚轮事件在 `WH_MOUSE_LL` 里是**非按钮**消息，`decide_mouse` 的 `MouseButton` 枚举要扩；滚动事件频率高，钩子里做判定要控制开销 |
-| T4-09 | 鼠标键作为**模式引导键**不支持 | `data/config.json` 的 `鼠标右键` 模式：`hotkey = "RButton"`、`enable = true`、`singlePress` → type4 valueID 10（右键单击） | `kf-core/src/binding.rs:171-181`：`let leader = match parse_ahk_hotkey(&km.hotkey)` —— `RButton` 能解析（`chord.rs:161` 返回 `Device::Mouse`），但**代码不检查 leader 的 device**，于是把一个 `vk=0x02` 的「键」塞进键盘模式表；而 `decide_mouse`（`gate.rs:355-379`）只在 `self.in_mode` 为真时才查表，`in_mode` 由**键盘**引导键推进 ⇒ 鼠标引导键永远进不了模式 | MISSING | 实测配置里 `鼠标右键` 模式是 **enable=true** 的。AHK 下按右键会进入该模式、单击执行「右键单击」。Rust 下按右键**完全没反应**（键盘表里 0x02 永远等不到键盘事件，鼠标钩子又不负责引导）。用户少一个可用的鼠标模式 | `BindingPlan` 增 `mouse_leader: Option<ParsedHotkey>`；`gate.rs` 的 `decide_mouse` 前置处理鼠标引导键（进入/退出鼠标模式），与 `LeaderMachine` 平行 | 鼠标引导键会与系统右键菜单冲突（AHK 也是靠 `*RButton` 吞掉）；需确认「吞掉右键」的用户接受度 |
-| T4-10 | 慢速档与快速档参数来源是常量而非配置 | `templates/keyflux.tmpl:67-68`：`slow := MouseKeymap(..., {{ .Options.Mouse.SlowSingle }}, {{ .Options.Mouse.SlowRepeat }}, ...)`、`fast := MouseKeymap(..., {{ .Options.Mouse.FastSingle }}, {{ .Options.Mouse.FastRepeat }}, ...)`，两档都从配置读 | `kf-core/src/mouse.rs:106-121`：`MouseSpeed::FAST`/`SLOW` 是 `const`（硬编码 110/70/10/13）；`kf-engine/src/winec ec.rs:1973` 用 `MouseSpeed::FAST.single_px`；`winec ec.rs:821` 的 `repeat: FAST_REPEAT`（`:24` 也是常量） | SEMANTIC | 用户在设置面板把「快速单次移动」从 110 改成 200：AHK 立即生效（重新生成脚本），Rust 仍用 110，面板上的鼠标速度设置完全无效。长按的 delay1/delay2 同样硬编码（滚轮那组倒是从配置读了，见 `main.rs:2406-2411`，两处不一致） | `WinExecutor::from_env` 增 `mouse_speed: MouseSpeed`，从 `cfg.options.mouse` 的 `fast_single/fast_repeat/slow_single/slow_repeat` 构造（`legacy.rs:160-180` 已有字段与 `fast_speed()` 等方法）；`winec ec.rs:1973` 改读实例字段 | 配置值是**字符串**（`legacy.rs:157-159` 的注释），解析失败要有回退；改 `const` 为字段会波及 `FAST_REPEAT` 的 4 处引用 |
-| T5-01 | 修饰键 remap 未特判（**高危**） | `KeymapManager.ahk:428-435`：`if b ~= "i)control\\|ctrl\\|shift\\|alt\\|win" { HoldDownModifierKey(b) }`（按住该修饰键直到当前键松开） | `kf-core/src/executor.rs:160`：`RemapKey` 一律 `send_keys("{blind}{target}")` ⇒ `{blind}{LControl}` 只是**点一下** Ctrl | SEMANTIC（高危） | 实测配置 `Custom Hotkeys/RAlt → LControl`（`data/config.json`）与 `3 模式` 的多条 remap。用户按住 RAlt 想当 Ctrl 用（Ctrl+C 等组合键）：AHK 会持续按住 Ctrl，Rust 只点一下 ⇒ **组合键完全失效**，这是高频用法 | `executor.rs:160` 的 `RemapKey` 分支判断 target 是否修饰键名（`LControl/RControl/LShift/RShift/LAlt/RAlt/LWin/RWin`），是则走 `hold_modifier(vk)`（配合 T6-01 的抬起修复） | 依赖 T6-01：抬起通道没修好之前，改这里会让 Ctrl 永久卡住，比现在更糟。**必须先修 T6-01** |
-| T5-02 | remap 恒加 `{blind}{}` | `KeymapManager.ahk:438-443`：`if keys ~= "^\w+$" { keys := "{blind}{" b "}" }`（**简单标识符不加**花括号） | `kf-core/src/executor.rs:160`：`format!("{{blind}}{{{target}}}")` 恒加 | SEMANTIC | `remap=F10` 时 AHK 发 `{blind}F10`（直发键名），Rust 发 `{blind}{F10}`（花括号形式）。对多数键等价，但对 `Volume_Up` / `Media_Play_Pause` 这类**带下划线的键名**，`{blind}{Volume_Up}` 能否被 `sendseq` 解析取决于 `key_name_to_vk` 是否认识 —— 需实测 | `executor.rs:160` 照抄 AHK 判定：target 匹配 `^[A-Za-z0-9_]+$` 时用 `{blind}{target}`（不加内层花括号）否则加 | 若 `sendseq` 只认花括号形式，改动会让 F10 类 remap 失效 —— 需先确认 `key_name_to_vk` 对裸键名的处理 |
-| T5-03 | `singlePress` 的 remap 退化未实现 | `config-ui-reactor/src/generator/actions.rs:250-255`：`if hotkey.to_lowercase() == "singlepress" { keys := "{blind}{" remap "}"; 转 send_keys6 }` | `kf-core/src/actionplan.rs:211-216`：TypeID 5 无 `singlePress` 特判，一律 `RemapKey{target}` | SEMANTIC | 实测配置 `3 模式/singlePress` 是否配了 remap 需查；若配了，AHK 下单击引导键会「发送按键」，Rust 下会走 `RemapKey` ⇒ 语义不同（重映射 vs 发送）。当前生产配置 `3 模式` 的 singlePress 未配 remap，属潜伏 | `from_legacy` 的 `5 =>` 分支加：`if action.hotkey.eq_ignore_ascii_case("singlePress") { return Ok(ActionPlan::SendKeys{ keys: format!("{{blind}}{{{}}}", remap) }) }` | 低（当前配置不触发） |
-| T5-04 | `RemapInHotIf` 未移植 | `KeymapManager.ahk:453-466`（`handled_in_hot_if` 特殊值 + 对 `AltTab`/`ShiftAltTab` 直接跳过 + 注册 `*a` 与 `*a up` 两行） | `kf-core/src/actionplan.rs:211-216` 无此变体；`kf-core/src/config/legacy.rs:64-119` 无 `remapInHotIf` 字段（生成端 `model.rs` 有 `remap_in_hot_if`） | MISSING | 若用户在面板里勾了「在 HotIf 内重映射」，该选项在 Rust 引擎里**完全无效** —— 动作会按普通 remap 执行（行为可能仍对，但 `AltTab` 这类本该跳过的会误发） | `legacy.rs` 补 `remap_in_hot_if: bool`（serde 名 `remapInHotIf`）；`actionplan.rs` 增 `RemapInHotIf{target}` 变体；执行期对 `AltTab`/`ShiftAltTab` 直接 `Ok(())` | 当前生产配置 0 处使用；但字段缺失意味着面板勾选后静默无效（与 `conditionType` 同类坑） |
-| T6-01 | `hold_modifier` 只按下不抬起（**高危**） | `bin/lib/actions/builtins/type6_send_keys.ahk:6-11`：`send("{mod down}")` → `KeyWait(当前热键)` → `send("{mod up}")` | `kf-engine/src/winec ec.rs:1619-1635`：只发 `KeyDown(vk)`；注释写「抬起由调用方在热键释放后调用 `release_modifier`」，但 **`release_modifier` 在整个 `kf-engine` 里不存在**（grep 只有这条注释本身） | MISSING（高危） | 实测配置 type7 valueID 19/30/31/32（HoldShift/Ctrl/Alt/Win）共 **4 条**。按下后修饰键**永久处于按下状态** —— 用户之后所有按键都带着 Shift/Ctrl/Alt，系统近乎不可用，只能注销或重启 | `winec ec.rs` 增 `pub fn release_modifier(&mut self, vk: u16)`；在钩子收到该动作对应键的 `WM_KEYUP` 时调用（`main.rs:283` 的 `kb_proc` 里，与 `gate.note_down` 对称加 `note_up`）；`WinExecutor` 记录「本次按下了哪个修饰键」 | 钩子回调里调 `SendInput` 有重入风险（已有 `InjectGuard` 防护）；抬起时机若判断错会留下卡键，需在 `Escape` 看门狗里加兜底「释放所有已按修饰键」 |
-| T6-02 | `ahk:` 行语法缺失 | `config-ui-reactor/src/generator/actions.rs:282-285`：`keysToSend` 里以 `ahk:` 开头的行**直出 AHK 代码**（不包 `Send`） | `kf-core/src/sendseq.rs:220-246`：`parse_keys_to_send` 只认 `sleep ` 前缀，`ahk:` 行会被当普通文本**原样发送**（用户会看到字面量 `ahk:...` 被打进程序） | MISSING | 当前生产配置 `ahk:` 行数 = **0**，属潜伏。但一旦用户在面板里写 `ahk:` 行，AHK 版执行代码、Rust 版把 `ahk:...` 当文字发出去 —— 后果是往当前窗口输入乱码 | `parse_keys_to_send` 增分支：`if let Some(rest) = line.strip_prefix("ahk:") { return Err(SendParseError::UnsupportedAhkLine(rest.into())) }`，**显式报错**而不是当文本发 | 报错会让该动作整体失败（比乱码好）；若要真支持，需要 AHK 表达式解释器（成本极高，不建议） |
-| T7-01 | `changeTextStyle` / `WrapSelectedText` 无调用方 | `bin/lib/actions/builtins/type7_text_features.ahk:11-27`（`changeTextStyle`）、`:38-47`（`WrapSelectedText`） | 无（`kf-core/src/textfeature.rs:83-94` 的 valueID 表只有 19/29/30/31/32；生成端 `actions.rs:324-331` 同样只渲染这 5 个） | DEAD（AHK 侧） | 无用户可见后果。但这两个函数的存在会让人以为「AHK 有 7 种文本特征、Rust 只有 5 种」—— 实际生成端从不渲染它们 | 在 AHK 文件标注「生成端未渲染」；Rust 侧不要补 | 无。补了就是 EXTRA |
-| T7-02 | 中英加空格：空内容处理不同 | `type7_text_features.ahk:32-36`：`text := GetSelectedText()` 后**不判空**，直接 `RegExReplace` 再 `PasteToPrograms(text)`（空串也写剪贴板 + Shift+Insert） | `winec ec.rs:1720-1730`：`if sel.is_empty() { return Ok(()) }`；且 `if fixed == sel.content { return Ok(()) }`（**无需改动时不写回**） | SEMANTIC | AHK 下没选中东西按该键会「粘贴一个空串」（等于清掉剪贴板内容再粘贴，可能触发一次无意义的撤销点）；Rust 下什么都不做。用户感知：AHK 偶尔会「吃掉」一次 Ctrl+Z 撤销点 | 保持 Rust 行为（更合理），但要在 `textfeature.rs` 文档里记录这条**有意偏离**，避免下次审计又当成 bug | 无 |
-| T8-01 | 内联 AHK 代码只识别 4 种 | `config-ui-reactor/src/generator/actions.rs:387-395`：`ahkCode` **原样直出**（任意 AHK 表达式都能跑） | `kf-core/src/builtincode.rs:36-83`：只有 `CenterAndResize` / `ProcessExistSendKeyOrRun` / `AlignComment` / `CollectText` 四型，其余 `Unrecognized`；`kf-core/src/executor.rs:203-205` 执行期返回 `Err(Platform("unrecognized builtin code"))` | SEMANTIC | 实测配置 3 条 ahkCode 全部覆盖（`CenterAndResizeWindow(1740,1000)` + 两条 `ProcessExistSendKeyOrRun`）。但用户一旦在面板里写别的 AHK 表达式（AHK 版能跑），Rust 版**执行即报错** | 保持现状（AHK 退场的必然代价），但在设置面板的 ahkCode 输入框加提示「Rust 引擎仅支持 N 种形态」；`Unrecognized` 的报错文案带上原文与支持清单 | 无（已是显式报错，不会静默） |
-| T8-02 | 「借 AutoHotkey64.exe 跑脚本」被重写成内建 | 无此语义（AHK 侧 `type1` 就是启动一个程序） | `kf-core/src/actionplan.rs:136-152`（`recognize_ahk_script_action`）+ `:178-180`：target 含 `autohotkey` 且 args 是 `AlignComment.ahk`/`CollectText.ahk` 时转成 `BuiltinCode` | EXTRA（有意） | 行为等价（用户看到的结果相同），但**判据是文件名匹配**：若用户自己写了个同名的普通脚本 `AlignComment.ahk` 交给真 AHK 跑，Rust 会劫持成内建实现 | 在 `recognize_ahk_script_action` 加更强的判据（要求 target 的文件名恰为 `AutoHotkey64.exe` 或 `AutoHotkey.exe`，且 args 路径位于 `bin\` 下） | 收紧判据后，路径写法特殊的配置会退回「启动 AHK」（仍可用，只是要装 AHK） |
-| T9-01 | 插件动作 `actionId` 字段整体缺失（**高危**） | `config-ui-reactor/src/generator/actions.rs:404-417`：`if !action.action_id.is_empty() { split_once('.') → PluginAction("{plugin}", "{action}") }`；valueID 9 只是「子类型标记」 | `kf-core/src/config/legacy.rs:64-119`：`LegacyAction` **没有 `action_id` 字段**（grep `actionId` 在 `kf-core`/`kf-engine` 均为 0）；`kf-core/src/sysaction.rs:139-151`：`from_value_id(9)` 返回 `None` | MISSING（高危） | 用户一旦在面板里绑定插件动作（如 quick_switch 的某条命令），`actionId` 被 serde 静默丢弃 ⇒ `from_value_id(9)` 返回 None ⇒ `ActionPlan::from_legacy` 报 `InvalidValue("keyflux valueID 9")` ⇒ **该热键完全失效且无提示**。这是「配置看起来正常、按了没反应」的最难排查形态 | `legacy.rs` 加 `pub action_id: String`（serde 名 `actionId`，default 空）；`actionplan.rs` 的 `9 =>` 分支优先判 `!action.action_id.is_empty()` → 产出 `ActionPlan::PluginAction{plugin, action}`（新增变体）；`executor.rs` 的 `execute` 转发到 `kf-core::pluginaction` | 新增变体会波及 `executor.rs` 的所有 `match` 与 `MockExecutor`；插件未加载时需明确报「插件未加载」而不是静默 |
-| T9-02 | `ToggleCapslock` 缺 Alt 特判 | `bin/lib/actions/builtins/type9_keyflux.ahk:157-161`：`if GetKeyState("Alt","P") send("{blind}{LCtrl}{LAlt Up}")` 再 `send("{blind}{CapsLock}")` | `winec ec.rs:2214-2255`：只读 `GetKeyState(VK_CAPITAL)` 决定按 1 次还是 2 次，**不读 Alt 状态** | SEMANTIC | AHK 里按住 Alt 时按该键会先「用 LCtrl 顶替 Alt」再切 CapsLock（规避 Alt 组合键吞掉 CapsLock 的系统行为）。Rust 下按住 Alt 时切换可能被系统当 `Alt+CapsLock` 而无效 | `keyflux` 的 `ToggleCapslock` 分支前置：`if GetKeyState(VK_MENU) & 0x8000 != 0 { inject([KeyDown(VK_LCONTROL), KeyUp(VK_LMENU)]) }` | 低。需注意 `GetKeyState` 在高位字节的判定（AHK 用逻辑状态，Rust 要用 `& 0x8000`） |
-| T9-03 | `EnterSemicolonAbbr` 的参数与收尾语义缺失 | `type9_keyflux.ahk:139-152`：接 `semiHook`/`semiHookAbbrWindow` 两个对象，命中时 `Show(终止字符, true)` + 100ms 后 `Hide()`，然后 `ExecSemicolonAbbr` | `winec ec.rs:2205-2208`：无参数，只 `ABBR.request_open(SCOPE_SEMICOLON)`；终止字符显示与 100ms 延后由主循环/命令框侧承担 | SEMANTIC | 分号缩写框的「终止字符显示 100ms 再隐藏」是用户可见的确认反馈。Rust 侧若不显示，用户打完缩写后框直接消失，看不出最后一个字符是否被接受 | 在 `kf-engine/src/abbrbox.rs` 的 semicolon 会话收尾处补：命中后 `commandbox::echo_char(终止字符)` + `sleep(100ms)` 再 `hide`（参照 CapsLock 侧 `FinishDelayMs=150` 的既有做法） | 与命令框域交叉；延迟期间若用户又开新会话需判 `SessionActive` 避免关掉新框 |
-| SA-01 | `_Execute` 只实现 4/11 种 action（**高危**） | `bin/lib/rules/SelectedAction/Execute.ahk:20-59`：`open_url` / `open_path` / `open_folder` / `magnet_download` / `open` / `run` / `search` / `send_keys` / `script` / `copy` / `default(插件)` 共 11 个分支 | `kf-core/src/selectedaction.rs:461-505`：只有 `open_url` / `open_path` / `magnet_download` / `open_bilibili`；其余 `other => Executed::UnknownAction` | MISSING（高危） | 用户在面板里加一条「搜索选中文本」「复制到剪贴板」「用脚本处理」的映射，按热键后得到 `未知动作: search` 错误日志，**功能不执行**。生产配置当前 4 条映射恰好都在已实现集合内，所以是潜伏的高危 | 按 `Execute.ahk:20-59` 逐条补：`open_folder`（首行目录/父目录 `run`）、`open`/`run`（`sahandlers::run_replaced` 已实现）、`search`（`NormalizeForSearch` + `open_url`）、`send_keys`（`substitute_selected` + `send_keys`）、`copy`（写剪贴板）、`script`（见 SA-15） | 补 `script` 需要 AHK 执行器（当前已无）；`send_keys` 需要 `ActionHost` 增加注入能力 |
-| SA-02 | `open_path` 打开多文件不加引号（**高危**） | `bin/lib/rules/SelectedAction/Selection.ahk:23-30`：`Run(QuoteIfSpace(line))` —— 每行都过 `QuoteIfSpace` | `kf-core/src/selectedaction.rs:474-486`：`for line in split_selection_lines(content) { host.run(line, None) }` —— **不过 `quote_if_space`** | SEMANTIC（高危） | 选中含空格的路径（如 `C:\Program Files\a.txt`）按热键：AHK 能打开；Rust 把路径拆成两个参数 ⇒ 打开失败或打开错误程序。而「Program Files 下的文件」是最常见场景 | `selectedaction.rs:478` 改 `host.run(&crate::execctx::quote_if_space(line), None)` | 极低。`quote_if_space` 已存在且语义与 AHK 逐字对齐（`execctx.rs:368-370`） |
-| SA-03 | 菜单执行时传空 `selected`（**高危**） | `Menu.ahk:93`：`this._Execute(chosen, selected)` —— 把真实选中内容传进去 | `kf-engine/src/main.rs:3303`：`kf_core::selectedaction::execute(rule, "", host)` —— **传空串** | SEMANTIC（高危） | 组内 ≥2 条时走菜单。用户按数字选了「用 B 站打开」，`%selected%` 被替换成空串 ⇒ 打开 `https://www.bilibili.com/video/`（首页/404）而不是那个视频。所有含 `{selected}` 的菜单项全部失效 | `run_selected_action_menu` 增 `content: &str` 参数，由 `run_selected_action_with`（`main.rs:2797`）把 `selection.content` 传进来 | 低。签名改动仅 1 处调用点 + `selftest.rs:304` |
-| SA-04 | 菜单期间不 `Suspend`、不停用主热键 | `Menu.ahk:34-41`：`KeymapManager.GlobalKeymap.DisableHotkey(waitKey)` + `Suspend(true)`（尊重进入前状态），`:74-84` `finally` 还原 | `kf-engine/src/actionhost.rs:154-226`：只 `MENU_ACTIVE.store(true)`；无 Suspend、无 `DisableHotkey` | SEMANTIC | AHK 下菜单期间全局挂起，其他热键不会误触发；Rust 下菜单只吞键（`main.rs:354-357`），但**主键本身没被停用** ⇒ 再按主键不会走「取消」分支（因为 `MENU_ACTIVE` 分支先 return 了，键进了菜单队列）。实际后果：按主键被当「表外键」忽略，菜单不会关 —— 与 AHK「再按一次取消」不同 | 在 `run_menu` 前后加「停用主热键」与「恢复」，并在菜单循环里对 `vk == 主键 vk` 判定为取消（见 SA-05） | `Suspend` 在 Rust 侧是 `gate` 的挂起标志（`hosts::toggle_suspend`），要保证「尊重进入前状态」，否则会把用户手动暂停误恢复（AHK 注释里的踩坑 4） |
-| SA-05 | 重复按主键取消菜单缺失 | `Menu.ahk:64-69`（`ih.KeyOpt("{waitKey}", "SN")` + `OnKeyDown` 判 `_IsMainKey`）+ `:181-207`（`_IsMainKey` 实现：vk + 修饰符状态） | `kf-core/src/samenu.rs:541-594`（`parse_main_key_req` / `is_main_key_repeat` 完整实现）但 `kf-engine` 引用数 **0**；`actionhost.rs:183-203` 的等待循环只判 Esc 与 1-9 | DEAD + MISSING | 菜单弹出后**再按一次主键无法取消**，用户只能按 Esc 或等 5 秒超时。AHK 下按两次主键就收起 | `run_menu` 增 `main_key: &MainKeyReq` 参数；循环里 `if is_main_key_repeat(&req, ev.vk, mods) { break }`；`mods` 用 `GetAsyncKeyState` 采 | `samenu` 的这两个函数目前只有测试覆盖，接上后要补真机验证（修饰符状态读取时机） |
-| SA-06 | 菜单窗参数硬编码，`MENU_TIP_PARAMS` 零引用 | `Menu.ahk:52`：`InputTipWindow(RTrim(menuText, ...), 12, 6, 4, 12, 8)` —— 字号 12 / 内边距 6,4 / 鼠标偏移 12,8，且窗口**自动尺寸** | `kf-core/src/samenu.rs:195-201`（`MENU_TIP_PARAMS` 常量）在 `kf-engine` **零引用**；`kf-engine/src/menusurface.rs:99-113`：窗口固定 `240x60`、`:235` `DEFAULT_GUI_FONT`、`:240-245` `y` 从 4 起每行 +20 | SEMANTIC + DEAD | 菜单视觉与 AHK 明显不同：固定 240x60 装不下 3 项以上（后几项被裁掉），字体是系统默认而非 AHK 的 12pt。用户看到「菜单只显示 2 项」但实际有 5 项 | `open_window` 改为按 `MENU_TIP_PARAMS` + `DT_CALCRECT` 算尺寸（`AGENTS.md` 铁律：`DT_CALCRECT` 与 `DT_END_ELLIPSIS` 互斥，不能同用）；字体用 `CreateFontW` 按 `font_size` 建 | GDI 自绘尺寸计算易错（`AGENTS.md` 记录过 26px 偏差）；分层窗口需 `InvalidateRect` 后才重绘 |
-| SA-07 | N 键链式热键完全不可用 | `bin/lib/rules/SelectedAction.ahk:80-112`（`SelectedActionInit` 拆头部热键 + 尾部 `_ChainWait`）+ `Menu.ahk:105-174` | `kf-core/src/samenu.rs:679-833`（`split_chain_hotkey` / `ChainMatcher` 完整实现）但 `kf-engine` 引用数 **0**（grep `split_chain_hotkey\\|ChainMatcher` = 0） | MISSING + DEAD | 用户在面板里配「三键链」热键（如 `j & k & l`）：AHK 能触发；Rust 的 `build_mode_tables` 只把整串当一个热键去 `parse_hotkey_name`，解析失败后打印「无法解析」跳过 ⇒ **该热键完全无效** | `main.rs:1092-1099` 的注册逻辑改为：先 `split_chain_hotkey(&hk)`，`Some(spec)` 时注册 `spec.head` 并把 `remaining` 交给 `ChainMatcher`；`None` 时走原路径 | 链式等待需要「头部热键触发 → 起一个短会话等剩余键」，与 `gate` 的模式机冲突；实现不当会让头部键在等待期间失效 |
-| SA-08 | 设置面板「▶ 示例播放」缺失 | `bin/lib/rules/SelectedAction/Sample.ahk:17-42`（`PlaySample`）、`:94-123`（`WatchPlayRequest` 250ms 轮询 `%TEMP%\kf_play_request.json`）、`SelectedAction.ahk:71-79`（注册 250ms 定时器） | 全无（grep `PlaySample\\|play_request\\|kf_play_request` 在 `kf-engine` = **0**） | MISSING | 设置面板里点「▶ 测试这条映射」**毫无反应**（面板写请求文件，引擎不读）。用户无法在配置时验证映射是否正确 | 在 `kf-engine` 主循环加 250ms tick 读 `%TEMP%\kf_play_request.json`（`{typeId, seq}`），按 `Sample.ahk:17-42` 的样例内容（硬编码 url/path/magnet/bilibili/plain）构造 `Selection` 再走 `decide` + `execute` | 轮询会带来 250ms 一次的文件系统调用（AHK 同样如此）；seq 去重逻辑要照抄，否则同一请求会重复执行 |
-| SA-09 | 选中动作主热键无 `S`（suspend 免疫）标记 | `SelectedAction.ahk:106` 与 `:118`：`KeymapManager.GlobalKeymap.Map(hotkeyName, trigger, , , , "S")` | `kf-engine/src/main.rs:1092-1099`：`registry.table_mut(0).insert(vk, b)` —— 无任何选项位 | SEMANTIC | 用户按「暂停 KeyFlux」后，AHK 的选中动作主热键**仍可用**（S = 免疫 suspend）；Rust 下会被挂起拦掉。用户在暂停状态下按 RShift 无反应 | `Binding` 增 `suspend_immune: bool`；`main.rs:1095` 插入时置 true；`main.rs:574` 的 `is_suspend_immune` 判定改为「查表 + 该标志」 | 低。需确认 `Binding` 结构与 `parse_hotkey_name` 的返回类型 |
-| SA-10 | 菜单路径不发 `selection_action` 事件 | `Execute.ahk:15-18`：`_Execute` **入口处**无条件 `EventBus.Publish("selection_action", ...)` | `kf-engine/src/main.rs:2782-2788` 只在 `Decision::Run` 分支发布；菜单分支 `:3299-3315` **不发** | SEMANTIC | 订阅 `selection_action` 的插件（观察层）在「用户通过菜单选择」时收不到事件 ⇒ 统计/历史类插件漏记一半操作 | 把 `events.publish` 下沉到 `execute` 的调用点（`main.rs:3303` 前后），或给 `run_selected_action_menu` 传 `&mut EventBus` | 低 |
-| SA-11 | 多文件后缀匹配只看第一行 | `bin/lib/rules/SelectedAction/Matching.ahk:132-149`（`MatchFileExtList`）与 `:157-176`（`MatchFileExt`）：`for line in StrSplit(content, ...)` —— **遍历所有行** | `kf-core/src/sadispatch.rs:195-208`：`let first = content.lines().next()`；注释还写「多选时只看第一个文件（AHK 语义即如此）」—— 与 AHK 源码**相反** | SEMANTIC | 同时选中 `a.txt` + `b.md`：AHK 下「md 映射」能命中（任一行后缀匹配即可）；Rust 只看 `a.txt` ⇒ 只命中 txt 映射。用户多选混合类型文件时行为不同 | `match_file_ext_list` 改为遍历所有行（照抄 AHK），并修正 `:190-194` 的错误注释 | 改动后「同时选 a.txt + b.exe」会同时命中两条规则 —— 但 AHK 就是这样，且 `first_match` 只取首个匹配组，行为确定 |
-| SA-12 | 自定义匹配类型 `type:<id>` 缺失 | `Matching.ahk:33-55`（`IsCustomMatchRef` / `ResolveMatchValue`）+ `:85-122`（`MatchCustomRules` 四算子）+ `Dispatch.ahk:90-102`（`fileExt`/`textType` 的引用分支） | `kf-core/src/sadispatch.rs:164-179`（`matches_condition` 无引用分支）；`kf-core/src/textmatch.rs:216-224`（`match_text_type` 对未知特征返回 false） | MISSING | 用户在设置面板建「自定义文本类型」（如「网盘链接」）并把映射条件写 `type:netdisk`：AHK 能匹配；Rust 把 `type:netdisk` 当未知特征 ⇒ **该映射永远不命中**（配了却不生效） | `kf-core` 增 `custommatch.rs`：`ResolveMatchValue` 查一张由配置注入的表；`matches_condition` 增引用分支（`kind` 必须与 `matchType` 一致）；`main.rs` 启动时从 `config.options.customMatchTypes` 装载 | 自定义类型表当前未在 `LegacyConfig` 建模，需先补字段；`AsciiLower` 语义（只折 A-Z）必须照抄，不能用 `to_lowercase` |
-| SA-13 | `open_bilibili` 硬编码 vs 行为包展开 | `bin/behaviors/open_bilibili/behavior.json:15-21`：`kind:"builtin", action:"open", params.actionValue:"https://www.bilibili.com/video/%selected%"`；展开在 `config-ui-reactor/src/generator/behaviors.rs:151-187` | `kf-core/src/selectedaction.rs:493-502`：硬编码 `"open_bilibili" => { ... host.open_url(&url) }`；`parse_mappings`（`:267-311`）**不做行为包展开**（`action: None` ⇒ `action = behavior = "open_bilibili"`） | EXTRA + SEMANTIC | 当前行为等价（都拼同一个 URL）。但两者路径不同：AHK 走 `open` → `RunReplaced`（`Run(command, workingDir)`，支持工作目录、多行逐条）；Rust 走 `open_url`（无工作目录）。若行为包被用户改掉 `actionValue`，AHK 跟随、Rust 仍用硬编码 | 删掉硬编码分支，改为：`parse_mappings` 时用 `behaviors::resolve_rule_action` 展开（`config-ui-reactor` 已有，需 `kf-core` 能访问或复制一份）；`execute` 只保留 `open`/`open_url` 等基础动作 | `kf-core` 目前不依赖 `config-ui-reactor`；复制展开逻辑会双份漂移，需加对账测试 |
-| SA-14 | 处理器的 `UserNotice` 被当成功吞掉 | `Handlers.ahk:18-21`（`Tip(magnet_no_handler)`）、`:55-61`（`Tip(registry_open_failed)`） | `kf-core/src/sahandlers.rs:318-323` / `:367-372` 返回 `HandlerOutcome::UserNotice{key, detail}`；但 `kf-core/src/selectedaction.rs:470-473` 与 `:488-491` 都是 `Ok(_) => Executed::Done` | SEMANTIC | 未装 BT 工具时按磁力链映射：AHK 弹「未注册磁力链处理器」；Rust **静默成功**（日志写「完成」）。用户以为已开始下载，实际什么都没发生 | `execute` 把 `Ok(UserNotice{key,..})` 映射成 `Executed::Notice(key)`（新变体），由 `main.rs` 转成 `tipwin` 提示；`Ok(SkippedEmpty)` 保持 Done | 新增 `Executed` 变体会波及 `main.rs:2779-2795` 与 `selftest`；`tipwin` 需从动作线程可达 |
-| SA-15 | `RunScriptWithSelected` 完全缺失 | `Handlers.ahk:105-112`：把 `%selected%` 转成 AHK 字面量写 `data\selected_action_cache.ahk`，再 `Run("AutoHotkey64.exe <file>")` | `kf-core/src/sahandlers.rs` 只在模块文档 `:13` 提到该函数，**无实现**（grep `run_script_with_selected` 在 `kf-core/src` 只命中两处文档） | MISSING | 选中动作的 `script` 行为在 Rust 侧不存在（且 `execute` 也不认 `script`，见 SA-01）⇒ 用户配了「用脚本处理选中内容」按了没反应 | 两条路：(a) 保留 AHK 执行器作为插件级依赖；(b) 定义 Rust 侧的 `script` 语义（如「把选中内容作为参数传给配置的可执行文件」）。建议先与用户确认要哪种 | (a) 违背 AHK 退场；(b) 语义与 AHK 不同，属 EXTRA |
-| SA-16 | `ToAHKString` 转义换行（有意修正） | `Handlers.ahk:120-126`：只翻倍反引号、转义双引号，**不转义换行** | `kf-core/src/sahandlers.rs:268-283`：额外把换行转成反引号 n / 反引号 r | SEMANTIC（有意） | AHK 版多行选中会生成跨行字符串字面量 ⇒ AHK v2 语法错误 ⇒ 弹模态框（引擎假死）。Rust 版正确。**这是 Rust 更好**，但属「不一一对应」 | 保留 Rust 行为，在 `sahandlers.rs` 文档里已记录；建议同步修 AHK 侧（虽已退场，但作为参考实现应对齐） | 无 |
-| SA-17 | 首行/逐行拆分去 CR（有意修正） | `Handlers.ahk:14`/`:51`：`Trim(StrSplit(content, 换行)[1])`（`Trim` 默认 OmitChars 不含回车）；`:82` 逐行**不 Trim** | `sahandlers.rs:212-218`（去回车）、`:236-241`（每行去尾部回车） | SEMANTIC（有意） | AHK 版在 CRLF 剪贴板下，注册表路径/magnet 链尾部带回车 ⇒ 永远打不开。Rust 版正确 | 保留；同 SA-16，建议同步修 AHK 参考实现 | 无 |
-| SA-18 | 取选中内容的等待上限不同 | `bin/lib/context/SelectionContext.ahk:22`：`ClipWait(0.4)` = 400ms | `kf-core/src/selection_get.rs:67`：`TIMEOUT_MS = 800` | SEMANTIC | 没选中东西时，AHK 400ms 后放弃，Rust 要等 800ms ⇒ 用户按热键后**多等 0.4 秒**才看到「未识别的类型」提示。大文件（5MB）场景 Rust 更稳（AHK 会失败） | 保持 800ms（`selection_get.rs:44-67` 有实测依据：5MB 往返 266ms），但在 `SelectionContext.ahk` 侧补注释说明为何 AHK 是 400ms；或把超时做成配置项 | 改回 400ms 会让大选区场景回归失败 |
-| SA-19 | `search` 行为的 URL 编码缺失（`NormalizeForSearch` 未移植） | `bin/lib/rules/SelectedAction/Execute.ahk:40-42`：`url := SelectionContext.NormalizeForSearch(entry.actionValue, content)`；`bin/lib/context/SelectionContext.ahk:53-55`：`Normalize(template, URIEncode(selected))` | `kf-core/src/` 对 `NormalizeForSearch` / `normalize_for_search` 的引用数 **0**；`kf-engine/src/winec ec.rs:364` 的 `uri_encode_utf8` 是私有的、只服务 `align_comment` | MISSING | 用户配「搜索选中文本」映射（行为 `search`、模板 `https://www.google.com/search?q=%selected%`）：当前 `execute` 直接报 `未知动作: search`（见 SA-01）。即便补了 `search` 分支，不做 URI 编码也会把中文/`&`/`#` 原样拼进 URL，搜索结果错 | 在 `kf-core` 增 `pub fn uri_encode(&str) -> String`（从 `winec ec.rs:364` 上移）与 `pub fn normalize_for_search(template, selected) -> String`；`execute` 的 `search` 分支调它 | 编码实现必须与 AHK 的 `URIEncode`（只保留 `0-9A-Za-z`，其余百分号编码）逐字节一致，否则同一模板两端打开不同 URL |
-| SA-20 | 菜单序号来源不同：生成端算好的 key vs 数组下标 | `SelectedAction.ahk:33-38`（契约）：`key` 是**生成端写入的列**（同一 mapping 内从 1 递增），`Menu.ahk:22-28` 直接读 `e.key` | `kf-core/src/selectedaction.rs:140-143`：`let key = (i + 1).min(255) as u8` —— **按数组下标重算**，不读配置；`parse_mappings`（`:267-311`）也不解析 `key` 字段 | SEMANTIC | 生成端在 `SELECTED_ACTION_KEY_CAP`（`generator/plan.rs`）之外的 entry 会被跳过渲染（`generator/actions.rs:531-534` 留注释），所以生产数据里 key 恒等于下标+1 ⇒ 当前等价。但若用户在 `config.json` 手改 key（或将来生成端改变编号规则），Rust 会**忽略配置里的 key**、按位置重排 ⇒ 菜单显示的序号与配置不符 | `parse_mappings` 解析 `key` 字段；`expand_rules` 用它（缺省时回退下标+1）；`Rule` 已带 `entry.key`，下游无需改 | 低。回退逻辑要保留，否则手写配置缺 key 会全部落 0 被 `build_menu` 丢弃 |
-| SA-21 | 菜单条目显示名回退口径不同 | `generator/actions.rs:551`：`name` 列由生成端写入 `behaviors::behavior_name(catalog, &entry.behavior)`（查行为包目录，查不到回退 behavior id） | `kf-core/src/selectedaction.rs:154`：`name: e.name.clone().unwrap_or_else(\\|\\| e.behavior.clone())` —— 配置无 `name` 时回退 behavior；`parse_mappings` 的 `:297-300` 读 `name` 但生产配置**没有该字段**（`:247` 的注释自承） | SEMANTIC | 生产配置 4 条 mapping 的 entry 都没有 `name` 字段 ⇒ Rust 菜单显示 `open_url` / `open_path` / `magnet_download` / `open_bilibili`（英文 id），AHK 显示行为包里的中文名（`behavior.json:3` 的 `"name": "打开 B 站视频"`）。用户看到的是英文而非中文 | 在 `kf-core` 侧补行为包名解析：`parse_mappings` 时读 `<config_dir>/behaviors/<id>/behavior.json` 的 `name`；或在 `kf-engine` 启动时把 `PackCatalog` 的名字表注入 | `kf-core` 不读文件系统（红线）；需要 `kf-engine` 注入一张 `HashMap<String,String>`，属跨层改动 |
-| SA-22 | 菜单淡出的「被顶替补执行」在 engine 侧未接线 | `Menu.ahk:246-262`：淡出被新代际顶替时，`seq` 失配且 `alphaTo == 0` 则**补执行 onDone（`win.Hide()`）** | `kf-core/src/samenu.rs:974-983`：`FadeStep::Abandon { run_done: true }` 正确产出；但 `kf-engine/src/actionhost.rs:208-223` 的淡出循环里 `FadeStep::Abandon { .. } => break` —— **忽略 `run_done`**，随后 `:223` 无条件 `surface.hide_window(win)` | SEMANTIC | 当前因为 `hide_window` 在循环外无条件调用，实际不会留幽灵窗（比 AHK 的补执行更彻底）。但语义上 `run_done` 成了死字段；若将来有人按注释改成「只在 Finish 时 hide」，就会漏关窗 | 把 `:220` 的 `Abandon { .. }` 改为按 `run_done` 条件 hide，并把循环后的无条件 hide 去掉；或保留现状但在注释里写明「engine 侧选择无条件 hide，`run_done` 仅作契约保留」 | 改动窗口生命周期易引入「窗口不消失」回归；当前行为无害，建议只补注释 |
-| SA-23 | 选中动作菜单的 key 越界处理口径不同 | `Menu.ahk:23-26`：`if (k < 1 \\|\\| k > 9) continue`（跳过该条，其余照常显示）；`:30-32`：`if (byKey.Count == 0) return`（一条都不剩就不开菜单，**静默**） | `kf-core/src/samenu.rs:308-342`：同样跳过与返回 `None`；但 `kf-engine/src/main.rs:3289-3294` 把 `None` 变成 `Err`（提示「菜单条目无合法序号（N 条），配置里 key 必须是 1-9」） | SEMANTIC | AHK 下 key 全越界时菜单不弹、什么都不发生；Rust 会往日志/提示里打一条错误。用户可见差异很小（Rust 更吵），但属「错误处理口径不同」 | 保持 Rust 行为（显式报错优于静默）；或在 `main.rs:3290` 改成 `Ok(())` + 日志，与 AHK 一致 | 无 |
-| SA-24 | 菜单期间键盘接管方式不同（吞键 vs InputHook 白名单） | `Menu.ahk:61`：`InputHook("T5", "{Esc}123456789")` —— 只把 Esc 与 1-9 列为 EndKeys，**其余键仍进入 InputHook 缓冲但不结束**，且 `KeyOpt("{waitKey}", "SN")` 单独吞主键 | `kf-engine/src/main.rs:354-357`：`MENU_ACTIVE` 为真时**无条件吞掉所有按键**并 `push_menu_key`；`actionhost.rs:183-203` 的消费端只认 Esc 与 1-9，其余 `continue` | SEMANTIC | 行为等价（都吞键、都只响应 Esc/1-9），Rust 甚至更严格。但 Rust 不判断主键（见 SA-05），而 AHK 用 `KeyOpt` 专门吞主键 ⇒ 差异在 SA-05 里体现，本条本身一致 | 无需改（记录为已核对一致即可） | 无 |
-
-
-### 2.4 插件宿主 + everything_search + quick_switch（44 条）
-
-| ID | 功能点 | AHK 位置 | Rust 位置 | 类型 | 影响 | 建议改法 | 风险 |
-|---|---|---|---|---|---|---|---|
-| PLG-01 | 插件 `entry.late`（晚初始化函数） | `plugins/examples/quick_switch/plugin.json:9` 声明 `"late":"InitQuickSwitch"`；生成端 `config-ui-reactor/src/generator/plugins.rs:505-540` 渲染进 `{{ PLUGIN_LATE_INIT }}`；`QuickSwitch.ahk:500` 文件末尾裸调 `InitQuickSwitch()` | `kf-core/src/pluginload.rs:94-98` 只把 `entry_late` 解析出来；`kf-engine/src/pluginhost.rs:90-99` 的 `run_entry` 只按 `entry_func` 分派，**从不执行 late**；全 `kf-engine/src` 无 late 消费点 | MISSING | 声明的扩展点是死的：任何新插件写 `"late":"Xxx"` 都不会被调用。QuickSwitch 的 800ms 定时器在 AHK 里正由 late init 启动，Rust 改成主循环硬编码轮询（`main.rs:1869`）才"看起来能跑" | `pluginhost.rs` 增加 `fn run_late(&mut self, name:&str)` 分支，`load_all` 在 `load_entry` 成功后按 `parsed.entry_late` 调用；或在 `PluginHost` trait 加 `run_late` 默认空实现 | late 语义是"晚于 InitKeymap"，Rust 无该阶段，需定义时机（建议 load_all 之后、主循环之前）；调用失败必须走 `record_error` 而非 panic |
-| PLG-02 | 引擎侧清单结构校验 | 生成端 `config-ui-reactor/src/generator/plugins.rs:315-355` `validate_manifest_body`（specVersion、name 非空、entry.kind 必须 script、settings 自洽、provides 自洽），不合格插件**不注入不注册** | `kf-core/src/pluginload.rs:68-123` `parse_manifest` 只查 `id` 非空与 `entry` 存在，**完全跳过** specVersion/name/entry.kind/settings/provides | SEMANTIC | 一个 `specVersion:2` 或 `entry.kind:"dll"` 的坏清单在 AHK 侧被拒之门外，Rust 侧会注册成功、然后因入口名对不上报"未知插件入口"——用户看到插件在列表里却不工作，原因还指向错的地方 | 把 `validate_manifest_body` 下沉到 `kf-core`（新建 `pluginvalidate.rs`，`config-ui-reactor` 改调同一份），`load_all` 在 `parse_manifest` 后调用，失败进 `report.failed` | 校验较严（settings 的 label 非空、min/max 仅 number 可带等），需先确认两侧词表逐字一致，否则误伤现有生产清单 |
-| PLG-03 | 插件停用/墓碑表 | 生成端 `config-ui-reactor/src/generator/plugins.rs:507,515,609-610` 读 `config.options.plugins.disabled` / `removed`，停用插件不注入不注册；生产配置 `data/config.json:2272` 有 `"disabled": null` | `grep disabled` 在 `kf-core/src/config/**` 与 `kf-engine/src/**` **零命中**；`kf-core/src/config/legacy.rs:122-139` 的 `Options` 根本没建模 `plugins` 段 | MISSING | 用户在设置面板停用 quick_switch，AHK 版彻底不加载（热键、浮层、历史全停）；**Rust 版照样扫目录加载并运行**——停用开关在 Rust 版完全失效 | `legacy.rs` 的 `Options` 加 `pub plugins: PluginsOptions`（`disabled: Vec<String>` + `removed: Vec<String>`，均 `#[serde(default)]` 以吃 `null`）；`pluginhost::load_all` 加 `disabled: &HashSet<String>` 参数，扫描时跳过 | 需同时处理 `"disabled": null`（`Option<Vec<_>>` 或自定义反序列化）；漏掉会整份配置解析失败 |
-| PLG-04 | APIBridge 暴露给插件的能力面 | `bin/lib/plugins/APIBridge.ahk:66-238` 共 **23 个方法**：GetSelectedText/GetSelectedFiles（selection.*）、ActivateWindow/SmartCloseWindow/LoopRelatedWindows/GoToLastWindow/MinimizeWindow/MaximizeWindow/CenterAndResizeWindow/ToggleWindowTopMost/MoveWindowToNextMonitor（window.*）、SendText/SendKeys（send.*）、RunProgram/RunScript/ActivateOrRun（run.*）、Tip/ConfirmBox（ui.*，不门控）、RegisterAction、GetSetting/SetSetting（config.*）、Subscribe/Unsubscribe（events.*） | `kf-core/src/apibridge.rs:154-228` 的 `ApiView` 只有 `new/from_names/has/check/permissions/plugin_id/granted` —— **零个能力方法**。全仓 `grep GetSelectedText\\|RunProgram\\|ConfirmBox\\|Subscribe` 在 `kf-core/src` 只命中注释 | MISSING | **第三方插件在 Rust 版无法实现任何功能**：拿到的 `ApiView` 只能回答"我有什么权限"，读不了选中文字、操作不了窗口、发不了键、读写不了设置、订阅不了事件。两个内置插件之所以还能工作，是因为能力被硬编码在 `kf-engine`（`esession`/`esearchcmd`/`pluginhost`）里，绕过了 API 视图 | 在 `kf-core` 定义 `trait PluginApi`（get_selected_text / get_selected_files / activate_window / send_text / send_keys / run_program / tip / confirm_box / get_setting / set_setting / subscribe / unsubscribe），`ApiView` 持 `Arc<dyn PluginApi>` 并逐方法 `check(ns)` 后转发；`kf-engine` 提供 Win32 实现（`selection_platform`/`winexec`/`winaction`/`pluginconfig`/`eventbus` 都已存在，只是没接线） | 大改动；需先确认外部插件是否真的存在（当前仓库只有两个内置插件，它们不需要）。建议分两批：先 settings+selection+run（有现成实现），window/send/events 后置 |
-| PLG-05 | 插件动作注册形态 | `APIBridge.ahk:209-211`：入口内直接 `api.RegisterAction(id, fn)`；`quick_switch/main.ahk:46-52` 连调两次，失败即 `throw` | `kf-core/src/pluginmgr.rs:134,260-265`：入口**返回** `Vec<PendingAction>`，由 `load_entry` 在借用结束后代注册；`pluginhost.rs:578-590` 是 `Ok(vec![PendingAction{..}, ..])` | SEMANTIC | 行为等价（动作最终都进表），但插件作者写法完全不同。AHK 的"注册失败立即 throw"在 Rust 变成"返回 Err"，`quick_switch_main` 只校验权限、不校验注册结果 | 保留（Rust 借用检查所限，已在 `pluginmgr.rs:124-133` 论证）。需在 `docs/CONTRACTS.md §3.7` 显式记录这条形态差异 | 若将来支持运行期动态注册，`ApiView` 必须持 `Rc<RefCell<>>` 到注册表，与现在"入口产出"模型冲突 |
-| PLG-06 | 越权调用的留痕 | `APIBridge.ahk:60-63` `_deny(ns)`：`PluginManager._log(...)` + 返回空串 | `kf-core/src/apibridge.rs:218-227` `check` 只返回 `Err(DenialRecord)`，把记日志推给调用方；而 `grep DenialRecord` 在 `kf-engine/src` **零命中**、`grep .check(` 在 `kf-core/src` 只命中 3 处测试 | SEMANTIC（`check` 生产路径 DEAD） | 插件越权时 AHK 写 `logs/engine_error.log`（可查）；Rust 静默——用户看到"插件功能不工作"却查不到原因，正是 `apibridge.rs:41-42` 自己警告的场景 | 修 PLG-04 时把 `check` 接到每个能力方法上，拒绝时 `host.log_warn("APIBridge", &d.to_string())`；或在 `EnginePluginHost` 加 `deny(&DenialRecord)` 统一写日志 | 与 PLG-04 绑定，单独修没有调用点可接 |
-| PLG-07 | 「未设置」vs「设成空串」 | `ConfigProvider.ahk:16-24` `Get` 两者都返回 `""`；消费方 `QuickSwitch.ahk:76-78` 用 `if (v != "")` 判"配过"，空串**回落默认 true** | `kf-core/src/pluginconfig.rs:449-456` 返回 `Option<String>`；`kf-engine/src/pluginhost.rs:285-296` `read_bool_setting` 用 `Some(v.trim()=="true")`，空串 → `Some(false)` | SEMANTIC | 用户把 `autoShow` 清空（或后端写入空串）时：AHK 保持默认 true（浮层照常自动弹）；**Rust 变成 false（浮层永不自动弹）**。功能静默消失，且与"用户明确关掉"无法区分 | `read_bool_setting` 对空串返回 `None`：`Some(v) if v.trim().is_empty() => None`，其余保持 | 小；设置面板 PUT 空串本义是"删除该键"，改后语义反而更准 |
-| PLG-08 | 卸载时是否清动作表 | `PluginManager.ahk:130-136` `Unregister` 只 `Plugins.Delete(id)`，`Actions` 里该插件条目**全部残留** | `kf-core/src/pluginmgr.rs:526-532` `unregister` 额外 `actions.retain(...)` | EXTRA | 方向相反：AHK 版卸载插件后 `InvokeAction` 仍会执行已卸载插件的闭包（"可删除性保证"在这条路径上是破的）；Rust 版正确清除 | 保留（这是修 bug）。在 `docs/CONTRACTS.md` 记为「有意偏离 AHK 的缺陷」并引 `pluginmgr.rs:514-525` | 若有人按 AHK 逐行对齐会"修回去"，需文档挡住 |
-| PLG-09 | 插件 ID 合法性约束 | 无约束：`ConfigProvider.ahk:50-52` `_Key` 只做字符串拼接 | `kf-core/src/pluginconfig.rs:184-196` `PluginScope::new` 强制 `^[a-z][a-z0-9_]{0,31}$`，不合规直接 `Err` | EXTRA | 合法但含大写/超长的插件 id（如 `Everything_Search`）在 Rust 侧**读写设置全部失败**，AHK 侧正常。当前生产 id 全小写合规，无实害，但这是新增硬约束 | 保留（与后端 `plugins.idPattern` 一致，是隔离正确性的基础）。在 `plugin.json` 校验里同步这条正则，让坏 id 在加载期就报错 | 与 PLG-02 联动：若只在 `PluginScope` 拦，坏 id 插件会"加载成功但设置全空" |
-| PLG-10 | 错误消息的可诊断性 | `PluginManager.ahk:55,123` 拼 `err.Message " @ " err.What " line " err.Line` | `kf-core/src/pluginmgr.rs:501-507,411-419` 只有 `message` 字符串 | SEMANTIC | 插件动作抛错时 AHK 日志带"在哪个函数、第几行"；Rust 只有一句消息。用户报"插件报错"时无法定位到代码位置 | `PluginHost::run_entry` 与 `ActionFn` 的错误类型从 `String` 换成带 `context` 的结构，`record_error` 原样透传 | 改错误类型会波及 `pluginmgr` 全部测试的 `Err("...".into())` 写法 |
-| ESE-01 | 结果条数上限 | `EverythingSearch.ahk:30` `static MAX_RESULTS := 50`（2026-10-27 从 1000 修订，注释详述 1000 条的代价：1000 次镜像解析 + 对象构造 ~150KB，其中只有高亮那行的 path 会被用） | `kf-core/src/esession.rs:50` `pub const MAX_RESULTS: u32 = 1000`，注释还写着"AHK 用 1000" | SEMANTIC | Rust 每次查询搬 1000 条并全部塞进 KFR3 载荷：搜索响应更慢、内存占用高 20 倍，而真正被使用的仍只有高亮那一行 | `esession.rs:50` 改 `50`，同步订正 `esearch.rs:88` 与 `esearchcmd.rs:243,266` 的注释引用 | 若用户靠滚动看很多结果会觉得变少——AHK 也是 50，属对齐而非退化 |
-| ESE-02 | 种子采集（选中文字/文件 → 初始检索词） | `EverythingSession.ahk:275-309` `_SeedFromSelectionAsync`（取 `SelectionContext.Get(true)`，文件取首个 basename，经 `BoxSendText` 逐码元 10ms 注入命令框）；`:201` 由 `SetTimer(...,-1)` 异步触发 | `grep seed` 在 `kf-engine/src` **零命中**；`esearchcmd.rs:89-99` 的 `EnterSearch` 只发徽标 + 置焦点标志，**不取选中文字**；`pluginhost.rs:141-146` 只校验权限 | MISSING | **用户选中文件名后按空格，AHK 立刻用该文件名搜索；Rust 得到空检索词，什么都不出。** 这是插件主打交互（`main.ahk:5` 明写"取当前选中文字作为检索词"） | `esearchcmd::handle_esearch_char` 的 `EnterSearch` 分支 spawn 任务：`selection_platform::get_selection()` → 取 basename → 逐码元投递（新增 `commandbox::box_send_text`，等价 AHK `BoxSendText`）。**必须异步**（AHK 教训：同步占住钩子线程 0.4~0.6s） | 取选中要发 Ctrl+C，必须先 `set_capturing(true)` 吞键（AHK 硬约束 1）；且要"框内已有文本则放弃种子"（AHK `:279`），否则覆盖用户已输入内容 |
-| ESE-03 | 捕获锁 | `EverythingSession.ahk:144` `capturing`，`:167-168` 与 `:218-219` 吞键 | `kf-core/src/esession.rs:175-177` `set_capturing` 已实现，但 `grep set_capturing` 在 `kf-engine/src` **零命中** | DEAD | 捕获锁永远不生效。单独看无用户可见后果，但一旦补上 ESE-02，注入的 `c` 就会污染检索词（AHK 专门为此加锁） | 随 ESE-02 一起接上；另加单测锁定"capturing 时 on_char 返回 Swallow" | 无 |
-| ESE-04 | Everything 未运行时的静默拉起 | `EverythingSearch.ahk:134-160` `EnsureRunning`（`Run(exe -startup)` + 250ms×24 轮询 + `IsRunning(force=true)`）；`:173-216` `HideMainWindowIfAny`/`_HideVisibleMainWindow`（类名黑名单排除 `MSCTFIME UI`/`IME`/`Default IME`，其余可见顶层窗一律隐藏）；`:229-233` 区分"没配路径"与"配了拉不起来" | `kf-engine/src/pluginhost.rs:213-218` `everything_exe` 标 `#[allow(dead_code)]`，注释"本轮未使用：自动拉起 Everything 还没实现"；全仓无 `-startup` 调用 | MISSING | **Everything 没在跑时，AHK 会静默拉起并让搜索可用；Rust 版桥和 es.exe 都失败，用户看到"没结果"且无任何提示** | `kf-core/src/esearch.rs` 加 `ensure_running(exe:&Path) -> bool`（`Command::new(exe).arg("-startup").spawn()` + 轮询探活）+ `hide_main_window(pid)`（`EnumWindows` + `GetWindowThreadProcessId` + `IsWindowVisible` + 类名黑名单 + `ShowWindow(SW_HIDE)`） | `-startup` 在某些配置下仍会出窗（AHK `:62-63` 实测），隐藏兜底不能省；探活必须 `force` 绕过缓存（AHK `:149` 踩过） |
-| ESE-05 | es-cli 通道的排序对齐 | `EverythingProviders.ahk:172-232` `_SortArgs` + `:190-219` `_ComputeSortArgs`：读 `Everything.ini` 的 `sort=`/`sort_ascending=`，映射 13 个键到 `-sort name\\|path\\|size\\|date-modified\\|...` + `-sort-ascending/-sort-descending`，带 `路径\\|mtime\\|size` 失效缓存 | `kf-core/src/esearch.rs:96-141` `query_es` 只传 `-n` `-full-path-and-name`，**不传 -sort** | MISSING | AHK 的 2026-09-25 报障原文是"命令框结果与 Everything GUI 不一致"——Rust 回落 es.exe 时**必然复现**：es 默认名称升序，GUI 按最近修改；配合 `-n` 截断，两组前 N 条完全不同 | `esearch.rs` 加 `read_sort_args(ini:&Path) -> Option<String>`（13 键映射照抄 `EverythingProviders.ahk:197-211`），`query_es` 拼进命令行；ini 路径按 `everythingPath` 同目录 → `%APPDATA%\Everything\Everything.ini` | 缓存失效键必须带 mtime+size，否则用户点 GUI 列头改排序后不生效 |
-| ESE-06 | 0x40C 桥的排序属性 | `EverythingProviders.ahk:393-438` `IpcSortSpec` 产出 IPC3 属性 ID（name=0/path=1/size=2/extension=3/type=4/date-modified=5/…）+ 方向，同款 mtime+size 缓存 | `kf-engine/src/esearchcmd.rs:243` `encode_query(query, MAX_RESULTS, 0, false)` —— 排序属性**硬编码 0**、方向恒 false | SEMANTIC | 首选通道结果恒按名称排，与 GUI 当前排序不符。用户搜同一关键词，命令框列表顺序与 Everything 窗口不一致（正是 ESE-05 要修的原始报障，只是发生在另一条通道） | `esearch.rs` 加 `ipc_sort_spec(ini) -> (u32,bool)`（映射表照抄 `:418-432`），`esearchcmd` 调用它替换硬编码 0 | 命令框侧 `bridge.rs:506` 还会 `ranking::rank` 二次排序；排序属性影响"喂给 rank 之前的候选集"，需确认两者不互相抵消 |
-| ESE-07 | 检索词归一 | `EverythingProviders.ahk:246-254` `_QuerySuffix`：折叠空白、去掉双引号、以 `-` 开头时前置 `--`（官方"禁用开关解析"约定） | `kf-core/src/esearch.rs:108` `.arg(query)` 原样传 | MISSING | 检索词以 `-` 开头（如 `-setup`）时 es.exe 会把它当命令行开关，查询行为不可预期；含双引号时命令行解析歧义 | `esearch.rs` 加 `normalize_query(q:&str) -> String`（三步照抄），`query_es` 与桥载荷都过一遍 | 无（纯字符串处理） |
-| ESE-08 | es.exe 退出码语义 | `EverythingProviders.ahk:91-96`：`code=8` → `everything-down`（未运行）；`code=5` → `export-failed`；其它非 0 → `query-failed`；启动异常 → `es-not-found` | `kf-core/src/esearch.rs:119-124`：只判 `status.success()`，错误统一 `format!("es.exe 失败: {stderr}")` | SEMANTIC | AHK 能区分"Everything 未运行"与"导出失败"并给不同提示（`EverythingSession._ErrorKey:501-515` 映射 8 种错误到 8 条文案）；Rust 全归为一句通用错误。用户可见：Everything 没跑时 AHK 说"未运行"，Rust 只说"失败" | `query_es` 返回 `Result<_, EsError>` 枚举（NotFound/NotRunning/Export/Query），按 `out.status.code()` 映射 | 需与 ESE-18 的文案表一起落地才有用户可见收益 |
-| ESE-09 | 目录判定与尾部反斜杠 | `EverythingProviders.ahk:127-131`：`isFolder := (SubStr(p,-1)="\") \\|\\| (FileExist(p)="D")`，然后 `RTrim(p,"\")` | `kf-core/src/esearch.rs:137` `is_folder = Path::new(path).is_dir()`，**不剥尾部 `\`** | SEMANTIC | 文件夹路径带尾 `\` 会一路传到打开动作：`explorer.exe /select,"C:\dir\"` 里的 `\"` 被解析成转义引号，参数被截断（AHK `EverythingSession.ahk:496-497` 专门为此刻意 RTrim） | `query_es` 里先判尾 `\` → `is_folder=true` 并 `trim_end_matches('\\')`（保留盘根 `C:\` 的 3 字符特判） | 盘根处理（AHK `:496` 的 `if (StrLen(p) > 3)` 判据要照抄） |
-| ESE-10 | 打开选中项的守卫链 | `EverythingSession.ahk:388-417` 四道闸：① active/closed ② index 越界 ③ `DEBOUNCE_MS := 400`（`:134`）距上次**成功**打开 ④ `FileExist/DirExist` 校验，失败出 `err_item_missing` 提示行且**不调用 explorer** | `kf-core/src/esession.rs:292-307` `try_open`：① state ② 空路径 ③ 300ms 去抖且**只对同一路径**生效；**没有**存在性校验 | SEMANTIC | ① 阈值 300 vs 400；② AHK 去抖不分路径——长按 Enter 在不同行滚动也会被挡，Rust 只挡同路径，用户按住 Enter 会在列表上**连续打开多个**（AHK 明确修过"成批弹出资源管理器窗口"事故）；③ 路径已被删除时 Rust 仍调 ShellExecute，系统弹错误框 | `try_open` 改成"距上次成功打开 < 400ms 一律拒绝"（不看路径）；增加 `is_dir \\|\\| is_file` 校验，失败返回 `Err(OpenRejected::Missing)` 由调用方出提示 | 去抖改严后用户手动连点两行会被挡 400ms（AHK 就是这个行为，属对齐） |
-| ESE-11 | 打开方式 | `EverythingSession.ahk:406-409`：文件夹 → `explorer.exe "<path>"`；文件 → `explorer.exe /select,"<path>"`（**在资源管理器里定位并选中**该文件） | `kf-engine/src/esearchcmd.rs:390` `winexec::shell_execute_in(&path, None, "")`（`winexec.rs:397` 走 `ShellExecuteW("open")`） | SEMANTIC | **用户搜到文件按回车，AHK 在资源管理器里选中它；Rust 直接用默认程序打开它**（.mp4 直接播放、.psd 直接开 Photoshop）。完全不同的用户可见行为 | `esearch_open_selected` 按 `is_folder` 分支：文件夹 → `Command::new("explorer.exe").arg(path)`；文件 → `Command::new("explorer.exe").arg(format!("/select,{path}"))`（`/select,` 与路径必须在**同一参数**里） | 路径含逗号/引号时的转义；`explorer.exe` 返回码不表示成功（AHK 也是 fire-and-forget） |
-| ESE-12 | 命令框鼠标点选/悬停回推（0x409） | `EverythingResults.ahk:29-47` `InstallNotify` + `:93-98` 转发 + `EverythingSession.ahk:432-442` `OnBoxNotify`（kind=1 走 `OpenSelected` 并 Close，kind=2 只对齐 index） | 命令框侧**已实现**回推：`command-input/src/win/wndproc.rs:321-334` `notify_engine`、`:630-640` 点选、`:641-647` 悬停。但目标 `shell.notify_target` 取自 0x406/0x40C 的 **wParam**，而 `kf-engine/src/commandbox.rs:186` 传 `WPARAM(0)`、`searchbridge.rs:174` 传 `caller`（`esearchcmd.rs:246` 传 **0**）⇒ `notify_target` 恒空、`notify_engine` 直接 return。引擎侧也**无 0x409 接收代码**（`grep 0x409` 在 `kf-engine/src` 零命中） | MISSING | ① **搜索模式下用鼠标点结果行没有任何反应**（AHK 会打开该行）；② 鼠标悬停不同步引擎 index，之后按回车打开的是"上次 ↑↓ 到的行"而不是屏上高亮的行——用户看到"点这个、开那个" | ① `commandbox::post_results` 与 `searchbridge::query` 的 wParam 传引擎自己的稳定窗口 HWND（可复用托盘窗）；② `kf-engine` 消息循环 `PeekMessage` 过滤 `0x409` → 更新 `Session::selected` → kind=1 时调 `esearch_open_selected()` | 引擎需要能收自定义消息的稳定窗口；若复用托盘窗需确认它不吞掉非托盘消息 |
-| ESE-13 | Esc 语义 | `EverythingSession.ahk:16`：Esc 交给引擎 `EndKey`，`ih.Wait()` 返回即会话结束，顺带收列表 | `kf-core/src/esession.rs:231-232` `0x1B => Some(Intent::Cancel)`；`kf-engine/src/esearchcmd.rs:343-355` 自己处理：`esearch_end` + `commandbox::cancel` + `abbrbox::ABBR.request_close()` + `mark_hidden()` | SEMANTIC | 行为等价（都能关框），但 Rust 的 Cancel 额外动 `abbrbox`。搜索会话与缩写会话共用同一命令框窗口，误调 `request_close` 会让 `ABBR_BOX_VISIBLE` 状态错乱——下次按 CapsLock 可能变成"第一次进入"而不是"关闭"（该回归在用户侧真实出现过） | `Cancel` 分支只保留 `esearch_end()` + `commandbox::cancel()`，删掉两行 `abbrbox` 调用 | 若去掉 abbrbox 收尾，需确认 `ABBR_BOX_VISIBLE` 由后续既有路径复位；否则留下"框已关但标志还在" |
-| ESE-14 | IME 组合态判定（0x405） | `EverythingSession.ahk:234-235`：回车分支先 `if (EverythingHost.BoxQueryComposing()) return true` —— 组合中的回车是"上屏提交"，不打开结果 | `kf-core/src/esession.rs:227` `0x0D => Some(Intent::OpenSelected)`，**不查 0x405**；`kf-engine/src/commandbox.rs:137` `is_ime_composing` 已实现但只在 `main.rs:1182` 的 `--probe` 路径调用 | MISSING | **中文输入法打字到一半按回车，AHK 是上屏汉字；Rust 会直接打开当前高亮结果并关掉命令框** —— 中文搜索基本不可用（`main.ahk:25-29` 明确说中文检索是定版口径） | `esearchcmd::handle_esearch_key` 的 `OpenSelected` 分支先 `commandbox::is_ime_composing()`，为 `Ok(true)` 则返回 `true`（吞掉）不打开 | 0x405 在 UIPI 下会返回 `Err`（`commandbox.rs:146-158` 有专门处理），Err 时必须按"未组合"处理，不能一律吞回车 |
-| ESE-15 | 预热（Prewarm） | `EverythingPrewarm.ahk:47-56` `Kick`（30s TTL）+ `EverythingSearch.ahk:105-121` `WarmUp`（5min 冷判定、只暖 es-cli 不走桥、Everything 未运行不暖）；两处调用：`main.ahk:71`（入口）、`EverythingSession.ahk:87`（每次会话开始） | `grep prewarm\\|Prewarm` 在 `kf-engine/src` 只命中两处注释（`esearchcmd.rs:149`、`searchbridge.rs:6`），**零实现** | MISSING | AHK 把 es.exe 的 ~130ms 进程启动成本提前到"命令框刚显示、用户还没按空格"的 150~400ms 窗口里付掉；Rust 每次首查都要现付。用户可见：**按空格后首次结果明显慢一拍** | `esearchcmd::esearch_begin` 里 spawn 低优先级任务跑一次 `esearch::query_es(es, "KeyFlux-Prewarm", 1)`，带 30s TTL + 5min 冷判定 + 仅当 Everything 已在运行时执行 | 必须**不走 0x40C 桥**（AHK `:113-116` 的教训：走桥会让刚打开的空命令框闪出一批预热结果） |
-| ESE-16 | 检索词轮询频率 | `EverythingSession.ahk:138` `QUERY_SYNC_MS := 40`（`SetTimer(_SyncQuery, 40)`） | `kf-engine/src/main.rs:2253-2257` 主循环每 5ms 调 `esearch_poll`；`kf-core/src/esession.rs:43` `QUERY_SYNC_MS = 40` **定义了但零引用**（DEAD） | SEMANTIC | Rust 每 5ms 一次跨进程 `WM_GETTEXT`（`commandbox::read_box_text` 走 `SendMessageTimeoutW`）= 每秒 200 次同步消息。命令框忙时主循环被拖住，输入偶发卡顿；AHK 是 40ms 一次 | 主循环加节流：`if last_sync.elapsed() >= Duration::from_millis(esession::QUERY_SYNC_MS)` 才 poll（或把时间戳放进 `esearchcmd`） | 节流后首字符延迟最多 40ms（AHK 同），不影响手感 |
-| ESE-17 | 空结果/失败时收起列表 | `EverythingSession.ahk:320-335` `Refresh`：空词 → `items=[]` + `EverythingResults.Hide()`（发 0x408）；`!res.ok` → 同样 Hide；`:344-348` 空结果且 `via != "ipc"` 也 Hide | `kf-engine/src/esearchcmd.rs:236-240` 空词返回空 Vec；`:201-233` `esearch_drain_results` 收到空批次仍走 `esearch_push_results()` → 发一条 count=0 的 KFR3 | SEMANTIC | 清空检索词或查询失败后，AHK 命令框回落基准高度；Rust 发一条空列表载荷，命令框进入"0 行结果"状态（语义不是"收起"） | `esearch_drain_results` 在 `hits.is_empty()` 时改发 `commandbox::post(APP_RESULTS_CLEAR, 0, 0)`，不发空载荷 | 无 |
-| ESE-18 | 错误提示行与文案表 | `EverythingResults.ahk:70-72` `ShowHint`（单行、副标题空、无图标）+ `EverythingSession.ahk:501-515` `_ErrorKey`（8 种错误 → 8 个文案键）+ `src/EverythingMessages.ahk` 中英双语表 | `grep EverythingMessages` 在 `kf-core`/`kf-engine` **零命中**；`esearchcmd` 失败只 `println!`（GUI 子系统下不落文件） | MISSING | Everything 没装/没跑/未配置路径时，AHK 在命令框里出一行中文提示（"Everything 未运行"等）；Rust 什么都不显示——用户以为搜索坏了却没有任何线索 | 新建 `kf-core/src/esmessages.rs`（文案表 + `_ErrorKey` 映射，逐字照抄 AHK 表），`esearchcmd` 失败时 `post_results` 一条 `{title: 文案, subtitle: ""}` 的 KFR3 | 文案需与 AHK 逐字一致（`check-texttypes` 之类门禁可能比对）；依赖 ESE-08 的结构化错误才有输入 |
-| QS-01 | QuickSwitch 的九项设置 | `QuickSwitch.ahk:46-58` 默认值 + `:71-108` `QuickSwitchLoadSettings` 读全部 9 项（collectEnabled/autoShow/autoJumpOpen/autoJumpSave/pollIntervalMs/maxHistory/overlayRows/overlayRowsCompact/excludedPrefixes）；`plugin.json:18-86` 全部声明 | 只读 2 项：`autoShow`（`main.rs:1880`）、`maxHistory`（`pluginhost.rs:430-447`）。`grep collectEnabled\\|autoJump\\|overlayRows\\|excludedPrefixes` 在 `kf-engine/src` **零命中**；`pollIntervalMs` 只出现在注释（`main.rs:1865` 用常量 800） | MISSING | ① 用户关掉"启用收集"，AHK 停止收集与自动弹出；**Rust 照样收集、照样弹浮层**；② "打开对话框自动跳转"（默认 true）在 Rust 无实现（见 QS-03）；③ 改轮询间隔无效；④ 配排除前缀无效——临时目录/下载目录照样进历史；⑤ 浮层行数配置无效（恒 8 行） | `kf-core` 新建 `quickswitch::config::QuickSwitchConfig::load(settings_path)`（9 字段 + 默认值照抄 `QuickSwitch.ahk:46-58`）；`main.rs` 启动读一次，`pump_quickswitch` 用 `cfg.auto_show`/`cfg.collect_enabled`/`cfg.poll_interval_ms`，`show_qs_overlay` 用 `cfg.overlay_rows/compact` 构造 `LayoutSpec`，`build_candidates` 用 `cfg.excluded_prefixes` 过滤 | `LayoutSpec` 现在 `Copy` + `Default` 硬编码 8/4（`quickswitchui.rs:91-104`），需改成从配置构造并处理非法值回落 |
-| QS-02 | 资源管理器目录采集（Shell COM） | `FolderHistory.ahk:18-36` `HistCollectExplorerDirs`（`Shell.Application.Windows` 枚举全部资源管理器当前目录）+ `:40-60` `HistNoteForegroundExplorer` + `:63-65` `HistLastForegroundExplorerDir`；三处消费：`QuickSwitch.ahk:217-224`（当前资源管理器目录以"刚访问"身份塞进候选）、`:246`（自动跳转目标）、`:351`（手动 goto 回退） | `kf-engine/src/quickswitchpoll.rs:214-220` 的 `NoteExplorer` 分支：`candidate_count: 0, candidates: Vec::new()`，注释明写"资源管理器目录要靠 Shell COM 枚举，本层不做"；`rank_recent` 的 `explorer_dir` 在 `quickswitchpoll.rs:276` 与 `pluginhost.rs:385` 都传 `None` | MISSING（`PollAction::NoteExplorer` 是有动作无副作用的空壳） | ① **"当前打开的文件夹"永远不进候选**——AHK 里这是权重最高的一条（`EXPLORER_BOOST=6.0`，`FolderRanker.ahk:46-49`）。"刚在 D:\Proj 看完文件、打开对话框想回到那里"这个最典型场景在 Rust 版**完全失效**；② `rank_recent` 的 `explorer_dir` 成为永远 `None` 的死参数 | `kf-engine` 新建 `explorerdirs.rs`：`CoInitializeEx` + `CoCreateInstance(Shell.Application)` + 枚举 `Windows` 取 `Document.Folder.Self.Path`（等价 `FolderHistory.ahk`）；`pump_quickswitch` 在 `NoteExplorer` 时调用并缓存"最后前台目录"进 `PollState`；`poll_once` 传给 `build_candidates` | COM 初始化必须在主线程；单次枚举实测 ~16ms（AHK 注释），只能 800ms 一次、**绝不能在钩子回调里** |
-| QS-03 | 自动跳转（autoJump） | `QuickSwitch.ahk:233-262` `_QuickSwitchTryAutoJump`：打开型（FileOpen/FolderPicker）看 `autoJumpOpen`、保存型看 `autoJumpSave`，目标 = `HistLastForegroundExplorerDir()`，经 `DlgJumpTo` 跳转，成功记历史；由 `:186` 的句柄跳变分支调用，`autoJumped` 保证同一实例只跳一次 | `quickswitchpoll.rs` 的 `Collect` 分支只读目录 + 排候选，**无跳转**；`grep autoJump` 在 `kf-engine/src` 零命中 | MISSING | **这是 quick_switch 的招牌行为**（`plugin.json:35-47` 两个设置项就是为它存在）。AHK 用户一打开对话框就直接落在上次的目录；Rust 用户必须先手动按热键或点浮层——插件的核心价值缺失 | `poll_once` 的 `Collect` 分支加 `auto_jump: Option<(&str, DialogKind)>` 参数，命中时调 `dialoginspector::jump_to`；`pump_quickswitch` 按 `cfg.auto_jump_open/save` + `classify_window` 结果决定目标 | `jump_to` 会发 Alt+D + SendText + Enter，时机不对会打到用户正在输入的文件名框。必须保留"同一对话框实例只跳一次"（AHK 的 `autoJumped`）与双闸门 |
-| QS-04 | 浮层的 recent/history 双模式 | `QuickSwitchUI.ahk:73-79` `QSUISetMode` + `:248-252` 🕘 按钮 + `QuickSwitch.ahk:379-397` `QuickSwitchToggleHistory`/`BackToRecent` + `:293-309` `_QuickSwitchSwitchToHistory`（用 `RankByTime`）+ `:324-355` `QuickSwitchRun` 用 `QSUIHighlightedPath()` | `kf-core/src/quickswitch/rank.rs:167-180` `rank_by_time` **实现了但零生产调用**（`grep rank_by_time` 在 `kf-engine/src` 零命中，只有 kf-core 自己的测试）；`PollState` 无 `mode` 字段；`quickswitchoverlay` 无标题区/按钮 | MISSING（`rank_by_time` 是 DEAD） | AHK 浮层有 🕘 按钮可切"按时间排的历史"；Rust 只有一个固定列表，用户无法按时间浏览。`rank_by_time` 写了 30 行 + 4 个测试却没人调用 | `PollState` 加 `mode: OverlayMode`；`quickswitchoverlay` 加标题区渲染 + 标题区点击 → 切模式（`hit_test` 已预留 `chrome_h` 且正确返回 `Inside`，可直接复用）；`show_qs_overlay` 按 mode 选 `rank_recent`/`rank_by_time` | 标题区点击与行点击的边界已由 `hit_test` 处理，但"返回按钮"与"🕘 按钮"两个热区的水平划分需在 `hit_test` 里补（现在只判 y） |
-| QS-05 | 浮层期间的键盘/热键保护 | `QuickSwitch.ahk:11-12` 纪律 + `:456-471` `_QuickSwitchSuspendOn/Off`：浮层显示期间 `Suspend(true)`，隐藏时恢复；`suspendedByUs` 保证只恢复"我们自己挂起的"，不误恢复用户的「暂停 KeyFlux」 | `quickswitchoverlay.rs:404-455` wndproc 只处理 `WM_PAINT`/`WM_MOUSEMOVE`/`WM_LBUTTONUP`，**无键盘消息**；`grep Suspend` 在 `quickswitch*` 零命中 | MISSING | 浮层显示时按其他热键会误触发：按 CapsLock 会开命令框、按 CapsLock 模式子热键会执行动作（如 `*s` 缩放窗口），浮层还挂在那不消失。AHK 有 `Suspend` 挡住 | `show_qs_overlay` 成功后置"浮层挂起"标志，钩子回调对该标志短路；`hide` 时清标志。复用 AHK 的 `suspendedByUs` 所有权模型 | 必须与用户的「暂停 KeyFlux」区分所有权，否则会误恢复用户手动暂停；与 `abbrbox` 的挂起机制需协调（两者可能同时生效） |
-| QS-06 | `goto` 动作的候选来源 | `QuickSwitch.ahk:326-355` `QuickSwitchRun`：① `collectEnabled=false` → 直接 return ② 用 `QSSTATE.dialogHwnd`，没有则现场判前台 ③ 浮层可见 → 用 `QSUIHighlightedPath()`（用户已选好的行） ④ 否则 `QSSTATE.candidates[1]`（**采集时排好的缓存，零磁盘 IO**） ⑤ 都没有 → `HistLastForegroundExplorerDir()` ⑥ 仍空 → return | `kf-engine/src/pluginhost.rs:355-411` `quick_switch_goto`：① 先 `history::load`（**磁盘 IO**）② 历史空 → `Err` ③ 找对话框（没有 → `Err`）④ `rank_recent(store, None, ...)` ⑤ 跳第一条 ⑥ 成功后记历史 | SEMANTIC | ① AHK 的 `goto` 零磁盘 IO（热键回调约束，`QuickSwitch.ahk:10` 明写），Rust 每次都读文件；② `collectEnabled=false` 时 AHK 静默不动作，Rust 照跳；③ 用户在浮层上点/选到第 3 行后再按热键，AHK 跳第 3 行，**Rust 恒跳排序第一**；④ AHK 有"最后一个资源管理器目录"兜底，Rust 直接报错 | `goto` 改为先问共享的 `PollState`/`OverlayWindow` 有没有现成候选与高亮行（需把两者放进 `static`，或把 `goto` 实现搬到 `main.rs` 的 `run_action_by_id` 分支）；加 `collectEnabled` 门控 | `goto` 现在在 `pluginhost`（`kf-core` 层拿不到 `kf-engine` 的 `PollState`），跨层重构有波及；`clear_history` 也走同一路径 |
-| QS-07 | 跳转失败的提示与失效行移除 | `QuickSwitch.ahk:414-418`（浮层点选失败时 `Tip(qs_cancel_jump,-1500)` + `QSUIRemovePath(path)`）+ `:427-429`（手动 goto 失败时 `Tip`） | `pluginhost.rs:534-548` `jump_in_dialog` 把 `JumpError::DirMissing` 翻成中文串返回 `Err`；调用方 `quick_switch_goto` 原样返回，由 `main.rs:2027-2032` 打一行"插件动作失败"（`println!`，GUI 子系统不落文件） | MISSING | 跳转失败时**屏幕无任何反馈**（AHK 弹 1.5 秒提示并在浮层里删掉那条失效路径）。用户按了热键、什么也没发生，不知道是路径没了还是没进对话框 | `jump_in_dialog` 失败时调 `tipwin::WinTipRenderer` 出提示（引擎已有该设施）；浮层模式下从 `quickswitchoverlay` 的 `ROWS` 移除该路径 | `pluginhost` 在 `kf-core` 层调不到 `kf-engine` 的 tipwin——需做成回调注入，或把提示上移到 `main.rs` 的动作执行点 |
-| QS-08 | 插件独立日志（QSLogWarn） | `QuickSwitch.ahk:36-43` `QSLogWarn`：所有被吞异常写 `%TEMP%\kf_plugin_warn.log`，与引擎 `engine_error.log` **分开**（"删插件即删其全部痕迹"，`:29-31` 论证）；调用点 `:194,305,320,452` | `pluginhost.rs` 全部用 `println!`（GUI 子系统下不落文件）；`PluginHost::log_warn`（`pluginhost.rs:80-82`）只进 `warnings: Vec<String>` 内存，`main.rs:1916` 启动打印一次后 `take_warnings()` 清空——**运行期插件警告全部丢失** | MISSING | QuickSwitch 轮询失败、历史读写失败、跳转失败在 Rust 版**完全无痕**（AHK 有独立日志文件）。用户报"浮层不出现"时无从排查——这正是 AHK 当年加 `QSLogWarn` 的原因（`:23-27`） | `EnginePluginHost::log_warn` 改为追加写 `%TEMP%\kf_plugin_warn.log`（或 `logs\plugin_warn.log`），保留内存缓冲供启动期汇总；`pluginhost` 里所有 `println!` 的失败路径改走 `log_warn` | 日志目录权限（AHK 的教训：插件**不写**引擎日志目录，保持解耦）；`log_warn` 不得 panic（trait 文档已约定） |
-| QS-09 | 浮层行文本内容 | `QuickSwitchUI.ahk:180` ListView 两列：列1 = 完整路径，列2 = `relativeTime`；`:169-170` 列宽 `w-120` / `104` | `kf-engine/src/main.rs:2959-2962` 单行 `"{path}\t{count} 次 · {relative_time}"`；`quickswitchoverlay.rs:532-561` 按 `\t` 切分左路径右附加信息 | SEMANTIC | AHK 只展示"路径 + 相对时间"，访问次数**只参与排序不展示**；Rust 把 `count` 暴露给用户（"30 次"）。这是 Rust 自创的信息暴露，且与 `plugin.json` 的 UI 描述不符 | 行文本改为 `"{path}\t{relative_time}"`，去掉 count | 无（纯文案） |
-| QS-10 | `HideOverlay` 与 `NoteExplorer` 的优先级 | `QuickSwitch.ahk:160-171`：非对话框时先隐藏浮层，**然后仍然**做资源管理器记录（`if (h != 0 && cls = CabinetWClass && lastExplorerFg != h)`）——两个动作都做 | `kf-core`/`kf-engine`：`quickswitchui.rs:328-342` 先 `act = HideOverlay`，再 `if fg.is_explorer && ... { if act == PollAction::None { act = NoteExplorer } }` —— **HideOverlay 优先，NoteExplorer 被丢弃** | SEMANTIC | 浮层可见时切到资源管理器：AHK 既隐藏浮层**又**记录该目录；Rust 只隐藏，**丢掉这次目录记录** → "最后前台资源管理器目录"漏记一次。叠加 QS-02（本就无 COM 枚举）时被掩盖，修好 QS-02 后会现形 | `PollAction` 改成能表达两个动作（返回 `Vec<PollAction>` 或加 `HideOverlayAndNoteExplorer` 变体），`poll_once` 的 match 跟着改 | 改枚举会波及 `quickswitchui` 的 21 个测试与 `selftest.rs:221` |
-| QS-11 | 历史落盘的原子性 | `HistoryStore.ahk:114-117`：`FileDelete` 然后 `FileAppend`（非原子，中途失败留空文件） | `kf-core/src/quickswitch/history.rs:218-231`：写 `.tmp` 再 `rename`（原子） | EXTRA | AHK 中途失败会把用户全部历史变成空文件；Rust 不会。用户可见：Rust 更好，但这是偏离 | 保留。在 `docs/CONTRACTS.md` 记为有意改进 | 无 |
-| QS-12 | 排除前缀的大小写敏感性 | `HistoryStore.ahk:177` `SubStr(path,1,StrLen(pre)) = pre` —— **区分大小写**（注释却写"大小写不敏感"，注释与实现相反） | `kf-core/src/quickswitch/history.rs:183-192` `to_lowercase().starts_with()` —— **不区分** | SEMANTIC | 用户配排除前缀 `D:\Temp`：AHK 对 `d:\temp\...` 不生效（照样收集）；Rust 生效。用户可见：AHK 下"排除不干净" | 保留 Rust 行为（符合 Windows 路径语义）。在 CONTRACTS 记录"按注释而非按 AHK 实现" | 无 |
-| QS-13 | 裁剪时的排序确定性 | `HistoryStore.ahk:202-215` `HistSortByLastAccessDesc`：插入排序，**只按 lastAccess**，同值时顺序取决于 Map 遍历序（不确定） | `history.rs:125-129`：`last_access` 降序 + `path` 升序 tie-break | EXTRA | 无用户可见差异（除非大量同时间戳），但 AHK 两次保存可能得到不同文件，Rust 逐字节稳定 | 保留 | 无 |
-| QS-14 | 轮询间隔下限 | `QuickSwitch.ahk:144` `SetTimer(_QuickSwitchPoll, QSCFG.pollIntervalMs)` —— 用户配 0/极小值直接生效（SetTimer 自身下限 ~10ms） | `kf-engine/src/quickswitchpoll.rs:54-62` `interval_ms.max(50)` | EXTRA | 用户配 `pollIntervalMs=10` 时 AHK 真按 10ms 轮询（CPU 飙高）；Rust 夹到 50ms。用户可见：Rust 更稳 | 保留 | 无 |
-| QS-15 | `clear_history` 的失败处理 | `QuickSwitch.ahk:313-322`：失败只 `QSLogWarn`（静默），成功后刷新 `QSSTATE.histStore` | `pluginhost.rs:585-589` `history::clear(...).map(...)` —— 失败 `Err` 冒泡到 `invoke_action` → `record_error` → `plugin_error` 事件 + 日志 | SEMANTIC | AHK 静默；Rust 会记错误。用户可见：无（都没清掉），但历史文件被占用时 Rust 每清一次就堆一条错误记录 | 保留（错误可见更好），或按 AHK 改成只 warn。建议保留并在 CONTRACTS 记录 | 无 |
-| QS-16 | `FileDialogGeneric` 死常量 | `DialogInspector.ahk:21` `static FileDialogGeneric := "file_dialog_generic"` 定义存在，但 `DlgClassify` 在 `:98` 明确**不再返回它**（2026-09-13 修误判） | `kf-engine/src/dialoginspector.rs:30-45` 枚举里**没有**该变体 | EXTRA | 无（AHK 那个常量已无返回点，全仓 grep 只有定义处） | 无需改 | 无 |
-
-
-### 2.5 命令框 exe + 设置端 + 构建部署（19 条）
-
-| ID | 功能点 | AHK 位置 | Rust 位置 | 类型 | 影响 | 建议改法 | 风险 |
-|---|---|---|---|---|---|---|---|
-| CB-02 | 搜索徽标 0x40A 的 wParam | `plugins/examples/everything_search/src/EverythingHost.ahk:43,117-128`（wParam = BADGE_MAGNIFIER = 1） | `kf-engine/src/esearchcmd.rs:91`（`post(APP_BADGE_SHOW, 0, 0)`）；`command-input/src/badge.rs:21-23`（只认 1）；`win/wndproc.rs:199-208`（未注册编号忽略）；`render.rs:36-42` + `win/backend_gdi.rs:689-701`（search_mode 由 badge 推导） | SEMANTIC | `is_known(0)=false` ⇒ 徽标不画；且 `search_mode = badge.is_some()` ⇒ 搜索态小字号(30 DIP)/紧字距(2.0 格)/文字变浅**全部不生效**，搜索时查询区仍是常态大字 | `esearchcmd.rs:91` 改 `post(APP_BADGE_SHOW, BADGE_MAGNIFIER as usize, 0)`，并在 `commandbox.rs` 增 `pub const BADGE_MAGNIFIER: u32 = 1;`（与 `badge.rs:18` 同值） | 极低。但 search_mode 一旦真为真，查询区字变小 —— 这正是 AHK 版行为，用户会看到视觉变化 |
-| CB-04 | 候选词显示大小写 | `AbbrSuggest.ahk:142-155`（`_ViewOf` → `StrUpper`） | `kf-core/src/resultpayload.rs:106-118`（title = c.command 原样）；`kf-engine/src/main.rs:1144-1148` | SEMANTIC | AHK 版候选显示 `CW`/`MD`（与查询区 CharUpperW 大写一致）；Rust 显示 `cw`/`md`，同一框内两种大小写观感不一致 | `resultpayload.rs` 的 `candidates_to_payload` 里 `title: c.command.to_uppercase()`（或 main.rs 推载荷前做 view 副本，保持 `Items` 原样供查表） | 低。执行仍用原始小写查表（Item 只用于显示） |
-| CB-09 | 结果排序 | 无对应实现（`EverythingSession.ahk:320-353` 只用 `res.items` 原序，排序由 Everything GUI 列决定） | `command-input/src/search/ranking.rs:1-115`；`win/wndproc.rs:506`（`ranking::rank`） | EXTRA | 同一检索词下结果顺序与 AHK 版不同（Rust 按 run_count / 精确度 / 路径深度重排）。习惯"Everything 里第几条"的用户会找不到 | 若要严格一一对应：`wndproc.rs:506` 的 rank 调用加开关（`KF_RANK=0` 关闭）或默认关闭、由设置面板暴露；若保留须登记为有意偏离 | 关闭后首行可能不是最想要的，属体验回退；保留则违反"绝对一一对应" |
-| CB-11 | 结果行图标提取键（文档与实现不符） | — | `kf-engine/src/searchbridge.rs:234-237` 注释称"命令框按 title 提图标"；实际 `command-input/src/results.rs:17-20` + `win/backend_gdi.rs:951` 用 **subtitle** | DEAD | 无用户可见后果，但注释把下一个改这段的人引向错误字段 | 改注释：图标键是 subtitle（路径），title 是文件名 | 无 |
-| CB-12 | 0x404 是否摘除 WS_EX_NOACTIVATE | `plugins/examples/everything_search/src/EverythingHost.ahk:402-420`（"命令框摘除 NOACTIVATE、自取前台+焦点"） | `command-input/src/config.rs:29-31`（文档："摘除 WS_EX_NOACTIVATE + SetForegroundWindow + SetFocus"）；`command-input/src/win/wndproc.rs:381-393`（实现**只**调 `SetForegroundWindow` + `SetFocus`，无 `SetWindowLongPtrW`；注释 @382-384 明确写"不改 WS_EX_NOACTIVATE"） | SEMANTIC | 协议文档承诺的行为未实现。当前靠 `SetFocus` 让 IME 附着，实测可用；但命令框仍是 NOACTIVATE 窗口 ⇒ 点击框体不会把它变前台，且 `SetForegroundWindow` 失败时无任何兜底（与 AHK 的"摘除"语义不同） | 二选一：① 改 `config.rs:29-31` 的文档为"不摘 NOACTIVATE，靠 SetFocus 附着 IME"（与实现对齐，零风险）；② 在 `activate_for_search` 里补 `SetWindowLongPtrW(GWL_EXSTYLE, ex & !WS_EX_NOACTIVATE)`，但**必须**随后重建 `SetWindowRgn`（`wndproc.rs:382-384` 记录过改 ex-style 会重置区域导致 42px 透明边带闪现） | ②有已记录的视觉回归风险（用户报障过边带闪现）；①仅改文档 |
-| CB-13 | 命令框内 SetForegroundWindow 无效路径 | — | `command-input/src/win/wndproc.rs:385-393`（`activate_for_search` 里 `SetForegroundWindow(hwnd)`）；引擎侧 `kf-engine/src/commandbox.rs:343-357` 注释已论证"命令框自己调注定被前台锁拒绝，是调用者用错了进程" | DEAD | 无直接用户可见后果（引擎侧 `bring_to_foreground` 兜住了）。但这是**已证伪的代码仍在生产路径上执行**，且它静默失败，将来若有人删掉引擎侧的兜底会立刻退化成"输入不了文字" | 保留 `SetFocus`，删掉 `SetForegroundWindow`（或改为仅在 `GetForegroundWindow()==hwnd` 时才调），并在注释里写明"前台由引擎在钩子回调里抢" | 极低 |
-| CB-14 | 渲染后端选择开关 | — | `command-input/src/win/app.rs:176-186`（`CMDINPUT_BACKEND=gdi\\|dcomp`，**两个分支都返回 `GdiBackend::new()`**） | DEAD | 无用户可见后果。但环境变量存在即暗示"可切后端"，实际无效；配合 `render.rs:5-7` 的 v2 DComp 规划注释，容易让人以为已经能切 | 删掉 `select_backend` 的环境变量分支（直接 `GdiBackend::new()`），或在 `dcomp` 分支显式 `eprintln!("/!\\  dcomp 后端未实现，回落 gdi")` | 极低 |
-| ST-01 | 托盘菜单文案 i18n | `bin/lib/core/translation.ahk:7-79`（`menu_pause`/`menu_exit`/`menu_reload`/`menu_settings`/`menu_window_spy` 双语） | `kf-engine/src/tray.rs:213-217`（硬编码中文"暂停 / 恢复""重新加载配置""设置""退出"） | SEMANTIC | 英文系统上托盘菜单仍是中文（AHK 版会跟着 `A_Language` 切换）；且 AHK 的 `menu_reload`="重启程序"，Rust 写"重新加载配置"——语义不同（AHK 是重启进程） | `tray.rs` 四条文案改走最小 i18n（`GetUserDefaultUILanguage` 或 config 的 `options.language`），键名对齐 `translation.ahk` | 极低 |
-| BD-01 | 构建链无 kf-engine / kf-core 目标 | `Makefile:82-87`（build 打包 bin）、`Makefile:450-451`（deploy 重启 `KeyFlux.exe`） | `Makefile` 全文无 kf-engine/kf-core 构建或部署目标（grep 仅 `:314`、`:322` 两处注释与 abbr_reconcile）；引擎产物靠手工 `cargo build` | MISSING | `make deploy` 部署并重启的是 AHK 解释器 `KeyFlux.exe`，而计划任务实际跑 `kf-engine.exe`（实测任务 Action = `...\bin\kf-engine.exe --config ...`）⇒ 引擎二进制永远不被 make 更新/校验。实测部署树 `kf-engine.exe` 11/29 16:27 而命令框 16:33，两者不同批 | `Makefile` 增 `kf-engine:` 目标（`cargo build --release --manifest-path kf-engine/Cargo.toml` + `cp target/release/kf-engine.exe bin/`）；`sync-out` 白名单补 `kf-engine.exe`；`deploy` 改 `Start-ScheduledTask -Name KeyFlux` | `Stop-Process -Name KeyFlux` 对 `kf-engine.exe` 不生效（进程名不同），必须先改；计划任务 Highest 启动，重启需权限 |
-| BD-02 | 门禁不覆盖 kf-engine / kf-core | `Makefile:304`（check 链）；`tools/cargo-gates.ps1:50`（`-Project` 默认 config-ui-reactor） | `.github/workflows/analyzers.yml:63-72`（只 reactor + command-input）；`Makefile:354-357`（三工程 = reactor / command-input / devtools） | MISSING | 装着全部钩子/执行/插件代码的 kf-engine + kf-core 从不跑 fmt/clippy/test；`make check` 全绿不代表引擎能编译 | `cargo-gates.ps1` 的 `-Project` 增加 `kf-engine`、`kf-core`；`Makefile:304` 依赖追加 `check-engine`；`analyzers.yml` 加两步 | 首次接入大概率立刻红（历史代码未过 clippy -D warnings），需先 `-NoTest` 或分批修 |
-| BD-03 | 发布包内容 | `Makefile:73`（`cp KeyFlux.exe`） | `.github/workflows/release.yml:128`（`cp KeyFlux.exe "$FOLDER/"`） | SEMANTIC | 发布包里的 `KeyFlux.exe` 是 `AutoHotkey64.exe` 的副本（1.27 MB），真正的引擎 `kf-engine.exe` 不在包里 —— 用户装完跑的是 AHK 壳 | `release.yml` 增 `cargo build --release --manifest-path kf-engine/Cargo.toml` + `cp kf-engine/target/release/kf-engine.exe "$FOLDER/"`；`KeyFlux.exe` 保留仅作"误报病毒时执行这个.bat"自救资源（GAP-AUDIT.md:201-210 已论证） | 包体 +1.4 MB；若两者同名槽位冲突需先定名 |
-| BD-04 | sync-out 的「引擎已停止」守卫 | `Makefile:391`（`Assert-KfEngineStopped`） | `tools/lib/kf-tools.ps1:184-192`（`$Name = @('KeyFlux','KeyFlux-CommandInput')`） | SEMANTIC | 实际运行的引擎进程名是 `kf-engine.exe`（实测计划任务 Action），**不在守卫名单里** ⇒ 引擎运行中跑 `make sync-out` 时 robocopy 会撞上被独占的 `kf-engine.exe`，默认 `/R:1000000 /W:30` 无限重试 = **make 静默卡死**（`Makefile:382-384` 自己记录过这个坑） | `kf-tools.ps1:186` 改为 `@('KeyFlux','KeyFlux-CommandInput','kf-engine')`；`Makefile:451` 的 `Stop-Process -Name` 同步加 `kf-engine` | 极低。但若 `kf-engine.exe` 已被 sync-out 覆盖成新文件，重启需走计划任务 |
-| BD-05 | check-freshness 新鲜度门禁范围 | — | `devtools/src/check_freshness.rs:1-15`（默认只查 .gitignore 的构建产物，明确排除 `bin/KeyFlux-CommandInput.exe` 与 `AutoHotkey64.exe`） | MISSING | `kf-engine.exe` / `bin/settings.exe` 之外的引擎产物陈旧不会被拦 —— 实测部署树 `kf-engine.exe`（11/29 16:27）比 `KeyFlux-CommandInput.exe`（16:33）旧 6 分钟，两者不同批，门禁照绿 | `check_freshness.rs` 增 `kf-engine/target/release/kf-engine.exe` → `bin/kf-engine.exe` 一条腿（与 `verify_deploy.rs` 的腿同形） | 低。首次接入会立刻红（当前仓库根根本没有 `bin/kf-engine.exe`），需先补该产物 |
-| BD-06 | verify-deploy 双腿校验缺引擎腿 | — | `devtools/src/verify_deploy.rs:112-143`（三条腿 = settings.exe / KeyFlux.Settings.exe / KeyFlux-CommandInput.exe） | MISSING | 引擎二进制「被调包 / 没重建」不会被 `make verify-deploy` 发现 —— 而这正是该门禁存在的理由（`Makefile:453-460` 注释：「每次『部署看着没问题』的误判都是某条腿悄悄变旧」） | `verify_deploy.rs` 的 `legs` 增第 4 条：`kf-engine/target/release/kf-engine.exe` → `bin/kf-engine.exe` | 低；与 BD-05 同批做可共用一条腿定义 |
-| BD-07 | 仓库 `bin/KeyFlux-CommandInput.exe` 落后于部署树 | — | 实测：仓库 `bin/KeyFlux-CommandInput.exe` = 310,784 B / 2026-10-31 22:54；部署树同文件 = 370,688 B / 2026-11-29 16:33 | SEMANTIC | `release.yml:105` 打包段是 `cp -r bin` ⇒ **发布包会带 10-31 的旧命令框**（缺 11 月全部修复：候选清空、音效队列、命令框内联列表、排序等）。用户装到的是旧框 | 发版前必跑 `make command-input`（`Makefile:425-428` 正是为此存在，注释已写明「release.yml 不做 command-input 构建」）；建议把它加进 `release.yml` 的打包前步骤而非依赖手工 | 低；`make command-input` 会先跑三道闸门，可能因历史债变红 |
-| BD-08 | 仓库与部署树命令框 exe 内容不同 | — | 实测 md5：仓库 `97F841EA78E324C0434D9201523B1D4D`；部署树 `5D785692C048E4A285439DF2BAF3D2CA`（字体两侧一致 `CB7A8300…`） | SEMANTIC | `make sync-out` 用 `/XF KeyFlux-CommandInput.exe` 排除命令框（`Makefile:401`），故部署树那份**永远靠人工复制**。当前两侧已分叉 ⇒ 「仓库 = 源码构建」这条判据对命令框不成立，`verify_deploy` 的 leg C 只查仓库内部一致性、查不到部署树 | 要么在 `sync-out` 里补一条「命令框专用同步」（先 `Stop-Process` 再 robocopy，附 md5 回读），要么在 `deploy` 末尾加断言：两侧 md5 必须相等，不等即红 | 中。`/XF` 是 2026-10-07 为避免「旧副本覆盖部署树」加的，直接删会复发那个事故 —— 应加显式同步步骤而非取消排除 |
-| ST-03 | 皮肤 cornerColor / cornerOpacity 无消费方 | `command-input/doc/reference/EverythingQueryEdit.ahk`（全文无 corner 引用，四角不绘制） | `command-input/src/skin.rs:34-35,56-57,130-139`（解析 + 默认值 + 测试断言）；`compose.rs` / `win/backend_gdi.rs` **零消费**（grep `corner_color` 仅 skin.rs）；`config-ui-reactor/src/services/settings.rs:186-195`（设置面板暴露为可编辑字段 753 + 748） | DEAD | 用户在设置面板改「四角颜色/不透明度」后**画面毫无变化**（命令框不画四角，圆角由 `borderRadius` 的 AA 决定）。AHK 版同样不画，但 AHK 侧没有设置入口 —— Rust 把死键暴露给用户 | 二选一：① 设置面板隐藏这两个字段（`SKIN_FIELDS` 去掉，但会破 18 字段契约测试）；② 在 `compose.rs` 的圆角外区域按 `corner_color @corner_opacity` 填充（真做出「四角」语义）。推荐 ①，与 AHK 的 18 键规格保持"解析但不渲染"的原状，同时不误导用户 | ①会改 `SKIN_FIELDS` 长度断言（`settings.rs:402`）与 `skin_contract.rs`，需同批改；②会改变圆角外观 |
-| ST-04 | 设置面板「命令字体」源路径 | `bin/lib/core/Functions.ahk`（AHK 侧字体安装由生成期 `InstallCommandFont` 完成） | `config-ui-reactor/src/generator/font.rs`（`install_command_font`，被 `scripts.rs:55` 以 `let _ = ` 丢弃错误） | SEMANTIC | 用户填了不存在的字体路径时，`InstallCommandFont` 返回 Err 被静默丢弃 ⇒ 设置页显示成功、字体没换、命令框仍用旧字体。CHANGELOG 已记录部署树 `commandFont.sourcePath` 指向**已被删除**的文件（`D:/UserData/Downloads/SarasaGothicSC-Reg.w700.ttf`） | `scripts.rs:55` 的 `let _ =` 改为把 Err 落 `logs\engine_error.log` 等价通道，或设置页保存时校验路径存在性并提示 | 低。改成报错会让"字体源缺失"从静默变显式，可能打断现有保存流程（若用户依赖该静默行为） |
-| EN-01 | 引擎错误日志通道 | `bin/lib/core/Functions.ahk` 的 `EngineOnError` → `logs\engine_error.log`（`CONTRACTS.md:1018-1024`：全文 `Type/Message/File/Line/Stack` + `Suspend(false)` 复位）；`bin/lib/core/*.ahk` 共 105 处 `EngineLogWarn` 调用 | `kf-engine/src/hooklog.rs:1-44`（内存队列）+ `main.rs:1943-1946`（`println!` + `log.push`）；`log` = `--log` 参数指定的 `kf-engine.log`（实测计划任务传 `--log ...\logs\kf-engine.log`） | SEMANTIC | 没有独立的 `engine_error.log`：所有诊断与正常日志混在 `kf-engine.log` 里，且 `hooklog` 队列上限 64 行、满了直接丢。用户报障时按 AHK 的排查习惯去看 `engine_error.log` 会**找不到文件** | 在 `kf-engine` 增 `errlog` 模块：`KF_ERRLOG` 或固定 `<exe 目录>/../logs/engine_error.log`，把 `hooklog` 里带 `✗` / `!` 前缀的行双写；或统一文档说明"引擎日志只有 kf-engine.log" | 低。双写会让同一条信息出现两处，需明确哪份是权威 |
-
----
-
-## 三、修改方案（按修复顺序）
-
-排序依据：**「改动量 ÷ 用户收益」**，并尊重依赖（T5-01 依赖 T6-01，PLG-06 依赖 PLG-04）。
-
-### 第 0 批：先修构建链（不修这个，后面所有修复到不了用户手里）
-
-见第一章 C 节。三件事：
-
-1. `Makefile` 增 `kf-engine:` 目标（`cargo build --release` + 拷到 `bin/`），挂进 `deploy` 与 `sync-out` 白名单
-2. `Assert-KfEngineStopped` 的进程名单加 `kf-engine`
-3. `release.yml` 增引擎构建 + 拷贝；`KeyFlux.exe` 保留仅作「误报病毒时执行这个.bat」自救资源
-
-**验收**：`make deploy` 后部署树 `kf-engine.exe` 的 mtime 应更新；`make sync-out` 在引擎运行时不再挂住。
-
----
-
-### 第 1 批：止血（改动小、风险低、收益立竿见影）
-
-| ID | 差异 | 类型 | 改法 |
-|---|---|---|---|
-| T6-01 | `hold_modifier` 只按下不抬起（高危） | MISSING | `winec ec.rs` 增 `pub fn release_modifier(&mut self, vk: u16)`；在钩子收到该动作对应键的 `WM_KEYUP` 时调用（`main.rs:283` 的 `kb_proc` 里，与 `gate.note_down` 对称加 `note_up`）；`WinExecutor` 记录「本次按下了哪个修饰键」 |
-| T4-02 | 鼠标移动双倍位移（长按路径与动作路径同时生效）（高危） | SEMANTIC | 二选一：①`mouse_action` 对 valueID 1-8 直接返回 `Ok(())`（长按路径已负责），把移动/滚轮交给 `HoldTracker`；②`ms_proc` 只在 `hold_kind_of` 返回 `None`（点击类）时才 `ACTIONS.send`。推荐 ①，与 AHK「只有 `_moveMouse` 一条实现」一致 |
-| T9-01 | 插件动作 `actionId` 字段整体缺失（高危） | MISSING | `legacy.rs` 加 `pub action_id: String`（serde 名 `actionId`，default 空）；`actionplan.rs` 的 `9 =>` 分支优先判 `!action.action_id.is_empty()` → 产出 `ActionPlan::PluginAction{plugin, action}`（新增变体）；`executor.rs` 的  |
-| T5-01 | 修饰键 remap 未特判（高危） | SEMANTIC | `executor.rs:160` 的 `RemapKey` 分支判断 target 是否修饰键名（`LControl/RControl/LShift/RShift/LAlt/RAlt/LWin/RWin`），是则走 `hold_modifier(vk)`（配合 T6-01 的抬起修复） |
-| SA-02 | `open_path` 打开多文件不加引号（高危） | SEMANTIC | `selectedaction.rs:478` 改 `host.run(&crate::execctx::quote_if_space(line), None)` |
-| SA-03 | 菜单执行时传空 `selected`（高危） | SEMANTIC | `run_selected_action_menu` 增 `content: &str` 参数，由 `run_selected_action_with`（`main.rs:2797`）把 `selection.content` 传进来 |
-| HK-16 | `run_in_background` 与 `admin` 两个动作字段零消费 | MISSING | `runpolicy::activate_or_run` 加两个参数；`RealRunEnv::run` 按 `admin` 选 `ShellExecuteW(lpVerb="runas")`，按 `run_in_background` 选 `SW_HIDE`。`ActionPlan` 要把两个字段带下去 |
-| HK-26 | 用户提示（Tip）通道整体缺失 —— 本域 26 处反馈全部消失 | MISSING | `kf-engine` 加 `tipchannel.rs`：复用 `tipwin::WinTipRenderer`（`:1-40` 已有分层窗口 + GDI 自绘），但位置固定在**屏幕中下方**（AHK `ToolTip` 默认位置）而非跟随鼠标。提供 `fn tip(msg: &str, ms: i64)`，负数=定时关（AHK 语义：`Tip(msg, -1500)` 的负号是「1500ms |
-
-**验收判据**：
-- T6-01：按住 Shift 动作后连打 10 个字符不应全是大写
-- T4-02：按一次 `*i` 鼠标应移动 110px（与 AHK 一致），不是 220px
-- T9-01：生产配置的插件动作能执行并返回正确 actionId
-- HK-16：`--tip-test` 截图底色应为 `#FFFFE0`（浅黄）
-- T3-01：按 `CapsLock+e` 应能切换窗口（当前报 not implemented）
-
----
-
-### 第 2 批：补核心交互（中等改动）
-
-| ID | 差异 | 类型 | 改法 |
-|---|---|---|---|
-| HK-11 | `LoopRelatedWindows` 的单窗口分支不同 | SEMANTIC | `winexec.rs:1477-1482` 删掉 `SW_MINIMIZE` 分支，改为无条件 `activate_hwnd(only)`（与 `type1:94-97` 一致） |
-| HK-12 | `MinimizeWindow` 缺 Rainmeter 特判 | SEMANTIC | `winexec.rs:1855` 分支加 `if process_exe_name(hwnd).eq_ignore_ascii_case("Rainmeter.exe") { return Ok(()) }` |
-| HK-01 | 模式锁定是三态状态机，Rust 只有一个 bool | SEMANTIC | 新增 `kf-core/src/lockstate.rs`：`enum Lock { None, Locked(usize), PendingToLock{target, toggle, show} }`，`Gate` 持有实例；引导键释放后才 `commit_lock()`。`hosts::LOCKED` 降级为只读镜像。**注意**：`KeymapManager.ahk:105` 的注释「锁定 |
-| HK-02 | TaskSwitchKeymap 完全缺失（Alt+Tab 联动解锁） | MISSING | `winaction.rs:157` 给 `TaskSwitch => Some("^!{tab}")`。同时补 `kf-core::taskswitch`：锁定后起后台轮询线程，`FindWindowW("MultitaskingViewFrame")`/`("XamlExplorerHostIslandWindow")` 出现→等消失→`commit_unlock()`。AHK 用 `WinW |
-| HK-03 | 鼠标模式的 fast/slow 双档语义丢失 | SEMANTIC | `winexec.rs:1973` 改为按 `self.repeat.single_px` 取值；在 `run_action_by_id`（`main.rs:2862-2871`）按「该键绑了几档」决定注入了哪一档。更贴合 AHK 的做法：动作 id 加档位后缀（`CapsLock:*i#slow`），`BindingPlan` 对同一键注册两条绑定 |
-| ESE-02 | 种子采集（选中文字/文件 → 初始检索词） | MISSING | `esearchcmd::handle_esearch_char` 的 `EnterSearch` 分支 spawn 任务：`selection_platform::get_selection()` → 取 basename → 逐码元投递（新增 `commandbox::box_send_text`，等价 AHK `BoxSendText`）。**必须异步**（AHK 教训：同步占住钩子线程 0 |
-| ESE-11 | 打开方式 | SEMANTIC | `esearch_open_selected` 按 `is_folder` 分支：文件夹 → `Command::new("explorer.exe").arg(path)`；文件 → `Command::new("explorer.exe").arg(format!("/select,{path}"))`（`/select,` 与路径必须在**同一参数**里） |
-| ESE-10 | 打开选中项的守卫链 | SEMANTIC | `try_open` 改成"距上次成功打开 < 400ms 一律拒绝"（不看路径）；增加 `is_dir \\|\\| is_file` 校验，失败返回 `Err(OpenRejected::Missing)` 由调用方出提示 |
-| ESE-14 | IME 组合态判定（0x405） | MISSING | `esearchcmd::handle_esearch_key` 的 `OpenSelected` 分支先 `commandbox::is_ime_composing()`，为 `Ok(true)` 则返回 `true`（吞掉）不打开 |
-| HK-19 | 托盘左键：AHK 是 `ClickCount=1` 的默认项，Rust 硬编码 TogglePause | SEMANTIC | `tray.rs` 加 `static DEFAULT_ITEM: AtomicUsize`（初值 `ID_PAUSE`）；`WM_LBUTTONUP` 读它分发。完全对齐还需处理 `WM_LBUTTONDBLCLK`（`ClickCount=2` 时单击不触发） |
-| HK-21 | `KeyFluxExit` 的收尾（杀命令框 + 复位 IME）缺失 | MISSING | `main.rs:2229` 分支加：`close_process_and_wait("KeyFlux-CommandInput.exe", 2000)`（`winexec.rs:454` 已有）+ `end_ime_session(&mut ime_host, &mut ime_guard)`（`main.rs:1040` 已有）再 `exit(0)` |
-| HK-22 | DDC/CI 后端是空实现，且 `BrightnessControl` 动作只列举不调节 | MISSING | ① 按 `Monitor.ahk:318-338,471-476` 补 `dxva2` 四个绑定（`windows` crate 无 `dxva2` 绑定，需 `#[link(name="dxva2")]` 手写 `extern`）。② `A::BrightnessControl` 改为真正调 `SetBrightness`（AHK 是拉起 440px 面板，Rust 至少要能加减） |
-
-**注意**：HK-01（锁定三态）必须先实测确认「AHK 锁定后子热键到底响不响应」—— 当前两侧注释互相矛盾（`KeymapManager.ahk:105` vs `main.rs:586-591`）。
-
----
-
-### 第 3 批：补语义细节（逐条小改）
-
-| ID | 差异 | 类型 | 改法 |
-|---|---|---|---|
-| HK-06 | AHK 的 `DisabledAt`（按窗口组禁用整个 KeyFlux）未实现 | MISSING | `build_mode_tables`（`main.rs:1066`）读 `cfg.options.window_groups` 里 `id == -1` 的组，把 `value` 按行拆成多个 `WinMatch`；`gate.decide` 开头先判「前台窗口命中任一 Exclude 组」→ 直接 `Decision::Pass`。判定要缓存（钩子回调不能枚举窗口），在钩子线程外定时刷新（如每 |
-| HK-07 | `conditionType` 窗口守卫在生产路径无消费 | MISSING | `actionplan.rs` 或 `binding.rs` 把 `condition_type`+`win_title` 带进 `Binding`；`gate.decide` 命中后先判条件。窗口判定同 HK-06 需缓存 |
-| HK-08 | `{selected}` 的 URL 编码分支缺失 | MISSING | `execctx.rs` 的展开器加一步：若模板含 `://`，对 `selected` 值做 UTF-8 百分号编码（保留集**只有** `[0-9A-Za-z]`，不含 `-_.~`，见 `winexec.rs:364-375` 已有可复用的 `uri_encode_utf8`）。再补 `https://` 前缀短路分支 |
-| HK-09 | `MouseToActiveWindowCenter` 兜底缺失 | MISSING | `move_to_caret_impl` 的 `hwndCaret.is_null()` 分支改为：`GetWindowRect(前台窗口)` → `SetCursorPos(中心)`。`:1362-1366` 注释说「不猜位置」，这条设计决定需按 AHK 原义推翻 |
-| HK-13 | `NotActiveWin`/`IsDesktop` 前置判定缺失 | MISSING | `winexec.rs:1849` 之后加 `is_desktop_window(hwnd)` 判定（类名 `Progman`/`WorkerW`，或与 `GetShellWindow()` 相等）→ 直接 `Ok(())`。该判定要给 Minimize/Maximize/Center/SmartClose/CloseProcesses/CloseSameClass 共用 |
-| HK-14 | `IsShellWindow` 的 8 类壳窗口排除完全缺失 | MISSING | 在 `winexec.rs` 加 `fn is_shell_window(class: &str) -> bool`，类名表照抄 `WindowUtils.ahk:20`；`find_window` 的 `cb` 里在 `matches` 之前先排除 |
-| HK-15 | `ActivateDesktop`（先让出焦点）缺失 | MISSING | `runpolicy.rs:114` 的 `env.run` 之前加 `env.yield_focus()`；`RealRunEnv` 实现为「找 `ForegroundStaging` 窗口并 `SetForegroundWindow`」。后台运行时跳过（`Programs.ahk:146`） |
-| HK-17 | `detectHiddenWindow` 零消费 | MISSING | `find_window` 加 `include_hidden: bool` 参数；`activate_or_run` 在第一次失败后用 `include_hidden=true` 重试一次，命中则先 `ShowWindow(SW_SHOW)` 再激活 |
-| HK-18 | 托盘菜单缺 `WindowSpy` 项 | MISSING | `tray.rs` 加 `ID_WINDOWSPY = 1005` + `TrayCommand::WindowSpy`；`main.rs:2175` 的 match 加分支，复用 `config-ui-reactor` 的 `WINDOWSPY_ARGS` |
-| T1-01 | `ActivateOrRun` 丢 4 个参数（workingDir / runAsAdmin / detectHiddenWindow / runInBackground） | MISSING | `actionplan.rs` 的 `ActivateOrRun` 增 `working_dir: Option<String>`、`run_as_admin: bool`、`detect_hidden_window: bool`、`run_in_background: bool`；`from_legacy` 从 `LegacyAction` 透传（`kf-core/src/config/lega |
-| T2-01 | `SoundControl` 无面板 | MISSING | 用 Core Audio（`kf-engine/src/audio.rs` 已有 `enumerate_sessions`）自建一个无焦点面板窗；或先接 `sndvol.exe`（系统自带混音器）作过渡 |
-| T2-02 | `BrightnessControl` 无面板 | MISSING | 复用 `kf-engine/src/brightness.rs` 的 WMI 写通道，建一个 `WS_EX_NOACTIVATE` 的滑块浮层（可参照 `quickswitchoverlay.rs`） |
-| T4-05 | `MoveMouseToCaret` 失败无回退 | MISSING | `move_to_caret_impl` 的失败分支改调窗口中心：`GetForegroundWindow` + `GetWindowRect` 中点 `SetCursorPos` |
-| T4-06 | `MoveMouseToCaret` 无平滑移动 | SEMANTIC | `SetCursorPos` 改为分 6~8 帧插值（每帧 `SendInput(MOUSEEVENTF_MOVE \\| MOUSEEVENTF_ABSOLUTE)`，间隔 ~15ms） |
-| T4-07 | 鼠标提示窗缺失 | MISSING | 复用 `inputtip.rs` 的 `TipRenderer`，在鼠标模式进入/切换档位时 `show` |
-
----
-
-### 第 4 批：补缺失能力与流水线（改动较大）
-
-| ID | 差异 | 类型 | 改法 |
-|---|---|---|---|
-| BD-01 | 构建链无 kf-engine / kf-core 目标 | MISSING | `Makefile` 增 `kf-engine:` 目标（`cargo build --release --manifest-path kf-engine/Cargo.toml` + `cp target/release/kf-engine.exe bin/`）；`sync-out` 白名单补 `kf-engine.exe`；`deploy` 改 `Start-ScheduledTask -Nam |
-| BD-02 | 门禁不覆盖 kf-engine / kf-core | MISSING | `cargo-gates.ps1` 的 `-Project` 增加 `kf-engine`、`kf-core`；`Makefile:304` 依赖追加 `check-engine`；`analyzers.yml` 加两步 |
-| BD-03 | 发布包内容 | SEMANTIC | `release.yml` 增 `cargo build --release --manifest-path kf-engine/Cargo.toml` + `cp kf-engine/target/release/kf-engine.exe "$FOLDER/"`；`KeyFlux.exe` 保留仅作"误报病毒时执行这个.bat"自救资源（GAP-AUDIT.md:201-210 已论证） |
-| PLG-01 | 插件 `entry.late`（晚初始化函数） | MISSING | `pluginhost.rs` 增加 `fn run_late(&mut self, name:&str)` 分支，`load_all` 在 `load_entry` 成功后按 `parsed.entry_late` 调用；或在 `PluginHost` trait 加 `run_late` 默认空实现 |
-| PLG-02 | 引擎侧清单结构校验 | SEMANTIC | 把 `validate_manifest_body` 下沉到 `kf-core`（新建 `pluginvalidate.rs`，`config-ui-reactor` 改调同一份），`load_all` 在 `parse_manifest` 后调用，失败进 `report.failed` |
-| PLG-03 | 插件停用/墓碑表 | MISSING | `legacy.rs` 的 `Options` 加 `pub plugins: PluginsOptions`（`disabled: Vec<String>` + `removed: Vec<String>`，均 `#[serde(default)]` 以吃 `null`）；`pluginhost::load_all` 加 `disabled: &HashSet<String>` 参数，扫描时跳过 |
-| PLG-04 | APIBridge 暴露给插件的能力面 | MISSING | 在 `kf-core` 定义 `trait PluginApi`（get_selected_text / get_selected_files / activate_window / send_text / send_keys / run_program / tip / confirm_box / get_setting / set_setting / subscribe / unsubscrib |
-| ESE-01 | 结果条数上限 | SEMANTIC | `esession.rs:50` 改 `50`，同步订正 `esearch.rs:88` 与 `esearchcmd.rs:243,266` 的注释引用 |
-| ESE-04 | Everything 未运行时的静默拉起 | MISSING | `kf-core/src/esearch.rs` 加 `ensure_running(exe:&Path) -> bool`（`Command::new(exe).arg("-startup").spawn()` + 轮询探活）+ `hide_main_window(pid)`（`EnumWindows` + `GetWindowThreadProcessId` + `IsWindowVisibl |
-| ESE-05 | es-cli 通道的排序对齐 | MISSING | `esearch.rs` 加 `read_sort_args(ini:&Path) -> Option<String>`（13 键映射照抄 `EverythingProviders.ahk:197-211`），`query_es` 拼进命令行；ini 路径按 `everythingPath` 同目录 → `%APPDATA%\Everything\Everything.ini` |
-| ESE-06 | 0x40C 桥的排序属性 | SEMANTIC | `esearch.rs` 加 `ipc_sort_spec(ini) -> (u32,bool)`（映射表照抄 `:418-432`），`esearchcmd` 调用它替换硬编码 0 |
-| ESE-07 | 检索词归一 | MISSING | `esearch.rs` 加 `normalize_query(q:&str) -> String`（三步照抄），`query_es` 与桥载荷都过一遍 |
-| ESE-08 | es.exe 退出码语义 | SEMANTIC | `query_es` 返回 `Result<_, EsError>` 枚举（NotFound/NotRunning/Export/Query），按 `out.status.code()` 映射 |
-| ESE-09 | 目录判定与尾部反斜杠 | SEMANTIC | `query_es` 里先判尾 `\` → `is_folder=true` 并 `trim_end_matches('\\')`（保留盘根 `C:\` 的 3 字符特判） |
-| ESE-15 | 预热（Prewarm） | MISSING | `esearchcmd::esearch_begin` 里 spawn 低优先级任务跑一次 `esearch::query_es(es, "KeyFlux-Prewarm", 1)`，带 30s TTL + 5min 冷判定 + 仅当 Everything 已在运行时执行 |
-| ESE-16 | 检索词轮询频率 | SEMANTIC | 主循环加节流：`if last_sync.elapsed() >= Duration::from_millis(esession::QUERY_SYNC_MS)` 才 poll（或把时间戳放进 `esearchcmd`） |
-| ESE-17 | 空结果/失败时收起列表 | SEMANTIC | `esearch_drain_results` 在 `hits.is_empty()` 时改发 `commandbox::post(APP_RESULTS_CLEAR, 0, 0)`，不发空载荷 |
-| ESE-18 | 错误提示行与文案表 | MISSING | 新建 `kf-core/src/esmessages.rs`（文案表 + `_ErrorKey` 映射，逐字照抄 AHK 表），`esearchcmd` 失败时 `post_results` 一条 `{title: 文案, subtitle: ""}` 的 KFR3 |
-| HK-23 | 亮度 next/prev 显示器语义被有意改为循环 | EXTRA | 若要严格一一对应，改回「到头就停」：`if current + 1 >= count { return current }`。同时删掉 `:50-55` 的「有意差异」注释（它会误导后来者） |
-| HK-24 | `SetWindowPositionAndSize` 的 `default` 尺寸回填缺失 | MISSING | 若将来有配置用它，需在 `builtincode.rs` 加变体并实现 DWM 偏移读取。当前建议**只在 `Unrecognized` 的错误信息里点名**「该 ahkCode 未移植」 |
-| T2-03 | `CopySelectedAsPlainText` 无用户提示 | SEMANTIC | `tipwin` 已有实现，调用方补 `Tip(Translation::copy_ok/copy_failed)`；`translation.rs` 已有键 |
-| T2-04 | `MuteActiveApp` 三态提示丢失 | SEMANTIC | 同 T2-03，接 `tipwin`；`translation.rs` 的 `mute_on/mute_off/mute_falied` 已存在 |
-| T3-04 | `CenterAndResizeWindow` 无 DPI 上下文切换 | SEMANTIC | `center_window` 进入时 `SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_UNAWARE)`，`SetWindowPos` 后恢复 `PER_MONITOR_AWARE`；或在计算 `win_w/win_h` 时按 `GetDpiForWindow` 折算 |
-| T5-02 | remap 恒加 `{blind}{}` | SEMANTIC | `executor.rs:160` 照抄 AHK 判定：target 匹配 `^[A-Za-z0-9_]+$` 时用 `{blind}{target}`（不加内层花括号）否则加 |
-| T5-03 | `singlePress` 的 remap 退化未实现 | SEMANTIC | `from_legacy` 的 `5 =>` 分支加：`if action.hotkey.eq_ignore_ascii_case("singlePress") { return Ok(ActionPlan::SendKeys{ keys: format!("{{blind}}{{{}}}", remap) }) }` |
-| T5-04 | `RemapInHotIf` 未移植 | MISSING | `legacy.rs` 补 `remap_in_hot_if: bool`（serde 名 `remapInHotIf`）；`actionplan.rs` 增 `RemapInHotIf{target}` 变体；执行期对 `AltTab`/`ShiftAltTab` 直接 `Ok(())` |
-| T6-02 | `ahk:` 行语法缺失 | MISSING | `parse_keys_to_send` 增分支：`if let Some(rest) = line.strip_prefix("ahk:") { return Err(SendParseError::UnsupportedAhkLine(rest.into())) }`，**显式报错**而不是当文本发 |
-| T7-02 | 中英加空格：空内容处理不同 | SEMANTIC | 保持 Rust 行为（更合理），但要在 `textfeature.rs` 文档里记录这条**有意偏离**，避免下次审计又当成 bug |
-| T8-01 | 内联 AHK 代码只识别 4 种 | SEMANTIC | 保持现状（AHK 退场的必然代价），但在设置面板的 ahkCode 输入框加提示「Rust 引擎仅支持 N 种形态」；`Unrecognized` 的报错文案带上原文与支持清单 |
-| T8-02 | 「借 AutoHotkey64.exe 跑脚本」被重写成内建 | EXTRA | 在 `recognize_ahk_script_action` 加更强的判据（要求 target 的文件名恰为 `AutoHotkey64.exe` 或 `AutoHotkey.exe`，且 args 路径位于 `bin\` 下） |
-| T9-02 | `ToggleCapslock` 缺 Alt 特判 | SEMANTIC | `keyflux` 的 `ToggleCapslock` 分支前置：`if GetKeyState(VK_MENU) & 0x8000 != 0 { inject([KeyDown(VK_LCONTROL), KeyUp(VK_LMENU)]) }` |
-| T9-03 | `EnterSemicolonAbbr` 的参数与收尾语义缺失 | SEMANTIC | 在 `kf-engine/src/abbrbox.rs` 的 semicolon 会话收尾处补：命中后 `commandbox::echo_char(终止字符)` + `sleep(100ms)` 再 `hide`（参照 CapsLock 侧 `FinishDelayMs=150` 的既有做法） |
-| SA-04 | 菜单期间不 `Suspend`、不停用主热键 | SEMANTIC | 在 `run_menu` 前后加「停用主热键」与「恢复」，并在菜单循环里对 `vk == 主键 vk` 判定为取消（见 SA-05） |
-| SA-05 | 重复按主键取消菜单缺失 | DEAD | `run_menu` 增 `main_key: &MainKeyReq` 参数；循环里 `if is_main_key_repeat(&req, ev.vk, mods) { break }`；`mods` 用 `GetAsyncKeyState` 采 |
-| SA-06 | 菜单窗参数硬编码，`MENU_TIP_PARAMS` 零引用 | SEMANTIC | `open_window` 改为按 `MENU_TIP_PARAMS` + `DT_CALCRECT` 算尺寸（`AGENTS.md` 铁律：`DT_CALCRECT` 与 `DT_END_ELLIPSIS` 互斥，不能同用）；字体用 `CreateFontW` 按 `font_size` 建 |
-| SA-07 | N 键链式热键完全不可用 | MISSING | `main.rs:1092-1099` 的注册逻辑改为：先 `split_chain_hotkey(&hk)`，`Some(spec)` 时注册 `spec.head` 并把 `remaining` 交给 `ChainMatcher`；`None` 时走原路径 |
-| SA-08 | 设置面板「▶ 示例播放」缺失 | MISSING | 在 `kf-engine` 主循环加 250ms tick 读 `%TEMP%\kf_play_request.json`（`{typeId, seq}`），按 `Sample.ahk:17-42` 的样例内容（硬编码 url/path/magnet/bilibili/plain）构造 `Selection` 再走 `decide` + `execute` |
-| SA-09 | 选中动作主热键无 `S`（suspend 免疫）标记 | SEMANTIC | `Binding` 增 `suspend_immune: bool`；`main.rs:1095` 插入时置 true；`main.rs:574` 的 `is_suspend_immune` 判定改为「查表 + 该标志」 |
-| SA-10 | 菜单路径不发 `selection_action` 事件 | SEMANTIC | 把 `events.publish` 下沉到 `execute` 的调用点（`main.rs:3303` 前后），或给 `run_selected_action_menu` 传 `&mut EventBus` |
-| SA-11 | 多文件后缀匹配只看第一行 | SEMANTIC | `match_file_ext_list` 改为遍历所有行（照抄 AHK），并修正 `:190-194` 的错误注释 |
-| SA-12 | 自定义匹配类型 `type:<id>` 缺失 | MISSING | `kf-core` 增 `custommatch.rs`：`ResolveMatchValue` 查一张由配置注入的表；`matches_condition` 增引用分支（`kind` 必须与 `matchType` 一致）；`main.rs` 启动时从 `config.options.customMatchTypes` 装载 |
-| SA-13 | `open_bilibili` 硬编码 vs 行为包展开 | EXTRA | 删掉硬编码分支，改为：`parse_mappings` 时用 `behaviors::resolve_rule_action` 展开（`config-ui-reactor` 已有，需 `kf-core` 能访问或复制一份）；`execute` 只保留 `open`/`open_url` 等基础动作 |
-| SA-14 | 处理器的 `UserNotice` 被当成功吞掉 | SEMANTIC | `execute` 把 `Ok(UserNotice{key,..})` 映射成 `Executed::Notice(key)`（新变体），由 `main.rs` 转成 `tipwin` 提示；`Ok(SkippedEmpty)` 保持 Done |
-| SA-15 | `RunScriptWithSelected` 完全缺失 | MISSING | 两条路：(a) 保留 AHK 执行器作为插件级依赖；(b) 定义 Rust 侧的 `script` 语义（如「把选中内容作为参数传给配置的可执行文件」）。建议先与用户确认要哪种 |
-| SA-19 | `search` 行为的 URL 编码缺失（`NormalizeForSearch` 未移植） | MISSING | 在 `kf-core` 增 `pub fn uri_encode(&str) -> String`（从 `winec ec.rs:364` 上移）与 `pub fn normalize_for_search(template, selected) -> String`；`execute` 的 `search` 分支调它 |
-| SA-20 | 菜单序号来源不同：生成端算好的 key vs 数组下标 | SEMANTIC | `parse_mappings` 解析 `key` 字段；`expand_rules` 用它（缺省时回退下标+1）；`Rule` 已带 `entry.key`，下游无需改 |
-| SA-21 | 菜单条目显示名回退口径不同 | SEMANTIC | 在 `kf-core` 侧补行为包名解析：`parse_mappings` 时读 `<config_dir>/behaviors/<id>/behavior.json` 的 `name`；或在 `kf-engine` 启动时把 `PackCatalog` 的名字表注入 |
-| SA-22 | 菜单淡出的「被顶替补执行」在 engine 侧未接线 | SEMANTIC | 把 `:220` 的 `Abandon { .. }` 改为按 `run_done` 条件 hide，并把循环后的无条件 hide 去掉；或保留现状但在注释里写明「engine 侧选择无条件 hide，`run_done` 仅作契约保留」 |
-| SA-23 | 选中动作菜单的 key 越界处理口径不同 | SEMANTIC | 保持 Rust 行为（显式报错优于静默）；或在 `main.rs:3290` 改成 `Ok(())` + 日志，与 AHK 一致 |
-| SA-24 | 菜单期间键盘接管方式不同（吞键 vs InputHook 白名单） | SEMANTIC | 无需改（记录为已核对一致即可） |
-
----
-
-### 第 5 批：登记为「有意偏离」而非修复
-
-这些是 Rust **比 AHK 更好**或**AHK 本身有缺陷**的。按「绝对一一对应」应改回去，但建议保留并写进 `docs/CONTRACTS.md`。**请用户裁定。**
-
-| ID | 差异 | 类型 | 建议 |
-|---|---|---|---|
-| PLG-08 | 卸载插件时 Rust 清动作表，AHK 残留（AHK 是缺陷） | EXTRA | 保留 Rust |
-| PLG-09 | 插件 id 强制 `^[a-z][a-z0-9_]{0,31}$`（AHK 无约束） | EXTRA | 保留（隔离正确性基础） |
-| HK-24 | 亮度 next/prev 改循环（AHK 到头停） | EXTRA | **用户裁决过的**，改回前需确认 |
-| T7-02 | 中英加空格：空内容时 Rust 不写回（AHK 写空串） | SEMANTIC | 保留 Rust（更合理） |
-| T1-05 | 空 `{selected}` 展开：AHK 传 `-d ""`（wt.exe 会立刻退出），Rust 丢掉该参数 | SEMANTIC | **保留 Rust**（用户意图更对）；顺带改正 `type1_activate_or_run.ahk:19` 的失真注释 |
-| SA-16 | `ToAHKString` 转义换行 | EXTRA | 保留（有意修正） |
-| SA-17 | 首行/逐行拆分去 CR | EXTRA | 保留（有意修正） |
-| CB-09 | 结果排序：Rust 按 run_count/精确度重排（AHK 用 Everything 原序） | EXTRA | 加开关，默认关 |
-| HK-17 | 分号域走完整三层（AHK 明确「分号域未接」） | EXTRA | 需确认用户是否已习惯 |
-| HK-05 | 延迟窗口取消：AHK 一次 Send 两个键，Rust 分两变体 | SEMANTIC | 保留，但需修「可能得到 of 而非 fo」的顺序问题 |
-| G-05 | 选中文本超时 400ms → 800ms | SEMANTIC | 保留（有实测支撑），文档登记 |
-| ESE-01 | 结果上限 1000（AHK 已改为 50） | SEMANTIC | 改回 50 |
-
----
-
-## 四、已核对为一致（证明覆盖面）
-
-五个域共列出 **300+ 项**已逐条核对为一致的。
-
-### 4.1 热键引擎
-- 模式栈进出栈、单击判定 450ms、引导键延迟窗口（Down 吞 / Up 补发 / 他键取消，逐条测试锁定）
-- 动作类型 1-9 全部有对应枚举；窗口动作 16 项全覆盖且测试断言精确
-- 系统动作 10 项全部内建化（`SoundControl`/`MuteActiveApp` 已改 Core Audio COM，`Rexplorer` 已自实现）
-- KeyFlux 自身动作 8 项、文本特征 5 项
-- DPI 感知（`-3` = PER_MONITOR_AWARE_V2）、进程优先级 High
-- 热键序列逐字一致：`!{tab}` / `^#{left}` / `^#{right}` / `#+{right}`
-
-### 4.2 缩写与命令框
-- 三层判定顺序（精确后缀长→短 → 建议层 → 容错层），前层命中不问后层
-- 建议层参数 MaxItems=6 / MinLen=1；排序 `(tier, 长度, 字典序)`
-- 容错层四条件 + 编辑距离阈值 1 / 候选上限 5 / 最短输入 2
-- 收尾延迟 30ms（`CommandInputHooks.ahk:42` ≡ `session.rs:53`，有测试锁定）
-- **模糊层默认关闭是正确的** —— AHK 部署版从未 `#Include FuzzyStrategy.ahk`，那行「载入即挂接」永不执行
-- 命令框协议 0x401-0x40C 消息号逐值相同；KFR3 载荷逐字节镜像
-- 四触发点音效（show/cancel/spaceKey/keydown）
-
-### 4.3 命令框 exe 与构建
-- 0x401/0x402/0x403 语义、WM_CHAR 唯一写入口、退格 = 0x08
-- 皮肤 18 键三处逐字段一致；网格几何、逐字形固定步距、圆角与不透明度
-- 字体路径与族名、计划任务配置
-
-### 4.4 动作与选中动作
-- 选中动作的分发/匹配/菜单纯逻辑（`sadispatch`/`samenu`/`textmatch`）与 AHK 逐条对齐
-- `sendseq` 语法覆盖度极高（50 条生产配置全过）
-- valueID → 动作的类型映射表几乎 100% 对齐
-
----
-
-## 五、方法说明与局限
-
-**方法**：
-1. 建立两侧文件地图（AHK 95 文件 / 18,619 行；Rust 272 文件 / 48,198 行）
-2. 按功能域拆分，逐条读源码，证据一律给「文件:行号」
-3. 「生产路径有没有用到」用真实调用形态搜索（`::mod::`、`mod::fn`），不数裸标识符
-4. 关键结论二次验证
-
-**已二次验证的条目**（用独立命令重查，全部属实）：
-- `release_modifier` 全仓 3 处命中，无函数定义（T6-01）
-- `legacy.rs` 的 `actionId` 命中 **0**（T9-01）
-- `main.rs:3303` `execute(rule, "", host)` 传空串（SA-03）
-- `winaction.rs:157-165` 的 `hotkey_sequence` 无 TaskSwitch 分支（T3-01）
-- `unlock_for_search` 在 kf-engine 命中 **0**（HK-11）
-- `ime_host.enable` 在 kf-engine 命中 **0**（HK-12）
-- `tipwin.rs:136,306` 硬编码 `0x00FF_FFE0`，而 `inputtip::BACK_COLOR = 0x00E0_FFFF`（HK-16）
-- `commandbox.rs` 无 `0x0409` 常量；`post_results` 的 `WPARAM(0)`（CB-01）
-- `esearchcmd.rs:91` 徽标 `wparam = 0`，而 `badge.rs:22` 只认 1（CB-02）
-- `commandresolver.rs:186-188` 大小写敏感（HK-19）
-- `main.rs:2458` 退格请求在 `!esearch_is_active()` 分支内（HK-09）
-
-**局限**（诚实声明）：
-1. **未运行任何代码**。所有结论基于静态阅读。标注「潜伏缺陷」的条目（当前生产配置不触发）未经实测。
-2. **无法验证的项**：DDC/CI（本机无外接屏）、`bin/WindowSpy.ahk` 与 `bin/ChangeBrightness.ahk`（不在仓库，部署树独有）、`tray_nav.ps1` 的实际效果。
-3. **对齐度百分比**是子代理的主观评估，不是计算值。请当相对排序看。
-4. 两份 `tests/*.ahk` 探针与 `tools/parity/reference/*.ahk` 基线未纳入功能对照（测试夹具，非产品代码）。
-5. 审计过程中子代理自我修正过 2 处误判（T1-05、T4-02），定稿版已更正。
-
----
-
-## 六、附：原始分域报告
-
-| 文件 | 内容 |
+| T1-01 | `ActivateOrRun` 丢 4 个参数（workingDir / runAsAdmin / detectHiddenWindow / runInBackground） |
+| T1-02 | 托盘导航唤起缺失 |
+| T1-03 | 最后兜底等待用 `win_match` 而非进程名 |
+| T1-04 | `RunPrograms` 的「先显示桌面」「失败还原焦点」缺失 |
+| T1-05 | 空 `{selected}` 展开：AHK 传 `-d ""`（wt.exe 会立刻退出），Rust 丢掉该参数 |
+| T1-06 | `{selected}` 的 URL 编码分支缺失 |
+| T1-07 | `runInBackground` 的 `Hide` 语义缺失 |
+
+## T2（5 条）
+
+| 编号 | 问题 |
 |---|---|
-| `parity-audit/gap-1-hotkey-system.md` | 热键引擎 + 窗口/系统功能（35 条 + 一致清单） |
-| `parity-audit/gap-2-abbr-input.md` | 缩写 + 命令框输入链（25 条 + 44 项一致） |
-| `parity-audit/gap-3-actions.md` | 动作系统 + 选中动作（67 条 + 85 项一致） |
-| `parity-audit/gap-4-plugins.md` | 插件宿主 + 两插件（44 条 + 60 项一致） |
-| `parity-audit/gap-5-ui-build.md` | 命令框 exe + 构建部署（19 条 + 50 项一致） |
+| T2-01 | `SoundControl` 无面板 |
+| T2-02 | `BrightnessControl` 无面板 |
+| T2-03 | `CopySelectedAsPlainText` 无用户提示 |
+| T2-04 | `MuteActiveApp` 三态提示丢失 |
+| T2-05 | 重启带了强制标志 |
+
+## T3（6 条）
+
+| 编号 | 问题 |
+|---|---|
+| T3-01 | `TaskSwitch` 在 `sends_system_hotkey` 里缺分支：按 CapsLock+e 切换窗口报 not implemented（代码注释引用最多的一条） |
+| T3-03 | `MakeWindowDraggable` 不还原最大化窗口 |
+| T3-04 | `CenterAndResizeWindow` 无 DPI 上下文切换 |
+| T3-05 | `SmartClose` 的 VS 判定被放宽 |
+| T3-06 | `LoopRelatedWindows` 对 explorer 不按类过滤 |
+| T3-07 | `SetWindowPositionAndSize` 在 AHK 侧无调用方 |
+
+## T4（10 条）
+
+| 编号 | 问题 |
+|---|---|
+| T4-01 | 鼠标慢速档整套缺失 |
+| T4-02 | 鼠标移动双倍位移：按一次 `*i` 移动 220px 而非 110px，微调失控 |
+| T4-03 | 鼠标模式状态机未移植 |
+| T4-04 | `MoveMouseToCaret` 取光标的方式不同 |
+| T4-05 | `MoveMouseToCaret` 失败无回退 |
+| T4-06 | `MoveMouseToCaret` 无平滑移动 |
+| T4-07 | 鼠标提示窗缺失 |
+| T4-08 | 滚轮键无法作为热键；`Device::Mouse` 的键一律被跳过 |
+| T4-09 | 鼠标键作为模式引导键不支持 |
+| T4-10 | 慢速档与快速档参数来源是常量而非配置 |
+
+## T5（4 条）
+
+| 编号 | 问题 |
+|---|---|
+| T5-01 | 修饰键 remap 未特判（高危） |
+| T5-02 | remap 恒加 `{blind}{}` |
+| T5-03 | `singlePress` 的 remap 退化未实现 |
+| T5-04 | `RemapInHotIf` 未移植 |
+
+## T6（2 条）
+
+| 编号 | 问题 |
+|---|---|
+| T6-01 | 按住类动作（HoldShift/Ctrl/Alt/Win）执行后修饰键永久按下，之后所有按键都带修饰符，系统近乎不可用 |
+| T6-02 | `ahk:` 行语法缺失 |
+
+## T7（2 条）
+
+| 编号 | 问题 |
+|---|---|
+| T7-01 | `changeTextStyle` / `WrapSelectedText` 无调用方 |
+| T7-02 | 中英加空格：空内容时 Rust 不写回（AHK 写空串） |
+
+## T8（2 条）
+
+| 编号 | 问题 |
+|---|---|
+| T8-01 | 内联 AHK 代码只识别 4 种 |
+| T8-02 | 「借 AutoHotkey64.exe 跑脚本」被重写成内建 |
+
+## T9（3 条）
+
+| 编号 | 问题 |
+|---|---|
+| T9-01 | 插件动作 `actionId` 字段整体缺失（高危） |
+| T9-02 | `ToggleCapslock` 缺 Alt 特判 |
+| T9-03 | `EnterSemicolonAbbr` 的参数与收尾语义缺失 |
+
+## HK（35 条）
+
+| 编号 | 问题 |
+|---|---|
+| HK-01 | 候选备注（`abbr-hints.gen.txt` 侧车） |
+| HK-02 | TaskSwitchKeymap 完全缺失（Alt+Tab 联动解锁） |
+| HK-03 | 候选列表键盘导航（↑↓）+ 回车执行 + 高亮同步（0x407）+ 鼠标点选/悬停回推（0x409） |
+| HK-04 | 鼠标模式「按任意键退出」+ `exit_and_forward` 生产未接线 |
+| HK-05 | `_handleDelay` 的取消分支语义不同：AHK 一次补发两个键，Rust 分两个变体且顺序可能反 |
+| HK-06 | AHK 的 `DisabledAt`（按窗口组禁用整个 KeyFlux）未实现 |
+| HK-07 | `conditionType` 窗口守卫在生产路径无消费 |
+| HK-08 | 会话结束后把前台还给原窗口（`ActivateBackend`） |
+| HK-09 | `MouseToActiveWindowCenter` 兜底缺失 |
+| HK-10 | 终止字符补投（`EchoTerminalChar`）与透传形态 |
+| HK-11 | 透传形态（PassThrough）整体不可达 + `UnlockForSearch` 零调用 |
+| HK-12 | `MinimizeWindow` 缺 Rainmeter 特判 |
+| HK-13 | `NotActiveWin`/`IsDesktop` 前置判定缺失 |
+| HK-14 | `IsShellWindow` 的 8 类壳窗口排除完全缺失 |
+| HK-15 | `ActivateDesktop`（先让出焦点）缺失 |
+| HK-16 | `run_in_background` 与 `admin` 两个动作字段零消费 |
+| HK-17 | `detectHiddenWindow` 零消费 |
+| HK-18 | `CommandInputHooks` provider 派发链（插件扩展点） |
+| HK-19 | 托盘左键：AHK 是 `ClickCount=1` 的默认项，Rust 硬编码 TogglePause |
+| HK-20 | 托盘图标 `logo2.ico`（暂停态换图标）缺失 |
+| HK-21 | `KeyFluxExit` 的收尾（杀命令框 + 复位 IME）缺失 |
+| HK-22 | DDC/CI 后端是空实现，且 `BrightnessControl` 动作只列举不调节 |
+| HK-23 | 亮度 next/prev 显示器语义被有意改为循环 |
+| HK-24 | `SetWindowPositionAndSize` 的 `default` 尺寸回填缺失 |
+| HK-25 | 模糊 `Resolve` 委托（会话结束后对完整输入做容错） |
+| HK-26 | 任一动作线程 panic 会静默死掉，用户看到「某热键突然永久失效」，日志零线索 |
+| HK-27 | `leader_wildcard` 解析出来但从未消费 —— F 模式的裸 `f` 语义失真 |
+| HK-28 | `translation` 模块有 100+ 文案但本域零消费 |
+| HK-29 | `SoundControl` 动作语义被改为「列举音频会话」 |
+| HK-30 | `MuteActiveApp` 的返回值语义丢失（三态 → 二态） |
+| HK-31 | `CopySelectedAsPlainText` 的失败分支不提示 |
+| HK-32 | `MaximizeWindow` 丢失 toggle 语义（只最大化、不还原） |
+| HK-33 | `MakeWindowDraggable` 的还原判据不同 |
+| HK-34 | `RealHost::call` 的两个宿主函数是纯打印桩（DEAD） |
+| HK-35 | `Launcher.ahk` 的引导职责在 Rust 侧无代码对应（架构上已被计划任务取代） |
+
+## SA（24 条）
+
+| 编号 | 问题 |
+|---|---|
+| SA-01 | `_Execute` 只实现 4/11 种 action（高危） |
+| SA-02 | `Program Files` 下的文件打不开（多文件路径不加引号） |
+| SA-03 | 菜单执行时传空 `selected`（高危） |
+| SA-04 | 菜单期间不 `Suspend`、不停用主热键 |
+| SA-05 | 重复按主键取消菜单缺失 |
+| SA-06 | 菜单窗参数硬编码，`MENU_TIP_PARAMS` 零引用 |
+| SA-07 | N 键链式热键完全不可用 |
+| SA-08 | 设置面板「▶ 示例播放」缺失 |
+| SA-09 | 选中动作主热键无 `S`（suspend 免疫）标记 |
+| SA-10 | 菜单路径不发 `selection_action` 事件 |
+| SA-11 | 多文件后缀匹配只看第一行 |
+| SA-12 | 自定义匹配类型 `type:<id>` 缺失 |
+| SA-13 | `open_bilibili` 硬编码 vs 行为包展开 |
+| SA-14 | 处理器的 `UserNotice` 被当成功吞掉 |
+| SA-15 | `RunScriptWithSelected` 完全缺失 |
+| SA-16 | `ToAHKString` 转义换行（有意修正） |
+| SA-17 | 首行/逐行拆分去 CR（有意修正） |
+| SA-18 | 取选中内容的等待上限不同 |
+| SA-19 | `search` 行为的 URL 编码缺失（`NormalizeForSearch` 未移植） |
+| SA-20 | 菜单序号来源不同：生成端算好的 key vs 数组下标 |
+| SA-21 | 菜单条目显示名回退口径不同 |
+| SA-22 | 菜单淡出的「被顶替补执行」在 engine 侧未接线 |
+| SA-23 | 选中动作菜单的 key 越界处理口径不同 |
+| SA-24 | 菜单期间键盘接管方式不同（吞键 vs InputHook 白名单） |
+
+## ESE（18 条）
+
+| 编号 | 问题 |
+|---|---|
+| ESE-01 | 结果上限 1000（AHK 已改为 50） |
+| ESE-02 | 选中文件名按空格 → AHK 立刻用该文件名搜索；Rust 得到空检索词，什么都不出 |
+| ESE-03 | 捕获锁 |
+| ESE-04 | Everything 未运行时的静默拉起 |
+| ESE-05 | es-cli 通道的排序对齐 |
+| ESE-06 | 0x40C 桥的排序属性 |
+| ESE-07 | 检索词归一 |
+| ESE-08 | es.exe 退出码语义 |
+| ESE-09 | 目录判定与尾部反斜杠 |
+| ESE-10 | 打开选中项的守卫链 |
+| ESE-11 | 打开方式 |
+| ESE-12 | 命令框鼠标点选/悬停回推（0x409） |
+| ESE-13 | Esc 语义 |
+| ESE-14 | IME 组合态判定（0x405） |
+| ESE-15 | 预热（Prewarm） |
+| ESE-16 | 检索词轮询频率 |
+| ESE-17 | 空结果/失败时收起列表 |
+| ESE-18 | 错误提示行与文案表 |
