@@ -177,14 +177,17 @@ pub(crate) fn esearch_end() {
     //
     // 先通知插件「没有选中项」（让它可以收尾/清缓存），再关窗。
     esearch_dispatch_select_none();
-    // 关闭 QuickLook 预览窗（引擎不自绘，唯一要关的就是它）。
+
+    // 关闭自建预览窗（2026-12-06 改版）。
     //
-    // 🔴 只关**可见**窗口，不 taskkill 进程：QuickLook 是单例常驻的，
-    //    杀掉它下次预览要冷启动。详见 winexec::close_quicklook_preview 的注释。
-    let n = crate::winexec::close_quicklook_preview();
-    if n > 0 {
-        crate::hooklog::push(format!("  · [preview] 关闭 QuickLook 预览窗 {n} 个"));
-    }
+    // 🔴 这里曾经调 `winexec::close_quicklook_preview()` —— 那是 QuickLook
+    //    时代的代码。换成自建窗后如果忘了改这一行，后果是**预览窗永远不关**：
+    //    命令框隐藏了，预览窗还浮在最上层挡着底下的应用，只能靠再触发一次
+    //    预览或重启引擎才能清掉。
+    //
+    //    这个漏改是我在补文档时发现的（用户指出「Esc 已经能关命令框」，
+    //    我去核实「那预览窗跟着关吗」，才发现关的是 QuickLook 不是自建窗）。
+    crate::previewwin::close();
 }
 
 /// 处理一个输入字符。返回 `Some(())` 表示搜索层消费了它（调用方应跳过缩写逻辑）。

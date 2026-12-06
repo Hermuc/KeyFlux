@@ -946,88 +946,11 @@ pub fn shell_execute_full(
 /// # 为什么不用 `taskkill`
 ///
 /// 会闪黑框（控制台窗口），且要处理引号与本地化输出。
-/// 关闭 QuickLook 的**可见**预览窗（不结束进程）。
 ///
-/// # 为什么需要它
-///
-/// 文件预览把 PDF/Office/音视频交给 QuickLook。命令框关闭时
-/// 预览窗必须一起走，否则它会孤零零挡在桌面上。
-///
-/// # 🔴 不能 taskkill 整个进程
-///
-/// 实测（2026-12-05）：QuickLook 是**单例常驻**进程，第一次调用后
-/// PID 保持不变，后续预览复用同一个进程。`taskkill /IM QuickLook.exe`
-/// 会把它彻底杀掉，下次预览又要冷启动（约 60ms + 窗口初始化）。
-///
-/// # 🔴 不能关所有 QuickLook 窗口
-///
-/// 同一个进程下实测有 **6 个** `HwndWrapper[QuickLook.exe;...]` 窗口，
-/// 其中只有 1 个 `IsWindowVisible == true`（真正显示预览的那个）。
-/// 对其余窗口发 WM_CLOSE 会破坏 QuickLook 的内部状态。
-///
-/// 所以只对**可见**窗口发 `WM_CLOSE`。
-///
-/// # 返回
-///
-/// 关掉的数量（0 = 没有可见的 QuickLook 窗口，正常情况）。
-pub fn close_quicklook_preview() -> usize {
-    use windows::core::BOOL;
-    use windows::Win32::Foundation::{HWND, LPARAM};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetWindowThreadProcessId, IsWindowVisible, PostMessageW, WM_CLOSE,
-    };
-
-    /// 收集「属于 QuickLook 进程且可见」的窗口。
-    struct Ctx {
-        pids: Vec<u32>,
-        targets: Vec<HWND>,
-    }
-
-    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        // SAFETY: lparam 是 Ctx 指针，生命周期覆盖 EnumWindows 调用。
-        let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
-        // SAFETY: hwnd 由系统提供。
-        if !unsafe { IsWindowVisible(hwnd).as_bool() } {
-            return BOOL(1);
-        }
-        let mut pid = 0u32;
-        // SAFETY: pid 是本栈帧局部值。
-        unsafe {
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        }
-        if ctx.pids.contains(&pid) {
-            ctx.targets.push(hwnd);
-        }
-        BOOL(1)
-    }
-
-    let Some(pids) = pids_by_name("QuickLook.exe") else {
-        return 0;
-    };
-    if pids.is_empty() {
-        return 0;
-    }
-
-    let mut ctx = Ctx {
-        pids,
-        targets: Vec::new(),
-    };
-    // SAFETY: 回调与上下文均在本栈帧内有效。
-    unsafe {
-        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
-    }
-
-    let mut closed = 0usize;
-    for h in ctx.targets {
-        unsafe {
-            if PostMessageW(Some(h), WM_CLOSE, WPARAM(0), LPARAM(0)).is_ok() {
-                closed += 1;
-            }
-        }
-    }
-    closed
-}
-
+/// 注：原先紧跟其后的 `close_quicklook_preview` 已于 2026-12-06 删除 ——
+/// 文件预览改为引擎自建窗口，该函数再无调用方。当时 `esearch_end` 里
+/// 那一行忘了跟着改，导致预览窗永远不关（命令框隐藏后仍浮在最上层），
+/// 已同步修复。
 pub fn close_process_and_wait(name: &str, timeout_ms: u64) -> bool {
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
