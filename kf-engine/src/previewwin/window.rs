@@ -16,7 +16,19 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::InvalidateRect;
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
-use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    ReleaseCapture, SetCapture, TrackMouseEvent, TME_LEAVE, TRACKMOUSEEVENT,
+};
+
+/// `WM_MOUSELEAVE` = 675。
+///
+/// # 为什么写字面量
+///
+/// 它在 `windows` crate 里被 `Win32_UI_Controls` feature 门控，而本项目
+/// 没开那个 feature —— 为一个常量新增整块 feature 不划算。
+///
+/// 值取自 `Win32/UI/Controls/mod.rs:11518`（`pub const WM_MOUSELEAVE: u32 = 675`）。
+const WM_MOUSELEAVE: u32 = 675;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetCursorPos, GetWindowLongPtrW,
     GetWindowRect, LoadCursorW, PostQuitMessage, RegisterClassW, SetWindowLongPtrW, SetWindowPos,
@@ -49,6 +61,15 @@ struct State {
     dragging: Option<((i32, i32), (i32, i32))>,
     /// 系统预览处理器（PDF 等）。`None` = 当前内容不需要/无法用 COM 渲染。
     handler: Option<super::handler::ActiveHandler>,
+    /// 鼠标是否悬停在标题栏区域（决定是否显示完整路径栏）。
+    ///
+    /// 只认标题栏，不认整个窗口：鼠标在正文里滚动时路径栏不该反复闪现。
+    hover_header: bool,
+    /// 是否已向系统注册 `TrackMouseEvent` 等待 `WM_MOUSELEAVE`。
+    ///
+    /// 🔴 `TrackMouseEvent` 是一次性的：收到 `WM_MOUSELEAVE` 后必须重新注册，
+    ///    否则鼠标再次进入就再也收不到离开消息，路径栏会一直挂着。
+    tracking_leave: bool,
 }
 
 /// 全局单例句柄（0 = 未创建）。
@@ -130,6 +151,9 @@ pub fn show_or_update(path: &str, is_folder: bool, box_rect: Option<(i32, i32, i
                 st.place = place;
                 // 旧处理器先卸载（Drop 里 Unload），再按新内容决定是否重建
                 st.handler = None;
+                // 换内容时重置悬停：鼠标可能还停在标题栏上，但用户注意力已转移，
+                // 保留会让路径栏在切换瞬间一直显示。
+                st.hover_header = false;
                 let _ = SetWindowPos(
                     hwnd,
                     None,
@@ -161,6 +185,8 @@ pub fn show_or_update(path: &str, is_folder: bool, box_rect: Option<(i32, i32, i
         place,
         dragging: None,
         handler: None,
+        hover_header: false,
+        tracking_leave: false,
     });
 
     // SAFETY: 标准窗口创建；State 的裸指针转交后由 WM_DESTROY 收回。
@@ -343,6 +369,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                             title: &hd.name,
                             detail: &hd.detail,
                             scroll_first: st.scroll_first,
+                            // 悬停标题栏时显示完整路径
+                            hover_path: if st.hover_header {
+                                Some(st.path.as_str())
+                            } else {
+                                None
+                            },
                         };
                         let mut p = st.place;
                         p.w = w;
@@ -362,12 +394,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 if let Some(st) = state_of(hwnd) {
                     let delta = ((wp.0 as i32) >> 16) as i16;
                     let total = item_count(&st.content);
-                    let vis = layout::visible_lines(
-                        st.place.h,
-                        super::theme::METRICS.header_h,
-                        super::theme::METRICS.pad,
-                        super::theme::METRICS.line_h,
-                    );
+                    let vis = visible_lines_for(st);
                     let step = if delta > 0 { -3 } else { 3 };
                     let next = (st.scroll_first as i32 + step).max(0) as usize;
                     st.scroll_first = layout::clamp_first(next, total, vis);
@@ -382,12 +409,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                 const VK_PRIOR: usize = 0x21;
                 if let Some(st) = state_of(hwnd) {
                     let total = item_count(&st.content);
-                    let vis = layout::visible_lines(
-                        st.place.h,
-                        super::theme::METRICS.header_h,
-                        super::theme::METRICS.pad,
-                        super::theme::METRICS.line_h,
-                    );
+                    let vis = visible_lines_for(st);
                     let step = match wp.0 {
                         VK_DOWN => 1,
                         VK_UP => -1,
@@ -398,6 +420,16 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
                     if step != 0 {
                         let next = (st.scroll_first as i32 + step).max(0) as usize;
                         st.scroll_first = layout::clamp_first(next, total, vis);
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                }
+                LRESULT(0)
+            }
+            WM_MOUSELEAVE => {
+                if let Some(st) = state_of(hwnd) {
+                    st.tracking_leave = false;
+                    if st.hover_header {
+                        st.hover_header = false;
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
                 }
@@ -421,6 +453,29 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) 
             }
             WM_MOUSEMOVE => {
                 if let Some(st) = state_of(hwnd) {
+                    // ── 悬停标题栏 → 显示完整路径
+                    //
+                    // 客户区坐标：y < header_h 即标题栏。拖动时不显示
+                    // （用户正在挪窗口，路径栏会让窗口抖动）。
+                    let cy = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                    let want = st.dragging.is_none() && cy < super::theme::METRICS.header_h;
+                    if want != st.hover_header {
+                        st.hover_header = want;
+                        let _ = InvalidateRect(Some(hwnd), None, false);
+                    }
+                    // TrackMouseEvent 是一次性的，必须每次重新注册
+                    if !st.tracking_leave {
+                        let mut tme = TRACKMOUSEEVENT {
+                            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                            dwFlags: TME_LEAVE,
+                            hwndTrack: hwnd,
+                            dwHoverTime: 0,
+                        };
+                        if TrackMouseEvent(&mut tme).is_ok() {
+                            st.tracking_leave = true;
+                        }
+                    }
+
                     if let Some(((sx, sy), (wx, wy))) = st.dragging {
                         let mut p = POINT::default();
                         if GetCursorPos(&mut p).is_ok() {
@@ -544,6 +599,19 @@ pub fn hook_key(vk: u16, down: bool) -> bool {
         }
     }
     false
+}
+
+/// 当前可见行数（已扣掉标题栏、路径栏、内边距）。
+///
+/// # 为什么集中成一个函数
+///
+/// 路径栏是**临时出现**的：悬停时正文区变矮。如果滚轮、键盘、钩子三处
+/// 各自算一遍，很容易漏掉路径栏那一档 —— 表现就是悬停时能滚到的位置
+/// 和实际显示的行数对不上（底部多出或少掉几行）。
+fn visible_lines_for(st: &State) -> usize {
+    let m = super::theme::METRICS;
+    let extra = if st.hover_header { m.path_bar_h } else { 0 };
+    layout::visible_lines(st.place.h, m.header_h + extra, m.pad, m.line_h)
 }
 
 fn item_count(c: &PreviewContent) -> usize {

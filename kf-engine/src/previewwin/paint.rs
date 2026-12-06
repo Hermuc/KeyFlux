@@ -33,6 +33,13 @@ pub struct DrawCtx<'a> {
     pub title: &'a str,
     pub detail: &'a str,
     pub scroll_first: usize,
+    /// 非 `None` = 鼠标悬停在标题栏，显示这条完整路径。
+    ///
+    /// 用自绘路径栏而不是 Windows 原生 tooltip（`TOOLTIPS_CLASS`）：
+    /// 原生 tooltip 是独立窗口，要额外管理生命周期、字体、主题跟随，
+    /// 而这里只需要一条文字。自绘还能让路径占满整个窗口宽度 ——
+    /// tooltip 的宽度受系统限制，长路径照样显示不全。
+    pub hover_path: Option<&'a str>,
 }
 
 fn wide(s: &str) -> Vec<u16> {
@@ -67,8 +74,14 @@ pub fn paint(hwnd: HWND, place: Placement, ctx: &DrawCtx) {
             ctx.theme.border,
         );
 
-        // 正文
-        let body_top = METRICS.header_h + 1;
+        // 悬停时插入路径栏，正文整体下移
+        let body_top = match ctx.hover_path {
+            Some(path) => {
+                paint_path_bar(mem, place.w, path, ctx);
+                METRICS.header_h + 1 + METRICS.path_bar_h
+            }
+            None => METRICS.header_h + 1,
+        };
         match ctx.content {
             PreviewContent::Text {
                 lines, truncated, ..
@@ -147,6 +160,55 @@ pub fn paint_header_only(hwnd: HWND, place: Placement, ctx: &DrawCtx) {
         let _ = DeleteObject(bmp.into());
         let _ = DeleteDC(mem);
         let _ = ReleaseDC(Some(hwnd), hdc_win);
+    }
+}
+
+/// 画悬停路径栏（标题栏下方一条，占满宽度）。
+///
+/// # 为什么整条占满而不是只改标题栏文字
+///
+/// 标题栏右侧已有「大小 · 类型」副标题，把路径塞进去会互相挤。
+/// 单独一条还能用完整窗口宽度，长路径显示的字符数多一倍。
+///
+/// # 为什么不换行
+///
+/// 换行会让路径栏高度不定，正文跟着跳 —— 悬停时内容跳动很难受。
+/// 超长用 `DT_PATH_ELLIPSIS`（保留盘符和文件名，省略中间目录），
+/// 这正是资源管理器地址栏的做法。
+unsafe fn paint_path_bar(hdc: HDC, w: i32, path: &str, ctx: &DrawCtx) {
+    unsafe {
+        let t = ctx.theme;
+        let top = METRICS.header_h + 1;
+        let bottom = top + METRICS.path_bar_h;
+
+        // 背景比标题栏深一档，视觉上区分「临时出现的辅助信息」
+        crate::gdi::fill_rect(hdc, 0, top, w, bottom, t.code_bg);
+
+        // 与正文之间的细分隔线
+        crate::gdi::fill_rect(hdc, 0, bottom, w, bottom + 1, t.border);
+
+        let font = make_font(12, FW_NORMAL);
+        let old = SelectObject(hdc, font.into());
+        SetBkMode(hdc, TRANSPARENT);
+        SetTextColor(hdc, COLORREF(t.muted));
+
+        let p = wide(path);
+        let mut rc = RECT {
+            left: METRICS.pad,
+            top,
+            right: w - METRICS.pad,
+            bottom,
+        };
+        // DT_PATH_ELLIPSIS = 0x4000：保留开头与结尾，省略中间
+        let _ = DrawTextW(
+            hdc,
+            &mut p.clone(),
+            &mut rc,
+            DT_SINGLELINE | DT_VCENTER | DRAW_TEXT_FORMAT(0x4000),
+        );
+
+        let _ = SelectObject(hdc, old);
+        let _ = DeleteObject(font.into());
     }
 }
 

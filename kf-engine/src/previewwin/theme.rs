@@ -18,6 +18,8 @@ pub struct Theme {
     pub text: u32,
     pub muted: u32,
     pub line_no: u32,
+    /// 代码/辅助信息底色（悬停路径栏用它，比标题栏深一档）。
+    pub code_bg: u32,
 }
 
 /// 浅色（默认）。
@@ -28,6 +30,7 @@ pub const LIGHT: Theme = Theme {
     text: 0x001F1F1F,
     muted: 0x007A7A7A,
     line_no: 0x00B0B0B0,
+    code_bg: 0x00F4F4F5,
 };
 
 /// 深色。
@@ -38,6 +41,7 @@ pub const DARK: Theme = Theme {
     text: 0x00F2F2F2,
     muted: 0x009A9A9A,
     line_no: 0x006E6E6E,
+    code_bg: 0x00333333,
 };
 
 /// 度量（不随主题变）。
@@ -50,6 +54,8 @@ pub struct Metrics {
     pub line_h: i32,
     /// 行号栏宽度。
     pub gutter_w: i32,
+    /// 悬停路径栏高度（标题栏下方临时展开的那一条）。
+    pub path_bar_h: i32,
 }
 
 pub const METRICS: Metrics = Metrics {
@@ -57,6 +63,7 @@ pub const METRICS: Metrics = Metrics {
     pad: 12,
     line_h: 18,
     gutter_w: 44,
+    path_bar_h: 26,
 };
 
 /// 按布尔取主题。
