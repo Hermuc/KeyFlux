@@ -64,12 +64,78 @@ pub const IMAGE_MAX_PIXELS: u64 = 40_000_000;
 
 /// 文本类扩展名（小写，不含点）。
 const TEXT_EXTS: &[&str] = &[
-    "txt", "md", "markdown", "log", "json", "jsonc", "yaml", "yml", "toml", "ini", "cfg", "conf",
-    "xml", "html", "htm", "css", "scss", "less", "js", "mjs", "cjs", "ts", "tsx", "jsx", "vue",
-    "svelte", "rs", "go", "py", "rb", "java", "kt", "kts", "c", "h", "cpp", "cc", "cxx", "hpp",
-    "cs", "php", "swift", "m", "mm", "lua", "sh", "bash", "zsh", "ps1", "psm1", "bat", "cmd",
-    "sql", "graphql", "gql", "proto", "dockerfile", "makefile", "cmake", "gradle", "gitignore",
-    "editorconfig", "env", "properties", "csv", "tsv", "tex", "rst", "adoc", "org", "diff", "patch",
+    "txt",
+    "md",
+    "markdown",
+    "log",
+    "json",
+    "jsonc",
+    "yaml",
+    "yml",
+    "toml",
+    "ini",
+    "cfg",
+    "conf",
+    "xml",
+    "html",
+    "htm",
+    "css",
+    "scss",
+    "less",
+    "js",
+    "mjs",
+    "cjs",
+    "ts",
+    "tsx",
+    "jsx",
+    "vue",
+    "svelte",
+    "rs",
+    "go",
+    "py",
+    "rb",
+    "java",
+    "kt",
+    "kts",
+    "c",
+    "h",
+    "cpp",
+    "cc",
+    "cxx",
+    "hpp",
+    "cs",
+    "php",
+    "swift",
+    "m",
+    "mm",
+    "lua",
+    "sh",
+    "bash",
+    "zsh",
+    "ps1",
+    "psm1",
+    "bat",
+    "cmd",
+    "sql",
+    "graphql",
+    "gql",
+    "proto",
+    "dockerfile",
+    "makefile",
+    "cmake",
+    "gradle",
+    "gitignore",
+    "editorconfig",
+    "env",
+    "properties",
+    "csv",
+    "tsv",
+    "tex",
+    "rst",
+    "adoc",
+    "org",
+    "diff",
+    "patch",
 ];
 
 /// 图片类扩展名。
@@ -102,22 +168,18 @@ const EXTERNAL_EXTS: &[&str] = &[
     // 文档
     "pdf", "xps", "oxps", "epub", "mobi", "djvu",
     // Office（装了 Office/WPS 后其预览处理器才存在）
-    "doc", "docx", "docm", "dot", "dotx", "xls", "xlsx", "xlsm", "xlt", "xltx", "ppt",
-    "pptx", "pptm", "pot", "potx", "vsd", "vsdx", "one", "msg", "eml",
+    "doc", "docx", "docm", "dot", "dotx", "xls", "xlsx", "xlsm", "xlt", "xltx", "ppt", "pptx",
+    "pptm", "pot", "potx", "vsd", "vsdx", "one", "msg", "eml",
     // 音视频（装了对应解码器/扩展后可用）
-    "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "mp3", "wav", "flac", "aac",
-    "m4a", "ogg", "wma",
-    // 压缩包与光盘映像
+    "mp4", "mkv", "avi", "mov", "wmv", "flv", "webm", "m4v", "mp3", "wav", "flac", "aac", "m4a",
+    "ogg", "wma", // 压缩包与光盘映像
     "zip", "rar", "7z", "tar", "gz", "bz2", "xz", "iso",
     // 三维模型（本机 .3mf 实测可用）
-    "3mf", "stl", "obj", "fbx", "gltf", "glb",
-    // 字体
-    "ttf", "otf", "ttc", "woff", "woff2",
-    // 设计/工程
+    "3mf", "stl", "obj", "fbx", "gltf", "glb", // 字体
+    "ttf", "otf", "ttc", "woff", "woff2", // 设计/工程
     "psd", "ai", "sketch", "fig", "dwg", "dxf",
     // 联系人/日历（本机 .contact 实测可用）
-    "contact", "vcf", "ics",
-    // 网页（可预览渲染结果）
+    "contact", "vcf", "ics", // 网页（可预览渲染结果）
     "mht", "mhtml",
 ];
 
@@ -451,7 +513,10 @@ mod tests {
 
     #[test]
     fn split_lines_respects_max() {
-        let text = (0..100).map(|i| format!("line{i}")).collect::<Vec<_>>().join("\n");
+        let text = (0..100)
+            .map(|i| format!("line{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
         assert_eq!(split_preview_lines(&text, 5).len(), 5);
     }
 
@@ -474,7 +539,11 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        assert!(kinds.len() >= 4, "classify 必须能产出多种结果（实际 {} 种）", kinds.len());
+        assert!(
+            kinds.len() >= 4,
+            "classify 必须能产出多种结果（实际 {} 种）",
+            kinds.len()
+        );
     }
 
     // ── looks_like_fs_path：只认真实文件系统路径 ──────────────────
@@ -488,7 +557,10 @@ mod tests {
             "shell:AppsFolder",
             "shell:startup",
         ] {
-            assert!(!looks_like_fs_path(p), "{p} 是系统设置/虚拟命名空间，不该预览");
+            assert!(
+                !looks_like_fs_path(p),
+                "{p} 是系统设置/虚拟命名空间，不该预览"
+            );
         }
     }
 
@@ -507,7 +579,13 @@ mod tests {
 
     #[test]
     fn rejects_relative_and_bare_commands() {
-        for p in ["calc.exe", "notepad", "shortcuts\\x.lnk", "..\\a.txt", "a\\b.txt"] {
+        for p in [
+            "calc.exe",
+            "notepad",
+            "shortcuts\\x.lnk",
+            "..\\a.txt",
+            "a\\b.txt",
+        ] {
             assert!(!looks_like_fs_path(p), "{p} 不是绝对路径，不该预览");
         }
     }
@@ -542,26 +620,20 @@ mod tests {
         assert!(!looks_like_fs_path("   "));
     }
 
-
     // ── 常见扩展名白名单 ────────────────────────────────────────
 
     /// 白名单内的二进制格式应判为 External。
     #[test]
     fn common_binary_exts_go_external() {
         for p in [
-            "a.pdf",
-            "a.docx",
-            "a.xlsx",
-            "a.pptx",
-            "a.mp4",
-            "a.mp3",
-            "a.zip",
-            "a.7z",
-            "a.ttf",
-            "a.3mf",
-            "a.psd",
+            "a.pdf", "a.docx", "a.xlsx", "a.pptx", "a.mp4", "a.mp3", "a.zip", "a.7z", "a.ttf",
+            "a.3mf", "a.psd",
         ] {
-            assert_eq!(classify(p, false), PreviewKind::External, "{p} 是常见格式，应允许预览");
+            assert_eq!(
+                classify(p, false),
+                PreviewKind::External,
+                "{p} 是常见格式，应允许预览"
+            );
         }
     }
 
@@ -592,7 +664,9 @@ mod tests {
     /// 可执行文件刻意不在白名单：预览无意义且有风险。
     #[test]
     fn executables_never_preview() {
-        for p in ["a.exe", "a.dll", "a.sys", "a.msi", "a.scr", "a.bat", "a.cmd", "a.ps1"] {
+        for p in [
+            "a.exe", "a.dll", "a.sys", "a.msi", "a.scr", "a.bat", "a.cmd", "a.ps1",
+        ] {
             // ps1/bat/cmd 属文本（可读内容），exe/dll/sys/msi 属 None
             let k = classify(p, false);
             assert_ne!(k, PreviewKind::External, "{p} 不该走外部预览");
@@ -606,5 +680,4 @@ mod tests {
         assert_eq!(classify("a.DocX", false), PreviewKind::External);
         assert_eq!(classify("a.XYZ", false), PreviewKind::None);
     }
-
 }

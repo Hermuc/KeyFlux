@@ -54,7 +54,11 @@ pub fn one_line(text: &str, max_chars: usize) -> String {
             out.push('…');
             break;
         }
-        let c = if c == '\n' || c == '\r' || c == '\t' { ' ' } else { c };
+        let c = if c == '\n' || c == '\r' || c == '\t' {
+            ' '
+        } else {
+            c
+        };
         if c == ' ' {
             if last_was_space {
                 continue;

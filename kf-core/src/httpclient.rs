@@ -106,9 +106,7 @@ fn parse_target(url: &str) -> Result<(String, u16, bool), HttpError> {
     }
 
     // authority 段 = 到第一个 '/' 或 '?' 或 '#' 为止。
-    let end = rest
-        .find(['/', '?', '#'])
-        .unwrap_or(rest.len());
+    let end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..end];
     if authority.is_empty() {
         return Err(HttpError::InvalidUrl("缺 host".to_string()));
@@ -140,7 +138,10 @@ fn parse_target(url: &str) -> Result<(String, u16, bool), HttpError> {
         (hostport, Some(if is_https { 443 } else { 80 }))
     };
 
-    let host = host.trim().trim_matches(|c| c == '[' || c == ']').to_ascii_lowercase();
+    let host = host
+        .trim()
+        .trim_matches(|c| c == '[' || c == ']')
+        .to_ascii_lowercase();
     if host.is_empty() {
         return Err(HttpError::InvalidUrl("host 为空".to_string()));
     }
@@ -219,8 +220,12 @@ mod tests {
 
     #[test]
     fn accepts_https_with_allowed_host() {
-        let t = validate("https://api.example.com/v1/chat", &hosts(&["api.example.com"]), "{}")
-            .expect("应通过");
+        let t = validate(
+            "https://api.example.com/v1/chat",
+            &hosts(&["api.example.com"]),
+            "{}",
+        )
+        .expect("应通过");
         assert_eq!(t.host, "api.example.com");
         assert_eq!(t.port, 443);
     }
@@ -267,8 +272,12 @@ mod tests {
 
     #[test]
     fn rejects_plain_http_for_remote() {
-        let e = validate("http://api.example.com/x", &hosts(&["api.example.com"]), "{}")
-            .unwrap_err();
+        let e = validate(
+            "http://api.example.com/x",
+            &hosts(&["api.example.com"]),
+            "{}",
+        )
+        .unwrap_err();
         assert_eq!(e, HttpError::InsecureScheme);
     }
 
@@ -281,8 +290,12 @@ mod tests {
 
     #[test]
     fn parses_explicit_port() {
-        let t = validate("https://api.example.com:8443/x", &hosts(&["api.example.com"]), "{}")
-            .unwrap();
+        let t = validate(
+            "https://api.example.com:8443/x",
+            &hosts(&["api.example.com"]),
+            "{}",
+        )
+        .unwrap();
         assert_eq!(t.port, 8443);
     }
 
@@ -295,14 +308,23 @@ mod tests {
     #[test]
     fn rejects_oversized_body() {
         let big = "x".repeat(MAX_REQUEST_BYTES + 1);
-        let e = validate("https://api.example.com/x", &hosts(&["api.example.com"]), &big)
-            .unwrap_err();
+        let e = validate(
+            "https://api.example.com/x",
+            &hosts(&["api.example.com"]),
+            &big,
+        )
+        .unwrap_err();
         assert!(matches!(e, HttpError::BodyTooLarge { .. }));
     }
 
     #[test]
     fn host_match_is_case_insensitive() {
-        assert!(validate("https://API.Example.COM/x", &hosts(&["api.example.com"]), "{}").is_ok());
+        assert!(validate(
+            "https://API.Example.COM/x",
+            &hosts(&["api.example.com"]),
+            "{}"
+        )
+        .is_ok());
     }
 
     #[test]
@@ -423,10 +445,20 @@ pub struct HttpOutcome {
 
 impl HttpOutcome {
     pub fn ok(id: u64, body: String, truncated: bool) -> Self {
-        Self { id, body: Some(body), truncated, error: None }
+        Self {
+            id,
+            body: Some(body),
+            truncated,
+            error: None,
+        }
     }
     pub fn err(id: u64, error: String) -> Self {
-        Self { id, body: None, truncated: false, error: Some(error) }
+        Self {
+            id,
+            body: None,
+            truncated: false,
+            error: Some(error),
+        }
     }
 }
 
@@ -501,8 +533,16 @@ mod queue_tests {
     fn enqueue_rejects_disallowed_host_before_queueing() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset();
-        let e = enqueue("p", Method::Post, "https://evil.com/x", "{}", vec![], 5000, &["api.example.com".to_string()])
-            .unwrap_err();
+        let e = enqueue(
+            "p",
+            Method::Post,
+            "https://evil.com/x",
+            "{}",
+            vec![],
+            5000,
+            &["api.example.com".to_string()],
+        )
+        .unwrap_err();
         assert!(matches!(e, HttpError::HostNotAllowed { .. }));
         assert!(take_requests().is_empty(), "校验失败不得入队");
     }
@@ -511,8 +551,16 @@ mod queue_tests {
     fn enqueue_accepts_allowed_and_round_trips() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset();
-        let id = enqueue("p", Method::Post, "https://api.example.com/x", "{}", vec![], 5000,
-            &["api.example.com".to_string()]).unwrap();
+        let id = enqueue(
+            "p",
+            Method::Post,
+            "https://api.example.com/x",
+            "{}",
+            vec![],
+            5000,
+            &["api.example.com".to_string()],
+        )
+        .unwrap();
         let reqs = take_requests();
         assert_eq!(reqs.len(), 1);
         assert_eq!(reqs[0].id, id);
@@ -523,12 +571,28 @@ mod queue_tests {
     fn timeout_is_clamped() {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         reset();
-        enqueue("p", Method::Post, "https://api.example.com/x", "{}", vec![], 999_999,
-            &["api.example.com".to_string()]).unwrap();
+        enqueue(
+            "p",
+            Method::Post,
+            "https://api.example.com/x",
+            "{}",
+            vec![],
+            999_999,
+            &["api.example.com".to_string()],
+        )
+        .unwrap();
         let reqs = take_requests();
         assert_eq!(reqs[0].timeout_ms, 30_000, "超长超时必须被夹到上限");
-        enqueue("p", Method::Post, "https://api.example.com/x", "{}", vec![], 1,
-            &["api.example.com".to_string()]).unwrap();
+        enqueue(
+            "p",
+            Method::Post,
+            "https://api.example.com/x",
+            "{}",
+            vec![],
+            1,
+            &["api.example.com".to_string()],
+        )
+        .unwrap();
         assert_eq!(take_requests()[0].timeout_ms, 100, "过短超时必须被夹到下限");
     }
 
@@ -542,4 +606,3 @@ mod queue_tests {
         assert_eq!(got[0].body.as_deref(), Some("abc"));
     }
 }
-

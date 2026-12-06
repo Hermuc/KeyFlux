@@ -164,11 +164,16 @@ pub fn looks_like_code(text: &str) -> bool {
         return false;
     }
     // 有缩进行，或含常见代码符号密度较高
-    let indented = lines.iter().skip(1).any(|l| l.starts_with("  ") || l.starts_with('\t'));
+    let indented = lines
+        .iter()
+        .skip(1)
+        .any(|l| l.starts_with("  ") || l.starts_with('\t'));
     if indented {
         return true;
     }
-    const SIGNS: [&str; 12] = ["{", "}", ";", "=>", "->", "fn ", "def ", "const ", "let ", "var ", "#include", "<?php"];
+    const SIGNS: [&str; 12] = [
+        "{", "}", ";", "=>", "->", "fn ", "def ", "const ", "let ", "var ", "#include", "<?php",
+    ];
     let hits = SIGNS.iter().filter(|s| v.contains(**s)).count();
     hits >= 2
 }
@@ -197,7 +202,16 @@ mod tests {
 
     #[test]
     fn color_recognised() {
-        for s in ["#fff", "#ffff", "#ffffff", "#ffffffff", "rgb(1,2,3)", "rgba(1,2,3,0.5)", "hsl(120,50%,50%)", "oklch(0.7 0.1 200)"] {
+        for s in [
+            "#fff",
+            "#ffff",
+            "#ffffff",
+            "#ffffffff",
+            "rgb(1,2,3)",
+            "rgba(1,2,3,0.5)",
+            "hsl(120,50%,50%)",
+            "oklch(0.7 0.1 200)",
+        ] {
             assert!(looks_like_color(s), "{s} 应识别为颜色");
         }
         assert!(!looks_like_color("#ff"), "位数不对");

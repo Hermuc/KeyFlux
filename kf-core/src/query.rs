@@ -37,7 +37,6 @@ pub struct ParsedQuery {
     pub text: String,
 }
 
-
 /// 解析查询前缀。
 ///
 /// `known` 是全部已注册的前缀（大小写不敏感比较）。
@@ -61,7 +60,7 @@ pub struct ParsedQuery {
 ///
 /// ```text
 /// known = ["b", "=", "kill"]
-/// 
+///
 /// "b github"    → prefix=Some("b"),    text="github"
 /// "=1+1"        → prefix=Some("="),    text="1+1"
 /// "kill chrome" → prefix=Some("kill"), text="chrome"
@@ -71,12 +70,18 @@ pub struct ParsedQuery {
 /// ```
 pub fn parse(raw: &str, known: &[String]) -> ParsedQuery {
     if known.is_empty() {
-        return ParsedQuery { prefix: None, text: raw.to_string() };
+        return ParsedQuery {
+            prefix: None,
+            text: raw.to_string(),
+        };
     }
     // 跳过前导空白后定位第一个词。
     let trimmed = raw.trim_start();
     if trimmed.is_empty() {
-        return ParsedQuery { prefix: None, text: raw.to_string() };
+        return ParsedQuery {
+            prefix: None,
+            text: raw.to_string(),
+        };
     }
     let word_end = trimmed.find(char::is_whitespace).unwrap_or(trimmed.len());
     let word = &trimmed[..word_end];
@@ -101,16 +106,19 @@ pub fn parse(raw: &str, known: &[String]) -> ParsedQuery {
         let rest = chars.as_str();
         if !first.is_alphanumeric() && !rest.is_empty() && !rest.starts_with(char::is_whitespace) {
             let one = first.to_string();
-            if let Some(hit) = known
-                .iter()
-                .find(|k| k.chars().count() == 1 && *k == &one)
-            {
-                return ParsedQuery { prefix: Some(hit.clone()), text: rest.to_string() };
+            if let Some(hit) = known.iter().find(|k| k.chars().count() == 1 && *k == &one) {
+                return ParsedQuery {
+                    prefix: Some(hit.clone()),
+                    text: rest.to_string(),
+                };
             }
         }
     }
 
-    ParsedQuery { prefix: None, text: raw.to_string() }
+    ParsedQuery {
+        prefix: None,
+        text: raw.to_string(),
+    }
 }
 
 #[cfg(test)]

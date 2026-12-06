@@ -63,12 +63,18 @@ mod tests {
 
     #[test]
     fn same_content_same_hash() {
-        assert_eq!(content_hash(ClipKind::Text, "hello"), content_hash(ClipKind::Text, "hello"));
+        assert_eq!(
+            content_hash(ClipKind::Text, "hello"),
+            content_hash(ClipKind::Text, "hello")
+        );
     }
 
     #[test]
     fn different_content_different_hash() {
-        assert_ne!(content_hash(ClipKind::Text, "hello"), content_hash(ClipKind::Text, "hello!"));
+        assert_ne!(
+            content_hash(ClipKind::Text, "hello"),
+            content_hash(ClipKind::Text, "hello!")
+        );
     }
 
     #[test]
