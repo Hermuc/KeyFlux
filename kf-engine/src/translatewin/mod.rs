@@ -100,8 +100,13 @@ pub type Retranslate = model::Retranslate;
 /// 目标语言变更回调（对外别名）。
 pub type LangChange = model::LangChange;
 
-unsafe fn ui_ptr(hwnd: HWND) -> *mut model::Ui {
-    GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut model::Ui
+/// 读取窗口上挂的 `Ui` 指针。
+///
+/// **只读指针值，不解引用** —— 函数本身无需 unsafe；解引用由调用点承担，
+/// 且必须保证窗口尚未走到 `WM_NCDESTROY`（那里会释放并清零）。
+fn ui_ptr(hwnd: HWND) -> *mut model::Ui {
+    // SAFETY: 仅读取本模块在创建窗口时写入的指针值，不解引用；无其他契约。
+    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut model::Ui }
 }
 
 fn xy(lparam: LPARAM) -> (i32, i32) {

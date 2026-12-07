@@ -322,6 +322,12 @@ analyzers:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -NoTest -Project config-ui-reactor -EnvScript config-ui-reactor/env.ps1
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -NoTest -Project command-input -EnvScript config-ui-reactor/env.ps1
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -NoTest -Project devtools -EnvScript config-ui-reactor/env.ps1
+	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/unsafe-audit.ps1
+
+# unsafe-audit: 自有 crate 的 unsafe 块计数闸门 (vendor/ 与 target/ 不计)。
+#   基线 tools/unsafe-baseline.json；只降不升。确有下降时用 -WriteBaseline 重录。
+unsafe-audit:
+	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/unsafe-audit.ps1
 
 # check-command-input: command-input 三闸门 (fmt --check / clippy -D warnings / test)。
 #   由来 (2026-10-09): 该 crate 装着全部 Win32 unsafe 并产出正式发布的
@@ -477,4 +483,4 @@ deploy: buildClientReactor kf-engine launcher check sync-out
 verify-deploy:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- verify-deploy'
 
-.PHONY: sync-templates buildClientReactor copyFiles upload build check check-texttypes check-plugins-mirror check-vendor check-vendor-patch check-command-input check-engine sync-plugin-mirror analyzers lint sync-out sync-plugins patch-commandinput check-commandinput-patch command-input kf-engine launcher out deploy verify-deploy check-freshness check-upstream check-deps parity api-parity check-deploy-tree
+.PHONY: sync-templates buildClientReactor copyFiles upload build check check-texttypes check-plugins-mirror check-vendor check-vendor-patch check-command-input check-engine sync-plugin-mirror analyzers unsafe-audit lint sync-out sync-plugins patch-commandinput check-commandinput-patch command-input kf-engine launcher out deploy verify-deploy check-freshness check-upstream check-deps parity api-parity check-deploy-tree

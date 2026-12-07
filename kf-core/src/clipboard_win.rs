@@ -33,7 +33,7 @@ use crate::clipboard::{ClipboardSnapshot, RestoreReport, SavedFormat};
 #[cfg(windows)]
 mod win {
     use super::*;
-    use windows::Win32::Foundation::{HANDLE, HGLOBAL};
+    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
     use windows::Win32::System::DataExchange::{
         CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard,
         SetClipboardData,
@@ -144,12 +144,19 @@ mod win {
             };
             let p = GlobalLock(h);
             if p.is_null() {
+                // 仍然拥有 h：GlobalLock 失败时 SetClipboardData 不会接管它。
+                let _ = GlobalFree(Some(h));
                 return false;
             }
             std::ptr::copy_nonoverlapping(data.as_ptr(), p as *mut u8, data.len());
             let _ = GlobalUnlock(h);
-            // 成功后所有权归系统，不能再释放 h
-            SetClipboardData(format, Some(HANDLE(h.0))).is_ok()
+            // 成功后所有权归系统，不能再释放 h；失败则仍归我们，必须释放。
+            if SetClipboardData(format, Some(HANDLE(h.0))).is_ok() {
+                true
+            } else {
+                let _ = GlobalFree(Some(h));
+                false
+            }
         }
     }
 

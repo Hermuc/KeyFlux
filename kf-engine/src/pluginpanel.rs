@@ -67,8 +67,14 @@ struct PanelState {
     max_scroll: i32,
 }
 
-unsafe fn state_ptr(hwnd: HWND) -> *mut PanelState {
-    GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PanelState
+/// 读取窗口上挂的 `PanelState` 指针。
+///
+/// **只读指针值，不解引用** —— 所以函数本身是安全的；解引用仍由调用点
+/// 用 `unsafe` 承担，且必须保证窗口尚未走到 `WM_NCDESTROY`（那里会
+/// `Box::from_raw` 释放并把 `GWLP_USERDATA` 清零）。
+fn state_ptr(hwnd: HWND) -> *mut PanelState {
+    // SAFETY: 仅读取本模块在创建窗口时写入的指针值，不解引用；无其他契约。
+    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut PanelState }
 }
 
 fn wide(s: &str) -> Vec<u16> {
