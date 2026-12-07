@@ -1,0 +1,48 @@
+{
+  "_metric": "unsafe_sites = unsafe_blocks + unsafe_fn + unsafe_impl + unsafe_extern",
+  "_total_sites": 663,
+  "crates": {
+    "kf-core": {
+      "blocks": 9,
+      "fn": 0,
+      "impl": 0,
+      "extern": 0,
+      "sites": 9
+    },
+    "kf-engine": {
+      "blocks": 421,
+      "fn": 52,
+      "impl": 0,
+      "extern": 36,
+      "sites": 509
+    },
+    "command-input": {
+      "blocks": 92,
+      "fn": 9,
+      "impl": 0,
+      "extern": 1,
+      "sites": 102
+    },
+    "config-ui-reactor": {
+      "blocks": 32,
+      "fn": 6,
+      "impl": 0,
+      "extern": 5,
+      "sites": 43
+    },
+    "launcher": {
+      "blocks": 0,
+      "fn": 0,
+      "impl": 0,
+      "extern": 0,
+      "sites": 0
+    },
+    "devtools": {
+      "blocks": 0,
+      "fn": 0,
+      "impl": 0,
+      "extern": 0,
+      "sites": 0
+    }
+  }
+}

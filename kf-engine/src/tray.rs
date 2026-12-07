@@ -265,23 +265,23 @@ mod imp {
                     // 默认值当前就是「暂停」，与旧行为等价，但这里走同一张表 ——
                     // 将来加「设为默认项」不用再改这里。
                     match imp::default_item() {
-                        ID_RELOAD => unsafe { send(TrayCommand::Reload) },
-                        ID_SETTINGS => unsafe { send(TrayCommand::Settings) },
-                        ID_WINDOWSPY => unsafe { send(TrayCommand::WindowSpy) },
-                        ID_EXIT => unsafe { send(TrayCommand::Exit) },
+                        ID_RELOAD => send(TrayCommand::Reload),
+                        ID_SETTINGS => send(TrayCommand::Settings),
+                        ID_WINDOWSPY => send(TrayCommand::WindowSpy),
+                        ID_EXIT => send(TrayCommand::Exit),
                         // 含 ID_PAUSE 与任何异常值：暂停是安全的兜底。
-                        _ => unsafe { send(TrayCommand::TogglePause) },
+                        _ => send(TrayCommand::TogglePause),
                     }
                 }
                 LRESULT(0)
             }
             WM_COMMAND => {
                 match wp.0 {
-                    ID_PAUSE => unsafe { send(TrayCommand::TogglePause) },
-                    ID_RELOAD => unsafe { send(TrayCommand::Reload) },
-                    ID_SETTINGS => unsafe { send(TrayCommand::Settings) },
-                    ID_WINDOWSPY => unsafe { send(TrayCommand::WindowSpy) },
-                    ID_EXIT => unsafe { send(TrayCommand::Exit) },
+                    ID_PAUSE => send(TrayCommand::TogglePause),
+                    ID_RELOAD => send(TrayCommand::Reload),
+                    ID_SETTINGS => send(TrayCommand::Settings),
+                    ID_WINDOWSPY => send(TrayCommand::WindowSpy),
+                    ID_EXIT => send(TrayCommand::Exit),
                     _ => {}
                 }
                 LRESULT(0)
@@ -294,7 +294,11 @@ mod imp {
         }
     }
 
-    unsafe fn send(c: TrayCommand) {
+    /// 把托盘菜单/点击产生的命令送回引擎主循环。
+    ///
+    /// 只是 `std::sync::mpsc` 的发送，没有任何 Win32 前置条件；
+    /// 原先标 `unsafe` 是历史遗留 —— 它把 10 个调用点都染成了 unsafe 块。
+    fn send(c: TrayCommand) {
         if let Some(tx) = CMD_TX.get() {
             let _ = tx.send(c);
         }

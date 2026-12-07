@@ -17,37 +17,36 @@
 #![allow(unsafe_code)] // 理由：Job Object 只有 FFI 通道，封装面已收敛到本文件
 
 use std::io;
-use std::os::windows::io::AsRawHandle;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::process::Child;
 
-use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::Foundation::HANDLE;
 use windows_sys::Win32::System::JobObjects::{
     AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_BREAKAWAY_OK,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JobObjectExtendedLimitInformation, SetInformationJobObject,
 };
 
-/// 内核句柄的 `Send`/`Sync` 包装。
-///
-/// `windows-sys` 的 `HANDLE` 是裸指针（`*mut c_void`），因而不是 `Send`。
-/// 但 Win32 内核句柄本身是**跨线程可传递**的（进程句柄表共享），且此处只做
-/// 「创建 / 赋值 / 关闭」三种操作，全部线程安全 ⇒ 显式声明为 `Send + Sync`。
-struct SendHandle(HANDLE);
-
-// SAFETY: 见上——句柄是无主内核对象引用，非线程亲和；本封装不共享可变状态。
-unsafe impl Send for SendHandle {}
-unsafe impl Sync for SendHandle {}
-
 /// 一个配置为「句柄关闭即终止成员」的 Job Object。
+///
+/// 句柄用 `std::os::windows::io::OwnedHandle` 持有：它本身实现了
+/// `Send + Sync`，并在 `Drop` 时关闭句柄 —— 不再需要手写 `unsafe impl`
+/// 和 `Drop`，也不会漏关。
 pub struct JobObject {
-    handle: SendHandle,
+    handle: OwnedHandle,
 }
 
 impl JobObject {
     /// 创建 Job 并设置 `KILL_ON_JOB_CLOSE | BREAKAWAY_OK`。
     pub fn new_kill_on_close() -> io::Result<Self> {
         // SAFETY: 传空属性与匿名名字是 CreateJobObjectW 的合法用法。
-        let handle = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        let raw = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
+        if raw.is_null() {
+            return Err(io::Error::last_os_error());
+        }
+        // SAFETY: `raw` 是刚创建、由本函数独占的句柄；OwnedHandle 接管所有权，
+        //         之后只在本结构体 Drop 时关闭一次。
+        let handle = unsafe { OwnedHandle::from_raw_handle(raw as RawHandle) };
 
         let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION =
             // SAFETY: 该结构是 POD，全零是合法初值（随后显式设置 LimitFlags）。
@@ -58,31 +57,28 @@ impl JobObject {
         // SAFETY: handle 来自 CreateJobObjectW；info 生命周期覆盖调用；长度取实际结构大小。
         let configured = unsafe {
             SetInformationJobObject(
-                handle,
+                handle.as_raw_handle() as HANDLE,
                 JobObjectExtendedLimitInformation,
                 std::ptr::from_ref(&info).cast(),
                 std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
             )
         };
         if configured == 0 {
+            // 先取错误码，再让 `handle` 在本函数返回时自动关闭
+            // （`CloseHandle` 可能改写 last-error）。
             let error = io::Error::last_os_error();
-            // SAFETY: 配置失败，关闭刚创建的句柄避免泄漏。
-            unsafe {
-                let _ = CloseHandle(handle);
-            }
             return Err(error);
         }
 
-        Ok(Self {
-            handle: SendHandle(handle),
-        })
+        Ok(Self { handle })
     }
 
     /// 把子进程加入本 Job。失败仅返回错误（调用方可降级为「无 Job」运行）。
     pub fn assign(&self, child: &Child) -> io::Result<()> {
         let process = child.as_raw_handle() as HANDLE;
         // SAFETY: 两个句柄均有效（self.handle 由构造保证；process 来自存活子进程）。
-        let assigned = unsafe { AssignProcessToJobObject(self.handle.0, process) };
+        let assigned =
+            unsafe { AssignProcessToJobObject(self.handle.as_raw_handle() as HANDLE, process) };
         if assigned == 0 {
             return Err(io::Error::last_os_error());
         }
@@ -90,15 +86,8 @@ impl JobObject {
     }
 }
 
-impl Drop for JobObject {
-    fn drop(&mut self) {
-        // 关闭最后一个句柄 ⇒ KILL_ON_JOB_CLOSE 触发，Job 内进程被 OS 回收。
-        // SAFETY: handle 由构造保证有效且只在此处关闭一次。
-        unsafe {
-            let _ = CloseHandle(self.handle.0);
-        }
-    }
-}
+// 句柄关闭由 `OwnedHandle` 的 Drop 完成：最后一个句柄关闭 ⇒
+// `KILL_ON_JOB_CLOSE` 触发，Job 内进程被 OS 回收。
 
 #[cfg(test)]
 mod tests {
