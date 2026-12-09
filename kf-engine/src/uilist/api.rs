@@ -151,7 +151,14 @@ fn parse_model(t: &Table) -> ListModel {
 pub fn show(model: ListModel) -> Option<usize> {
     let mut win = ListWindow::new();
     let mut model = model;
-    win.show(model.clone())?;
+    if win.show(model.clone()).is_none() {
+        crate::hooklog::push(format!(
+            "    · [ui.list] 窗口创建失败（rows={} tabs={}）",
+            model.rows.len(),
+            model.tabs.len()
+        ));
+        return None;
+    }
 
     loop {
         match win.poll_action() {

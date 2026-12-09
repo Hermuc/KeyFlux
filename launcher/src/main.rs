@@ -22,10 +22,60 @@
 //! 普通权限会话执行 `schtasks /run /tn KeyFlux` 返回 SUCCESS，引擎正常拉起。
 //! 所以本启动器**不需要**自己提权。
 
+// release 版是窗口子系统：双击时不闪控制台窗口。
+// 代价是 eprintln 无处可去 —— 失败信息必须靠 MessageBox 展示给用户。
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::process::{Command, ExitCode};
 
 /// 计划任务名。与 `schtasks` 里的 `/tn` 值一致。
 const TASK_NAME: &str = "KeyFlux";
+
+/// 用原始 FFI 弹一个错误框。
+///
+/// # 为什么不引入 windows crate
+///
+/// 启动器只依赖标准库。为一个错误框拉进整个 windows crate 不划算 ——
+/// user32.dll 的 MessageBoxW 是稳定 ABI，直接声明即可。
+#[cfg(windows)]
+fn show_error(text: &str) {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "user32")]
+    extern "system" {
+        fn MessageBoxW(
+            hwnd: *mut core::ffi::c_void,
+            text: *const u16,
+            caption: *const u16,
+            flags: u32,
+        ) -> i32;
+    }
+
+    const MB_OK: u32 = 0x0000_0000;
+    const MB_ICONERROR: u32 = 0x0000_0010;
+    const MB_TOPMOST: u32 = 0x0004_0000;
+
+    let text_w: Vec<u16> = OsStr::new(text).encode_wide().chain(Some(0)).collect();
+    let cap_w: Vec<u16> = OsStr::new("KeyFlux 启动失败")
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+    // SAFETY: 两个缓冲都以 0 结尾且在本调用期间存活；MessageBoxW 同步返回。
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            text_w.as_ptr(),
+            cap_w.as_ptr(),
+            MB_OK | MB_ICONERROR | MB_TOPMOST,
+        );
+    }
+}
+
+#[cfg(not(windows))]
+fn show_error(text: &str) {
+    eprintln!("{text}");
+}
 
 fn main() -> ExitCode {
     // `schtasks` 是系统自带，不依赖任何第三方。
@@ -46,13 +96,18 @@ fn main() -> ExitCode {
     match cmd.status() {
         Ok(s) if s.success() => ExitCode::SUCCESS,
         Ok(s) => {
-            eprintln!("启动失败：schtasks 退出码 {:?}", s.code());
-            eprintln!("请检查计划任务 '{TASK_NAME}' 是否存在：");
-            eprintln!("    schtasks /query /tn {TASK_NAME}");
+            let msg = format!(
+                "启动失败：schtasks 退出码 {:?}\n\n请检查计划任务「{TASK_NAME}」是否存在、是否被禁用。\n\n可在终端执行：\n    schtasks /query /tn {TASK_NAME}\n\n若任务缺失，请重新运行安装脚本。",
+                s.code()
+            );
+            eprintln!("{msg}");
+            show_error(&msg);
             ExitCode::FAILURE
         }
         Err(e) => {
-            eprintln!("启动失败：无法执行 schtasks（{e}）");
+            let msg = format!("启动失败：无法执行 schtasks（{e}）");
+            eprintln!("{msg}");
+            show_error(&msg);
             ExitCode::FAILURE
         }
     }

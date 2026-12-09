@@ -184,6 +184,7 @@ mod commandbox;
 mod dialoginspector;
 mod dwmround;
 mod esearchcmd;
+mod esearchopen;
 mod folderdirs;
 mod gdi;
 mod hooklog;
@@ -218,6 +219,7 @@ mod runenv;
 mod tipflow;
 mod tipwin;
 mod tray;
+mod usermsg;
 mod volumepanel;
 mod winexec;
 
@@ -1621,8 +1623,11 @@ fn acquire_single_instance() -> SingleInstance {
             //    「已经有引擎在运行」，用户永远查不到真正原因。
             //    现在把失败原因打出来，并继续启动（单实例保护是加固，
             //    不是功能前提；没有它顶多多实例风险，不该整个程序起不来）。
-            eprintln!("警告: 单实例保护不可用（CreateMutexW 失败: {e}）");
-            eprintln!("      继续启动，但请勿同时运行多个引擎实例。");
+            let msg = format!(
+                "单实例保护不可用（CreateMutexW 失败: {e}）。\n\n程序会继续启动，但请勿同时运行多个引擎实例，否则按键行为可能异常。"
+            );
+            eprintln!("警告: {msg}");
+            crate::usermsg::show_error("KeyFlux 警告", &msg);
             SingleInstance::Unavailable
         }
     }
@@ -1671,7 +1676,11 @@ impl LogSink {
                     Some(f)
                 }
                 Err(e) => {
-                    eprintln!("警告: 无法打开日志文件 {p}: {e}");
+                    let msg = format!(
+                        "无法打开日志文件，本次运行不会记录日志。\n\n路径：{p}\n错误：{e}\n\n不影响使用，但出问题时将难以排查。"
+                    );
+                    eprintln!("警告: {msg}");
+                    crate::usermsg::show_error("KeyFlux 警告", &msg);
                     None
                 }
             }
@@ -1722,17 +1731,33 @@ impl LogSink {
 fn load_config_or_exit(config_path: &str) -> LegacyConfig {
     let text = match std::fs::read_to_string(config_path) {
         Ok(t) => t,
-        Err(e) => {
-            eprintln!("读取配置失败: {e}");
-            std::process::exit(2);
-        }
+        Err(e) => crate::usermsg::fatal_startup(
+            "KeyFlux 启动失败",
+            &format!(
+                "无法读取配置文件。
+
+路径：{config_path}
+错误：{e}
+
+请检查文件是否存在、是否有读取权限。"
+            ),
+            2,
+        ),
     };
     let cfg = match LegacyConfig::from_json(&text) {
         Ok(c) => c,
-        Err(e) => {
-            eprintln!("解析配置失败: {e}");
-            std::process::exit(2);
-        }
+        Err(e) => crate::usermsg::fatal_startup(
+            "KeyFlux 启动失败",
+            &format!(
+                "配置文件格式错误。
+
+路径：{config_path}
+错误：{e}
+
+请用设置面板重新保存配置，或恢复备份。"
+            ),
+            2,
+        ),
     };
     println!(
         "已加载: {} 个模式, {} 个叶子字段",
@@ -2321,10 +2346,17 @@ fn main() {
         win_impl::record_hook_thread();
         let _hook = match win_impl::install(tx, atx, mtx) {
             Ok(h) => h,
-            Err(e) => {
-                eprintln!("安装钩子失败: {e}");
-                std::process::exit(3);
-            }
+            Err(e) => crate::usermsg::fatal_startup(
+                "KeyFlux 启动失败",
+                &format!(
+                    "无法安装键盘钩子。
+
+错误：{e}
+
+可能是权限不足或安全软件拦截。请确认 KeyFlux 计划任务以最高权限运行。"
+                ),
+                3,
+            ),
         };
         // 鼠标钩子只在拦截模式下装。
         let _mouse_hook = if intercept {
@@ -2334,7 +2366,9 @@ fn main() {
                     Some(h)
                 }
                 Err(e) => {
-                    eprintln!("  安装鼠标钩子失败: {e}（鼠标动作将不可用）");
+                    let msg = format!("安装鼠标钩子失败: {e}（鼠标动作将不可用）");
+                    crate::hooklog::push(format!("  ✗ {msg}"));
+                    crate::tiptqueue::push(msg);
                     None
                 }
             }
@@ -2706,6 +2740,12 @@ fn main() {
         let report =
             pluginhost::load_all(&plugins_dir, &mut plugin_mgr, &mut plugin_host, &mut events);
         println!("  {}", report.summary());
+        // 有插件加载失败时，除日志外给用户一条屏幕提示：
+        // 插件不加载时对应的动作会「静默消失」，用户无从判断。
+        if !report.failed.is_empty() {
+            crate::hooklog::push(format!("  ✗ {}", report.summary()));
+            crate::tiptqueue::push(format!("{} 个插件加载失败，详见日志", report.failed.len()));
+        }
         for id in &report.loaded {
             let n = report.actions.iter().filter(|(p, _)| p == id).count();
             if n == 0 {
@@ -3012,12 +3052,15 @@ fn main() {
                 pn += 1;
                 // `invoke_action` 内部已处理失败：记错误 + 发 plugin_error 事件。
                 // 这里只补一行可读日志，不重复报错。
+                //
+                // 🔴 必须用 hooklog::push 而不是 println!：release 是 windows 子系统，
+                //    println! 无处可去、**不进日志文件**（理由同 run_action_by_id 处）。
                 let ok = plugin_mgr.invoke_action(&pid, &aid, &mut plugin_host, &mut events);
-                if ok {
-                    println!("  ▶ 插件动作 [{pid}:{aid}] 完成");
+                crate::hooklog::push(if ok {
+                    format!("  ▶ 插件动作 [{pid}:{aid}] 完成")
                 } else {
-                    println!("  ✗ 插件动作 [{pid}:{aid}] 失败（详见 plugin_error）");
-                }
+                    format!("  ✗ 插件动作 [{pid}:{aid}] 失败（详见 plugin_error）")
+                });
             }
         }
 
@@ -3084,7 +3127,9 @@ fn main() {
                     abbrbox::ABBR.set_echo_deliver(echo_mode == kf_core::echo::EchoMode::Deliver);
                     println!("  · IME: 会话开始，EchoMode={:?}", echo_mode);
                     if let Err(e) = commandbox::show() {
-                        println!("  ✗ 打开命令框失败: {e}");
+                        let msg = format!("打开命令框失败：{e}");
+                        crate::hooklog::push(format!("  ✗ {msg}"));
+                        crate::tiptqueue::push(msg);
                     } else {
                         abbrbox::ABBR
                             .mark_visible(echo_mode == kf_core::echo::EchoMode::PassThrough);
@@ -3114,16 +3159,17 @@ fn main() {
                         Ok(()) => {
                             // 启动是异步的，窗口不一定立刻可查。这一轮先不开始会话，
                             // 让用户再按一次 CapsLock —— 比在这里忙等更稳（忙等会卡主循环）。
-                            crate::hooklog::push(
-                                "  ✓ 命令框已重新启动，请再按一次热键".to_string(),
-                            );
+                            let msg = "命令框已重新启动，请再按一次热键".to_string();
+                            crate::hooklog::push(format!("  ✓ {msg}"));
+                            crate::tiptqueue::push(msg);
                         }
                         Err(e) => {
                             // 连重启都失败：这是真的坏了，必须留痕。
                             // 走 `hooklog` 而不是 `println!` —— 前者落文件。
-                            crate::hooklog::push(format!(
-                                "  ✗ 命令框未运行且重启失败: {e}（可能需要重启 KeyFlux）"
-                            ));
+                            let msg =
+                                format!("命令框未运行且重启失败: {e}（可能需要重启 KeyFlux）");
+                            crate::hooklog::push(format!("  ✗ {msg}"));
+                            crate::tiptqueue::push(msg);
                         }
                     }
                 }
@@ -3440,16 +3486,21 @@ fn main() {
                                     None,
                                     &dir.to_string_lossy(),
                                 ) {
-                                    println!("  ✗ 打开设置失败: {e}");
+                                    let msg = format!("打开设置面板失败：{e}");
+                                    crate::hooklog::push(format!("  ✗ {msg}"));
+                                    crate::tiptqueue::push(msg);
                                 }
                             } else {
-                                println!(
-                                    "  ✗ 找不到设置面板: {}（AHK 侧同名，见 Functions.ahk:119）",
-                                    gui.display()
-                                );
+                                let msg =
+                                    format!("找不到设置面板：{}（请确认部署完整）", gui.display());
+                                crate::hooklog::push(format!("  ✗ {msg}"));
+                                crate::tiptqueue::push(msg);
                             }
                         }
-                        None => println!("  ✗ 无法从配置路径推出 bin 目录"),
+                        None => {
+                            crate::hooklog::push("  ✗ 无法从配置路径推出 bin 目录".to_string());
+                            crate::tiptqueue::push("打开设置失败：无法定位程序目录".to_string());
+                        }
                     }
                 }
                 tray::TrayCommand::WindowSpy => {
@@ -3679,6 +3730,7 @@ fn main() {
                             for id in &ids {
                                 if let Err(e) = run_action_by_id(id, &cfg) {
                                     crate::hooklog::push(format!("  ✗ 缩写执行失败 [{id}]: {e}"));
+                                    crate::tiptqueue::push(format!("执行失败：{e}"));
                                 }
                             }
                         }
@@ -4384,6 +4436,10 @@ fn run_action_by_id(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
             let host = hosts::RealHost::new();
             let plan = ActionPlan::from_legacy(act, &host).map_err(|e| e.to_string())?;
             let plan = expand_if_needed(plan)?;
+            // 🔴 PA-01：插件动作必须交给插件宿主，Executor 拿不到插件运行时。
+            if crate::pluginchan::dispatch_if_plugin(&plan)? {
+                return Ok(());
+            }
             ex.current_action_id = action_id.to_string();
             ex.current_hold_ms = LAST_HOLD_MS.swap(u64::MAX, Ordering::SeqCst);
             return plan.execute(&mut ex).map_err(|e| e.to_string());
@@ -4398,6 +4454,11 @@ fn run_action_by_id(action_id: &str, cfg: &LegacyConfig) -> Result<(), String> {
         if kf_core::binding::make_action_id(&km.name, key) == action_id {
             let plan = ActionPlan::from_legacy(act, &host).map_err(|e| e.to_string())?;
             let plan = expand_if_needed(plan)?;
+            // 🔴 PA-01：普通热键（`<模式>:<键>`）绑定的插件动作藏在这里 ——
+            //    不分流就会被 Executor 拒绝，热键毫无反应。见 pluginchan 的文档。
+            if crate::pluginchan::dispatch_if_plugin(&plan)? {
+                return Ok(());
+            }
             // 🔴 执行前告诉执行器「这是哪个热键触发的」。
             //    `BindWindow` 要按动作 ID 分别记绑定，否则所有窗口绑定热键共用一个槽位。
             ex.current_action_id = action_id.to_string();

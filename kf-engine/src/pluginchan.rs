@@ -53,3 +53,59 @@ pub fn send(plugin_id: &str, action_id: &str) -> Result<(), String> {
     tx.send((plugin_id.to_string(), action_id.to_string()))
         .map_err(|_| "插件通道已关闭".to_string())
 }
+
+/// 若 `plan` 是插件动作，转交给插件宿主并返回 `true`；否则返回 `false`。
+///
+/// # 为什么需要（PA-01，2026-12-07 实测缺陷）
+///
+/// `run_action_by_id` 原本**只在 `action_id` 字符串本身**带 `plugin:` 前缀时
+/// 才分流到插件宿主（`main.rs` 的 `is_plugin_action(action_id)`）。
+/// 但普通热键绑定的 action id 是 `<模式>:<键>`（如 `Custom Hotkeys:!c`），
+/// 插件动作藏在配置条目的 `actionId` 字段里（`clipboard.show`）——
+/// 于是这条路径落到 `plan.execute(&mut ex)`，被 `kf_core::executor` 拒绝：
+///
+/// ```text
+/// ✗ 执行 [Custom Hotkeys:!c] 失败: platform: 插件动作需由插件宿主执行，
+///   Executor 无法直接运行: clipboard.show
+/// ```
+///
+/// 用户现象：热键**完全没反应**，日志只写「插件动作需由插件宿主执行」。
+/// `ActionPlan::from_legacy` 早已能正确解析出 `PluginAction`（T9-01 已修），
+/// 缺的只是**执行前的分流**。这里补上，两条热键路径（`Command:` 缩写与
+/// `all_actions()` 普通绑定）共用同一个判定，不各写一份。
+///
+/// 返回 `true` 时调用方必须**立即结束**，不要再交给 Executor。
+pub fn dispatch_if_plugin(plan: &kf_core::actionplan::ActionPlan) -> Result<bool, String> {
+    match plan {
+        kf_core::actionplan::ActionPlan::PluginAction {
+            plugin_id,
+            action_id,
+        } => {
+            send(plugin_id, action_id)?;
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use kf_core::actionplan::ActionPlan;
+
+    /// 回归护栏（PA-01）：普通热键绑定的插件动作必须被分流到插件宿主。
+    ///
+    /// 缺陷时的现象是 `plan.execute()` 被 Executor 拒绝、热键毫无反应；
+    /// 这条测试直接断言「请求进了通道」，不依赖任何 Windows API。
+    #[test]
+    fn plugin_plan_is_dispatched_to_host() {
+        let rx = init();
+        let plan = ActionPlan::PluginAction {
+            plugin_id: "clipboard".into(),
+            action_id: "show".into(),
+        };
+        assert!(dispatch_if_plugin(&plan).expect("应能入队"));
+        let (pid, aid) = rx.try_recv().expect("通道里应有一条插件调用");
+        assert_eq!((pid.as_str(), aid.as_str()), ("clipboard", "show"));
+    }
+}
