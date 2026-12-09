@@ -438,11 +438,15 @@ pub(crate) fn esearch_handle_notify(row: usize, kind: i32) {
     let now_sel = s.selected();
 
     match kind {
-        // 点选 → 打开。与键盘回车走**完全相同**的路径（`OpenSelected`），
-        // 不另写一份「打开第 N 行」的逻辑 —— 两套必然漂移。
+        // 点选 → 打开。
+        //
+        // 🔴 与回车**共用同一条守卫链**（`esearch_open_selected_as`），
+        //    但执行策略不同：单击是「我要这一行」⇒ 直接打开该文件；
+        //    回车是「进目录看上下文」⇒ 跳到父目录并选中。
+        //    策略本身住在 `esearchopen`，这里只声明用哪个。
         1 => {
             drop(g);
-            esearch_open_selected();
+            esearch_open_selected_as(crate::esearchopen::OpenMode::CLICK);
         }
         // 高亮变化 → 只对齐 index，不打开。
         2 => {
@@ -1326,8 +1330,21 @@ pub(crate) fn handle_esearch_key(vk: u16) -> bool {
     }
 }
 
-/// 打开当前高亮项。
+/// 打开当前高亮项（键盘回车入口）。
+///
+/// 保持历史行为：文件 ⇒ 跳到父目录并选中。策略常量在 `esearchopen`。
 pub(crate) fn esearch_open_selected() {
+    esearch_open_selected_as(crate::esearchopen::OpenMode::ENTER);
+}
+
+/// 打开当前高亮项，按 `mode` 指定的策略执行。
+///
+/// # 单一真相
+///
+/// 「何时可以打开」（会话状态 / 去抖 / 路径存在性 / 插件自定义动作）全部
+/// 在这里，两种入口共用；「怎么打开」在 [`crate::esearchopen::OpenMode`]，
+/// 由调用方用具名常量声明 —— 守卫链与执行动作分离，不会各写一份而漂移。
+pub(crate) fn esearch_open_selected_as(mode: crate::esearchopen::OpenMode) {
     // 先取当前高亮索引（插件动作与文件打开都要用）。
     let sel = ESEARCH_SESSION
         .lock()
@@ -1454,17 +1471,17 @@ pub(crate) fn esearch_open_selected() {
     //   cmd := 'explorer.exe /select,"' path '"'
     // ```
     //
-    // 文件夹 ⇒ 直接打开它（进入该目录）。
-    // 文件   ⇒ `/select,` 让资源管理器打开**父目录并选中该文件**。
+    // 历史口径：文件夹 ⇒ 直接打开它（进入该目录）；文件 ⇒ `/select,` 让资源
+    // 管理器打开**父目录并选中该文件**。
     //
-    // 🔴 `/select,` 与路径必须在**同一个参数**里（逗号后无空格）：
-    //    这是 explorer 的解析规则，拆成两个参数会把路径当成要打开的目录。
-    println!("  · 打开 {path}（文件夹={is_folder}）");
-    let r = if is_folder {
-        crate::winexec::shell_execute_in(&path, None, "")
-    } else {
-        crate::winexec::shell_execute_in("explorer.exe", Some(&format!("/select,{path}")), "")
-    };
+    // 🔴 2026-12-07 起「文件」这一支按入口分叉（见 `esearchopen`）：
+    //    鼠标单击 ⇒ `OpenMode::Open`（直接打开该文件）；
+    //    键盘回车 ⇒ `OpenMode::Reveal`（保持上面的历史行为）。
+    //    `/select,` 与路径必须在**同一个参数**里（逗号后无空格）—— 那是
+    //    explorer 的解析规则，拆成两个参数会把路径当成要打开的目录；
+    //    该约束现由 `esearchopen::OpenMode::shell_call` 统一保证并有单测守护。
+    println!("  · 打开 {path}（文件夹={is_folder}，方式={mode:?}）");
+    let r = mode.exec(&path, is_folder);
     if let Err(e) = r {
         println!("  ✗ 打开失败: {e}");
         crate::hooklog::push(format!("  ✗ 打开失败 [{path}]: {e}"));
