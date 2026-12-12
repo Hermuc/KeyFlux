@@ -2,29 +2,20 @@
 
 ## 两种插件形态
 
-| | 单文件插件 | 目录插件 |
+| | 内置插件（builtin） | 外部插件（exe） |
 |---|---|---|
-| 位置 | `<部署树>/data/plugins/hello.lua` | `<部署树>/data/plugins/hello/plugin.json` + `main.lua` |
-| 清单 | 无（文件名即 id） | `plugin.json` |
-| 权限 | 基础能力：`action` / `log` / `ui` / `suggest` / `config` | 可声明 `permissions` / `httpHosts` |
-| 适合 | 随手写的小工具 | 需要取词、按键、窗口、网络等能力 |
+| 位置 | 编译进引擎（`kf-engine/src/builtinquery.rs` 等） | `<部署树>/data/plugins/<id>/` + `plugin.json` + `bin/*.exe` |
+| 清单 | `plugin.json`（`entry.kind = "builtin"` + `func`） | `plugin.json`（`entry.kind = "exe"`、`runtime = "rust"`、`protocol = 1`） |
+| 崩溃隔离 | 无（与引擎同进程） | 有（独立进程 + Job Object） |
+| 适合 | 随包官方插件、热路径（每次按键都会跑） | 第三方插件、需要独立生命周期与故障隔离 |
 
-单文件插件 id 规则：`^[a-z][a-z0-9_]{0,31}$`（小写字母开头，仅小写字母/数字/下划线）。
+**Lua 运行时已于 2026-12-12 移除**：`kind = "lua"` 的清单会被拒绝注册。
 
-## 快速开始
+## 快速开始（外部 Rust 插件）
 
-1. 复制 `hello.lua` 到部署树的 `data/plugins/` 下。
-2. 看引擎日志出现 `[lua] hello 插件已加载`；2 秒内热重载生效。
-3. 在动作绑定里使用 `plugin:hello:hello`，或把插件改成目录形态以声明 `provides.actions`。
+1. 复制 `rust-plugin/` 到 `data/plugins/<你的插件id>/`。
+2. 改 `plugin.json` 的 `id` / `name` / `provides.actions`。
+3. `cargo build --release`，把产物放到该目录的 `bin/` 下，路径写进 `entry.file`。
+4. 重启引擎；日志里出现插件加载记录后，用 `plugin:<id>:<action>` 绑定热键。
 
-## 类型提示（可选）
-
-把 `tools/lua-stubs/kf.d.lua` 复制到插件目录，或在插件的 `.luarc.json` 里写 KeyFlux 源码中 `tools/lua-stubs` 的绝对路径：
-
-```json
-{
-  "workspace.library": ["D:/Repos/KeyFlux-source/tools/lua-stubs"]
-}
-```
-
-这样编辑器能补全 `kf.*` 的全部 API。
+协议细节见 `docs/PLUGIN-PROTOCOL.md`，SDK 用法见 `rust-plugin/README.md`。
