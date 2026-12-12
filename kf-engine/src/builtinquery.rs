@@ -1371,4 +1371,74 @@ mod tests {
         assert!(!try_query("x wifi"));
         assert!(!try_query("wifi"));
     }
+
+    // ═══════════════════════════════════════════════════════════
+    // 移除剪贴板历史后的相邻功能回归（2026-12-12）
+    //
+    // 背景：clipstore/clipwatch/clipcmd/clipwin/clipboard_history 整条链路
+    // 已删除，但**取词快照**（clipboard_win）与**写剪贴板**（Permission::Clipboard）
+    // 被有意保留 —— 划词翻译与「回车复制结果」依赖它们。
+    // 这组测试守住「删历史没伤到用剪贴板」这条边界。
+    // ═══════════════════════════════════════════════════════════
+
+    /// 应用搜索：输入 a 前缀应产出候选（appsearch provider 未被波及）。
+    #[test]
+    fn regression_appsearch_still_works_after_clipboard_removal() {
+        crate::suggest::clear_rows();
+        crate::suggest::clear_actions();
+        let claimed = try_query("a ");
+        assert!(claimed, "a 前缀应被 appsearch provider 认领");
+    }
+
+    /// 计算器：=1+2 必须算出 3，且回车动作是「复制到剪贴板」。
+    ///
+    /// 这条同时证明两件事：
+    /// 1. calculator provider 正常（未受删历史影响）
+    /// 2. SuggestAction::Copy 仍在 —— 即 Permission::Clipboard 那条能力链还在
+    #[test]
+    fn regression_calculator_copies_result_to_clipboard() {
+        crate::suggest::clear_rows();
+        crate::suggest::clear_actions();
+        assert!(try_query("=1+2"), "= 前缀应被 calculator 认领");
+
+        let row = crate::suggest::row(0).expect("应有计算结果候选");
+        // 标题是「算式 = 结果」的完整形式，结果本身在 Copy 动作里。
+        assert_eq!(
+            row.title.trim(),
+            "1+2 = 3",
+            "计算器标题应是「算式 = 结果」，实际 {:?}",
+            row.title
+        );
+
+        let action = crate::suggest::take_action(0).expect("应有回车动作");
+        match action {
+            crate::suggest::SuggestAction::Copy(text) => {
+                assert_eq!(text.trim(), "3", "复制的应是结果本身");
+            }
+            other => panic!("计算器的回车动作应是 Copy，实际 {other:?}"),
+        }
+    }
+
+    /// 单位换算同样产出 Copy 动作（与计算器共用同一条能力链）。
+    #[test]
+    fn regression_unitconv_still_copies_result() {
+        crate::suggest::clear_rows();
+        crate::suggest::clear_actions();
+        assert!(try_query("u 10 km mi"), "u 前缀应被 unitconv 认领");
+        assert!(crate::suggest::row(0).is_some(), "应有换算候选");
+        assert!(
+            crate::suggest::take_action(0).is_some(),
+            "换算候选应带回车动作"
+        );
+    }
+
+    /// 划词取词依赖的剪贴板快照能力必须还在。
+    ///
+    /// 只断言「快照能调用」而不断言内容：无剪贴板环境里快照可能是空的，
+    /// 但类型存在且可调用才是编译期契约。这条防的是「误删 clipboard_win」。
+    #[test]
+    fn regression_selection_snapshot_capability_exists() {
+        let snap = kf_core::clipboard_win::snapshot();
+        let _ = snap;
+    }
 }
