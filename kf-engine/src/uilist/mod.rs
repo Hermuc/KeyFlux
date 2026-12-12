@@ -19,7 +19,8 @@
 //! - [x] 窗口与命中测试（`window.rs`）
 //! - [x] 键盘钩子（`hook.rs`，低级钩子，非轮询）
 //! - [x] 自检入口（`demo.rs`，`--uilist-demo`，用于与参考图逐轮对拍）
-//! - [ ] Lua 绑定 `kf.ui.list`（阶段 3 做）
+//! - [x] ~~Lua 绑定 `kf.ui.list`~~ —— Lua 运行时已于 2026-12-12 移除，
+//!   绑定层（`api.rs`）随之删除；控件本身保留给引擎内建界面与 `--uilist-demo`。
 //!
 //! 未完成项显式列在这里，避免下一个改它的人以为「没做」等于「不做」。
 //!
@@ -33,7 +34,6 @@
 //! 再与 `_Temp/kf-ref-clipboard.jpg` 并排比较。**不要**靠肉眼「看起来差不多」，
 //! 逐项核对 `docs/CLIPBOARD-UI-SPEC.md` 的可量化项。
 
-pub mod api;
 pub mod demo;
 pub mod hook;
 pub mod model;
@@ -41,5 +41,5 @@ pub mod paint;
 pub mod theme;
 pub mod window;
 
-// 不做 re-export：所有类型都由 `api.rs` 内部使用，
+// 不做 re-export：所有类型都由窗口/绘制层内部使用，
 // 对外暴露会让人以为它们是稳定 API，实际是绘制层的内部结构。

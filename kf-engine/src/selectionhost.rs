@@ -63,6 +63,7 @@ pub fn pump_requests() -> usize {
 }
 
 /// 取走已完成的结果（主循环随后在**主线程**调 Lua 回调）。
+#[allow(dead_code)] // 取词回调已随 Lua 移除
 pub fn take_outcomes() -> Vec<Outcome> {
     selection_capture::take_outcomes()
 }

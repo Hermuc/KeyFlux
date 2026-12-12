@@ -51,11 +51,12 @@ pub fn install(store: ClipStore) {
 /// 如果引擎无条件记录，禁用插件后历史仍在增长 —— 那只是换了个 UI，
 /// 不是插件化。
 ///
-/// 由 `clipboard` 插件在加载时 `enable()`、卸载/禁用时不调用，
-/// 引擎侧默认 `false`（fail-closed：没有插件就不记录）。
+/// 由能力调用方（旧 `clipboard` 插件）在加载时开启；该插件已于 2026-12-12 移除，
+/// 引擎侧默认 `false`（fail-closed：没有调用方就不记录）。
 static RECORDING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 开启/关闭收录。插件加载时开启。
+#[allow(dead_code)] // Lua 运行时已移除；保留给后续接入
 pub fn set_recording(on: bool) {
     RECORDING.store(on, std::sync::atomic::Ordering::Relaxed);
 }
@@ -71,6 +72,7 @@ pub fn is_recording() -> bool {
 /// 供启动自检与诊断用（`--lua-run` 与主循环都会先 install）。
 /// 生产路径不需要它，但没有它就无法区分「store 没装」与「store 装了但为空」，
 /// 这两种情况的日志应当不同。
+#[allow(dead_code)] // Lua 运行时已移除；保留给后续接入
 pub fn is_installed() -> bool {
     STORE.lock().map(|g| g.is_some()).unwrap_or(false)
 }

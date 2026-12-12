@@ -1,0 +1,17 @@
+{
+  "id": "my_plugin",
+  "name": "My Plugin",
+  "version": "0.1.0",
+  "specVersion": 1,
+  "runtime": "rust",
+  "protocol": 1,
+  "entry": { "kind": "exe", "file": "bin/my_plugin.exe" },
+  "timeoutMs": 5000,
+  "permissions": [],
+  "provides": {
+    "actions": [
+      { "id": "hello", "label": "Hello", "labelEn": "Hello", "kind": "plugin" }
+    ]
+  },
+  "settings": []
+}

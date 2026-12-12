@@ -155,8 +155,35 @@ pub struct PluginEntry {
     pub kind: EntryKind,
     /// 入口函数名（builtin 用）。空串 = 用 [`DEFAULT_ENTRY_FUNC`]。
     pub func: String,
-    /// 入口脚本文件（lua 用，相对插件目录）。builtin 为空。
+    /// 入口文件（lua 脚本或 exe，相对插件目录）。builtin 为空。
     pub file: String,
+    /// 插件运行时。外部 exe 插件固定为 Rust；lua 只用于过渡期。
+    pub runtime: PluginRuntime,
+    /// 外部插件协议主版本；builtin/lua 为 0。
+    pub protocol: u32,
+    /// 外部插件在 provides.actions 里声明的动作。
+    pub actions: Vec<PluginActionDecl>,
+}
+
+/// 插件运行时类型。
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PluginRuntime {
+    /// 编译进主程序的 Rust 入口。
+    #[default]
+    Builtin,
+    /// 过渡期的 Lua 脚本。
+    Lua,
+    /// 独立进程的 Rust exe。
+    Rust,
+}
+
+/// 外部插件声明的一个动作。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PluginActionDecl {
+    pub id: String,
+    pub label: String,
+    pub label_en: String,
+    pub kind: String,
 }
 
 /// 插件入口类型。
@@ -177,8 +204,10 @@ pub enum EntryKind {
     /// 编译进主程序的 Rust 入口函数。
     #[default]
     Builtin,
-    /// 磁盘上的 Lua 脚本。
+    /// 过渡期的 Lua 脚本。
     Lua,
+    /// 独立进程的 Rust exe。
+    Exe,
 }
 
 impl EntryKind {
@@ -191,6 +220,7 @@ impl EntryKind {
         match s {
             "builtin" | "script" => Some(Self::Builtin),
             "lua" => Some(Self::Lua),
+            "exe" => Some(Self::Exe),
             _ => None,
         }
     }
@@ -205,6 +235,9 @@ impl PluginEntry {
             kind: EntryKind::Builtin,
             func: func.into(),
             file: String::new(),
+            runtime: PluginRuntime::Builtin,
+            protocol: 0,
+            actions: Vec::new(),
         }
     }
 
@@ -216,6 +249,21 @@ impl PluginEntry {
             kind: EntryKind::Lua,
             func: String::new(),
             file: file.into(),
+            runtime: PluginRuntime::Lua,
+            protocol: 0,
+            actions: Vec::new(),
+        }
+    }
+
+    /// 构造独立进程的 Rust exe 入口。
+    pub fn exe(file: impl Into<String>, protocol: u32) -> Self {
+        Self {
+            kind: EntryKind::Exe,
+            func: String::new(),
+            file: file.into(),
+            runtime: PluginRuntime::Rust,
+            protocol,
+            actions: Vec::new(),
         }
     }
 
@@ -452,6 +500,46 @@ impl PluginManager {
             return false;
         };
 
+        // 外部 exe 入口的运行时/协议校验。
+        match entry.kind {
+            EntryKind::Exe => {
+                if entry.runtime != PluginRuntime::Rust {
+                    self.record_error(
+                        &id,
+                        "Register rejected: exe entry requires runtime 'rust'",
+                        host,
+                        bus,
+                    );
+                    return false;
+                }
+                if entry.protocol != 1 {
+                    self.record_error(
+                        &id,
+                        &format!(
+                            "Register rejected: unsupported plugin protocol {}",
+                            entry.protocol
+                        ),
+                        host,
+                        bus,
+                    );
+                    return false;
+                }
+            }
+            EntryKind::Lua => {
+                // 🔴 Lua 运行时已于 2026-12-12 移除。清单仍可声明 kind=lua（解析层
+                //    不拒绝，好让配置面板把它列出来给用户看），但**注册一律拒绝**：
+                //    静默放行会让用户以为插件加载成功，实际永远不执行。
+                self.record_error(
+                    &id,
+                    "Register rejected: Lua 运行时已移除，请改用 kind=builtin 或 kind=exe",
+                    host,
+                    bus,
+                );
+                return false;
+            }
+            EntryKind::Builtin => {}
+        }
+
         // 🔴 先到者胜：重复 id 不覆盖，也不清空已有动作
         if self.plugins.contains_key(&id) {
             self.record_error(
@@ -516,7 +604,7 @@ impl PluginManager {
         // 错误信息里要报「哪个入口」：builtin 报函数名，lua 报文件名。
         let entry_desc = match entry.kind {
             EntryKind::Builtin => entry.resolved_func().to_string(),
-            EntryKind::Lua => entry.file.clone(),
+            EntryKind::Lua | EntryKind::Exe => entry.file.clone(),
         };
 
         match host.run_entry(&entry, &api) {
@@ -776,7 +864,7 @@ mod tests {
             // 记下「哪个入口被拉起」：builtin 记函数名，lua 记文件名。
             let desc = match entry.kind {
                 EntryKind::Builtin => entry.resolved_func().to_string(),
-                EntryKind::Lua => entry.file.clone(),
+                EntryKind::Lua | EntryKind::Exe => entry.file.clone(),
             };
             self.entry_calls
                 .push(format!("{}::{desc}", api.plugin_id()));

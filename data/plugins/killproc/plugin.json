@@ -7,8 +7,9 @@
   "description": "输入 kill 加进程名结束有窗口的进程，如 kill chrome。只列出当前有可见窗口的进程。",
   "author": "KeyFlux",
   "entry": {
-    "kind": "lua",
-    "file": "main.lua"
+    "kind": "builtin",
+    "file": "builtin",
+    "func": "KillProcMain"
   },
   "permissions": ["run", "window"],
   "actionKeywords": ["kill"],

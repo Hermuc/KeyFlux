@@ -73,7 +73,13 @@ copyFiles:
 	cp 误报病毒时执行这个.bat $(folder)/
 
 
-build: sync-templates buildClientReactor copyFiles
+rust-plugins:
+	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/build_plugins.ps1
+
+check-plugins-rust:
+	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo test --manifest-path plugins/Cargo.toml --workspace --quiet'
+
+build: sync-templates buildClientReactor rust-plugins copyFiles
 	cd bin; ./settings.exe ChangeVersion $(version)
 	rm -f KeyFlux-*.7z
 	7z.exe a $(zip) $(folder)
@@ -271,7 +277,7 @@ deploy-panel:
 #         /Validate 校验这一份; 再复制一份回仓库 bin/ 供 oracle.ps1 用 (它硬编码读 $repo\bin\KeyFlux.ahk)。
 #   注: 生成幂等 (同一 config ⇒ 同一字节, 已用 SHA256 验证), 不改变运行时行为;
 #       唯一新增约束是校验期间实例不应正持锁写入同一文件 (deploy 流程本就要求先关窗)。
-check: sync-templates check-freshness check-texttypes check-plugins-mirror check-vendor check-vendor-patch check-command-input check-engine sync-plugins | check-deploy-tree $(OUT_DIR)
+check: sync-templates check-freshness check-texttypes check-plugins-mirror check-vendor check-vendor-patch check-command-input check-engine check-plugins-rust sync-plugins | check-deploy-tree $(OUT_DIR)
 	@mkdir -p "$(DEPLOY_DIR)/bin"
 	# 缩写注册表对账（替代 tools/oracle.ps1 的核心验证）。
 	#
@@ -345,7 +351,7 @@ check-command-input:
 #   不会被这一步清掉 (仓库里的 plugins/examples 是「随软件分发的官方插件」单一真源)。
 #   2026-10-02 P4 墓碑: 复制后按 config.json options.plugins.removed 删除对应目录 ——
 #   用户主动删除的随包插件不再被同步带回 (devtools sync-plugins, 原 tools/sync-plugins.ps1)。
-sync-plugins: | $(OUT_DIR)
+sync-plugins: rust-plugins | $(OUT_DIR)
 	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- sync-plugins -OutDir "$(OUT_DIR)"'
 
 # sync-out: 把编译产物同步到 OUT_DIR (robocopy 退出码 0-7 均为成功)

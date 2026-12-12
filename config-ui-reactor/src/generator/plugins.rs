@@ -65,8 +65,10 @@ const SETTING_TYPES: [&str; 6] = ["char", "text", "number", "file", "bool", "sel
 pub enum EntryKind {
     /// 编译进主程序的 Rust 入口（AHK 时代的写法 `"script"` 也归到这里）。
     Builtin,
-    /// 磁盘上的 Lua 脚本。
+    /// 过渡期的 Lua 脚本。
     Lua,
+    /// 独立进程的 Rust exe。
+    Exe,
 }
 
 impl EntryKind {
@@ -78,6 +80,7 @@ impl EntryKind {
         match s {
             "builtin" | "script" => Some(Self::Builtin),
             "lua" => Some(Self::Lua),
+            "exe" => Some(Self::Exe),
             _ => None,
         }
     }
@@ -85,7 +88,7 @@ impl EntryKind {
     /// 错误信息里展示的合法取值清单。
     ///
     /// 与 [`Self::parse`] 必须同步 —— 两者挨着放，改一处时会看到另一处。
-    pub const VALID: &'static str = "script / lua";
+    pub const VALID: &'static str = "script / lua / exe";
 }
 
 /// Go `plugins.Entry`：插件入口声明。
@@ -180,6 +183,10 @@ pub struct Manifest {
     pub description: String,
     pub author: String,
     pub entry: ManifestEntry,
+    /// 插件运行时：builtin / lua / rust（缺省空 = 旧清单，按 entry.kind 推导）。
+    pub runtime: String,
+    /// 外部插件协议主版本（0 = 非 exe）。
+    pub protocol: i32,
     pub permissions: Vec<String>,
     pub settings: Vec<Setting>,
     /// 能力提供块（可选；缺省 = 无 = wire 不出场，存量插件零漂移）。
@@ -428,6 +435,38 @@ pub(crate) fn validate_manifest_body(manifest: &Manifest) -> Result<(), String> 
                 ));
             }
         }
+        // 外部 Rust exe：P0 只校验入口文件存在性与路径安全；
+        // runtime/protocol 的严格校验由引擎 pluginmgr 负责。
+        Some(EntryKind::Exe) => {
+            let file = &manifest.entry.file;
+            if file.trim().is_empty() {
+                return Err(format!("插件「{}」的 exe entry 缺少 file", manifest.id));
+            }
+            if !safe_plugin_rel_file(file) {
+                return Err(format!(
+                    "插件「{}」的 entry.file {:?} 不安全 (须为插件目录内的相对路径)",
+                    manifest.id, file
+                ));
+            }
+            if !file.to_ascii_lowercase().ends_with(".exe") {
+                return Err(format!(
+                    "插件「{}」的 exe entry.file {:?} 必须以 .exe 结尾",
+                    manifest.id, file
+                ));
+            }
+            if manifest.runtime != "rust" {
+                return Err(format!(
+                    "插件「{}」的 exe entry 要求 runtime = rust (当前 {:?})",
+                    manifest.id, manifest.runtime
+                ));
+            }
+            if manifest.protocol != 1 {
+                return Err(format!(
+                    "插件「{}」的 exe entry 要求 protocol = 1 (当前 {})",
+                    manifest.id, manifest.protocol
+                ));
+            }
+        }
         None => {
             return Err(format!(
                 "插件「{}」的 entry.kind {:?} 不合法 (可选: {})",
@@ -603,10 +642,11 @@ mod tests {
             .iter()
             .find(|p| p.id == "everything_search")
             .expect("everything_search 必须在目录里");
-        // 2026-12-01: 两个随包插件已全面转 Lua（plugin.json entry.kind = "lua"），
-        // AHK 源码已删。断言随之更新 —— 它们不再参与 AHK 生成。
-        assert_eq!(plugin.entry.kind, "lua");
-        assert_eq!(plugin.entry.file, "main.lua");
+        // 2026-12-12: 随包插件已切内置 Rust（entry.kind = "builtin"），
+        // entry.file 用占位值 "builtin"（生成端要求非空，但没有真实脚本文件）。
+        assert_eq!(plugin.entry.kind, "builtin");
+        assert_eq!(plugin.entry.func, "EverythingSearchMain");
+        assert_eq!(plugin.entry.file, "builtin");
         assert!(plugin.has_permission("settings"));
         // 2026-10-05: limit 设置随「结果条数固定上限 1000」移除 (管线策略, 非用户设置);
         // examples 副本由 data/plugins 镜像同步, 两边清单恒一致。
@@ -626,9 +666,10 @@ mod tests {
             .iter()
             .find(|p| p.id == "quick_switch")
             .expect("quick_switch 必须在目录里");
-        // 2026-12-01: 转 Lua 后没有 func 字段（那是 AHK 入口函数名）。
-        assert_eq!(builtin.entry.kind, "lua");
-        assert_eq!(builtin.entry.file, "main.lua");
+        // 2026-12-12: 切内置 Rust，func 指向引擎内置入口。
+        assert_eq!(builtin.entry.kind, "builtin");
+        assert_eq!(builtin.entry.func, "QuickSwitchMain");
+        assert_eq!(builtin.entry.file, "builtin");
         assert!(builtin.has_permission("window"));
         // P5 (2026-10-02)：9 项声明式设置 + settings 能力位。
         assert!(builtin.has_permission("settings"));

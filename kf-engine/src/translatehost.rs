@@ -26,6 +26,22 @@ pub fn translate_blocking(cfg: &TranslateConfig, text: &str) -> Result<String, T
     translate::parse_response(cfg.provider, &body)
 }
 
+/// 发送任意 JSON POST（内置翻译动作复用同一传输层）。
+pub(crate) fn post_json(
+    url: &str,
+    headers: &[(String, String)],
+    body: &str,
+    timeout_ms: u64,
+) -> Result<String, TranslateError> {
+    let req = HttpRequest {
+        url: url.to_string(),
+        headers: headers.to_vec(),
+        body: body.to_string(),
+        content_type: "application/json".to_string(),
+    };
+    http_post(timeout_ms, &req)
+}
+
 /// 发送 POST 请求并返回响应体文本。
 ///
 /// 非 2xx 也先读响应体：翻译服务把错误码放在 JSON 里（百度 52001 等），

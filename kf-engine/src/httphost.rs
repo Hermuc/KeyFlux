@@ -120,6 +120,7 @@ pub fn pump_requests() -> usize {
 }
 
 /// 取走已完成的结果（主循环随后在主线程调 Lua 回调）。
+#[allow(dead_code)] // HTTP 回调已随 Lua 移除
 pub fn take_outcomes() -> Vec<HttpOutcome> {
     httpclient::take_outcomes()
 }
