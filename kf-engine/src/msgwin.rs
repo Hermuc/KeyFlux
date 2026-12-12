@@ -98,7 +98,6 @@ pub fn spawn() {
 unsafe fn run_window_thread() {
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::DataExchange::AddClipboardFormatListener;
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DispatchMessageW, GetMessageW, RegisterClassW, TranslateMessage, MSG,
@@ -144,12 +143,6 @@ unsafe fn run_window_thread() {
 
     MSG_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
 
-    // 剪贴板变化监听（clipboard_history）：注册到本窗口，
-    // 让 WM_CLIPBOARDUPDATE 走既有的消息泵，不新建窗口/线程。
-    unsafe {
-        let _ = AddClipboardFormatListener(hwnd);
-    }
-
     let mut msg = MSG::default();
     // GetMessageW 返回 0 = WM_QUIT；-1 = 错误。两者都退出循环。
     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
@@ -186,7 +179,7 @@ unsafe extern "system" fn wndproc(
     }
     // 剪贴板变了：只置标记，绝不在这里读剪贴板（OpenClipboard 可能阻塞消息泵）。
     if msg == windows::Win32::UI::WindowsAndMessaging::WM_CLIPBOARDUPDATE {
-        crate::clipwatch::mark_dirty();
+        // 剪贴板历史已移除（2026-12-12）：原此处标记历史脏以触发重读。
         return windows::Win32::Foundation::LRESULT(0);
     }
     unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wp, lp) }

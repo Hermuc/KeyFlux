@@ -11,17 +11,6 @@
 
 use std::cell::{Cell, RefCell};
 
-/// 剪贴板收录策略。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ClipPolicy {
-    /// 接受，用默认分组。
-    Accept,
-    /// 接受，但归到指定分组。
-    AcceptWithGroup(String),
-    /// 拒绝入库。
-    Reject(String),
-}
-
 /// 候选回车后要执行的动作。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SuggestAction {

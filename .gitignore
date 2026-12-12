@@ -41,14 +41,13 @@ data/plugins/*
 # ── 2026-12-05 修复 T50 记录的缺陷 ──────────────────────────────
 # 上面两条是**硬编码白名单**：新写的 bundled 插件不在名单里就永远不入库，
 # 一旦重新 clone 就丢失源码（examples 里有，但那是「模板」不是发布源）。
-# 实测：clip_policy / clipboard / translate / calculator 四个插件的
+# 实测（2026-12-05）：translate / calculator 等插件的
 # `git ls-files data/plugins/<id>` 全部为 0 条。
 #
 # 🔴 **新增 bundled 插件时必须在此追加一行**。这个清单无法自动推导
 #    （gitignore 不支持条件匹配），是本仓库唯一的硬编码点。
 #    守护：`check-plugins-mirror` 只比对两棵树，**不检查入库状态** ——
 #    所以漏加不会红，只会静默丢失版本历史。
-!data/plugins/clip_policy
 !data/plugins/translate
 !data/plugins/calculator
 !data/plugins/websearch

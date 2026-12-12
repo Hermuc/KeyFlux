@@ -75,112 +75,8 @@ mod brightness;
 mod brightnesspanel;
 mod builtinquery;
 mod calculator;
-mod clipcmd;
-mod clippolicy;
-mod clipstore;
-mod clipwatch;
-mod clipwin;
 mod clockutil;
 mod uilist;
-
-/// 剪贴板历史：单条文本的字节上限。超过整条丢弃（不截断）。
-/// 照 `docs/DESIGN-CLIPBOARD.md` §4；64 KiB 约等于 2 万字中文。
-const CLIPBOARD_MAX_TEXT_BYTES: usize = 64 * 1024;
-
-/// 剪贴板历史的条数上限。超出的按 updated 从旧到新裁掉（置顶除外）。
-///
-/// 500 条的取值理由：JSONL 顺序扫描在 500 条时是毫秒级；
-/// 到 2000 条会开始有肉眼可感的卡顿（见 docs/DESIGN-CLIPBOARD.md §4.3）。
-const CLIPBOARD_MAX_ENTRIES: usize = 500;
-
-/// 剪贴板历史的保留天数。超过这个天数的条目在清理时删除（置顶除外）。
-const CLIPBOARD_RETENTION_DAYS: i64 = 30;
-
-/// 清理任务的检查间隔。
-///
-/// 为什么是 1 小时而不是「每次复制都查」：清理要遍历全部条目并可能重写文件，
-/// 放在热路径上会拖慢每一次复制。历史条目按天过期，1 小时的粒度完全够。
-const CLIPBOARD_CLEANUP_INTERVAL: std::time::Duration = std::time::Duration::from_secs(3600);
-
-/// 文件膨胀检查的最小间隔。
-///
-/// 🔴 必须节流：主循环由 `pump_once` 驱动、**没有 sleep**（按键响应要求），
-/// 空闲时也可能每秒跑几百轮。`compact` 是整文件重写 + fsync，
-/// 不节流的话用户持续复制同一段文字时会反复重写磁盘。
-///
-/// 60 秒足够：`needs_compact` 的阈值是「行数 > 2×条数 且 > 64」，
-/// 正常使用一小时才勉强到，不会因为晚 60 秒而明显膨胀。
-const CLIPBOARD_COMPACT_CHECK_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
-
-/// 剪贴板历史的可配置项。
-///
-/// # 为什么不改 `kf_core::config` 的强类型结构
-///
-/// 那是个被设置面板、生成器、校验器多处共用的模型，加字段要同步改
-/// `config-ui-reactor` 的一整套 DTO 与校验。而剪贴板历史只需要 4 个可选数字/布尔，
-/// **直接读 `config.json` 的 `clipboard` 段**更符合「低耦合」：
-/// 缺段、缺字段、类型不对一律回退默认值，不会让引擎启动失败。
-#[derive(Debug, Clone, Copy)]
-struct ClipConfig {
-    max_entries: usize,
-    retention_days: i64,
-    max_text_bytes: usize,
-    exclude_sensitive: bool,
-}
-
-impl Default for ClipConfig {
-    fn default() -> Self {
-        Self {
-            max_entries: CLIPBOARD_MAX_ENTRIES,
-            retention_days: CLIPBOARD_RETENTION_DAYS,
-            max_text_bytes: CLIPBOARD_MAX_TEXT_BYTES,
-            exclude_sensitive: true,
-        }
-    }
-}
-
-/// 从 `config.json` 读 `clipboard` 段。任何异常都回退默认值。
-fn read_clip_config(config_path: &str) -> ClipConfig {
-    let d = ClipConfig::default();
-    let Ok(text) = std::fs::read_to_string(config_path) else {
-        return d;
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return d;
-    };
-    let Some(c) = v.get("clipboard") else {
-        return d;
-    };
-    ClipConfig {
-        max_entries: c
-            .get("maxCount")
-            .and_then(|x| x.as_u64())
-            .map(|x| x as usize)
-            .filter(|x| *x > 0)
-            .unwrap_or(d.max_entries),
-        retention_days: c
-            .get("retentionDays")
-            .and_then(|x| x.as_i64())
-            .filter(|x| *x > 0)
-            .unwrap_or(d.retention_days),
-        max_text_bytes: c
-            .get("maxTextBytes")
-            .and_then(|x| x.as_u64())
-            .map(|x| x as usize)
-            .filter(|x| *x > 0)
-            .unwrap_or(d.max_text_bytes),
-        exclude_sensitive: c
-            .get("excludeSensitive")
-            .and_then(|x| x.as_bool())
-            .unwrap_or(d.exclude_sensitive),
-    }
-}
-
-/// 剪贴板历史：批量 fsync 的间隔。
-///
-/// 200ms 是「断电最多丢几条」与「别把 writer 打满」的折中；
-/// 正常关机由 OS flush 保证，不受此值影响。
-const CLIPBOARD_SYNC_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200);
 
 mod collecttext;
 mod commandbox;
@@ -1865,193 +1761,129 @@ fn main() {
     //    这个入口不装钩子、不碰配置、不读写共享状态，没有任何理由受单实例限制。
     //
     // 用法：`kf-engine --panic-test --log <path>`，期望退出码 101 且日志多一行 `[panic]`。
-    {
-        let early_args: Vec<String> = std::env::args().collect();
-        if early_args.iter().any(|a| a == "--panic-test") {
-            let early_log = arg_value(&early_args, "--log");
-            paniclog::install(early_log.map(std::path::PathBuf::from));
-            panic!("--panic-test：这是一次故意的 panic，用于验证兜底日志");
-        }
+    let early_args: Vec<String> = std::env::args().collect();
+    if early_args.iter().any(|a| a == "--panic-test") {
+        let early_log = arg_value(&early_args, "--log");
+        paniclog::install(early_log.map(std::path::PathBuf::from));
+        panic!("--panic-test：这是一次故意的 panic，用于验证兜底日志");
     }
 
-    // 剪贴板历史自检（独立子命令：不装钩子、不碰配置、不读写共享状态）。
+    // 通用列表控件自检（独立进程）。
     //
-    // 🔴 与 `--panic-test` 同理，必须在**单实例保护之前**。
-    //    上面 1708-1713 那段注释已经记过一次教训：部署树里的 kf-engine 常驻，
-    //    `acquire_single_instance` 会直接 exit(4)，自检命令根本执行不到。
-    {
-        let early_args: Vec<String> = std::env::args().collect();
-        if let Some(cmd) = arg_value(&early_args, "--clip-test") {
-            let cfg = arg_value(&early_args, "--config").unwrap_or_else(|| {
-                let mut p = std::env::current_exe().unwrap_or_default();
-                p.pop();
-                p.push("data");
-                p.push("config.json");
-                p.to_string_lossy().into_owned()
-            });
-            let dir = std::path::Path::new(&cfg)
-                .parent()
-                .map(|p| p.join("clipboard"))
-                .unwrap_or_else(|| std::path::PathBuf::from("clipboard"));
-            std::process::exit(subcommands::run_clip_test(&cmd, &dir, &early_args, &cfg));
-        }
+    // 必须在单实例检查之前：主引擎常驻时也要能起得来（它只是渲染一次）。
+    // 不读配置、不碰全局 store —— 样例数据写死在 demo.rs。
+    // 翻译窗自测：只验证命中几何与纯逻辑，**不创建窗口** ——
+    // 因此不需要停掉正在运行的引擎（不触发单实例检查）。
+    if early_args.iter().any(|a| a == "--translate-selftest") {
+        println!("{}", crate::translatewin::selftest_report());
+        std::process::exit(0);
+    }
 
-        // 通用列表控件自检（独立进程）。
-        //
-        // 必须在单实例检查之前：主引擎常驻时也要能起得来（它只是渲染一次）。
-        // 不读配置、不碰全局 store —— 样例数据写死在 demo.rs。
-        // 翻译窗自测：只验证命中几何与纯逻辑，**不创建窗口** ——
-        // 因此不需要停掉正在运行的引擎（不触发单实例检查）。
-        if early_args.iter().any(|a| a == "--translate-selftest") {
-            println!("{}", crate::translatewin::selftest_report());
-            std::process::exit(0);
-        }
+    // 翻译窗样式演示（独立进程，与 --uilist-demo 同构）。
+    //
+    // 🔴 为什么需要它：翻译窗在 `std::thread::spawn` 里创建（mod.rs:508），
+    // 主线程不等待。所以任何「跑完脚本就退出」的入口（--lua-run）都会把窗口
+    // 一起带走 —— 想截一张图调样式就必须让主线程活着。
+    //
+    // `--hold` 保持 60 秒供截图/肉眼检查；不带则弹窗后立即返回。
+    // 数据写死，不读配置、不碰全局 store，与 --uilist-demo 一致。
+    if early_args.iter().any(|a| a == "--translate-demo") {
+        let hold = early_args.iter().any(|a| a == "--hold");
+        // 🔴 --light 强制浅色：调样式要在同一台机器上看两套主题，
+        //    而系统主题只有一个（且点击切换按钮会被 UIPI/坐标换算卡住）。
+        let light = early_args.iter().any(|a| a == "--light");
+        // 🔴 --retry：给一个假重译回调（同步路径），验证「编辑原文 → 回车 → 译文更新」。
+        let retry = early_args.iter().any(|a| a == "--retry");
+        // 🔴 --bridge：走插件桥路径（异步回填），验证跨线程链路。
+        let bridge = early_args.iter().any(|a| a == "--bridge");
+        // 语言切换回调：demo 里不落盘，点一下能验证列表交互即可。
+        let on_lang: Option<crate::translatewin::LangChange> =
+            Some(std::sync::Arc::new(|_lang: &str| true));
 
-        // 翻译窗样式演示（独立进程，与 --uilist-demo 同构）。
-        //
-        // 🔴 为什么需要它：翻译窗在 `std::thread::spawn` 里创建（mod.rs:508），
-        // 主线程不等待。所以任何「跑完脚本就退出」的入口（--lua-run）都会把窗口
-        // 一起带走 —— 想截一张图调样式就必须让主线程活着。
-        //
-        // `--hold` 保持 60 秒供截图/肉眼检查；不带则弹窗后立即返回。
-        // 数据写死，不读配置、不碰全局 store，与 --uilist-demo 一致。
-        if early_args.iter().any(|a| a == "--translate-demo") {
-            let hold = early_args.iter().any(|a| a == "--hold");
-            // 🔴 --light 强制浅色：调样式要在同一台机器上看两套主题，
-            //    而系统主题只有一个（且点击切换按钮会被 UIPI/坐标换算卡住）。
-            let light = early_args.iter().any(|a| a == "--light");
-            // 🔴 --retry：给一个假重译回调（同步路径），验证「编辑原文 → 回车 → 译文更新」。
-            let retry = early_args.iter().any(|a| a == "--retry");
-            // 🔴 --bridge：走插件桥路径（异步回填），验证跨线程链路。
-            let bridge = early_args.iter().any(|a| a == "--bridge");
-            // 语言切换回调：demo 里不落盘，点一下能验证列表交互即可。
-            let on_lang: Option<crate::translatewin::LangChange> =
-                Some(std::sync::Arc::new(|_lang: &str| true));
-
-            if bridge {
-                let win_id = crate::translatewin::show_result_bridged(
-                    "len".to_string(),
-                    "长度".to_string(),
-                    "group/never-stuck",
-                    Some("简体中文".to_string()),
-                    on_lang,
-                    Some(!light),
-                );
-                // 迷你主循环：扮演 luahost::drain_translate_retries 的角色
-                // （--lua-run 跑完脚本就退出，不跑主循环，桥路径只能在这里手动画一遍）。
-                let secs = if hold { 60 } else { 3 };
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
-                while std::time::Instant::now() < deadline {
-                    for (id, text) in crate::translatewin::take_retry_requests() {
-                        if id == win_id {
-                            // 模拟 Lua 侧的异步 HTTP：延迟后回填译文
-                            std::thread::spawn(move || {
-                                std::thread::sleep(std::time::Duration::from_millis(150));
-                                crate::translatewin::deliver_translation(
-                                    id,
-                                    Ok(format!("【桥译】{text}")),
-                                );
-                            });
-                        }
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(30));
-                }
-                std::process::exit(0);
-            }
-
-            let retranslate: Option<crate::translatewin::Retranslate> = if retry {
-                Some(std::sync::Arc::new(|s: &str| Ok(format!("【重译】{s}"))))
-            } else {
-                None
-            };
-            crate::translatewin::show_result_with_lang(
+        if bridge {
+            let win_id = crate::translatewin::show_result_bridged(
                 "len".to_string(),
                 "长度".to_string(),
                 "group/never-stuck",
-                retranslate,
                 Some("简体中文".to_string()),
                 on_lang,
-                // 🔴 参数是 dark 不是 light：--light 要传 !light。
-                //    第一版写成 Some(light)，结果 --light 反而强制了深色。
                 Some(!light),
             );
-            if hold {
-                std::thread::sleep(std::time::Duration::from_secs(60));
+            // 迷你主循环：扮演 luahost::drain_translate_retries 的角色
+            // （--lua-run 跑完脚本就退出，不跑主循环，桥路径只能在这里手动画一遍）。
+            let secs = if hold { 60 } else { 3 };
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
+            while std::time::Instant::now() < deadline {
+                for (id, text) in crate::translatewin::take_retry_requests() {
+                    if id == win_id {
+                        // 模拟 Lua 侧的异步 HTTP：延迟后回填译文
+                        std::thread::spawn(move || {
+                            std::thread::sleep(std::time::Duration::from_millis(150));
+                            crate::translatewin::deliver_translation(
+                                id,
+                                Ok(format!("【桥译】{text}")),
+                            );
+                        });
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(30));
             }
             std::process::exit(0);
         }
 
-        if early_args.iter().any(|a| a == "--uilist-demo") {
-            let hold = early_args.iter().any(|a| a == "--hold");
-            std::process::exit(uilist::demo::run(hold));
+        let retranslate: Option<crate::translatewin::Retranslate> = if retry {
+            Some(std::sync::Arc::new(|s: &str| Ok(format!("【重译】{s}"))))
+        } else {
+            None
+        };
+        crate::translatewin::show_result_with_lang(
+            "len".to_string(),
+            "长度".to_string(),
+            "group/never-stuck",
+            retranslate,
+            Some("简体中文".to_string()),
+            on_lang,
+            // 🔴 参数是 dark 不是 light：--light 要传 !light。
+            //    第一版写成 Some(light)，结果 --light 反而强制了深色。
+            Some(!light),
+        );
+        if hold {
+            std::thread::sleep(std::time::Duration::from_secs(60));
         }
+        std::process::exit(0);
+    }
 
-        // 自建预览窗的验收入口（2026-12-06 改版，原 --external-demo）。
-        //
-        // 用法：`kf-engine --preview-demo <文件> [--hold]`
-        //
-        // 🔴 与 `--lua-run` 同理：不装钩子、不读配置、不碰单实例锁，
-        //    主引擎常驻时也要能起得来。
-        if let Some(path) = arg_value(&early_args, "--preview-demo") {
-            let hold = early_args.iter().any(|a| a == "--hold");
-            std::process::exit(run_preview_demo(&path, hold));
-        }
+    if early_args.iter().any(|a| a == "--uilist-demo") {
+        let hold = early_args.iter().any(|a| a == "--hold");
+        std::process::exit(uilist::demo::run(hold));
+    }
 
-        // 单进程内连续切换多个文件（验证窗口复用与位置稳定）。
-        // 用法：--preview-multi <f1> <f2> <f3> ...
-        if early_args.iter().any(|a| a == "--preview-multi") {
-            let hold = early_args.iter().any(|a| a == "--hold");
-            let pos = early_args
-                .iter()
-                .position(|a| a == "--preview-multi")
-                .unwrap();
-            let paths: Vec<String> = early_args
-                .iter()
-                .skip(pos + 1)
-                .filter(|a| !a.starts_with("--"))
-                .cloned()
-                .collect();
-            std::process::exit(run_preview_multi(&paths, hold));
-        }
+    // 自建预览窗的验收入口（2026-12-06 改版，原 --external-demo）。
+    //
+    // 用法：`kf-engine --preview-demo <文件> [--hold]`
+    //
+    // 🔴 与 `--lua-run` 同理：不装钩子、不读配置、不碰单实例锁，
+    //    主引擎常驻时也要能起得来。
+    if let Some(path) = arg_value(&early_args, "--preview-demo") {
+        let hold = early_args.iter().any(|a| a == "--hold");
+        std::process::exit(run_preview_demo(&path, hold));
+    }
 
-        // 直接跑一个 Lua 脚本（独立进程，用于端到端验证插件）。
-        //
-        // 与 --clip-test 同理由：不装热键钩子、不读生产配置，
-        // 只把 kf.* 能力层建起来然后执行脚本。脚本里可以调 kf.ui.list
-        // 真正弹出浮层 —— 这是验证「插件能否驱动引擎界面」的唯一可靠方式。
-        if let Some(script_path) = arg_value(&early_args, "--lua-run") {
-            std::process::exit(run_lua_script(&script_path));
-        }
-
-        // 剪贴板历史选择器（独立进程）。
-        //
-        // 与 --clip-test 同理由：不装钩子、不读配置、不碰共享状态，
-        // 必须在单实例检查之前，否则主引擎常驻时永远起不来。
-        if early_args.iter().any(|a| a == "--clip-show") {
-            let cfg = arg_value(&early_args, "--config").unwrap_or_else(|| {
-                let mut p = std::env::current_exe().unwrap_or_default();
-                p.pop();
-                p.push("data");
-                p.push("config.json");
-                p.to_string_lossy().into_owned()
-            });
-            let dir = std::path::Path::new(&cfg)
-                .parent()
-                .map(|p| p.join("clipboard"))
-                .unwrap_or_else(|| std::path::PathBuf::from("clipboard"));
-            let store = match kf_core::clipboard_history::store::ClipStore::open(&dir) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("打开剪贴板历史失败: {e}");
-                    std::process::exit(1);
-                }
-            };
-            // 🔴 不能用 `--dry-run`：那是 WinExecutor 的既有开关，重名会串味。
-            let dry = early_args.iter().any(|a| a == "--clip-dry");
-            // 自动化测试用：只写剪贴板，不发 Ctrl+V（避免污染焦点窗口）。
-            let send_key = !early_args.iter().any(|a| a == "--clip-no-paste");
-            std::process::exit(clipcmd::run_selector(&store, dry, send_key));
-        }
+    // 单进程内连续切换多个文件（验证窗口复用与位置稳定）。
+    // 用法：--preview-multi <f1> <f2> <f3> ...
+    if early_args.iter().any(|a| a == "--preview-multi") {
+        let hold = early_args.iter().any(|a| a == "--hold");
+        let pos = early_args
+            .iter()
+            .position(|a| a == "--preview-multi")
+            .unwrap();
+        let paths: Vec<String> = early_args
+            .iter()
+            .skip(pos + 1)
+            .filter(|a| !a.starts_with("--"))
+            .cloned()
+            .collect();
+        std::process::exit(run_preview_multi(&paths, hold));
     }
 
     // 🔴 必须在做任何事之前：两个实例会互相踩踏钩子链（见 kf-core/HOOK-CHAIN.md）。
@@ -2640,7 +2472,6 @@ fn main() {
         .map(|p| p.join("plugin-settings.json"))
         .unwrap_or_else(|| std::path::PathBuf::from("plugin-settings.json"));
     crate::builtinquery::init(settings_path.clone());
-    crate::clippolicy::init(settings_path.clone());
     crate::translateplugin::init(settings_path.clone());
     // ── Everything 搜索通道：**引擎自己**兜底
     //
@@ -2668,57 +2499,6 @@ fn main() {
     // 历史文件与 `goto` 动作同源（见 `pluginhost::history_path`）。
     let qs_history = pluginhost::quick_switch_history_path(&plugins_dir);
 
-    // ── 剪贴板历史（docs/DESIGN-CLIPBOARD.md）
-    //
-    // 数据目录与 plugins 同源：`<config 目录>/clipboard`。
-    // 🔴 不能放插件目录下：历史是用户资产，卸载/升级插件不该带走它
-    //    （pluginhost.rs:418-439 记着 quick_switch 迁移时丢历史的真实事故）。
-    let clipboard_dir = std::path::Path::new(&config_path)
-        .parent()
-        .map(|p| p.join("clipboard"))
-        .unwrap_or_else(|| std::path::PathBuf::from("clipboard"));
-    // 加载失败不阻断引擎启动：剪贴板历史是附加功能，坏一个文件不该让热键全废。
-    let clip_cfg = read_clip_config(&config_path);
-    // 🔴 必须走 hooklog::push 而不是 println!：release 是 windows 子系统（无控制台），
-    //    println! 无处可去、**不会进日志文件**（docs/pitfalls.md 记过这条）。
-    hooklog::push(format!(
-        "    · [clip] 配置 maxCount={} retentionDays={} maxTextBytes={} excludeSensitive={}",
-        clip_cfg.max_entries,
-        clip_cfg.retention_days,
-        clip_cfg.max_text_bytes,
-        clip_cfg.exclude_sensitive
-    ));
-    // 🔴 store 装进全局 `clipstore`，主循环与 Lua 能力层（kf.clipboard.*）
-    //    访问的是**同一个实例**。若各自持有一份，插件删除的条目在引擎侧仍存在，
-    //    下一次 compact 会把它写回文件 —— 表现为「删了又回来」。
-    let clip_ok = match kf_core::clipboard_history::store::ClipStore::open(&clipboard_dir) {
-        Ok(s) => {
-            hooklog::push(format!(
-                "    · [clip] 历史 {} 条（{}）",
-                s.len(),
-                clipboard_dir.display()
-            ));
-            clipstore::install(s);
-            true
-        }
-        Err(e) => {
-            eprintln!("  ✗ 剪贴板历史加载失败，本功能停用: {e}");
-            false
-        }
-    };
-    // 上一次 fsync 的时间（按批落盘，见 DESIGN-CLIPBOARD.md §2.2）。
-    let mut clip_last_sync = std::time::Instant::now();
-    // 上一次清理的时间。初值设成「很久以前」让启动后立刻跑一次，
-    // 把上次运行遗留的过期条目先清掉。
-    let mut clip_last_cleanup = std::time::Instant::now() - CLIPBOARD_CLEANUP_INTERVAL;
-    // 上一次「文件膨胀检查」的时间。同样设成很久以前，启动后立刻查一次 ——
-    // 上次运行如果留下了一个膨胀的文件（比如崩溃前反复复制同一内容），
-    // 应当尽早收敛，而不是等 60 秒。
-    let mut clip_last_compact_check = std::time::Instant::now() - CLIPBOARD_COMPACT_CHECK_INTERVAL;
-    // 🔴 启动时先把「当前剪贴板序号」记为已处理。
-    //    不这么做的话，引擎一启动就会把用户在启动**之前**复制的旧内容
-    //    当成一次新复制记进历史 —— 用户会看到一条凭空出现的记录。
-    clipwatch::prime();
     // `autoShow`：默认 true（`QuickSwitch.ahk:49`）。
     // 🔴 读不到就按默认 —— 浮层不显示是用户能立刻察觉的退化，
     //    而配置缺失/写错是偶发的；不该因此让整个功能静默关闭。
@@ -2910,106 +2690,6 @@ fn main() {
         }
         // 先泵消息 —— 钩子必须靠消息泵才能持续收到回调
         win_impl::pump_once();
-
-        // ── 剪贴板历史：监听 → 过滤 → 入库
-        //
-        // 紧跟在 pump_once 之后：WM_CLIPBOARDUPDATE 由这次泵消息派发，
-        // 紧接着 poll 就能看到新序号，延迟 ≤ 一轮主循环。
-        // 🔴 必须分两步，且顺序不能反：
-        //    1) poll_and_decide 会调 Lua 插件策略回调 → **不能持有 store 锁**
-        //    2) record 持有 store 锁 → **不能调 Lua**
-        //    合并成一步就是自死锁（插件在回调里读 kf.clipboard.* 时）。
-        //
-        // 🔴 `clip_ok` 之外还要看 `clipstore::is_recording()`：
-        //    「插件化」的判据是禁用插件后功能**真的消失**。如果引擎无条件记录，
-        //    没有插件开启收录时历史仍会增长 —— 那只是换了个 UI，不是插件化。
-        //    开关由能力调用方打开（`kf.clipboard.set_recording(true)`），
-        //    默认关闭（fail-closed：没有插件/调用方就不记录）。
-        //    2026-12-12：clipboard 插件已移除，因此当前默认不记录。
-        if clip_ok && clipstore::is_recording() {
-            // 第一步：读 + 过滤 + 问插件（无锁、可调 Lua）
-            let decision =
-                clipwatch::poll_and_decide(clip_cfg.max_text_bytes, !clip_cfg.exclude_sensitive);
-            // 第二步：入库（持锁、不碰 Lua）
-            if let Some(d) = decision {
-                let bytes = d.snap.text.len();
-                let group = d.group.clone();
-                let recorded = clipstore::with_mut(|store| {
-                    let r = clipwatch::record(store, d);
-                    r.map(|item| (item, store.len()))
-                });
-                match recorded {
-                    Some(Ok((item, total))) => {
-                        hooklog::push(format!(
-                            "    · [clip] 记录 {} 字节（共 {} 条）",
-                            item.bytes, total
-                        ));
-                        let _ = bytes;
-                        let _ = group;
-                    }
-                    Some(Err(e)) => hooklog::push(format!("    · [clip] 入库失败: {e}")),
-                    None => {}
-                }
-            }
-            if clip_last_sync.elapsed() >= CLIPBOARD_SYNC_INTERVAL {
-                let synced = clipstore::with(|store| store.sync());
-                match synced {
-                    Some(Err(e)) => hooklog::push(format!("    · [clip] sync 失败: {e}")),
-                    None => {}
-                    Some(Ok(())) => {}
-                }
-                clip_last_sync = std::time::Instant::now();
-            }
-
-            // 🔴 文件膨胀检查：去重命中会追加一行（为了让 updated/count 落盘），
-            //    反复复制同一段文字会让文件无限增长。实测 60 次复制 → 60 行、逻辑 1 条。
-            //
-            //    光靠下面的「定期清理」不够：trim_to 在「条数没超限」时返回 0，
-            //    compact 因此不触发，文件永远不收敛。所以单独查一次。
-            // 加时间节流：主循环没有 sleep，不节流会反复重写文件。
-            if clip_last_compact_check.elapsed() >= CLIPBOARD_COMPACT_CHECK_INTERVAL {
-                clip_last_compact_check = std::time::Instant::now();
-                let compacted = clipstore::with_mut(|store| {
-                    if !store.needs_compact() {
-                        return None;
-                    }
-                    let rows_before = store.rows();
-                    Some((rows_before, store.compact().map(|_| store.len())))
-                });
-                match compacted {
-                    Some(Some((rows_before, Ok(len)))) => hooklog::push(format!(
-                        "    · [clip] 压缩历史：{} 行 → {} 条",
-                        rows_before, len
-                    )),
-                    Some(Some((_, Err(e)))) => hooklog::push(format!("    · [clip] 压缩失败: {e}")),
-                    _ => {}
-                }
-            }
-
-            // 定期清理：按保留天数 + 条数上限裁剪（置顶永不删）。
-            if clip_last_cleanup.elapsed() >= CLIPBOARD_CLEANUP_INTERVAL {
-                let cutoff = clipwatch::unix_now() - clip_cfg.retention_days * 86_400;
-                let cleaned = clipstore::with_mut(|store| {
-                    let expired = store.remove_older_than(cutoff);
-                    let overflow = store.trim_to(clip_cfg.max_entries);
-                    if expired + overflow == 0 {
-                        return None;
-                    }
-                    Some((expired, overflow, store.compact().map(|_| store.len())))
-                });
-                match cleaned {
-                    Some(Some((expired, overflow, Ok(len)))) => hooklog::push(format!(
-                        "    · [clip] 清理 {} 过期 + {} 超限，剩余 {} 条",
-                        expired, overflow, len
-                    )),
-                    Some(Some((_, _, Err(e)))) => {
-                        hooklog::push(format!("    · [clip] 清理后压缩失败: {e}"))
-                    }
-                    _ => {}
-                }
-                clip_last_cleanup = std::time::Instant::now();
-            }
-        }
 
         // ── 执行钩子排队过来的动作
         //
@@ -5150,12 +4830,6 @@ fn pump_messages_once() {
             DispatchMessageW(&msg);
         }
     }
-}
-
-/// `--lua-run` 已移除：Lua 运行时在 2026-12-12 删除，插件改用 builtin/exe 入口。
-fn run_lua_script(_path: &str) -> i32 {
-    eprintln!("--lua-run: Lua 运行时已移除，该开发命令不再可用");
-    1
 }
 
 #[cfg(not(windows))]

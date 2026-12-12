@@ -153,8 +153,9 @@ impl PluginHost for EnginePluginHost {
                 // winsettings / syscmd 已迁为内置 Rust 查询 provider（builtinquery.rs）；
                 // 这里只需返回空动作，保留 plugin.json 供设置页展示。
                 "WinSettingsMain" | "SysCmdMain" | "UnitConvMain" | "CalcMain"
-                | "WebSearchMain" | "KillProcMain" | "BookmarksMain" | "ClipPolicyMain"
-                | "AppSearchMain" => Ok(Vec::new()),
+                | "WebSearchMain" | "KillProcMain" | "BookmarksMain" | "AppSearchMain" => {
+                    Ok(Vec::new())
+                }
                 "TranslateMain" => Ok(vec![PendingAction {
                     id: "translate".to_string(),
                     run: Box::new(crate::translateplugin::run_action),
@@ -1615,9 +1616,7 @@ mod lua_port_tests {
                                     // 它不产生动作、不注册策略回调，只在检索词变化时投递候选。
                                     // 原断言只查前两类 ⇒ 报「什么都没做」，其实是测试漏了一类。
             let has_query = false; // Lua 查询回调已移除（查询插件已内置）
-            let has_builtin = crate::builtinquery::has_provider(id)
-                || crate::clippolicy::has_provider(id)
-                || id == "everything_search";
+            let has_builtin = crate::builtinquery::has_provider(id) || id == "everything_search";
             assert!(
                 has_action || has_policy || has_query || has_builtin,
                 "插件 {id} 既没注册动作、也没注册策略/查询回调，等于加载后什么都不做。actions = {:?}",

@@ -14,7 +14,7 @@
 //! # 当前进度
 //!
 //! - [x] 数据模型（`model.rs`）
-//! - [x] 配色与度量（`theme.rs`，数值来自 `docs/CLIPBOARD-UI-SPEC.md`）
+//! - [x] 配色与度量（`theme.rs`，数值来自已移除的 CLIPBOARD-UI-SPEC 基准图采样）
 //! - [x] 绘制（`paint.rs`）
 //! - [x] 窗口与命中测试（`window.rs`）
 //! - [x] 键盘钩子（`hook.rs`，低级钩子，非轮询）
@@ -32,7 +32,7 @@
 //!
 //! 用 `FindWindowW("KeyFlux_UiList", NULL)` 拿窗口矩形精确截图，
 //! 再与 `_Temp/kf-ref-clipboard.jpg` 并排比较。**不要**靠肉眼「看起来差不多」，
-//! 逐项核对 `docs/CLIPBOARD-UI-SPEC.md` 的可量化项。
+//! 逐项核对历史基准图的可量化项。
 
 pub mod demo;
 pub mod hook;
