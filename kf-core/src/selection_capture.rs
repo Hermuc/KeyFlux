@@ -1,12 +1,12 @@
 //! 取词请求的纯逻辑层：请求队列 + 结果槽 + 回调登记。
 //!
-//! # 为什么需要这一层（而不是在 luahost 里直接开线程）
+//! # 为什么需要这一层（而不是在调用点直接开线程）
 //!
 //! 取词要发 Ctrl+C 再轮询剪贴板，耗时 10-800ms（`selection_get::TIMEOUT_MS`）。
 //! 而引擎主循环每轮只有 5ms 预算（`main.rs:3864`）—— 同步取词必然卡住所有热键。
 //!
 //! 但后台线程又**不能直接调 Lua 回调**：
-//! `QUERY_CALLBACKS` 是 `thread_local! + RefCell`（`luahost.rs:3443`），
+//! 回调表是 `thread_local! + RefCell`，
 //! `mlua::RegistryKey` 也不跨线程有效。跨线程碰 Lua 状态是未定义行为。
 //!
 //! 所以拆成三步（与 `tiptqueue` 同构）：

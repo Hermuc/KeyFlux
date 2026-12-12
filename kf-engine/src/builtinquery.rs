@@ -1,7 +1,7 @@
 //! 内置 Rust 查询 provider：替代查询型 Lua 插件的每键回调。
 //!
 //! 当前：winsettings（s）、syscmd（>）。后续 unitconv/calculator 等按同一模式加入。
-//! 通过 kf_core::query::parse 做前缀路由，命中后直接把候选写进 luahost 的
+//! 通过 kf_core::query::parse 做前缀路由，命中后直接把候选写进 suggest 的
 //! suggest 队列（与 kf.suggest.show 的最终数据同构），不走子进程。
 
 use std::path::PathBuf;

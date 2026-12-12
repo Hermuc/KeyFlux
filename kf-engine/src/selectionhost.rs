@@ -16,7 +16,7 @@
 //! ```
 //!
 //! 🔴 **为什么后台线程不能直接调 Lua 回调**：
-//! `QUERY_CALLBACKS` 是 `thread_local! + RefCell`（`luahost.rs:3443`），
+//! 回调表是 `thread_local! + RefCell`，
 //! `mlua::RegistryKey` 也不跨线程有效。跨线程碰 Lua 状态是未定义行为。
 //! 所以回调只能在主线程执行 —— 本模块只负责把结果搬回主线程。
 //!
@@ -62,12 +62,6 @@ pub fn pump_requests() -> usize {
     n
 }
 
-/// 取走已完成的结果（主循环随后在**主线程**调 Lua 回调）。
-#[allow(dead_code)] // 取词回调已随 Lua 移除
-pub fn take_outcomes() -> Vec<Outcome> {
-    selection_capture::take_outcomes()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,7 +69,6 @@ mod tests {
     #[test]
     fn pump_with_no_requests_is_noop() {
         // 只验证不 panic、返回 0。真实取词会动剪贴板，不在单测里跑。
-        let _ = take_outcomes();
         assert_eq!(pump_requests(), 0);
     }
 }

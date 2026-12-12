@@ -3,7 +3,7 @@
 //! # 线程模型
 //!
 //! 与 `selectionhost` 同构：主循环派发 → 后台线程发请求 → 结果进队列
-//! → 主循环取走调 Lua 回调（Lua 回调只能在主线程，见 `luahost.rs` 的注释）。
+//! → 主循环取走（HTTP 完成回调只能在主线程消费）。
 //!
 //! # 🔴 重定向必须关闭
 //!
@@ -119,12 +119,6 @@ pub fn pump_requests() -> usize {
     n
 }
 
-/// 取走已完成的结果（主循环随后在主线程调 Lua 回调）。
-#[allow(dead_code)] // HTTP 回调已随 Lua 移除
-pub fn take_outcomes() -> Vec<HttpOutcome> {
-    httpclient::take_outcomes()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -145,7 +139,6 @@ mod tests {
 
     #[test]
     fn pump_with_no_requests_is_noop() {
-        let _ = take_outcomes();
         assert_eq!(pump_requests(), 0);
     }
 }

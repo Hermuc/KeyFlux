@@ -159,7 +159,7 @@ pub(crate) fn esearch_end() {
     // 而且它会挡住下面那个应用。
     //
     // 先通知插件「没有选中项」（让它可以收尾/清缓存），再关窗。
-    esearch_dispatch_select_none();
+    // 选中清空通知已随 Lua 运行时移除（2026-12-12）。
 
     // 关闭预览窗。命令框没了，预览窗孤零零留着毫无意义，还会挡住底下的应用。
     //
@@ -250,64 +250,6 @@ pub(crate) fn debug_result_count() -> usize {
         .unwrap_or(0)
 }
 
-/// 派发「选中项变化」给插件（`kf.suggest.on_select`）。
-///
-/// # 🔴 调用前必须**不持有任何锁**
-///
-/// 回调会进 Lua，Lua 里可能再次调 `kf.everything.query` / `kf.suggest.show`，
-/// 那些路径会去拿 `ESEARCH_SESSION` / `ESEARCH_HITS`。若本函数在持锁时被调，
-/// 就是自死锁。所以签名只收**已取好的快照**，不碰全局。
-///
-/// # 🔴 不按 `SUGGEST_CLAIMED` 过滤（2026-12-05 设计纠偏）
-///
-/// 第一版写成「只在插件认领时派发」，那是错的。
-///
-/// 原因：命令框的实时文件搜索**由引擎内置查询负责**，不是插件认领的
-/// （`plugins/examples/everything_search/main.lua:38` 明写
-/// 「命令框里的实时文件搜索由引擎内置查询负责」）。
-/// 而文件预览要跟随的**正是内置查询的结果** —— 加了认领门槛，
-/// 插件永远收不到选中事件，预览功能整个失效。
-///
-/// 正确语义：只要**有插件注册了 on_select** 就派发。
-/// 内置结果在 `ESEARCH_HITS` 里带着完整 `path`，正好是预览需要的。
-/// 选中变化通知（原 Lua on_select 派发；Lua 运行时已移除，2026-12-12）。
-///
-/// 预览窗由 preview 模块独立驱动，不依赖这里，因此保留签名但不再派发。
-pub(crate) fn esearch_dispatch_select(index: usize) {
-    let _ = index;
-}
-
-/// 「待派发选中变化」标志（下标，-2 = 无待派发）。
-///
-/// # 🔴 为什么要延迟到主循环
-///
-/// `kf.suggest.show` 本身就跑在 Lua 回调里。若它投递成功后**立即**调
-/// `fire_select_callback`，就是「Lua 回调里再进 Lua」——
-/// `fire_select_callback` 会 `current()` 后 `borrow()` 宿主，
-/// 而宿主此刻已经被外层回调借走了 ⇒ `RefCell` 双重借用 panic。
-///
-/// 所以只记一个下标，由主循环的 `pump_pending_select()` 消费。
-static PENDING_SELECT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-2);
-
-/// 标记「待派发选中变化」（可在 Lua 回调里安全调用）。
-#[allow(dead_code)] // on_select 派发已随 Lua 移除
-pub(crate) fn mark_select_pending(index: usize) {
-    PENDING_SELECT.store(index as i32, std::sync::atomic::Ordering::Relaxed);
-}
-
-/// 主循环调用：若有待派发的选中变化，派发它。
-///
-/// 返回值无意义，纯副作用。
-pub(crate) fn pump_pending_select() {
-    let v = PENDING_SELECT.swap(-2, std::sync::atomic::Ordering::Relaxed);
-    if v >= 0 {
-        esearch_dispatch_select(v as usize);
-    }
-}
-
-/// 通知选中被清空（原 Lua on_select；Lua 运行时已移除）。
-pub(crate) fn esearch_dispatch_select_none() {}
-
 /// 处理命令框的 `0x409` 回推（ESE-12）。
 ///
 /// # 协议
@@ -387,9 +329,8 @@ pub(crate) fn esearch_handle_notify(row: usize, kind: i32) {
                 ESEARCH_HITS.lock().map(|h| h.len()).unwrap_or(0),
                 debug_result_count(),
             ));
-            if moved {
-                esearch_dispatch_select(now_sel);
-            }
+            // 选中变化只在这里记日志；派发目标（Lua on_select）已移除。
+            let _ = (moved, now_sel);
         }
         // 未知类型：忽略（协议未来可能扩展）。
         _ => {}
@@ -657,7 +598,7 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
         return;
     }
 
-    // 🔴 先把检索词交给 Lua 插件（kf.suggest.on_query），再走内置查询。
+    // 🔴 内置查询（Lua 插件回调已随运行时移除，2026-12-12）。
     //
     // 顺序理由：插件可能完全接管这条链（例如自己查别的数据源），
     // 也可能只是旁听。让它先跑，内置查询仍然照常 —— 两者互不阻塞。
@@ -665,7 +606,7 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
     // 回调执行在主循环线程上（esearch_poll 由主循环调用），
     // 不是键盘钩子回调里，所以同步执行是安全的。
     // 但插件若在回调里同步查 es.exe（约 130ms），会拖慢这一轮主循环 ——
-    // 这一点已在 luahost 的 kf.suggest.on_query 文档里写明。
+    // 这一点在 suggest 模块的注释里有记录。
     //
     // 🔴 2026-12-05：插件可以对本轮结果「认领」（exclusive）。
     //    典型是计算器：打 `=1+2` 时它 show「3」，而内置 Everything 查
@@ -1132,9 +1073,7 @@ pub(crate) fn handle_esearch_key(vk: u16) -> bool {
                 .and_then(|g| g.as_ref().map(|s| s.selected()))
                 .unwrap_or(0);
             let _ = crate::commandbox::post(crate::commandbox::APP_RESULTS_SELECT, sel, 0);
-            // 🔴 在**所有锁释放之后**才派发给插件：回调会进 Lua，
-            //    Lua 可能再调 kf.everything.query（拿 SESSION/HITS）⇒ 持锁就是死锁。
-            esearch_dispatch_select(sel);
+            // 派发给插件（原 kf.suggest.on_select）已随 Lua 运行时移除（2026-12-12）。
             true
         }
         kf_core::esession::Intent::OpenSelected => {

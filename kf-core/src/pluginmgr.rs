@@ -338,7 +338,7 @@ pub struct PluginManifest {
     /// - 非空：只有输入命中其中之一时才被调用，其余时候**完全不被调用**。
     ///
     /// 这解决了「多 provider 串行叠加延迟」：打 `=1+1` 时只跑计算器，
-    /// `everything_search` 根本不执行（见 `luahost::fire_query_callback`）。
+    /// `everything_search` 根本不执行（其入口是引擎内置通道）。
     pub action_keywords: Vec<String>,
 }
 

@@ -1824,7 +1824,7 @@ fn main() {
                 on_lang,
                 Some(!light),
             );
-            // 迷你主循环：扮演 luahost::drain_translate_retries 的角色
+            // 迷你主循环：扮演重译请求消费的角色
             // （--lua-run 跑完脚本就退出，不跑主循环，桥路径只能在这里手动画一遍）。
             let secs = if hold { 60 } else { 3 };
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
@@ -3852,8 +3852,7 @@ fn main() {
                 serde_json::json!({ "title": event.title, "kind": kind }),
             );
         }
-        // 选中项变化 → 插件 on_select（延迟派发，见 esearchcmd::mark_select_pending）。
-        crate::esearchcmd::pump_pending_select();
+        // 选中项变化 → 插件 on_select：随 Lua 运行时移除（2026-12-12）。
         // 自建预览窗不需要主循环 pump（2026-12-06 改版）：
         // 内容在 `kf.ui.preview` 调用时同步加载，窗口由自己的消息循环驱动。
         for text in crate::tiptqueue::take() {

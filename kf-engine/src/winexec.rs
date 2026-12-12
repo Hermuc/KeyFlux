@@ -1078,10 +1078,10 @@ pub fn desktop_path() -> String {
 
 /// 枚举当前所有可见的顶层窗口。
 ///
-/// # 为什么放在 winexec 而不是 luahost
+/// # 为什么放在 winexec 而不是调用点
 ///
 /// 这里全是 Win32 调用（`EnumWindows`/`GetWindowTextW`/`OpenProcess`），
-/// 与 `foreground_window_info`、`process_exe_name` 同一层。luahost 只做
+/// 与 `foreground_window_info`、`process_exe_name` 同一层。能力层只做
 /// 「Lua 值 ↔ Rust 值」的转换与权限判定，不直接碰 Win32 —— 这条分工让
 /// 窗口枚举能在本模块内被单元测试，也让 Lua 层保持薄。
 ///
