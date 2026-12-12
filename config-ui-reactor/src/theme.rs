@@ -161,10 +161,19 @@ pub fn radius_xl() -> CornerRadius {
     CornerRadius::uniform(16.0)
 }
 
-/// 旧 `ClaudeRadiusCard`（14）—— 内容卡（插件卡/热键卡/分区卡）统一圆角。
-/// 迁移期曾误统一为 `radius_md`(8)，2026-09-28 按旧 UI 比对归还。
+/// 内容卡（插件卡/热键卡/分区卡）统一圆角。
+///
+/// # 为什么是 4（2026-12-12 改）
+///
+/// 参照 Flow Launcher 的设置界面：它的卡片模板
+/// （`SettingWindowStyle.xaml:113/119`）与插件列表项
+/// （`SettingsPanePluginStore.xaml:227/233`）都是 `CornerRadius="4"`。
+///
+/// 之前是 14 —— 视觉上明显比 Flow 圆，用户报「圆角太大了」。
+/// 迁移期曾误统一为 `radius_md`(8) 又改回 14，那两次都是对着旧 KeyFlux UI
+/// 比对的结果；这次改口径是「对齐 Flow」。
 pub fn radius_card() -> CornerRadius {
-    CornerRadius::uniform(14.0)
+    CornerRadius::uniform(4.0)
 }
 
 /// 旧 `ClaudeRadiusPanel`（4）—— 说明条/提示条/空态等次级面板圆角。
@@ -218,8 +227,17 @@ pub const FONT_BADGE: f64 = 11.0;
 
 // ---------------------------------------------------------------- 尺寸（旧 MainWindow）
 
-/// 侧栏宽度（旧 `ColumnDefinitions="264,*"`；`app.rs` 侧栏 pane 长度消费）。
-pub const SIDEBAR_WIDTH: f64 = 264.0;
+/// 侧栏宽度（`app.rs` 侧栏 pane 长度消费）。
+///
+/// # 为什么是 198（2026-12-12 改）
+///
+/// 旧值 264 来自 Avalonia 时代的 `ColumnDefinitions="264,*"`，沿用至今。
+/// 用户实测反馈「侧栏过宽」—— 导航项文字最长只到「使用指南」(4 字)，
+/// 264 里有一大截空白。
+///
+/// 收窄约 1/4：`264 × 0.75 = 198`。仍能容纳最长的导航项 + 图标 + 内边距，
+/// 且给内容区多让出 66px。
+pub const SIDEBAR_WIDTH: f64 = 198.0;
 // 窗口默认尺寸（1200×760）的真源是 `platform::WindowSpec::default()` —— 不在本层重复定义
 // （platform 是底层适配层，反向依赖本层的展示令牌会破坏分层）。
 // 旧 `WINDOW_WIDTH`/`WINDOW_HEIGHT`/`TITLE_BAR_HEIGHT` 已于 2026-10-07 删除：
@@ -316,12 +334,14 @@ mod tests {
         assert_eq!(radius_md(), CornerRadius::uniform(8.0));
         assert_eq!(radius_lg(), CornerRadius::uniform(12.0));
         assert_eq!(radius_xl(), CornerRadius::uniform(16.0));
-        assert_eq!(radius_card(), CornerRadius::uniform(14.0));
+        assert_eq!(radius_card(), CornerRadius::uniform(4.0));
         assert_eq!(radius_panel(), CornerRadius::uniform(4.0));
     }
 
     #[test]
-    fn sidebar_width_matches_legacy_layout() {
-        assert_eq!(SIDEBAR_WIDTH, 264.0);
+    fn sidebar_width_is_narrower_than_legacy() {
+        // 2026-12-12：264 → 198（收窄约 1/4，用户反馈过宽）。
+        // 断言钉住现值，防止被无意改回去。
+        assert_eq!(SIDEBAR_WIDTH, 198.0);
     }
 }
