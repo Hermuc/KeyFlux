@@ -57,22 +57,6 @@ pub(crate) static ESEARCH_NEEDS_IME_UNLOCK: std::sync::atomic::AtomicBool =
 ///
 /// 审计前 Rust 侧完全没有这条路径（`grep seed` 零命中）⇒ 用户选中文件按空格，
 /// 检索词是空的，什么都不出。
-///
-/// # 为什么用标志 + 主循环起线程
-///
-/// 🔴 **必须异步**。AHK 的注释记录了实测教训（`:193-195`）：
-/// 「SeedFromSelection 是同步的「切前台 → 清剪贴板 → ^C → ClipWait(0.4, 无选中时吃满)
-///   → 恢复剪贴板 → 切回前台」链, 串行占住钩子线程 0.4~0.6s, 首次 es 查询被整体推迟。」
-///
-/// 本函数在字符路径上，起线程后会立刻返回；采集与注入都在后台做。
-pub(crate) static ESEARCH_NEEDS_SEED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
-/// 取走「待采集种子」请求（主循环调用）。
-pub(crate) fn take_seed_request() -> bool {
-    ESEARCH_NEEDS_SEED.swap(false, std::sync::atomic::Ordering::SeqCst)
-}
-
 /// 取走「待解锁 IME」请求（主循环调用）。`swap(false)` 保证只消费一次。
 pub(crate) fn take_ime_unlock() -> bool {
     ESEARCH_NEEDS_IME_UNLOCK.swap(false, std::sync::atomic::Ordering::SeqCst)
@@ -236,14 +220,14 @@ pub(crate) fn handle_esearch_char(ch: char) -> Option<()> {
             // 这里拿不到 `&mut ime_guard`（本函数在钩子/主循环的字符路径上），
             // 所以只置标志，由主循环统一消费 —— 与 `ABBR.take_open()` 同款做法。
             ESEARCH_NEEDS_IME_UNLOCK.store(true, std::sync::atomic::Ordering::SeqCst);
-            // 🔴 ESE-02：请求采集搜索种子（选中内容 → 初始检索词）。
+            // 🔴 2026-12-12：**不再采集选中内容当种子**（用户决定，方案 B）。
             //
-            // AHK 在同一位置 `SetTimer(_SeedFromSelectionAsync, -1)`（`:201`）——
-            // 「延后一拍」而不是同步做，因为采集要发 Ctrl+C、等剪贴板，
-            // 同步会占住钩子线程 0.4~0.6s。
+            // 原实现进搜索模式就发一次 Ctrl+C 取词，副作用是每次按空格都会
+            // 往剪贴板写一次内容 —— 任何剪贴板监听器都会被打扰
+            // （实测：Ghost Downloader 检测到链接并弹下载提示）。
             //
-            // 这里只置标志，主循环起线程 —— 理由同上，且主循环也不该被阻塞。
-            ESEARCH_NEEDS_SEED.store(true, std::sync::atomic::Ordering::SeqCst);
+            // 命令框里本来就没有「选中内容」可复制，这一击在语义上是空操作，
+            // 唯一效果就是骚扰剪贴板监听器 + 白白等 0.4s ClipWait。
             println!("  · Everything 搜索模式");
             Some(())
         }
@@ -1108,94 +1092,6 @@ pub(crate) fn esearch_push_hint(text: &str) {
         // 🔴 不能用 println!：引擎是 GUI 子系统，没有控制台，输出不落任何文件。
         //   Everything 未运行时每次查询都走这条路径 —— 静默等于没日志。
         crate::hooklog::push(format!("  ✗ 推送提示失败: {e}"));
-    }
-}
-
-/// 采集搜索种子并注入命令框（ESE-02）。**在后台线程调用**。
-///
-/// 对应 AHK `EverythingSession.ahk:275-309` 的 `_SeedFromSelectionAsync`。
-///
-/// # 步骤（与 AHK 逐条对齐）
-///
-/// | AHK | 这里 |
-/// |---|---|
-/// | `if BoxGetText() != "" return`（`:279`） | 框内已有文本就放弃 —— 抢前台按 ^C 会打断输入 |
-/// | `this.capturing := true`（`:281`） | `set_capturing(true)`，采集期吞键 |
-/// | `GetSelection(true)`（`:285`） | `selection_platform::get_selection()` |
-/// | `_FirstBaseName` / 原样（`:286`） | `esearch::seed_from_selection` |
-/// | `this.capturing := false`（`:291`） | 采集一结束就放行 |
-/// | `BoxSendText(seed)`（`:297`） | `commandbox::box_send_text` |
-/// | `BoxActivateForSearch()`（`:308`） | 焦点还给命令框 |
-///
-/// # 🔴 捕获锁为什么必须有（ESE-03）
-///
-/// 取选中要发 Ctrl+C。那一击的 `c` 若被当成普通字符，会同时：
-/// ① 进入检索词（污染）② 触发缩写逻辑。AHK 为此专门加了 `capturing` 锁
-/// （`:144` 定义，`:167-168`/`:218-219` 吞键）。
-///
-/// Rust 侧 `esession::set_capturing` 早就实现（`esession.rs:175`），
-/// 但 `grep set_capturing` 在 `kf-engine/src` 零命中 —— 死代码。这里接上。
-pub(crate) fn seed_from_selection() {
-    // ① 框内已有文本 ⇒ 放弃（AHK `:279`）。
-    //
-    // 判据用命令框的真实文本而不是本地状态：用户可能在采集开始前就打了字。
-    let Some(box_hwnd) = crate::commandbox::find_command_box() else {
-        return;
-    };
-    if !crate::commandbox::read_box_text(box_hwnd).is_empty() {
-        crate::hooklog::push("  · ESE-02: 框内已有文本，跳过种子采集".to_string());
-        return;
-    }
-
-    // ② 加捕获锁：采集期间的按键全部吞掉（含 Ctrl+C 那一击的 c）。
-    set_capturing(true);
-
-    // ③ 取选中内容。
-    let seed = match kf_core::selection_platform::get_selection() {
-        Ok(outcome) => kf_core::esearch::seed_from_selection(
-            outcome.selection.kind,
-            &outcome.selection.content,
-        ),
-        Err(e) => {
-            crate::hooklog::push(format!("  · ESE-02: 取选中失败 {e:?}"));
-            String::new()
-        }
-    };
-
-    // ④ 采集结束立刻放行 —— 用户此刻若已打字，首查要能跑（AHK `:291`）。
-    set_capturing(false);
-
-    if seed.is_empty() {
-        return;
-    }
-
-    // ⑤ 注入。再确认一次框内为空（采集期间用户可能打了字）。
-    let Some(box_hwnd) = crate::commandbox::find_command_box() else {
-        return;
-    };
-    if !crate::commandbox::read_box_text(box_hwnd).is_empty() {
-        crate::hooklog::push("  · ESE-02: 采集期间用户已输入，放弃注入".to_string());
-        return;
-    }
-
-    crate::hooklog::push(format!("  · ESE-02: 注入种子 [{seed}]"));
-    if let Err(e) = crate::commandbox::box_send_text(&seed) {
-        crate::hooklog::push(format!("  ✗ ESE-02: 注入失败 {e}"));
-        return;
-    }
-
-    // ⑥ 焦点还给命令框（AHK `:308`）—— 不还的话后续字符全漏进原窗口。
-    let _ = crate::commandbox::activate_search_sync();
-}
-
-/// 设置捕获锁（吞键）。
-///
-/// 单独抽出来是为了让调用点读起来是「语义」而不是「操作 Mutex」。
-fn set_capturing(on: bool) {
-    if let Ok(mut g) = ESEARCH_SESSION.lock() {
-        if let Some(s) = g.as_mut() {
-            s.set_capturing(on);
-        }
     }
 }
 

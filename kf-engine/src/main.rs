@@ -2924,12 +2924,6 @@ fn main() {
         // 🔴 **必须起线程**。采集链是「切前台 → ^C → 等剪贴板 → 还原 → 切回」，
         //    实测占 0.4~0.6s（AHK `EverythingSession.ahk:193-195` 的教训）。
         //    在主循环里同步做会让整个引擎卡住半秒 —— 按键全部积压。
-        if esearchcmd::take_seed_request() {
-            std::thread::spawn(|| {
-                esearchcmd::seed_from_selection();
-            });
-        }
-
         // ── HK-02：TaskSwitch 的任务视图跟随
         //
         // 两件事：① 动作线程刚发过 `^!{tab}` ⇒ 起跟踪；② 跟踪中 ⇒ 按节奏推进。
