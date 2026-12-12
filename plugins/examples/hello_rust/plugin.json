@@ -13,6 +13,6 @@
       { "id": "hello", "label": "Hello", "labelEn": "Hello", "kind": "plugin" }
     ]
   },
-  "bundled": true,
+  "bundled": false,
   "settings": []
 }

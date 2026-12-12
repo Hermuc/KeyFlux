@@ -2,7 +2,7 @@
 //!
 //! 只画，不处理消息、不持有状态。所有输入来自 `super::STATE` 的快照。
 //!
-//! # 从 `clipwin/paint.rs` 继承的两条实测结论
+//! # 两条实测结论
 //!
 //! 1. **`CreateRoundRectRgn` + `FillRgn` 画圆角，不要用 `RoundRect`。**
 //!    `RoundRect` 在本项目的画笔/画刷组合下画出来仍是直角（6 倍放大确认）。
@@ -26,7 +26,7 @@ use super::theme;
 
 /// 字体族。
 ///
-/// 与 `clipwin` 一致用微软雅黑 UI：它在中英文混排下的字重与行高最接近参考图。
+/// 用微软雅黑 UI：它在中英文混排下的字重与行高最接近参考图。
 const FONT_FACE: &str = "Microsoft YaHei UI";
 
 /// 测量一段文字在指定字号/字重下的像素宽度。
@@ -138,7 +138,7 @@ unsafe fn text_width(hdc: HDC, s: &str) -> i32 {
 
 /// 画圆角矩形（外圈边框色 + 内圈填充色）。
 ///
-/// 与 `clipwin/paint.rs::round_rect` 同实现，但那边是 `pub(super)` 拿不到。
+/// 圆角矩形按 Region 实现（GDI 的 Region 是二值的，边缘会有锯齿，故配 AA 用 GDI+）。
 /// 复制 20 行比把它提升为跨模块公共 API 更划算 —— 后者要动已验证的剪贴板代码。
 #[expect(
     clippy::too_many_arguments,
@@ -167,7 +167,7 @@ unsafe fn round_rect(hdc: HDC, l: i32, t: i32, r: i32, b: i32, radius: i32, bg: 
 ///
 /// # 为什么是自绘方块而不是系统图标
 ///
-/// 与 `clipwin` 同一个理由：我们只有文件名，`SHGetFileInfoW` 拿不到第三方图标。
+/// 我们只有文件名，`SHGetFileInfoW` 拿不到第三方图标。
 /// 这里进一步简化为「按类型着色的小方块 + 一个字符标记」：
 /// 参考图的图标本身就是扁平的彩色符号，不需要真实图标资源。
 ///

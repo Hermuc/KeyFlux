@@ -1,6 +1,6 @@
 //! 列表控件的窗口与交互层。
 //!
-//! # 从 `clipwin/mod.rs` 继承的四条实测结论（都是踩坑换来的）
+//! # 四条实测结论（都是踩坑换来的）
 //!
 //! 1. **`WS_EX_NOACTIVATE` 不能去掉。** 用户选完就要粘回原窗口，
 //!    抢焦点会让粘贴目标消失。这也是剪贴板与 quick_switch 共用同一约束的原因。
@@ -41,7 +41,7 @@ const CLASS_NAME: &str = "KeyFlux_UiList";
 
 /// 无操作多久自动关闭。
 ///
-/// 与 `clipcmd` 的 30 秒一致：浮层挂在屏幕上不动会让用户以为程序卡了。
+/// 30 秒：浮层挂在屏幕上不动会让用户以为程序卡了。
 pub const IDLE_TIMEOUT_SECS: u64 = 30;
 
 /// 用户的一次决定。
@@ -61,7 +61,7 @@ pub enum Action {
 ///
 /// # 为什么是全局静态
 ///
-/// `wndproc` 是 C 回调，拿不到 `self`。`clipwin` 用同一套做法（`CARDS` / `SELECTED` …）。
+/// `wndproc` 是 C 回调，拿不到 `self`，所以状态放在模块级静态量里。
 struct UiState {
     model: ListModel,
     /// 选中项：可见列表里的位置（不是 `model.rows` 下标）。
@@ -95,7 +95,7 @@ pub struct ListWindow {
     /// 键盘钩子。`show` 时装、`hide` 时卸。
     ///
     /// 🔴 必须在 `show` **之前**装：否则浮层刚出现时用户按的键可能已经被
-    /// 下面的窗口吃掉，控件收不到（`clipcmd.rs:724` 的实测结论）。
+    /// 下面的窗口吃掉，控件收不到。
     hook: Option<super::hook::ListHook>,
 }
 
