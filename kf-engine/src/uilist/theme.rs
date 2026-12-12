@@ -7,7 +7,7 @@
 //!
 //! # 为什么颜色用 `u32` 而不是 `COLORREF`
 //!
-//! 与 `clipwin/paint.rs` 保持一致：常量按 `0x00BBGGRR` 写，
+//! 常量按 `0x00BBGGRR` 写，
 //! 用时 `COLORREF(x)`。写成 `0x00RRGGBB` 会导致红蓝互换 —— 这是
 //! 本项目已经踩过的坑（见 `gdi/mod.rs` 的注释）。
 
@@ -258,7 +258,7 @@ pub const FONT_TAB: i32 = 15;
 /// 1200 屏在 125% 缩放下可用高度约 912，留出任务栏与边距取 760。
 pub const MAX_H: i32 = 760;
 
-/// 列表区最多显示多少行（与 clipcmd 的 MAX_ROWS 对齐）。
+/// 列表区最多显示多少行。
 pub const MAX_ROWS: usize = 60;
 
 #[cfg(test)]
