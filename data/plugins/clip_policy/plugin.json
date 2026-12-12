@@ -7,8 +7,9 @@
   "description": "决定哪些剪贴板内容入库、归到哪个分组。引擎负责监听与窗口，本插件只提供规则：可排除指定应用（密码管理器等）与指定前缀的内容，也可按来源应用分组。",
   "author": "KeyFlux",
   "entry": {
-    "kind": "lua",
-    "file": "main.lua"
+    "kind": "builtin",
+    "file": "builtin",
+    "func": "ClipPolicyMain"
   },
   "permissions": [
     "clipboard",

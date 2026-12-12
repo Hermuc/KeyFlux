@@ -23,7 +23,7 @@
 
 use serde_json::Value;
 
-use crate::pluginmgr::{EntryKind, PluginEntry, PluginManifest};
+use crate::pluginmgr::{EntryKind, PluginActionDecl, PluginEntry, PluginManifest, PluginRuntime};
 
 /// 一个插件的完整解析结果。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,9 +177,58 @@ pub fn parse_manifest(text: &str, dir: &str) -> Result<ParsedPlugin, ParseError>
     };
 
     // 🔴 `kind` 映射：`"script"`（AHK 遗留）与 `"builtin"` 都归到 `Builtin`，
-    //    `"lua"` 归到 `Lua`。未知值回落 `Builtin` 并保留原文在
-    //    `ParsedPlugin.entry_kind` 里 —— 拒绝与否是调用方的事（解析层只如实翻译）。
+    //    `"lua"` 归到 `Lua`，`"exe"` 归到 `Exe`。未知值回落 `Builtin`
+    //    并保留原文在 `ParsedPlugin.entry_kind` 里 —— 拒绝与否是调用方的事。
     let kind = EntryKind::parse(&entry_kind).unwrap_or_default();
+
+    // runtime 缺省按 entry.kind 推导，兼容旧清单：
+    //   lua -> Lua，exe -> Rust，其它 -> Builtin。
+    let runtime = match v.get("runtime").and_then(|x| x.as_str()).unwrap_or("") {
+        "rust" => PluginRuntime::Rust,
+        "lua" => PluginRuntime::Lua,
+        "builtin" => PluginRuntime::Builtin,
+        "" => match kind {
+            EntryKind::Lua => PluginRuntime::Lua,
+            EntryKind::Exe => PluginRuntime::Rust,
+            EntryKind::Builtin => PluginRuntime::Builtin,
+        },
+        _ => PluginRuntime::Builtin,
+    };
+    let protocol = v.get("protocol").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
+
+    let actions: Vec<PluginActionDecl> = v
+        .get("provides")
+        .and_then(|p| p.get("actions"))
+        .and_then(|a| a.as_array())
+        .map(|a| {
+            a.iter()
+                .filter_map(|x| {
+                    let id = x.get("id").and_then(|v| v.as_str())?.trim();
+                    if id.is_empty() {
+                        return None;
+                    }
+                    Some(PluginActionDecl {
+                        id: id.to_string(),
+                        label: x
+                            .get("label")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        label_en: x
+                            .get("labelEn")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        kind: x
+                            .get("kind")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
 
     Ok(ParsedPlugin {
         manifest: PluginManifest {
@@ -188,6 +237,9 @@ pub fn parse_manifest(text: &str, dir: &str) -> Result<ParsedPlugin, ParseError>
                 kind,
                 func,
                 file: entry_file.clone(),
+                runtime,
+                protocol,
+                actions,
             }),
             permissions,
             http_hosts: http_hosts.clone(),

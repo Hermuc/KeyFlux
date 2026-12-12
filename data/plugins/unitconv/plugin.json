@@ -7,8 +7,9 @@
   "description": "输入 u 加数值与单位做换算，如 u 10 km mi、u 100 c f、u 5 kg lb。支持长度/重量/温度/数据/时间。",
   "author": "KeyFlux",
   "entry": {
-    "kind": "lua",
-    "file": "main.lua"
+    "kind": "builtin",
+    "file": "builtin",
+    "func": "UnitConvMain"
   },
   "permissions": ["clipboard"],
   "actionKeywords": ["u"],

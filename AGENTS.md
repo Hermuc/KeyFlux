@@ -1,0 +1,68 @@
+# AGENTS.md — KeyFlux 项目开发记忆
+
+> 项目级指令（`D:\Repos\KeyFlux-source\AGENTS.md`），仅在会话工作目录位于本仓库或其子目录时自动加载。
+> 全局红线、协作约定与宿主硬约束见 `$DSH_HOME/AGENTS.md`；本文件只放 KeyFlux 专属、不知道就会做错的事实。
+
+---
+
+## 0. 项目坐标
+
+| 项 | 值 |
+|---|---|
+| 源码 | `D:\Repos\KeyFlux-source`（main，push 走 SSH） |
+| 生产树 | `D:\PortableApps\KeyFlux-compiled`（唯一 `OUT_DIR`） |
+| 构建坑 | cargo **不在 PATH**，用全路径或先注入 `config-ui-reactor\env.ps1` |
+| 已退役 | Go、AutoHotkey（仓库与 PATH 均无残留）、clangd |
+
+## 1. 产物链
+
+- 计划任务只有一个 **`KeyFlux`**（`RunLevel=Highest`，**只能这样启动**，普通权限会被 UIPI 挡）。
+- `KeyFlux.exe`（crate `launcher`）在部署树**根目录**；引擎 `bin\kf-engine.exe`；命令框 `bin\KeyFlux-CommandInput.exe`（crate `cmdinput`）；面板 `bin\ui\KeyFlux.Settings.exe` + `bin\settings.exe`（crate `config-ui-reactor`）。
+- 插件**唯一手改点** `plugins/examples/<id>` → 单向同步到 `data/plugins/<id>`，过 `check-plugins-mirror`。
+
+## 2. 构建与部署
+
+| 目标 | 命令（仓库根，**Git Bash**） |
+|---|---|
+| 命令框 | `make command-input`（fmt + clippy -D warnings + test + release） |
+| 设置端 | `make buildClientReactor` |
+| 全量闸门 | `make check`（会改部署脚本，**须先停引擎**） |
+
+- 🔴 `settings.exe` 必须带 `KEYFLUX_VERSION=1.0-beta1` 编译（`option_env!` 编译期烘焙），否则 api-parity 假红。用 `tools/cargo-gates.ps1 -Release -Version 1.0-beta1 -EnvScript config-ui-reactor/env.ps1`。
+- 🔴 `make sync-out` **只能在 Git Bash 跑**；在 PowerShell 里会半途失败却「看起来成功」。
+- 🔴 部署后必须**手工补拷两个文件**，sync-out 不会带：
+  - `bin\KeyFlux-CommandInput.exe` —— 被 `/XF` 显式排除；
+  - `bin\font\font.ttf` —— 白名单只有 `*.exe *.ps1 *.txt *.dll *.wav`，**不含 ttf**。
+- 收尾：`Start-ScheduledTask -Name KeyFlux` → md5 两树一致 + `logs\kf-engine.log` 无新增错误。
+
+## 3. 命令框协议（0x4xx）
+
+`0x401/402/403` 显隐/取消｜`0x404/405` 搜索模式｜`0x004A`(WM_COPYDATA) 结果整表（KFR2/KFR3）｜`0x406` 结果推进｜`0x407/408/409` 高亮/收起/点选回推｜`0x40A/40B` 搜索徽标｜**`0x40C` 查询桥**：`KFC1` 请命令框代查 Everything，结果写共享内存 `Local\KeyFlux-CommandInput-Search-v1`（`KFM1`）。
+
+- **KFR3**：`['KFR3' u32][selected i32][count u32][style u32]` + N×`[tlen][title utf8][slen][sub utf8]`，头 16 字节；style 0=双行（文件搜索）/1=单行（缩写候选）；兼容 KFR2（头 12 字节）。
+- 0x40C 用 `SendMessageTimeout` 同步；失败回落 `es.exe`，再失败开 Everything 界面。**必须用共享内存回传**——对端在 `SendMessage` 期间不收消息，回发消息会死锁。
+
+## 4. 字体
+
+唯一来源 `<命令框 exe 目录>\font\font.ttf`（硬编码，不可配置）；族名常量 `command-input/src/config.rs: FONT_FAMILY`。
+当前 = JetBrains Maple Mono，17,042,900 B / md5 `CB7A8300…`（拉丁 0.6em + CJK 1.2em，2:1，OFL-1.1）。
+🔴 元数据必须 `usWeightClass=700`、`fsSelection=0xa0`、`macStyle=bold`、**子族名 Regular**——写成 `SemiBold` 会被暴露成独立族，字体静默回落系统字体。
+只取 glyf/TrueType（OTF/CFF 不行）；两棵树手工同步 `font.ttf` 并同步改 `FONT_FAMILY`。
+
+## 5. 铁律
+
+- **GDI**：`DT_CALCRECT` 与 `DT_END_ELLIPSIS` 互斥（同用宽度无意义，实测 26px）。
+- **UIPI**：低完整性→高完整性消息失败 `lastError=5`。
+- **字节保真**：`git checkout -- <dir>` 在 `autocrlf=true` 下写 CRLF 会毁门禁 ⇒ 加 `-c core.autocrlf=false`；CRLF 文件 `replace(b"\n", b"\r\n")` 会变 `\r\r\n`，先按行 split/join。
+- **生成物**：`bin/templates`、parity 基线都是派生物，改源不改它们。
+- **可复现性**：reactor 两个 bin **非逐字节可复现**，别拿「重编 md5 相等」当证据；只在「副本 vs 源」比对（`make verify-deploy`）。
+- **配置**：`commandFont.sourcePath` 为空 = 用仓库基线字体，保存设置不会覆盖 `font/font.ttf`。
+- **别 `Remove-Item -Recurse`** 大目录：可重建的派生物用 robocopy `/MIR` 或 `[System.IO.Directory]::Delete($p,$true)`；需保留的用户数据一律走回收站（见全局红线 2）。
+
+## 6. 索引
+
+| 想找什么 | 去哪 |
+|---|---|
+| 仓内文档 | `docs\`（README / CONTRACTS / CHANGELOG / pitfalls / TECH-DEBT） |
+| 构建与对账工具 | `tools\cargo-gates.ps1`、`tools\parity\run_parity.ps1`、`tools\api-parity\` |
+| 字体工具 | `tools\font_{subset,weight_meta,weight_prebake,ttc_extract,otf2ttf,embolden}.py` |

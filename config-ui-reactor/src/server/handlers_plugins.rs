@@ -148,6 +148,12 @@ pub(crate) struct WireManifest {
     pub version: String,
     #[serde(rename = "specVersion")]
     pub spec_version: i32,
+    /// 插件运行时（builtin/lua/rust；旧清单为空）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub runtime: String,
+    /// 外部插件协议主版本（0 = 非 exe；omitempty 保持旧 wire 不变）。
+    #[serde(default, skip_serializing_if = "is_zero_i32")]
+    pub protocol: i32,
     #[serde(skip_serializing_if = "String::is_empty")]
     pub description: String,
     #[serde(skip_serializing_if = "String::is_empty")]
@@ -217,6 +223,8 @@ impl WireManifest {
             name_en: self.name_en.clone(),
             version: self.version.clone(),
             spec_version: self.spec_version,
+            runtime: self.runtime.clone(),
+            protocol: self.protocol,
             description: self.description.clone(),
             author: self.author.clone(),
             entry: gplugins::ManifestEntry {
@@ -294,8 +302,40 @@ pub(crate) fn parse_manifest_wire(raw: &[u8]) -> Result<WireManifest, String> {
     Ok(wire)
 }
 
+/// 单文件插件 id 词表（与引擎 `pluginhost::is_valid_plugin_id` 同口径）。
+fn is_valid_single_plugin_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > 32 {
+        return false;
+    }
+    if !bytes[0].is_ascii_lowercase() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
+}
+
+/// 单文件插件没有 `plugin.json`，面板列表用虚拟 manifest 展示。
+fn single_file_manifest(id: &str, file_name: &str) -> WireManifest {
+    WireManifest {
+        id: id.to_string(),
+        name: id.to_string(),
+        spec_version: 1,
+        entry: PluginWireEntry {
+            kind: "lua".to_string(),
+            file: file_name.to_string(),
+            ..Default::default()
+        },
+        ..Default::default()
+    }
+}
+
 /// Go `plugins.LoadCatalog`：缺目录 = 空（NotFound 不记错）；点前缀目录跳过
 /// （导入临时目录残留）；按 ID 稳定排序。
+///
+/// 单文件插件（`<plugins>/<id>.lua`）也在这里展示：引擎侧已经支持，
+/// 面板若只扫目录会让用户「装了却看不见」。
 pub(crate) fn load_plugin_catalog(paths: &ServerPaths) -> PluginCatalog {
     let mut catalog = PluginCatalog {
         plugins: Vec::new(),
@@ -312,12 +352,22 @@ pub(crate) fn load_plugin_catalog(paths: &ServerPaths) -> PluginCatalog {
     };
     for entry in entries.filter_map(Result::ok) {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) || name.starts_with('.') {
+        if name.starts_with('.') {
             continue;
         }
-        match read_manifest(&entry.path()) {
-            Ok(manifest) => catalog.plugins.push(manifest),
-            Err(error) => catalog.errors.push(format!("{name}: {error}")),
+        let is_dir = entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false);
+        if is_dir {
+            match read_manifest(&entry.path()) {
+                Ok(manifest) => catalog.plugins.push(manifest),
+                Err(error) => catalog.errors.push(format!("{name}: {error}")),
+            }
+            continue;
+        }
+        // 单文件插件：<plugins>/<id>.lua，零清单。
+        if let Some(id) = name.strip_suffix(".lua")
+            && is_valid_single_plugin_id(id)
+        {
+            catalog.plugins.push(single_file_manifest(id, &name));
         }
     }
     catalog.plugins.sort_by(|a, b| a.id.cmp(&b.id));
@@ -603,6 +653,11 @@ fn remove_plugin(user_dir: &Path, id: &str) -> Result<(), String> {
     if !super::settings_store::is_valid_plugin_id(id) {
         return Err(format!("插件 ID {id:?} 不合法"));
     }
+    // 单文件插件：<plugins>/<id>.lua
+    let file = user_dir.join(format!("{id}.lua"));
+    if file.is_file() {
+        return std::fs::remove_file(&file).map_err(|error| error.to_string());
+    }
     let dir = user_dir.join(id);
     if !dir.exists() {
         return Err(format!("插件「{id}」不存在"));
@@ -749,5 +804,49 @@ mod tests {
         let manifest = parse_manifest_wire(raw)
             .unwrap_or_else(|error| panic!("目录解析应放行内置 ID: {error}"));
         assert_eq!(manifest.id, "quick_switch");
+    }
+
+    /// 单文件插件没有 plugin.json，面板列表也必须能看到它。
+    #[test]
+    fn catalog_lists_single_file_plugin() {
+        let root = std::env::temp_dir().join(format!("kf-catalog-single-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join("hello.lua"), "kf.log('hi')").unwrap();
+        let paths = ServerPaths {
+            config_file: root.join("config.json"),
+            builtin_behaviors: root.join("behaviors"),
+            user_behaviors: root.join("behaviors"),
+            user_plugins: root.clone(),
+        };
+
+        let catalog = load_plugin_catalog(&paths);
+        assert!(
+            catalog.plugins.iter().any(|p| p.id == "hello"),
+            "单文件插件应出现在面板列表: {:?}",
+            catalog.plugins.iter().map(|p| &p.id).collect::<Vec<_>>()
+        );
+        assert!(
+            catalog.errors.is_empty(),
+            "不应有解析错误: {:?}",
+            catalog.errors
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 删除单文件插件必须删 .lua 而不是找同名目录。
+    #[test]
+    fn remove_single_file_plugin() {
+        let root = std::env::temp_dir().join(format!("kf-remove-single-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("hello.lua");
+        std::fs::write(&file, "kf.log('hi')").unwrap();
+
+        remove_plugin(&root, "hello").expect("应删除单文件插件");
+        assert!(!file.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

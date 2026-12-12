@@ -31,6 +31,7 @@
 
 use std::sync::Mutex;
 
+use kf_plugin_protocol::PanelNode;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -42,11 +43,12 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, GetCursorPos,
-    GetMessageW, GetWindowLongPtrW, LoadCursorW, PostQuitMessage, RegisterClassW,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_DROPSHADOW, CS_HREDRAW,
-    CS_VREDRAW, GWLP_USERDATA, HTCAPTION, HWND_TOPMOST, IDC_ARROW, MSG, SWP_NOMOVE, SWP_NOSIZE,
-    SW_SHOW, WM_CHAR, WM_DESTROY, WM_IME_CHAR, WM_KEYDOWN, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT,
-    WM_SYSCHAR, WNDCLASSW, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    GetMessageW, GetWindowLongPtrW, GetWindowRect, LoadCursorW, PostQuitMessage, RegisterClassW,
+    SendMessageW, SetWindowLongPtrW, SetWindowPos, ShowWindow, TranslateMessage, CS_DROPSHADOW,
+    CS_HREDRAW, CS_VREDRAW, GWLP_USERDATA, HTCAPTION, HTCLIENT, HWND_TOPMOST, IDC_ARROW, MSG,
+    SWP_NOMOVE, SWP_NOSIZE, SW_SHOW, WM_CHAR, WM_DESTROY, WM_IME_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN,
+    WM_LBUTTONUP, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_SYSCHAR, WNDCLASSW,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 const CLASS_NAME: &str = "KeyFlux_PluginPanel";
@@ -65,6 +67,42 @@ struct PanelState {
     panel: Panel,
     scroll: i32,
     max_scroll: i32,
+    /// 当前绘制出来的可点击区域（client 坐标，已含滚动偏移）。
+    hits: Vec<(RECT, PanelEvent)>,
+}
+
+/// 面板交互事件；主循环 drain 后转发给插件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PanelEventKind {
+    Button(String),
+    List(usize),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PanelEvent {
+    pub plugin_id: String,
+    pub title: String,
+    pub kind: PanelEventKind,
+}
+
+static EVENTS: Mutex<Vec<PanelEvent>> = Mutex::new(Vec::new());
+
+/// 投递一个面板事件（窗口线程调用）。
+fn push_event(event: PanelEvent) {
+    if let Ok(mut g) = EVENTS.try_lock() {
+        while g.len() >= 32 {
+            g.remove(0);
+        }
+        g.push(event);
+    }
+}
+
+/// 取走面板事件（主循环调用）。
+pub fn take_events() -> Vec<PanelEvent> {
+    match EVENTS.try_lock() {
+        Ok(mut g) => std::mem::take(&mut *g),
+        Err(_) => Vec::new(),
+    }
 }
 
 /// 读取窗口上挂的 `PanelState` 指针。
@@ -124,6 +162,141 @@ unsafe fn text_block(
     }
 }
 
+/// 按节点树绘制正文，并记录可点击区域。
+unsafe fn paint_nodes(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    st: &mut PanelState,
+    left: i32,
+    right: i32,
+    top: i32,
+    bottom: i32,
+) {
+    unsafe {
+        st.hits.clear();
+        let view_h = bottom - top;
+        let mut y = top - st.scroll;
+        let width = (right - left).max(1);
+        let body_font = make_font(14, 400);
+        let old_font = SelectObject(hdc, body_font.into());
+        let measure = |text: &str| -> i32 {
+            let mut rc = RECT {
+                left: 0,
+                top: 0,
+                right: width,
+                bottom: 20000,
+            };
+            let mut w: Vec<u16> = text.encode_utf16().collect();
+            DrawTextW(
+                hdc,
+                &mut w,
+                &mut rc,
+                DT_WORDBREAK | DT_NOPREFIX | windows::Win32::Graphics::Gdi::DT_CALCRECT,
+            );
+            (rc.bottom - rc.top).max(0)
+        };
+        for node in &st.panel.nodes {
+            match node {
+                PanelNode::Text { text } | PanelNode::Markdown { text } => {
+                    let h = measure(text);
+                    if h > 0 {
+                        let mut rc = RECT {
+                            left,
+                            top: y,
+                            right,
+                            bottom: y + h,
+                        };
+                        text_block(hdc, text, &mut rc, TEXT, DT_WORDBREAK | DT_NOPREFIX);
+                        y += h + 8;
+                    }
+                }
+                PanelNode::Separator => {
+                    crate::gdi::fill_rect(hdc, left, y, right, y + 1, BORDER);
+                    y += 12;
+                }
+                PanelNode::Buttons { items } => {
+                    let mut x = left;
+                    for button in items {
+                        let rc = RECT {
+                            left: x,
+                            top: y,
+                            right: x + 110,
+                            bottom: y + 30,
+                        };
+                        let brush = CreateSolidBrush(COLORREF(0x00F0_F0F0));
+                        let _ = FillRect(hdc, &rc, brush);
+                        let _ = DeleteObject(brush.into());
+                        let mut label = RECT {
+                            left: rc.left + 8,
+                            top: rc.top + 6,
+                            right: rc.right - 8,
+                            bottom: rc.bottom - 4,
+                        };
+                        text_block(
+                            hdc,
+                            &button.label,
+                            &mut label,
+                            TEXT,
+                            DT_SINGLELINE | DT_NOPREFIX,
+                        );
+                        st.hits.push((
+                            rc,
+                            PanelEvent {
+                                plugin_id: st.panel.plugin_id.clone(),
+                                title: st.panel.title.clone(),
+                                kind: PanelEventKind::Button(button.id.clone()),
+                            },
+                        ));
+                        x += 118;
+                    }
+                    y += 38;
+                }
+                PanelNode::List { items } => {
+                    for (index, item) in items.iter().enumerate() {
+                        let rc = RECT {
+                            left,
+                            top: y,
+                            right,
+                            bottom: y + 28,
+                        };
+                        if index % 2 == 0 {
+                            let brush = CreateSolidBrush(COLORREF(0x00FA_FAFA));
+                            let _ = FillRect(hdc, &rc, brush);
+                            let _ = DeleteObject(brush.into());
+                        }
+                        let mut text_rc = RECT {
+                            left: left + 8,
+                            top: y + 5,
+                            right: right - 8,
+                            bottom: y + 25,
+                        };
+                        text_block(
+                            hdc,
+                            item,
+                            &mut text_rc,
+                            TEXT,
+                            DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        );
+                        st.hits.push((
+                            rc,
+                            PanelEvent {
+                                plugin_id: st.panel.plugin_id.clone(),
+                                title: st.panel.title.clone(),
+                                kind: PanelEventKind::List(index),
+                            },
+                        ));
+                        y += 28;
+                    }
+                    y += 8;
+                }
+            }
+        }
+        let total = y - top + st.scroll;
+        st.max_scroll = (total - view_h).max(0);
+        let _ = SelectObject(hdc, old_font);
+        let _ = DeleteObject(body_font.into());
+    }
+}
+
 unsafe fn paint(hwnd: HWND, st: &mut PanelState) {
     unsafe {
         let mut ps = PAINTSTRUCT::default();
@@ -177,13 +350,6 @@ unsafe fn paint(hwnd: HWND, st: &mut PanelState) {
 
         // 正文（滚动）
         let body_top = PAD + 38;
-        let mut body_rc = RECT {
-            left: PAD,
-            top: body_top - st.scroll,
-            right: rc.right - PAD,
-            // 高度给足，让 DrawTextW 知道可用宽度；超出视口的部分由裁剪区挡掉
-            bottom: body_top + 20000 + st.scroll,
-        };
         // 裁剪到正文视口，防止滚动时画到标题上
         // 🔴 底部留 22px 给提示行：不留的话正文会盖住它（实测：提示只露出半行）。
         let body_bottom = rc.bottom - PAD - 22;
@@ -195,48 +361,54 @@ unsafe fn paint(hwnd: HWND, st: &mut PanelState) {
         );
         let _ = windows::Win32::Graphics::Gdi::SelectClipRgn(mem, Some(clip));
 
-        let body_font = make_font(14, 400);
-        let old_bf = SelectObject(mem, body_font.into());
-        text_block(
-            mem,
-            &st.panel.body,
-            &mut body_rc,
-            TEXT,
-            DT_WORDBREAK | DT_NOPREFIX,
-        );
-        let _ = SelectObject(mem, old_bf);
-        let _ = DeleteObject(body_font.into());
+        if st.panel.nodes.is_empty() {
+            let mut body_rc = RECT {
+                left: PAD,
+                top: body_top - st.scroll,
+                right: rc.right - PAD,
+                // 高度给足，让 DrawTextW 知道可用宽度；超出视口的部分由裁剪区挡掉
+                bottom: body_top + 20000 + st.scroll,
+            };
+            let body_font = make_font(14, 400);
+            let old_bf = SelectObject(mem, body_font.into());
+            text_block(
+                mem,
+                &st.panel.body,
+                &mut body_rc,
+                TEXT,
+                DT_WORDBREAK | DT_NOPREFIX,
+            );
+            let _ = SelectObject(mem, old_bf);
+            let _ = DeleteObject(body_font.into());
+
+            // 计算滚动上界：正文总高 - 视口高
+            let view_h = body_bottom - body_top;
+            let mut measure = RECT {
+                left: PAD,
+                top: 0,
+                right: rc.right - PAD,
+                bottom: 20000,
+            };
+            let mf = make_font(14, 400);
+            let om = SelectObject(mem, mf.into());
+            let mut w: Vec<u16> = st.panel.body.encode_utf16().collect();
+            DrawTextW(
+                mem,
+                &mut w,
+                &mut measure,
+                DT_WORDBREAK | DT_NOPREFIX | windows::Win32::Graphics::Gdi::DT_CALCRECT,
+            );
+            let _ = SelectObject(mem, om);
+            let _ = DeleteObject(mf.into());
+            st.max_scroll = (measure.bottom - measure.top - view_h).max(0);
+        } else {
+            paint_nodes(mem, st, PAD, rc.right - PAD, body_top, body_bottom);
+        }
 
         // 🔴 必须先把 clip 从 DC 里摘掉，再删 GDI 对象。
-        //
-        // 两个错误叠在一起过（2026-12-04 自查发现）：
-        //   1. 不调 SelectClipRgn(None) ⇒ clip 一直生效，**后面画的底部提示被整条裁掉**
-        //      （症状：窗口底部看不到「按 Esc 关闭」，截图里只有一行被切掉的字）
-        //   2. 在 clip 仍被 DC 选中时 DeleteObject ⇒ GDI 文档明确禁止，
-        //      对象删除失败（句柄泄漏），且 DC 仍指向一个已删除的区域
         let _ = windows::Win32::Graphics::Gdi::SelectClipRgn(mem, None);
         let _ = DeleteObject(clip.into());
 
-        // 计算滚动上界：正文总高 - 视口高
-        let view_h = body_bottom - body_top;
-        let mut measure = RECT {
-            left: PAD,
-            top: 0,
-            right: rc.right - PAD,
-            bottom: 20000,
-        };
-        let mf = make_font(14, 400);
-        let om = SelectObject(mem, mf.into());
-        let mut w: Vec<u16> = st.panel.body.encode_utf16().collect();
-        DrawTextW(
-            mem,
-            &mut w,
-            &mut measure,
-            DT_WORDBREAK | DT_NOPREFIX | windows::Win32::Graphics::Gdi::DT_CALCRECT,
-        );
-        let _ = SelectObject(mem, om);
-        let _ = DeleteObject(mf.into());
-        st.max_scroll = (measure.bottom - measure.top - view_h).max(0);
         if st.scroll > st.max_scroll {
             st.scroll = st.max_scroll;
         }
@@ -301,9 +473,46 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             // 无编辑控件的自绘窗口：吞掉字符消息，否则 DefWindowProc 会发出系统「叮」声。
             m if m == WM_CHAR || m == WM_SYSCHAR || m == WM_IME_CHAR => LRESULT(0),
             WM_NCHITTEST => {
-                // 整窗可拖动（没有按钮，所以不需要区分客户区）
+                // 有按钮/列表：客户区必须返回 HTCLIENT，否则收不到点击。
                 let _ = lparam;
-                LRESULT(HTCAPTION as isize)
+                LRESULT(HTCLIENT as isize)
+            }
+            WM_LBUTTONDOWN => {
+                // 标题栏 44px 内拖动窗口；正文区域留给按钮/列表点击。
+                let mut point = POINT::default();
+                let _ = GetCursorPos(&mut point);
+                let mut window_rect = RECT::default();
+                let _ = GetWindowRect(hwnd, &mut window_rect);
+                if point.y - window_rect.top < 44 {
+                    let _ = SendMessageW(
+                        hwnd,
+                        WM_NCLBUTTONDOWN,
+                        Some(WPARAM(HTCAPTION as usize)),
+                        Some(LPARAM(0)),
+                    );
+                }
+                LRESULT(0)
+            }
+            WM_LBUTTONUP => {
+                let ptr = state_ptr(hwnd);
+                if !ptr.is_null() {
+                    let st = &mut *ptr;
+                    let mut point = POINT::default();
+                    let _ = GetCursorPos(&mut point);
+                    let mut window_rect = RECT::default();
+                    let _ = GetWindowRect(hwnd, &mut window_rect);
+                    point.x -= window_rect.left;
+                    point.y -= window_rect.top;
+                    if let Some((_, event)) = st.hits.iter().find(|(rect, _)| {
+                        point.x >= rect.left
+                            && point.x < rect.right
+                            && point.y >= rect.top
+                            && point.y < rect.bottom
+                    }) {
+                        push_event(event.clone());
+                    }
+                }
+                LRESULT(0)
             }
             WM_DESTROY => {
                 let ptr = state_ptr(hwnd);
@@ -370,6 +579,7 @@ pub fn show(panel: Panel) {
             panel,
             scroll: 0,
             max_scroll: 0,
+            hits: Vec::new(),
         }));
         let cls = wide(CLASS_NAME);
         let title = wide("KeyFlux");
@@ -428,12 +638,16 @@ pub fn show(panel: Panel) {
 }
 
 /// 一个待显示的面板。
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Panel {
+    /// 所属插件；Lua 旧面板为空。
+    pub plugin_id: String,
     /// 标题（单行，超出截断）。
     pub title: String,
-    /// 正文（多行，自动换行，可滚动）。
+    /// 旧版纯文本正文（Lua 兼容；nodes 非空时忽略）。
     pub body: String,
+    /// 通用节点树（Rust 插件 / 新版面板）。
+    pub nodes: Vec<PanelNode>,
 }
 
 /// 待显示面板队列上限。
@@ -476,14 +690,38 @@ mod tests {
         let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let _ = take();
         push(Panel {
+            plugin_id: String::new(),
             title: "T".into(),
             body: "B".into(),
+            nodes: Vec::new(),
         });
         let got = take();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].title, "T");
         assert_eq!(got[0].body, "B");
         assert!(take().is_empty());
+    }
+
+    /// 面板事件队列：按钮/列表点击必须能完整往返。
+    #[test]
+    fn panel_events_roundtrip() {
+        let _g = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _ = take_events();
+        push_event(PanelEvent {
+            plugin_id: "p".into(),
+            title: "T".into(),
+            kind: PanelEventKind::Button("ok".into()),
+        });
+        push_event(PanelEvent {
+            plugin_id: "p".into(),
+            title: "T".into(),
+            kind: PanelEventKind::List(2),
+        });
+        let got = take_events();
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].kind, PanelEventKind::Button("ok".into()));
+        assert_eq!(got[1].kind, PanelEventKind::List(2));
+        assert!(take_events().is_empty());
     }
 
     /// 队列满时应**丢最旧的**，保留最新的。
@@ -493,8 +731,10 @@ mod tests {
         let _ = take();
         for i in 0..(MAX_PENDING + 2) {
             push(Panel {
+                plugin_id: String::new(),
                 title: format!("t{i}"),
                 body: String::new(),
+                nodes: Vec::new(),
             });
         }
         let got = take();

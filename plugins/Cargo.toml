@@ -1,0 +1,3 @@
+[workspace]
+members = ["examples/hello_rust"]
+resolver = "2"

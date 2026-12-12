@@ -1,0 +1,13 @@
+[package]
+name = "kf-plugin-hello-rust"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.98"
+publish = false
+
+[[bin]]
+name = "hello_rust"
+path = "src/main.rs"
+
+[dependencies]
+kf-plugin-sdk = { path = "../../../kf-plugin-sdk" }

@@ -28,7 +28,7 @@ permissions:
 jobs:
   build:
     runs-on: windows-latest
-    timeout-minutes: 40
+    timeout-minutes: 60
     defaults:
       run:
         shell: bash
@@ -111,6 +111,9 @@ jobs:
 
       - name: Verify deploy legs (built == staged, and the legs differ)
         run: make verify-deploy
+
+      - name: Build Rust plugins (bundled)
+        run: make rust-plugins
 
       - name: Stamp version into sample config
         working-directory: bin

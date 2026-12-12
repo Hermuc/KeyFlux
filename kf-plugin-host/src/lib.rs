@@ -1,0 +1,418 @@
+//! KeyFlux 插件宿主的进程监督骨架。
+//!
+//! P0 只实现 stdio 进程、握手、请求/响应和基本日志；
+//! Windows Job Object、受限令牌、AppContainer、超时 kill 在 P1/P2 补齐。
+//! 这里刻意不依赖 kf-engine：宿主通过 HostApi trait 与引擎能力解耦。
+
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::time::Duration;
+
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
+#[cfg(windows)]
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
+#[cfg(windows)]
+use windows::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
+    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+};
+
+use kf_plugin_protocol::{
+    write_frame, HelloParams, HelloResult, RpcRequest, RpcResponse, PROTOCOL_VERSION,
+};
+use serde_json::Value;
+
+#[derive(Debug)]
+pub enum HostError {
+    Spawn(String),
+    Io(String),
+    Timeout(String),
+    Protocol(String),
+    Rpc { code: i64, message: String },
+}
+
+impl std::fmt::Display for HostError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Spawn(e) => write!(f, "spawn failed: {e}"),
+            Self::Io(e) => write!(f, "io: {e}"),
+            Self::Timeout(e) => write!(f, "timeout: {e}"),
+            Self::Protocol(e) => write!(f, "protocol: {e}"),
+            Self::Rpc { code, message } => write!(f, "rpc {code}: {message}"),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct PluginSpec {
+    pub id: String,
+    pub exe: std::path::PathBuf,
+    pub args: Vec<String>,
+    pub timeout: Duration,
+    /// 已解析的权限字符串；HostApi 实现据此做二次校验。
+    pub permissions: Vec<String>,
+}
+
+/// 插件 -> 宿主的反向能力通道。
+///
+/// 实现方负责权限校验并把结果返给插件；未实现的宿主用 NoopHostApi。
+pub trait HostApi: Send + Sync {
+    fn call(
+        &self,
+        plugin_id: &str,
+        permissions: &[String],
+        method: &str,
+        params: Value,
+    ) -> Result<Value, HostError>;
+}
+
+pub struct NoopHostApi;
+
+impl HostApi for NoopHostApi {
+    fn call(
+        &self,
+        _plugin_id: &str,
+        _permissions: &[String],
+        _method: &str,
+        _params: Value,
+    ) -> Result<Value, HostError> {
+        Err(HostError::Rpc {
+            code: -32004,
+            message: "host api unavailable".to_string(),
+        })
+    }
+}
+
+impl PluginSpec {
+    pub fn new(id: impl Into<String>, exe: impl Into<std::path::PathBuf>) -> Self {
+        Self {
+            id: id.into(),
+            exe: exe.into(),
+            args: Vec::new(),
+            timeout: Duration::from_secs(5),
+            permissions: Vec::new(),
+        }
+    }
+}
+
+struct PluginProcess {
+    child: Child,
+    stdin: ChildStdin,
+    stdout_rx: Receiver<String>,
+    next_id: u64,
+    timeout: Duration,
+    plugin_id: String,
+    permissions: Vec<String>,
+    host_api: Arc<dyn HostApi>,
+    #[cfg(windows)]
+    job: Option<HANDLE>,
+}
+
+impl Drop for PluginProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        #[cfg(windows)]
+        if let Some(job) = self.job.take() {
+            unsafe {
+                let _ = CloseHandle(job);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+fn create_job() -> Result<HANDLE, HostError> {
+    let job = unsafe { CreateJobObjectW(None, None) }
+        .map_err(|e| HostError::Spawn(format!("CreateJobObjectW: {e}")))?;
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
+    if let Err(e) = unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const _,
+            size,
+        )
+    } {
+        unsafe {
+            let _ = CloseHandle(job);
+        }
+        return Err(HostError::Spawn(format!("SetInformationJobObject: {e}")));
+    }
+    Ok(job)
+}
+
+impl PluginProcess {
+    fn spawn(spec: &PluginSpec, host_api: Arc<dyn HostApi>) -> Result<Self, HostError> {
+        #[cfg(windows)]
+        let job = create_job()?;
+
+        let mut command = Command::new(&spec.exe);
+        command
+            .args(&spec.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+        }
+        let mut child = match command.spawn() {
+            Ok(child) => child,
+            Err(e) => {
+                #[cfg(windows)]
+                unsafe {
+                    let _ = CloseHandle(job);
+                }
+                return Err(HostError::Spawn(format!("{}: {e}", spec.exe.display())));
+            }
+        };
+
+        #[cfg(windows)]
+        {
+            let process = HANDLE(child.as_raw_handle() as _);
+            if let Err(e) = unsafe { AssignProcessToJobObject(job, process) } {
+                let _ = child.kill();
+                let _ = child.wait();
+                unsafe {
+                    let _ = CloseHandle(job);
+                }
+                return Err(HostError::Spawn(format!("AssignProcessToJobObject: {e}")));
+            }
+        }
+
+        let stdin = child
+            .stdin
+            .take()
+            .ok_or_else(|| HostError::Spawn("stdin unavailable".to_string()))?;
+        let stdout = child
+            .stdout
+            .take()
+            .ok_or_else(|| HostError::Spawn("stdout unavailable".to_string()))?;
+        let stderr = child
+            .stderr
+            .take()
+            .ok_or_else(|| HostError::Spawn("stderr unavailable".to_string()))?;
+
+        let (tx, rx): (Sender<String>, Receiver<String>) = mpsc::channel();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                eprintln!("[plugin] {line}");
+            }
+        });
+
+        Ok(Self {
+            child,
+            stdin,
+            stdout_rx: rx,
+            next_id: 1,
+            timeout: spec.timeout,
+            plugin_id: spec.id.clone(),
+            permissions: spec.permissions.clone(),
+            host_api,
+            #[cfg(windows)]
+            job: Some(job),
+        })
+    }
+
+    fn request(&mut self, method: &str, params: Value) -> Result<Value, HostError> {
+        let id = format!("{}", self.next_id);
+        self.next_id += 1;
+        let req = RpcRequest::new(id.clone(), method, params);
+        write_frame(&mut self.stdin, &req).map_err(|e| HostError::Io(e.to_string()))?;
+
+        loop {
+            let line = self
+                .stdout_rx
+                .recv_timeout(self.timeout)
+                .map_err(|_| HostError::Timeout(format!("timeout waiting {method}")))?;
+            let value: Value = serde_json::from_str(&line)
+                .map_err(|e| HostError::Protocol(format!("invalid json: {e}")))?;
+            // 插件主动发来的 host.* 请求：先应答，再继续等自己的响应。
+            let host_method = value
+                .get("method")
+                .and_then(|v| v.as_str())
+                .map(str::to_string);
+            if let Some(host_method) = host_method {
+                let req: RpcRequest = serde_json::from_value(value)
+                    .map_err(|e| HostError::Protocol(format!("bad host request: {e}")))?;
+                let response = match self.host_api.call(
+                    &self.plugin_id,
+                    &self.permissions,
+                    &host_method,
+                    req.params,
+                ) {
+                    Ok(result) => RpcResponse::result(req.id, result),
+                    Err(HostError::Rpc { code, message }) => {
+                        RpcResponse::error(req.id, code, message)
+                    }
+                    Err(error) => RpcResponse::error(req.id, -32004, error.to_string()),
+                };
+                write_frame(&mut self.stdin, &response)
+                    .map_err(|e| HostError::Io(e.to_string()))?;
+                continue;
+            }
+            let resp: RpcResponse = serde_json::from_value(value)
+                .map_err(|e| HostError::Protocol(format!("invalid response: {e}")))?;
+            if resp.id != id {
+                continue;
+            }
+            if let Some(err) = resp.error {
+                return Err(HostError::Rpc {
+                    code: err.code,
+                    message: err.message,
+                });
+            }
+            return Ok(resp.result.unwrap_or(Value::Null));
+        }
+    }
+
+    fn handshake(&mut self, spec: &PluginSpec) -> Result<(), HostError> {
+        let params = HelloParams {
+            protocol: PROTOCOL_VERSION,
+            host: "KeyFlux/0.1.0".to_string(),
+            locale: "zh-CN".to_string(),
+        };
+        let result = self.request("plugin.hello", serde_json::to_value(params).unwrap())?;
+        let hello: HelloResult = serde_json::from_value(result)
+            .map_err(|e| HostError::Protocol(format!("bad hello result: {e}")))?;
+        if hello.protocol != PROTOCOL_VERSION {
+            return Err(HostError::Protocol(format!(
+                "protocol mismatch: plugin={} host={}",
+                hello.protocol, PROTOCOL_VERSION
+            )));
+        }
+        let _ = self.request("plugin.init", serde_json::json!({ "pluginId": spec.id }))?;
+        Ok(())
+    }
+}
+
+/// 一个极简的宿主监督器：按 id 管理插件进程。
+pub struct PluginSupervisor {
+    specs: HashMap<String, PluginSpec>,
+    processes: HashMap<String, PluginProcess>,
+    host_api: Arc<dyn HostApi>,
+}
+
+impl Default for PluginSupervisor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PluginSupervisor {
+    pub fn new() -> Self {
+        Self {
+            specs: HashMap::new(),
+            processes: HashMap::new(),
+            host_api: Arc::new(NoopHostApi),
+        }
+    }
+
+    /// 注入宿主能力实现（kf-engine 在启动时调用）。
+    pub fn with_host_api(host_api: Arc<dyn HostApi>) -> Self {
+        Self {
+            specs: HashMap::new(),
+            processes: HashMap::new(),
+            host_api,
+        }
+    }
+
+    pub fn register(&mut self, spec: PluginSpec) {
+        self.specs.insert(spec.id.clone(), spec);
+    }
+
+    pub fn is_running(&self, id: &str) -> bool {
+        self.processes.contains_key(id)
+    }
+
+    pub fn ensure_started(&mut self, id: &str) -> Result<(), HostError> {
+        if self.processes.contains_key(id) {
+            return Ok(());
+        }
+        let spec = self
+            .specs
+            .get(id)
+            .cloned()
+            .ok_or_else(|| HostError::Spawn(format!("unknown plugin: {id}")))?;
+        let mut process = PluginProcess::spawn(&spec, Arc::clone(&self.host_api))?;
+        process.handshake(&spec)?;
+        self.processes.insert(id.to_string(), process);
+        Ok(())
+    }
+
+    pub fn call(&mut self, id: &str, method: &str, params: Value) -> Result<Value, HostError> {
+        self.ensure_started(id)?;
+        let result = {
+            let process = self
+                .processes
+                .get_mut(id)
+                .ok_or_else(|| HostError::Spawn(format!("unknown plugin: {id}")))?;
+            process.request(method, params)
+        };
+        if let Err(HostError::Timeout(_)) = &result {
+            self.stop(id);
+        }
+        result
+    }
+
+    pub fn call_action(&mut self, id: &str, action_id: &str) -> Result<(), HostError> {
+        self.call(
+            id,
+            "plugin.action",
+            serde_json::json!({ "action_id": action_id }),
+        )
+        .map(|_| ())
+    }
+
+    pub fn send_event(&mut self, id: &str, event: Value) -> Result<(), HostError> {
+        self.call(id, "plugin.event", event).map(|_| ())
+    }
+
+    pub fn stop(&mut self, id: &str) {
+        if let Some(mut process) = self.processes.remove(id) {
+            // 直接 kill：stop 通常发生在超时/崩溃路径，不能再等一个可能挂死的 RPC。
+            let _ = process.child.kill();
+            let _ = process.child.wait();
+        }
+    }
+
+    pub fn shutdown_all(&mut self) {
+        let ids: Vec<String> = self.processes.keys().cloned().collect();
+        for id in ids {
+            self.stop(&id);
+        }
+    }
+}
+
+impl Drop for PluginSupervisor {
+    fn drop(&mut self) {
+        self.shutdown_all();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spec_defaults() {
+        let spec = PluginSpec::new("hello", "hello.exe");
+        assert_eq!(spec.timeout, Duration::from_secs(5));
+    }
+}

@@ -73,7 +73,10 @@ mod audio;
 mod boxlifecycle;
 mod brightness;
 mod brightnesspanel;
+mod builtinquery;
+mod calculator;
 mod clipcmd;
+mod clippolicy;
 mod clipstore;
 mod clipwatch;
 mod clipwin;
@@ -191,15 +194,17 @@ mod hooklog;
 mod hosts;
 mod httphost;
 mod keychar;
-mod luahost;
+
 mod menusurface;
 mod mousetip;
 mod msgwin;
 mod paniclog;
 mod pathresolve;
+mod pluginai;
 mod pluginchan;
 mod pluginhost;
 mod pluginpanel;
+mod pluginwatch;
 mod previewwin;
 mod quickswitchoverlay;
 mod quickswitchpoll;
@@ -210,8 +215,10 @@ mod searchbridge;
 mod selectionhost;
 mod selftest;
 mod subcommands;
+mod suggest;
 mod tiptqueue;
 mod translatehost;
+mod translateplugin;
 mod translatewin;
 
 pub mod abbrbox;
@@ -2632,6 +2639,9 @@ fn main() {
         .parent()
         .map(|p| p.join("plugin-settings.json"))
         .unwrap_or_else(|| std::path::PathBuf::from("plugin-settings.json"));
+    crate::builtinquery::init(settings_path.clone());
+    crate::clippolicy::init(settings_path.clone());
+    crate::translateplugin::init(settings_path.clone());
     // ── Everything 搜索通道：**引擎自己**兜底
     //
     // 🔴 必须在插件加载**之前**做（见 `ensure_esearch_channel` 的文档）：
@@ -2731,7 +2741,12 @@ fn main() {
 
     // 🔴 目录要交给宿主：插件动作要读写自己的数据文件（如 history.tsv），
     //    而 `run_entry` 只有 `ApiView`（权限信息），拿不到路径。
+    let host_api = std::sync::Arc::new(pluginai::EngineHostApi::new(
+        plugins_dir.clone(),
+        settings_path.clone(),
+    ));
     let mut plugin_host = pluginhost::EnginePluginHost::new()
+        .with_host_api(host_api)
         .with_plugins_dir(plugins_dir.clone())
         .with_settings_path(settings_path.clone());
     // 插件动作调用通道：`run_action_by_id` 发请求，主循环执行。
@@ -2803,9 +2818,29 @@ fn main() {
     // 彼此不知情，修一处就被另一处抢先 —— 这就是那个 bug 修了六轮的根因。
     // 现在全部收进 `boxlifecycle::decide`，主循环只喂输入、执行动作。
     let mut box_life = boxlifecycle::BoxLifecycle::new();
+    // 插件热重载：每 2 秒扫描一次插件目录的 .lua / plugin.json 指纹。
+    // 用户在面板/资源管理器里改完插件，不必重启整个引擎。
+    let mut plugin_watch = pluginwatch::PluginWatch::new(plugins_dir.clone());
     // 动作线程请求开启缩写会话时置位（钩子回调不能直接动命令框）
     // 会话由 EnterCapslockAbbr 触发，见下方主循环。
     while win_impl::running() {
+        // ── 插件热重载
+        //
+        // 🔴 必须重建 PluginManager：register 是「先到者胜」，
+        //    不清空的话同名插件永远被拒，热重载等于没发生。
+        // 扫描由 PluginWatch 内部节流到 2 秒一次，主循环每轮只做一次
+        // Instant::elapsed 判断，5ms 预算不受影响。
+        if plugin_watch.take_changed() {
+            plugin_mgr = kf_core::pluginmgr::PluginManager::new();
+            let report =
+                pluginhost::load_all(&plugins_dir, &mut plugin_mgr, &mut plugin_host, &mut events);
+            println!("  [plugin] 检测到插件变更，已重载: {}", report.summary());
+            crate::hooklog::push(format!("    · [plugin] 热重载: {}", report.summary()));
+            for (id, why) in &report.failed {
+                crate::hooklog::push(format!("    · [plugin] 热重载失败 [{id}]: {why}"));
+            }
+        }
+
         // ── 钩子回调攒下的诊断行
         //
         // 🔴 回调里不能 println!（会超 LowLevelHooksTimeout，按键延迟数秒），
@@ -2887,9 +2922,10 @@ fn main() {
         //
         // 🔴 `clip_ok` 之外还要看 `clipstore::is_recording()`：
         //    「插件化」的判据是禁用插件后功能**真的消失**。如果引擎无条件记录，
-        //    禁用 `clipboard` 插件后历史仍在增长 —— 那只是换了个 UI，不是插件化。
-        //    开关由插件在加载时打开（`kf.clipboard.set_recording(true)`），
-        //    默认关闭（fail-closed：没有插件就不记录）。
+        //    没有插件开启收录时历史仍会增长 —— 那只是换了个 UI，不是插件化。
+        //    开关由能力调用方打开（`kf.clipboard.set_recording(true)`），
+        //    默认关闭（fail-closed：没有插件/调用方就不记录）。
+        //    2026-12-12：clipboard 插件已移除，因此当前默认不记录。
         if clip_ok && clipstore::is_recording() {
             // 第一步：读 + 过滤 + 问插件（无锁、可调 Lua）
             let decision =
@@ -3062,24 +3098,6 @@ fn main() {
                     format!("  ✗ 插件动作 [{pid}:{aid}] 失败（详见 plugin_error）")
                 });
             }
-        }
-
-        // ── Lua 插件排队的按键（H-1 落地）
-        //
-        // 🔴 kf.send.keys 只把按键写进队列，绝不就地注入。原因：Lua 动作
-        //    就在主循环里执行，而 hook_and_main_loop_never_inject_input_inline
-        //    静态禁止主循环体出现 SendInput / tap_vk。真正发键必须交给
-        //    动作队列走既有执行通道（含权限门控）。
-        //
-        // 🔴 上限同动作队列：插件写错不该让单轮卡死。
-        const MAX_LUA_SENDS: usize = 8;
-        let mut sn = 0;
-        while sn < MAX_LUA_SENDS {
-            let Some(keys) = plugin_host.take_lua_send() else {
-                break;
-            };
-            sn += 1;
-            println!("  ▶ Lua send.keys: {keys:?}");
         }
 
         // ── 缩写会话的开启/关闭请求
@@ -4125,15 +4143,25 @@ fn main() {
         //    （取词至少 10ms），所以 drain 拿到的一定是更早的结果。
         //    反过来写会让新请求的结果延迟一轮。
         let _ = crate::selectionhost::pump_requests();
-        let _ = crate::luahost::drain_capture_results();
         let _ = crate::httphost::pump_requests();
-        let _ = crate::luahost::drain_http_results();
-        // 翻译窗口的重译请求：用户在原文框按回车 → 窗口线程把请求排进队列 →
-        // 这里在**主线程**调 Lua 回调（Lua 状态不是 Send，窗口线程不能碰）。
-        let _ = crate::luahost::drain_translate_retries();
         // 插件面板：取走排队的面板并开独立窗口显示。
         for panel in crate::pluginpanel::take() {
             crate::pluginpanel::show(panel);
+        }
+        // 面板点击事件：转发给对应外部插件（plugin_id 为空的是 Lua 旧面板）。
+        for event in crate::pluginpanel::take_events() {
+            let kind = match &event.kind {
+                crate::pluginpanel::PanelEventKind::Button(id) => {
+                    serde_json::json!({ "type": "button", "id": id })
+                }
+                crate::pluginpanel::PanelEventKind::List(index) => {
+                    serde_json::json!({ "type": "list", "index": index })
+                }
+            };
+            plugin_host.send_panel_event(
+                &event.plugin_id,
+                serde_json::json!({ "title": event.title, "kind": kind }),
+            );
         }
         // 选中项变化 → 插件 on_select（延迟派发，见 esearchcmd::mark_select_pending）。
         crate::esearchcmd::pump_pending_select();
@@ -5124,66 +5152,10 @@ fn pump_messages_once() {
     }
 }
 
-fn run_lua_script(path: &str) -> i32 {
-    let src = match std::fs::read_to_string(path) {
-        Ok(s) => s,
-        Err(e) => {
-            eprintln!("--lua-run: 读不到 {path}: {e}");
-            return 1;
-        }
-    };
-
-    // 打开剪贴板历史（与主循环同一份存储）。
-    let data_dir = {
-        let mut p = std::env::current_exe().unwrap_or_default();
-        p.pop();
-        p.push("data");
-        p
-    };
-    let _ = std::fs::create_dir_all(&data_dir);
-    match kf_core::clipboard_history::store::ClipStore::open(data_dir.join("clipboard")) {
-        Ok(store) => clipstore::install(store),
-        Err(e) => {
-            eprintln!("--lua-run: 打开剪贴板存储失败: {e}");
-            return 1;
-        }
-    }
-
-    // 写到一个临时文件：run_script 需要路径（它用文件名做报错定位）。
-    let tmp = std::env::temp_dir().join("kf-lua-run.lua");
-    if let Err(e) = std::fs::write(&tmp, &src) {
-        eprintln!("--lua-run: 写临时脚本失败: {e}");
-        return 1;
-    }
-
-    if !clipstore::is_installed() {
-        eprintln!("--lua-run: 剪贴板存储未安装，kf.clipboard.* 将全部返回空");
-    }
-
-    let host = match luahost::LuaHost::with_settings_path(
-        luahost::DEFAULT_MAX_INSTRUCTIONS,
-        luahost::DEFAULT_MAX_MEMORY,
-        std::path::PathBuf::new(),
-    ) {
-        Ok(h) => h,
-        Err(e) => {
-            eprintln!("--lua-run: 建立 Lua 环境失败: {e}");
-            return 1;
-        }
-    };
-
-    // 开发工具：给全权限（生产路径由 plugin.json 的 permissions 决定）。
-    let view = kf_core::apibridge::ApiView::new(&kf_core::apibridge::Permission::ALL, "lua-run");
-    match host.run_script("lua-run", &tmp, &view) {
-        Ok(_) => {
-            println!("--lua-run: 脚本执行完成");
-            0
-        }
-        Err(e) => {
-            eprintln!("--lua-run: 脚本出错: {e}");
-            1
-        }
-    }
+/// `--lua-run` 已移除：Lua 运行时在 2026-12-12 删除，插件改用 builtin/exe 入口。
+fn run_lua_script(_path: &str) -> i32 {
+    eprintln!("--lua-run: Lua 运行时已移除，该开发命令不再可用");
+    1
 }
 
 #[cfg(not(windows))]

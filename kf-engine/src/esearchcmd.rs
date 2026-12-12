@@ -125,9 +125,9 @@ pub(crate) fn esearch_begin() {
     //
     //   引擎由计划任务 `RunLevel=Highest` 启动，所以这是提权执行。
     //   「打完字立刻回车」是常见操作模式，窗口覆盖整个打字过程。
-    crate::luahost::clear_suggest_actions();
-    crate::luahost::clear_suggest_rows();
-    crate::luahost::clear_suggest_claimed();
+    crate::suggest::clear_actions();
+    crate::suggest::clear_rows();
+    crate::suggest::clear_claimed();
     SUGGEST_CLAIMED.store(false, std::sync::atomic::Ordering::SeqCst);
     QUERIED_THIS_TEXT.store(false, std::sync::atomic::Ordering::Relaxed);
 
@@ -164,9 +164,9 @@ pub(crate) fn esearch_end() {
     // 🔴 会话结束就清动作表与认领标志（理由见 esearch_begin 的注释）：
     //   残留动作会在下一次会话的「打字中途回车」时以管理员权限执行。
     //   在**结束**时也清是双保险 —— 引擎重启路径不走 esearch_begin。
-    crate::luahost::clear_suggest_actions();
-    crate::luahost::clear_suggest_rows();
-    crate::luahost::clear_suggest_claimed();
+    crate::suggest::clear_actions();
+    crate::suggest::clear_rows();
+    crate::suggest::clear_claimed();
     SUGGEST_CLAIMED.store(false, std::sync::atomic::Ordering::SeqCst);
     QUERIED_THIS_TEXT.store(false, std::sync::atomic::Ordering::Relaxed);
     let _ = crate::commandbox::post(crate::commandbox::APP_RESULTS_CLEAR, 0, 0);
@@ -286,59 +286,11 @@ pub(crate) fn debug_result_count() -> usize {
 ///
 /// 正确语义：只要**有插件注册了 on_select** 就派发。
 /// 内置结果在 `ESEARCH_HITS` 里带着完整 `path`，正好是预览需要的。
+/// 选中变化通知（原 Lua on_select 派发；Lua 运行时已移除，2026-12-12）。
+///
+/// 预览窗由 preview 模块独立驱动，不依赖这里，因此保留签名但不再派发。
 pub(crate) fn esearch_dispatch_select(index: usize) {
-    if !crate::luahost::has_select_callback() {
-        return;
-    }
-    // 一次性诊断：确认主循环线程能拿到 Lua 宿主（thread_local 跨线程会失配）。
-    {
-        use std::sync::atomic::{AtomicBool, Ordering};
-        static LOGGED: AtomicBool = AtomicBool::new(false);
-        if !LOGGED.swap(true, Ordering::Relaxed) {
-            crate::hooklog::push(format!(
-                "  · [preview] 首次派发选中 index={index}，宿主可用={}",
-                crate::luahost::current().is_some()
-            ));
-        }
-    }
-
-    // 🔴 数据来源分两路（2026-12-06 自查修正）
-    //
-    // # 原来的缺陷
-    //
-    // 第一版只从 `ESEARCH_HITS` 取。但插件认领候选时（`esearchcmd.rs:818`）
-    // 内置查询**根本没跑**，`ESEARCH_HITS` 是上一轮的旧命中，而 `set_results(n)`
-    // 已把选中范围改成**插件候选数** —— 索引错位。
-    //
-    // 实测后果：插件 5 条候选 + 旧命中 2 条时，按 ↓ 到第 3 条取不到数据，
-    // 预览窗空白。
-    //
-    // # 现在
-    //
-    // 先问插件候选表（`suggest_row`），取不到才回落内置命中表。
-    // 两者互斥：`SUGGEST_CLAIMED` 时只有插件表有数据，否则只有命中表有。
-    let (title, subtitle, path, is_folder) = if let Some(row) = crate::luahost::suggest_row(index) {
-        (row.title, row.subtitle, row.path, row.is_folder)
-    } else {
-        // 回落：内置 Everything 查询的命中。
-        // 取快照时锁 HITS 即可（不需要 SESSION：index 已由调用方给出）。
-        let hit = {
-            let hits = ESEARCH_HITS.lock().ok();
-            hits.and_then(|h| h.get(index).cloned())
-        };
-        match hit {
-            Some(h) => (h.name, h.path.clone(), h.path, h.is_folder),
-            None => (String::new(), String::new(), String::new(), false),
-        }
-    };
-    crate::hooklog::push(format!(
-        "  · [preview] 派发 index={index} title={title:?} path={path:?} is_folder={is_folder}"
-    ));
-    if let Some(err) =
-        crate::luahost::fire_select_callback(index as i32, &title, &subtitle, &path, is_folder)
-    {
-        crate::hooklog::push(format!("    · [lua err] on_select: {err}"));
-    }
+    let _ = index;
 }
 
 /// 「待派发选中变化」标志（下标，-2 = 无待派发）。
@@ -354,6 +306,7 @@ pub(crate) fn esearch_dispatch_select(index: usize) {
 static PENDING_SELECT: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-2);
 
 /// 标记「待派发选中变化」（可在 Lua 回调里安全调用）。
+#[allow(dead_code)] // on_select 派发已随 Lua 移除
 pub(crate) fn mark_select_pending(index: usize) {
     PENDING_SELECT.store(index as i32, std::sync::atomic::Ordering::Relaxed);
 }
@@ -368,15 +321,8 @@ pub(crate) fn pump_pending_select() {
     }
 }
 
-/// 通知插件「选中被清空」（列表空了 / 会话结束）。
-pub(crate) fn esearch_dispatch_select_none() {
-    if !crate::luahost::has_select_callback() {
-        return;
-    }
-    if let Some(err) = crate::luahost::fire_select_callback(-1, "", "", "", false) {
-        crate::hooklog::push(format!("    · [lua err] on_select: {err}"));
-    }
-}
+/// 通知选中被清空（原 Lua on_select；Lua 运行时已移除）。
+pub(crate) fn esearch_dispatch_select_none() {}
 
 /// 处理命令框的 `0x409` 回推（ESE-12）。
 ///
@@ -453,11 +399,9 @@ pub(crate) fn esearch_handle_notify(row: usize, kind: i32) {
             // 🔴 必须先 drop(g) 再派发：回调进 Lua 会去拿同一把锁。
             drop(g);
             crate::hooklog::push(format!(
-                "  · [preview] 悬浮回推到达 row={row} idx={idx} moved={moved} sel={now_sel} hits={} rc={} has_cb={} host={}",
+                "  · [preview] 悬浮回推到达 row={row} idx={idx} moved={moved} sel={now_sel} hits={} rc={}",
                 ESEARCH_HITS.lock().map(|h| h.len()).unwrap_or(0),
                 debug_result_count(),
-                crate::luahost::has_select_callback(),
-                crate::luahost::current().is_some()
             ));
             if moved {
                 esearch_dispatch_select(now_sel);
@@ -748,13 +692,20 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
     //
     // 候选行同理：不清的话，插件这轮没 show 时 `on_select` 会拿到
     // 上一轮的路径，预览窗显示**已经不在列表里**的文件。
-    crate::luahost::clear_suggest_actions();
-    crate::luahost::clear_suggest_rows();
-    crate::luahost::clear_suggest_claimed();
-    if let Some(err) = crate::luahost::fire_query_callback(&text) {
-        crate::hooklog::push(format!("    · [lua] on_query 失败: {err}"));
+    crate::suggest::clear_actions();
+    crate::suggest::clear_rows();
+    crate::suggest::clear_claimed();
+    // 内置 Rust 查询 provider（当前 winsettings）优先；命中即认领本轮。
+    if crate::builtinquery::try_query(&text) {
+        let n = crate::suggest::action_count();
+        if let Some(s) = g.as_mut() {
+            s.set_results(n);
+        }
+        SUGGEST_CLAIMED.store(true, std::sync::atomic::Ordering::Relaxed);
+        drop(g);
+        return;
     }
-    if crate::luahost::take_suggest_claimed() {
+    if crate::suggest::take_claimed() {
         // 插件已产出候选：本轮不走内置 Everything。
         // 检索词仍已由 on_query_synced 记下，用户继续打字会重新判定。
         //
@@ -762,7 +713,7 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
         //   认领时内置查询根本没跑，result_count 还是上一轮的（全新会话是 0），
         //   于是按 ↓ 时 move_selection 不动、鼠标点选被越界保护丢弃 ——
         //   用户看到候选却既不能移动也不能点。
-        let n = crate::luahost::suggest_action_count();
+        let n = crate::suggest::action_count();
         if let Some(s) = g.as_mut() {
             s.set_results(n);
         }
@@ -1360,8 +1311,8 @@ pub(crate) fn esearch_open_selected_as(mode: crate::esearchopen::OpenMode) {
     //
     // 取走即清空（`take_suggest_action` 内部清表）—— 否则下一次打开
     // 真实文件会误用上一次的残留动作。
-    if let Some(action) = crate::luahost::take_suggest_action(sel) {
-        use crate::luahost::SuggestAction;
+    if let Some(action) = crate::suggest::take_action(sel) {
+        use crate::suggest::SuggestAction;
         let ok = match action {
             SuggestAction::Copy(text) => {
                 let r = crate::winexec::write_clipboard_text(&text);

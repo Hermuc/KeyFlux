@@ -448,12 +448,9 @@ pub fn poll_and_decide(max_bytes: usize, collect_sensitive: bool) -> Option<Clip
     //
     // 为什么失败时按 Accept（见 fire_policy_callback 的注释）：
     // 插件报错不该导致「用户复制的东西记不下来」。
-    let policy = if crate::luahost::has_policy_callback() {
-        crate::luahost::fire_policy_callback(&snap.text, snap.source.as_deref())
-    } else {
-        crate::luahost::ClipPolicy::Accept
-    };
-    if let crate::luahost::ClipPolicy::Reject(reason) = &policy {
+    // 内置 Rust 策略（clip_policy 已迁移）；不再走 Lua 回调。
+    let policy = crate::clippolicy::evaluate(&snap.text, snap.source.as_deref());
+    if let crate::suggest::ClipPolicy::Reject(reason) = &policy {
         crate::hooklog::push(format!("    · [clip] 插件策略拒绝入库：{reason}"));
         // 🔴 被插件拒绝也要推进序号。
         //
@@ -467,7 +464,7 @@ pub fn poll_and_decide(max_bytes: usize, collect_sensitive: bool) -> Option<Clip
 
     // 分组信息当前只做记录：存储层没有 group 字段（见 ClipDecision::group）。
     let group = match &policy {
-        crate::luahost::ClipPolicy::AcceptWithGroup(g) => Some(g.clone()),
+        crate::suggest::ClipPolicy::AcceptWithGroup(g) => Some(g.clone()),
         _ => None,
     };
     Some(ClipDecision { snap, group })

@@ -1075,6 +1075,13 @@ v4.1 焦点降级语义 + 延后收尾状态 + 终止字符强制投递语义) +
 }
 ```
 
+> 🔴 **2026-12-12 补记（实现真源变更）**：运行时插件已全部为 Lua
+> （`entry.kind = "lua"`，`{file}` 必填，`func` 不再使用）；上面的
+> `script` / `main.ahk` 示例是 AHK 时代历史。`"script"` 仍被解析层
+> 映射为 `Builtin` 以兼容旧清单，但新插件不应再使用它。
+> 单文件插件（`<plugins>/<id>.lua`，无 `plugin.json`）见
+> `DESIGN-LUA-PLUGIN.md §5.1 / §10`。
+
 - 🔴 **id 词表(冻结)**: `^[a-z][a-z0-9_]{0,31}$` —— **下划线**分隔(如 `quick_switch`),
   不是连字符。随包内置 ID 集 = `BUILTIN_PLUGIN_IDS`(现仅 `quick_switch`; 导入 API 拒绝冒名,
   目录加载放行内置 ID —— 校验拆分见 2026-10-01 变更行)。

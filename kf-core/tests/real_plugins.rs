@@ -46,11 +46,12 @@ fn everything_search_parses_from_the_real_file() {
     let p = parse_manifest(&text, &dir).expect("真实清单应能解析");
 
     assert_eq!(p.manifest.id, "everything_search");
-    // 🔴 2026-12-01: 两个随包插件已全面转 Lua（AHK 源码已删）。
-    //    清单的 kind/file 随之变成 lua / main.lua，且不再有 func/late
-    //    —— 那是 AHK 的入口函数名与晚初始化钩子。
-    assert_eq!(p.entry_kind, "lua", "真实清单的 kind 是 lua");
-    assert_eq!(p.entry_file, "main.lua");
+    // 🔴 2026-12-12: 随包插件已切内置 Rust（kind = builtin + func）。
+    assert_eq!(p.entry_kind, "builtin", "真实清单的 kind 是 builtin");
+    assert_eq!(
+        p.manifest.entry.as_ref().map(|e| e.func.as_str()),
+        Some("EverythingSearchMain")
+    );
     assert_eq!(p.entry_late, "", "该插件没有 late");
     // 真实权限列表
     assert_eq!(p.manifest.permissions, vec!["selection", "run", "settings"]);
@@ -64,10 +65,13 @@ fn quick_switch_parses_from_the_real_file() {
     let p = parse_manifest(&text, &dir).expect("真实清单应能解析");
 
     assert_eq!(p.manifest.id, "quick_switch");
-    // 同上：转 Lua 后没有 func / late 字段。
-    assert_eq!(p.entry_kind, "lua");
-    assert_eq!(p.entry_file, "main.lua");
-    assert_eq!(p.entry_late, "", "lua 入口没有 late 钩子");
+    // 同上：内置 Rust 入口，有 func、没有 late 钩子。
+    assert_eq!(p.entry_kind, "builtin");
+    assert_eq!(
+        p.manifest.entry.as_ref().map(|e| e.func.as_str()),
+        Some("QuickSwitchMain")
+    );
+    assert_eq!(p.entry_late, "", "内置入口没有 late 钩子");
     assert_eq!(p.manifest.permissions, vec!["window", "settings"]);
 }
 

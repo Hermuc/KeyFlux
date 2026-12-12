@@ -4,7 +4,7 @@
 > 日期：2026-12-04
 > 形态：**引擎内建模块**（与 `quick_switch` 同级），**不经过 Lua 插件层**
 > 设计蓝本：[EcoPaste](https://github.com/EcoPasteHub/EcoPaste)（Apache-2.0，已浅克隆精读 11 个核心文件）
-> 取代：`docs/DESIGN-CLIPBOARD-PLUGIN.md`（Lua 插件版，已废弃）
+> 取代：旧 Lua 插件版已移除（2026-12-12）；本模块保留为引擎内建能力
 
 ## 实施状态（2026-12-04 更新）
 

@@ -8,7 +8,7 @@
 //! 用户导入的插件。退出码：0 = 成功（含无 config.json / config 不可读）；1 = 源缺失或 robocopy 失败。
 
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::util::{repo_root, robocopy_ok, run_robocopy};
 
@@ -65,21 +65,9 @@ pub fn run(args: &[String]) -> i32 {
     }
     // robocopy 退出码 0-7 为成功（位标志）；>= 8 为失败。
     for id in &ids {
-        let s = src.join(id);
-        let d = dst.join(id);
-        let src_s = s.to_string_lossy().into_owned();
-        let dst_s = d.to_string_lossy().into_owned();
-        let rc = run_robocopy(&[&src_s, &dst_s, "/E", "/NFL", "/NDL", "/NJH", "/NJS"]);
-        match rc {
-            Ok(code) if robocopy_ok(code) => {}
-            Ok(code) => {
-                eprintln!("[FAIL] robocopy {id} exit {code}");
-                return 1;
-            }
-            Err(e) => {
-                eprintln!("[FAIL] robocopy {id}: {e}");
-                return 1;
-            }
+        if let Err(error) = sync_plugin_dir(&src, &dst, id) {
+            eprintln!("[FAIL] {error}");
+            return 1;
         }
     }
 
@@ -129,6 +117,32 @@ pub fn run(args: &[String]) -> i32 {
 // ═══════════════════════════════════════════════════════════════
 // 合法插件目录枚举（P0）
 // ═══════════════════════════════════════════════════════════════
+
+/// 同步一个 bundled 插件目录；Rust 源码/构建目录不进部署树。
+fn sync_plugin_dir(src: &Path, dst: &Path, id: &str) -> Result<(), String> {
+    let src_s = src.join(id).to_string_lossy().into_owned();
+    let dst_s = dst.join(id).to_string_lossy().into_owned();
+    let code = run_robocopy(&[
+        &src_s,
+        &dst_s,
+        "/E",
+        "/XD",
+        "target",
+        "src",
+        "/XF",
+        "Cargo.toml",
+        "Cargo.lock",
+        "/NFL",
+        "/NDL",
+        "/NJH",
+        "/NJS",
+    ])
+    .map_err(|e| format!("robocopy {id}: {e}"))?;
+    if !robocopy_ok(code) {
+        return Err(format!("robocopy {id} exit {code}"));
+    }
+    Ok(())
+}
 
 /// 插件 ID 的合法性规则 —— 与 `config-ui-reactor/src/generator/plugins.rs` 的
 /// `ids::lower_ident(id, Some(32))` 保持一致：`^[a-z][a-z0-9_]{0,31}$`。

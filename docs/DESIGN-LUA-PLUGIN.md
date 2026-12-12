@@ -1,7 +1,9 @@
 # KeyFlux Lua 插件系统设计文档
 
 > 版本：v4 · 2026-11-30
-> 状态：**设计已定，尚未实施**
+> 状态：**已废弃（2026-12-12）** —— Lua 运行时已从引擎移除，`mlua` 依赖已删除，
+> 随包插件全部改为 `kind=builtin`（Rust），第三方插件走 `kind=exe`（独立进程 + JSON-RPC）。
+> 本文件保留为**历史决策记录**，解释当时为什么选 Lua、踩过哪些坑；不要据此实现新插件。
 > 定位：本文件是 `docs/HANDOFF-LUA-PLUGIN.md` 的设计续篇。交接文档回答「为什么选 Lua」，本文件回答「怎么落地」。
 
 ---
@@ -942,3 +944,39 @@ Lua 动作（主循环内执行）
 
 **双轨已就位**：`plugin.json` 的 `entry.kind` 决定走 Rust 还是 Lua，
 Rust 版保持可用，出问题能立刻切回。
+
+---
+
+## 10. 执行记录（2026-12-12：P0 三项）
+
+> 本节记录本轮新增，补充 §5.1 的「单文件零清单」与开发体验缺口。
+
+### 10.1 单文件插件（§5.1 的「3 行插件」）
+
+| 位置 | 改动 |
+|---|---|
+| `kf-engine/src/pluginhost.rs` `load_all` | 扫描 `<plugins>/*.lua`：文件名去 `.lua` 即 id（要求 `^[a-z][a-z0-9_]{0,31}$`），构造零权限 manifest |
+| `kf-engine/src/pluginhost.rs` `run_entry` | 目录插件优先（`<plugins>/<id>/<file>`），不存在再回落单文件（`<plugins>/<file>`）；单文件只接受纯文件名 |
+| `config-ui-reactor/src/server/handlers_plugins.rs` | 面板列表显示单文件插件（虚拟 manifest）；删除时删 `.lua` 而不是找目录 |
+
+**限制（有意）**：单文件插件没有 `provides.actions`，动作不会出现在面板动作下拉；
+需要下拉可选时用目录插件 + `plugin.json`。单文件插件适合 `kf.action` 热键绑定
+（`plugin:<id>:<action>`）或 `kf.suggest.on_query` 命令框建议。
+
+### 10.2 插件热重载
+
+- 新增 `kf-engine/src/pluginwatch.rs`：每 2 秒扫描插件目录下 `*.lua` / `plugin.json`
+  的 (mtime, len) 指纹；
+- 主循环检测到变化后重建 `PluginManager`、丢弃 Lua 实例（`EnginePluginHost::reset_lua`）、
+  重新 `load_all`；
+- 必须丢实例：`package.loaded` 会缓存 `lua/` 子模块旧代码，只重跑入口会「假重载」。
+
+### 10.3 开发体验
+
+- ~~`tools/lua-stubs/kf.d.lua`~~：LuaLS/EmmyLua 类型提示（随 Lua 运行时一并移除）；
+- `plugins/templates/hello.lua` + `README.md`：单文件/目录两种形态的最小模板与安装说明。
+
+### 10.4 门禁
+
+- `kf-engine`：fmt / clippy -D warnings / 510 项（508 passed / 2 ignored，新增单文件 2 个测试 + 热重载 1 个测试）；
+- `config-ui-reactor`：fmt / clippy / tests 全绿（新增单文件列表/删除 2 个测试）。

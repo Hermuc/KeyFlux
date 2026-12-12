@@ -1056,6 +1056,7 @@ pub fn deliver_translation(win_id: u64, result: Result<String, String>) -> bool 
 }
 
 /// 窗口是否还活着（主循环用它决定要不要清理 Lua 回调）。
+#[allow(dead_code)] // 原用于清理 Lua 回调；Lua 已移除
 pub fn is_window_alive(win_id: u64) -> bool {
     bridge::is_alive(win_id)
 }

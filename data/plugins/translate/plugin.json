@@ -7,8 +7,9 @@
   "description": "选中任意非中文文本按热键，用 AI 翻译成中文并在面板里显示。支持任何 OpenAI 兼容接口（DeepSeek / Ollama / OneAPI 等）。",
   "author": "KeyFlux",
   "entry": {
-    "kind": "lua",
-    "file": "main.lua"
+    "kind": "builtin",
+    "file": "builtin",
+    "func": "TranslateMain"
   },
   "permissions": [
     "selection",

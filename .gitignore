@@ -18,6 +18,11 @@ lanzou_cookie.txt
 CommandInputSkin.txt
 # Rust 构建产物 (cargo, 不入库; bin/ui 由 buildClientReactor 生成)
 config-ui-reactor/target/
+# Rust 插件构建产物 (源码入库，exe/target 不入库)
+kf-plugin-*/target/
+plugins/target/
+plugins/examples/**/target/
+plugins/examples/**/bin/
 # 插件: **内置插件 (bundled) 的源码入库**; 用户安装的插件不入库 (2026-10-03 修正)。
 #   * bundled 插件 (plugin.json 声明 "bundled": true) 是手写源码 —— 生成端只 #Include
 #     main.ahk 入口并读 plugin.json, src/ 不参与生成, 故"运行时镜像"的说法对它们不成立;
@@ -44,7 +49,6 @@ data/plugins/*
 #    守护：`check-plugins-mirror` 只比对两棵树，**不检查入库状态** ——
 #    所以漏加不会红，只会静默丢失版本历史。
 !data/plugins/clip_policy
-!data/plugins/clipboard
 !data/plugins/translate
 !data/plugins/calculator
 !data/plugins/websearch
