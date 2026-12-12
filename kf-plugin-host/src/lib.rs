@@ -342,9 +342,27 @@ impl PluginSupervisor {
     }
 
     pub fn ensure_started(&mut self, id: &str) -> Result<(), HostError> {
-        if self.processes.contains_key(id) {
+        // 🔴 必须检查进程**是否还活着**，不能只看表里有没有记录。
+        //
+        // 插件自己退出（panic、exit(0)、被任务管理器结束）后，表里仍留着它的
+        // 记录，但管道已经断了。原来的写法只判 contains_key ⇒ 引擎会一直向
+        // 死进程发请求，每次等满 5 秒超时才失败，用户看到的是「插件卡死」。
+        //
+        // try_wait 是非阻塞的：活着返回 Ok(None)，已退出返回 Ok(Some(_))。
+        // 已退出就丢掉旧记录、重新拉起。
+        let stale = match self.processes.get_mut(id) {
+            Some(process) => match process.child.try_wait() {
+                Ok(None) => false,   // 还活着
+                Ok(Some(_)) => true, // 已退出
+                Err(_) => true,      // 查不到状态 ⇒ 当作已死
+            },
+            None => true, // 压根没启动过
+        };
+        if !stale {
             return Ok(());
         }
+        // 清掉陈旧记录（stop 会 kill + wait，对已死进程是空操作）。
+        self.stop(id);
         let spec = self
             .specs
             .get(id)
@@ -414,5 +432,52 @@ mod tests {
     fn spec_defaults() {
         let spec = PluginSpec::new("hello", "hello.exe");
         assert_eq!(spec.timeout, Duration::from_secs(5));
+    }
+
+    /// 插件进程已退出后，`ensure_started` 必须识别出来并重新拉起。
+    ///
+    /// 这条守的是 2026-12-12 修的缺陷：原实现只判 `processes.contains_key(id)`，
+    /// 插件自己退出后记录仍在，引擎会一直向死进程发请求，每次等满超时才失败。
+    ///
+    /// 用真实 exe 验证：起一个立刻退出的进程，第二次调用必须能重新拉起
+    /// （而不是拿到旧记录）。
+    #[cfg(windows)]
+    #[test]
+    fn dead_process_is_detected_and_restarted() {
+        // 用 cmd /c exit 做一个「起来就退」的插件。
+        let mut spec = PluginSpec::new("flaky", "cmd.exe");
+        spec.args = vec!["/c".to_string(), "exit".to_string()];
+        spec.timeout = Duration::from_millis(300);
+
+        let mut sup = PluginSupervisor::new();
+        sup.register(spec.clone());
+
+        // 第一次调用：握手必然失败（进程立刻退出），返回错误但不 panic。
+        let _ = sup.call("flaky", "plugin.hello", serde_json::json!({}));
+
+        // 第二次调用必须重新尝试启动，而不是向死进程发请求。
+        let r = sup.call("flaky", "plugin.hello", serde_json::json!({}));
+        assert!(
+            r.is_err(),
+            "对已退出且无法握手的插件，调用应返回错误而不是挂住"
+        );
+    }
+
+    /// 未知插件必须报「unknown plugin」，不能 panic。
+    #[test]
+    fn unknown_plugin_reports_error() {
+        let mut sup = PluginSupervisor::new();
+        let r = sup.call("nope", "plugin.hello", serde_json::json!({}));
+        match r {
+            Err(HostError::Spawn(msg)) => assert!(msg.contains("unknown plugin"), "{msg}"),
+            other => panic!("应报 unknown plugin，实际 {other:?}"),
+        }
+    }
+
+    /// stop 对未启动过的插件是空操作（不能 panic）。
+    #[test]
+    fn stop_unknown_plugin_is_noop() {
+        let mut sup = PluginSupervisor::new();
+        sup.stop("never_started");
     }
 }

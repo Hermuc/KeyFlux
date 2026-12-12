@@ -68,7 +68,7 @@ AssignProcessToJobObject(job, process)
 | **重启预算 / 退避** | 未实现 | 崩溃后不自动重启，用户需手动重启引擎 |
 | **崩溃转储** | 未实现 | 插件崩溃只能看到退出码 |
 | **心跳检测** | 未实现 | 卡死只能等超时 |
-| **`host.log` / `host.now` / `host.fs.*` / `host.ui.panel.show` 无权限校验** | 未实现 | 见下 |
+| ~~`host.fs.*` / `host.ui.panel.show` 无权限校验~~ | **已修复（2026-12-12）** | 见 §3.1 |
 
 `kf-plugin-host/src/lib.rs` 第 4 行的注释原文：
 
@@ -76,21 +76,24 @@ AssignProcessToJobObject(job, process)
 
 前两项（Job Object、超时 kill）已落地，后两项没有。**不要把这份文档读成「已经沙箱化」。**
 
-### 3.1 权限校验的缺口
+### 3.1 权限校验（2026-12-12 已补齐）
 
-`pluginai.rs` 里只有三处调用了 `Self::require`：
+`pluginai.rs` 里现在有六处调用 `Self::require`：
 
-```rust
-"host.run.program"      => { Self::require(&api, Namespace::Run)?; ... }
-"host.clipboard.write"  => { Self::require(&api, Namespace::Clipboard)?; ... }
-"host.config.get"       => { Self::require(&api, Namespace::Config)?; ... }
-```
+| 方法 | 需要的权限 |
+|---|---|
+| `host.run.program` | `run` |
+| `host.clipboard.write` | `clipboard` |
+| `host.config.get` | `settings` |
+| `host.fs.read_text` | `settings` |
+| `host.fs.write_text` | `settings` |
+| `host.ui.panel.show` | `window` |
 
-其余四个方法**直接执行**：`host.log`、`host.now`、`host.fs.read_text`、`host.fs.write_text`、`host.ui.panel.show`。
+**两个方法有意不设门控**：`host.log` 与 `host.now`。
 
-其中 `host.fs.*` 有路径校验（只能访问插件自己的数据目录），但**不需要声明权限**。`host.ui.panel.show` 完全无门槛。
+理由：它们不泄露用户数据、不产生可见副作用。加门控会让「零权限插件」连自己的日志都写不了——`hello_rust` 的清单 `permissions` 就是空数组，它需要 `ctx.log` 做初始化输出。为了打一行日志去申请 `run` 权限是荒谬的。
 
-风险评估：这三个都是低危能力（写自己的数据、开个面板、写日志），但**与文档承诺不一致**。修法明确（补 `require` + 加权限项），代价是既有插件清单要跟着改。
+这个取舍有测试守着：`zero_permission_plugin_can_still_log`（必须成功）与 `zero_permission_plugin_cannot_write_data_file`（必须被拒）成对存在。
 
 ## 4. builtin 插件没有隔离
 
@@ -118,7 +121,8 @@ builtin 是**编译进引擎的 Rust 代码**，与主程序同进程。它 pani
 
 ## 7. 上线前必须补的（按优先级）
 
-1. **给 `host.fs.*` / `host.ui.panel.show` 补权限校验**——文档与实现不一致是隐患
+1. ~~给 `host.fs.*` / `host.ui.panel.show` 补权限校验~~ —— **已完成**
 2. **受限令牌**——把 exe 插件降到 Medium integrity
 3. **重启预算**——崩溃循环不能无限重启，也不能一次崩溃就永久失效
+   （2026-12-12 已修「死进程不被识别」的缺陷，但**没有**重启频率限制）
 4. AppContainer（可选，代价大）

@@ -111,10 +111,10 @@
 | `host.now` | `null` | Unix 秒（数字） | **无**（见 §7） |
 | `host.run.program` | `{"target":"...","args":"..."}` | `null` | `run` |
 | `host.clipboard.write` | `{"text":"..."}` | `true`/`false` | `clipboard` |
-| `host.fs.read_text` | `{"name":"state.json"}` | 字符串或 `null` | **无**（见 §7） |
-| `host.fs.write_text` | `{"name":"...","text":"..."}` | `true` | **无**（见 §7） |
+| `host.fs.read_text` | `{"name":"state.json"}` | 字符串或 `null` | `settings` |
+| `host.fs.write_text` | `{"name":"...","text":"..."}` | `true` | `settings` |
 | `host.config.get` | `{"key":"..."}` | 值或 `null` | `settings` |
-| `host.ui.panel.show` | `Panel` 对象 | `null` | **无**（见 §7） |
+| `host.ui.panel.show` | `Panel` 对象 | `null` | `window` |
 
 `host.fs.*` 的 `name` 只能是**插件自己数据目录**内的相对文件名，宿主会做路径校验，不接受 `..` 或绝对路径。
 
@@ -141,13 +141,19 @@
 {"plugin_id":"my_plugin","title":"...","kind":{"type":"button","id":"ok"}}
 ```
 
-## 7. 已知问题（如实记录）
+## 7. 基础能力与资源上限
 
-`host.log` / `host.now` / `host.fs.read_text` / `host.fs.write_text` / `host.ui.panel.show` **目前没有权限校验**（`pluginai.rs` 里只有 `run` / `clipboard` / `config` 三处调了 `Self::require`）。
+`host.log` 与 `host.now` **不需要任何权限**：它们不泄露用户数据、不产生副作用。
+零权限插件（如 `hello_rust`）仍能写日志、取时间戳。
 
-风险：任何 exe 插件都能写自己的数据目录、开面板、写日志，不需要在清单里声明权限。
+| 上限 | 值 | 原因 |
+|---|---|---|
+| 单条日志字符数 | 2000 | 插件写坏循环能打满日志文件（已有 25 MB 先例） |
+| 单个数据文件字节数 | 1 MiB | 状态文件本该是 KB 级，允许无限等于允许写满磁盘 |
+| 面板事件队列 | 32 条 | 超出丢最旧的 |
+| 单帧字节数 | 4 MiB | 见 §1 |
 
-这是**当前实现的真实状态**，不是设计意图。修法是在 `pluginai.rs` 给这几个分支补 `Self::require`，并在权限表里新增对应项——但那会改动既有插件的清单，需要单独一轮处理。
+超过数据文件上限返回 `-32602`（参数非法），不静默截断——静默截断会让插件以为写成功了。
 
 ## 8. 版本兼容策略
 
