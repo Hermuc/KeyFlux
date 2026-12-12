@@ -33,6 +33,21 @@
 use std::path::{Path, PathBuf};
 
 /// 默认的 Everything 主程序常见位置（用户没配置时探测）。
+///
+/// # 🔴 必须包含 Scoop 的 `current` 路径（2026-12-12 实测缺陷）
+///
+/// 真实事故：用户经 Scoop 的 `tubatools` 装了 Everything，配置里存的是
+/// `tubatools\1.9.1\...\everything.exe`。Scoop 升级到 1.9.3 后那个目录消失，
+/// 于是：
+///
+/// 1. `launch_everything` 发现路径不存在 ⇒ 直接返回 false（静默）
+/// 2. `es.exe` 报 `Error 8: Everything IPC not found`
+/// 3. 命令框进搜索模式后**没有任何候选**，且日志只有一句「拉起失败」
+///
+/// 根因是**绝对路径里带版本号**。Scoop 的 `current` 是稳定软链接，
+/// 永远指向已安装版本 —— 猜它就不会随升级失效。
+///
+/// 探测顺序：标准安装位置优先（用户明确装过），Scoop 兜底。
 pub fn guess_everything_paths() -> Vec<PathBuf> {
     let mut out = Vec::new();
     for var in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
@@ -42,6 +57,60 @@ pub fn guess_everything_paths() -> Vec<PathBuf> {
                     .join("Everything")
                     .join("Everything.exe"),
             );
+        }
+    }
+    // Scoop：`~scoop` 与自定义根目录都可能。`current` 是稳定软链接，
+    // 不随版本号变化 —— 这正是它比写死 1.9.1 可靠的原因。
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        out.push(
+            PathBuf::from(&home)
+                .join("scoop")
+                .join("apps")
+                .join("everything")
+                .join("current")
+                .join("Everything.exe"),
+        );
+    }
+    // Scoop 常被装到 D 盘（本机就是）。`SCOOP` 环境变量是官方推荐的自定义根。
+    let scoop_roots: Vec<PathBuf> = std::env::var("SCOOP")
+        .ok()
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(
+            std::env::var("USERPROFILE")
+                .ok()
+                .map(|h| PathBuf::from(h).join("scoop")),
+        )
+        .collect();
+
+    for root in &scoop_roots {
+        // 形态 A：独立 app 包 `scoop/apps/everything/current/Everything.exe`
+        out.push(
+            root.join("apps")
+                .join("everything")
+                .join("current")
+                .join("Everything.exe"),
+        );
+        // 形态 B：被打包在工具集里（本机实测：tubatools 把 Everything 放在
+        // `app/src/Tools/其他工具/Everything/`）。这种嵌套没有稳定规律，
+        // 只能枚举 `apps/*/current` 再拼已知相对路径。
+        //
+        // 🔴 用 `current` 而不是版本号目录 —— 那正是原缺陷的根源。
+        let apps = root.join("apps");
+        if let Ok(entries) = std::fs::read_dir(&apps) {
+            for entry in entries.flatten() {
+                let pkg = entry.path().join("current");
+                for rel in [
+                    "Everything.exe",
+                    "app\\src\\Tools\\其他工具\\Everything\\everything.exe",
+                    "app\\Everything\\Everything.exe",
+                ] {
+                    let candidate = pkg.join(rel);
+                    if candidate.is_file() {
+                        out.push(candidate);
+                    }
+                }
+            }
         }
     }
     out
@@ -184,10 +253,18 @@ pub fn is_everything_running() -> bool {
 /// 所以调用方不能立刻查询，要等一等。
 #[cfg(windows)]
 pub fn launch_everything(everything_exe: &str) -> bool {
-    if everything_exe.is_empty() || !Path::new(everything_exe).is_file() {
+    // 配置的路径失效时（Scoop 升级换了版本目录是最常见的），
+    // **回落到探测**而不是直接放弃 —— 否则用户看到的是「搜索没结果」，
+    // 日志里只有一句「拉起失败」，完全无从排查。
+    let candidate = if !everything_exe.is_empty() && Path::new(everything_exe).is_file() {
+        Some(PathBuf::from(everything_exe))
+    } else {
+        guess_everything_paths().into_iter().find(|p| p.is_file())
+    };
+    let Some(exe) = candidate else {
         return false;
-    }
-    std::process::Command::new(everything_exe)
+    };
+    std::process::Command::new(exe)
         .arg("-startup")
         .spawn()
         .is_ok()
@@ -970,5 +1047,110 @@ mod tests {
 
         let b = build_es_args(100, None, "普通词");
         assert_eq!(b.last().unwrap(), "普通词");
+    }
+
+    /// 探测路径必须包含 Scoop 的 `current` 形态。
+    ///
+    /// 真实事故（2026-12-12）：配置存的是 `tubatools\1.9.1\...`，
+    /// Scoop 升级到 1.9.3 后目录消失，命令框进搜索模式后完全没有候选。
+    /// 根因是绝对路径里带版本号 —— `current` 是稳定软链接，不会失效。
+    #[test]
+    fn guess_includes_scoop_current_paths() {
+        let paths = guess_everything_paths();
+        let has_scoop = paths.iter().any(|p| {
+            p.to_string_lossy().contains("scoop")
+                && p.to_string_lossy().contains("current")
+                && p.file_name()
+                    .map(|n| n.eq_ignore_ascii_case("everything.exe"))
+                    == Some(true)
+        });
+        assert!(
+            has_scoop,
+            "探测路径应包含 Scoop current 形态，实际: {paths:?}"
+        );
+    }
+
+    /// 探测路径不得包含带版本号的 Scoop 目录（那正是失效根源）。
+    #[test]
+    fn guess_has_no_version_pinned_scoop_path() {
+        let paths = guess_everything_paths();
+        for p in &paths {
+            let s = p.to_string_lossy();
+            // `apps\everything\1.2.3\` 这种形态一律不允许出现在探测结果里。
+            let versioned = s
+                .split(['\\', '/'])
+                .any(|seg| seg.starts_with('1') || seg.starts_with('2'))
+                && s.contains("apps");
+            assert!(
+                !versioned || s.contains("current"),
+                "探测路径不该带版本号: {s}"
+            );
+        }
+    }
+
+    /// 配置路径失效时，`launch_everything` 应回落到探测而不是直接 false。
+    ///
+    /// 无法断言「真的拉起了」（CI 没有 Everything），但可以断言
+    /// **不会因为路径是垃圾就崩溃**，且返回值是 bool 而非 panic。
+    #[test]
+    fn launch_with_bogus_path_does_not_panic() {
+        let r = launch_everything("Z:\\nonexistent\\Everything.exe");
+        // 返回值本身不重要；重要的是不 panic、不卡住。
+        let _ = r;
+    }
+
+    /// 空路径同样不能 panic。
+    #[test]
+    fn launch_with_empty_path_does_not_panic() {
+        let _ = launch_everything("");
+    }
+
+    /// 本机实测回归：探测必须能找到「被打包在工具集里」的 Everything。
+    ///
+    /// 真实事故（2026-12-12）：Everything 被 tubatools 打包在
+    /// `app/src/Tools/其他工具/Everything/` 下，既不在标准 Program Files，
+    /// 也不在 `scoop/apps/everything/current`。探测只覆盖前两种形态时，
+    /// 用户看到「命令框进搜索模式后完全没有候选」。
+    ///
+    /// 本测试只在真能找到时断言（CI 无 Everything 时跳过），
+    /// 避免把环境差异变成假红。
+    #[test]
+    fn guess_finds_actually_installed_everything() {
+        let paths = guess_everything_paths();
+        let found = paths.iter().find(|p| p.is_file());
+        if found.is_none() {
+            // CI / 未安装环境：跳过（不是失败）。
+            return;
+        }
+        let p = found.unwrap();
+        assert!(
+            p.file_name()
+                .map(|n| n.to_string_lossy().eq_ignore_ascii_case("everything.exe"))
+                == Some(true),
+            "找到的应是 everything.exe，实际 {p:?}"
+        );
+    }
+
+    /// 端到端：配置路径失效时，探测必须能给出可用的 Everything 路径。
+    ///
+    /// 这是用户报障的直接复现：配置里存的是失效的版本号路径，
+    /// 引擎必须靠探测找到真货，否则搜索模式永远空白。
+    #[test]
+    fn stale_config_falls_back_to_discovered_path() {
+        // 模拟用户的失效配置
+        let stale = "D:\\PortableApps\\Scoop\\apps\\tubatools\\1.9.1\\app\\src\\Tools\\其他工具\\Everything\\everything.exe";
+        assert!(!Path::new(stale).is_file(), "前提：这个旧路径应已失效");
+
+        // 探测必须给出一个真实存在的路径（本机装了 Everything 时）
+        let discovered = guess_everything_paths().into_iter().find(|p| p.is_file());
+        if discovered.is_none() {
+            return; // 未安装环境跳过
+        }
+        let found = discovered.unwrap();
+        assert!(found.is_file(), "探测结果必须是真实文件: {found:?}");
+        assert!(
+            !found.to_string_lossy().contains("1.9.1"),
+            "探测不该返回带旧版本号的路径: {found:?}"
+        );
     }
 }
