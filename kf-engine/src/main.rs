@@ -571,6 +571,21 @@ mod win_impl {
                                                         "    [focus] 前台仍是 hwnd={fg:#x}"
                                                     ));
                                                 }
+                                                // 🔴 失败要**重新置位**，下一次按键再试（2026-12-12 修）。
+                                                //
+                                                // 前台锁的授予是概率性的：日志实测 228 成功 / 40 失败。
+                                                // 原来这个标志是**一次性**的（swap 消费掉就没了），
+                                                // 抢失败后引擎再也不重试 —— 命令框始终没焦点，
+                                                // 放行的字符全落到别的前台窗口，用户看到的就是
+                                                // 「搜索模式无法输入」。
+                                                //
+                                                // 曾被掩盖：旧代码在 seed_from_selection() 结尾
+                                                // 还会调一次 activate_search_sync()，等于给了第二次机会。
+                                                // 2026-12-12 移除自动取词时一并删掉，这个缺口才暴露。
+                                                esearchcmd::ESEARCH_NEEDS_FOCUS.store(
+                                                    true,
+                                                    std::sync::atomic::Ordering::SeqCst,
+                                                );
                                             }
                                         }
                                         None => crate::hooklog::push(
