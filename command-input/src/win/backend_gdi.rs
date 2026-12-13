@@ -1376,7 +1376,14 @@ impl GdiBackend {
         DrawTextW(hdc, &mut probe, &mut mr, LIST_MEASURE_FORMAT);
         let note_w = (mr.right - mr.left).max(0);
         let note_left = (right - note_w).max(note_floor);
-        if right - note_left >= geometry::list_note_min_px(state.dpi) {
+        // 🔴 判据是「**可用余量**」而不是「备注自身宽度」（2026-12-13 修）。
+        //
+        // `right - note_left` 实际等于 `min(note_w, 余量)`：备注比余量短时它会退化成
+        // note_w 本身 —— 于是**越短的备注越容易被整条丢掉**。实测阈值 60px
+        // （LIST_NOTE_MIN_DIP=48 @125%）：「关机」2 字约 32px 被拒，而
+        // 「打开 KeyFlux 设置」约 150px 正常显示，界面上就是「有的有、有的没有」。
+        // 上面那段注释写的一直是「余量不足则整条不画」，这里按本意修正。
+        if right - note_floor >= geometry::list_note_min_px(state.dpi) {
             let mut nr = RECT {
                 left: note_left,
                 top,

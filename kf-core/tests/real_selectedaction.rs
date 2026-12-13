@@ -19,7 +19,7 @@
 
 #![cfg(windows)]
 
-use kf_core::selectedaction::{decide, expand_rules, parse_hotkey, parse_mappings, Decision};
+use kf_core::selectedaction::{decide, expand_rules, parse_mappings, Decision};
 use kf_core::selection::SelectionKind;
 
 /// 生产配置路径（与 `kf-engine` 的默认一致）。
@@ -75,15 +75,51 @@ fn production_config_parses_all_rules() {
     );
 }
 
+/// 生产配置里 `sd` 的动作描述应能解析出来 —— 这是备注链路的**引擎侧终点**。
+///
+/// 上面两个测试只证明 selectedAction 结构可解析；这条往下追一层，证明
+/// `build_abbr_tables` 取 note 的那条路（`abbr_mode_hotkeys` + `display_note`）
+/// 在真实配置上确实拿得到文案。拿不到就不是渲染问题。
 #[test]
-fn production_hotkey_is_rshift_and_enabled() {
-    let Some(sa) = load_selected_action() else {
+fn production_sd_note_resolves_from_abbr_actions() {
+    let text = match std::fs::read_to_string(PROD_CONFIG) {
+        Ok(t) => t,
+        Err(_) => return,
+    };
+    let cfg = kf_core::config::legacy::LegacyConfig::from_json(&text).expect("配置应可解析");
+    let abbrs = cfg.abbr_mode_hotkeys();
+    let Some((_, _, actions)) = abbrs.iter().find(|(_, cmd, _)| cmd == "sd") else {
+        eprintln!("跳过：生产配置里没有 sd 缩写");
         return;
     };
     assert_eq!(
-        parse_hotkey(&sa).as_deref(),
-        Some("RShift"),
-        "生产配置的主热键是 RShift 且已启用"
+        actions.first().and_then(|action| action.display_note()),
+        Some("关机"),
+        "sd 的动作描述应解析为「关机」（label:19 已由面板消解）"
+    );
+}
+
+/// 生产配置的 selectedAction 热键字段应**结构正确**。
+///
+/// 🔴 这个测试踩过两次「把用户状态当契约」的坑：
+///    1. 最初写死 `Some("RShift")` —— 用户把热键换成 `^C` 就恒红；
+///    2. 改成「能解析出非空键值」仍红 —— `parse_hotkey` 在 `enable=false` 时
+///       **故意**返回 `None`（引擎不注册热键），而关掉开关是正常的用户状态。
+///
+/// 本文件顶部写明它要守的是「生产配置能被解析」，所以这里只校验字段形状：
+/// hotkey 是字符串、enable 是布尔。与具体键值、与开关状态都无关。
+#[test]
+fn production_hotkey_field_is_well_formed() {
+    let Some(sa) = load_selected_action() else {
+        return;
+    };
+    assert!(
+        sa.get("hotkey").and_then(|v| v.as_str()).is_some(),
+        "生产配置的 selectedAction 应含字符串 hotkey 字段"
+    );
+    assert!(
+        sa.get("enable").and_then(|v| v.as_bool()).is_some(),
+        "生产配置的 selectedAction 应含布尔 enable 字段"
     );
 }
 

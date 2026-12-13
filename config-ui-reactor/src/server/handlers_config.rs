@@ -41,7 +41,21 @@ pub(crate) struct Hooks {
 impl Default for Hooks {
     fn default() -> Self {
         Hooks {
-            restart_engine: Box::new(|| super::proc::exec_cmd("./KeyFlux.exe", &[])),
+            restart_engine: Box::new(|| {
+                // 🔴 必须先停旧引擎（2026-12-13 实测）。
+                //
+                // launcher 走 `schtasks /run /tn KeyFlux`，而计划任务对「已在运行」
+                // 只回 `INFO: ... is currently running` + SUCCESS，**不启动新实例**。
+                // 不停旧的，「重启」就是空操作：保存的配置永远不生效。
+                // 用户实测两次都撞上这个 —— 改了热键、消解了 comment，引擎的
+                // pid 与启动段都没变，界面却显示「已保存」。
+                //
+                // 停掉后等 400ms 再拉起：taskkill 返回时进程已退出，但计划任务的
+                // 状态回落到 Ready 有一点延迟，早了会再撞一次「currently running」。
+                let _ = super::proc::stop_process_by_name("kf-engine");
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                super::proc::exec_cmd("./KeyFlux.exe", &[])
+            }),
             stop_process: Box::new(super::proc::stop_process_by_name),
             query_startup: Box::new(query_startup_from_task),
         }
