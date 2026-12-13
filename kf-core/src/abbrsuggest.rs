@@ -25,7 +25,11 @@
 pub struct Candidate {
     /// 缩写命令本身，如 `"cw"`
     pub command: String,
-    /// 备注（中文/英文说明），来自 `abbr-hints.gen.txt`。空串 = 无备注。
+    /// 备注（动作描述）。空串 = 无备注。
+    ///
+    /// 取自配置里该动作的 `comment`（设置面板在 `PUT /config` 落盘前会把历史的
+    /// `label:N` 占位符消解成文案）。历史上它来自侧车 `abbr-hints.gen.txt`，
+    /// 那个文件的生成端已不存在、已于 2026-12-13 整体删除。
     pub note: String,
 }
 

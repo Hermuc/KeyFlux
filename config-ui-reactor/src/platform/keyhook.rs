@@ -46,8 +46,6 @@ static CAPTURED_VK: AtomicU32 = AtomicU32::new(0);
 static CAPTURED_MODS: AtomicU32 = AtomicU32::new(0);
 /// 回调已经写入结果（泵线程据此退出）。
 static CAPTURED: AtomicBool = AtomicBool::new(false);
-/// 最近按下、尚未松开的修饰键（0 = 无）。用于「单按修饰键」的判定。
-static LONE_MODIFIER: AtomicU32 = AtomicU32::new(0);
 
 const MOD_CTRL: u32 = 1;
 const MOD_ALT: u32 = 2;
@@ -67,7 +65,7 @@ const MOD_WIN: u32 = 8;
 ///
 /// | 事件 | 处理 |
 /// |---|---|
-/// | 修饰键**按下** | 只记住是哪一个（备「单按修饰键」用），**不提交** |
+/// | 修饰键**按下** | **不提交**（它可能只是组合键的前缀，也可能是单按热键的前半，都要等松开才判定） |
 /// | 普通键**按下** | 提交：这个键 + 此刻按着的修饰键 |
 /// | 修饰键**松开**且期间没按过普通键 | 提交该修饰键本身（`RShift` 这类热键） |
 ///
@@ -78,10 +76,10 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: usize, lparam: isize)
         let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
         let vk = kb.vkCode as u16;
         if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-            if is_modifier_vk(vk) {
-                // 修饰键按下：只登记候选，等松手或等后续主键。
-                LONE_MODIFIER.store(u32::from(vk), Ordering::Relaxed);
-            } else {
+            // 修饰键按下时**什么都不做**：它可能只是组合键的前缀，也可能是
+            // 「单按修饰键」热键的前半 —— 两者都要等到松开才能判定，见下面的 KEYUP 分支。
+            // （这里曾经还写一个 LONE_MODIFIER 原子量，但它从未被读取，属死代码。）
+            if !is_modifier_vk(vk) {
                 CAPTURED_VK.store(u32::from(vk), Ordering::Relaxed);
                 CAPTURED_MODS.store(current_modifiers(), Ordering::Relaxed);
                 CAPTURED.store(true, Ordering::Release);
@@ -131,7 +129,6 @@ pub fn capture_blocking(timeout_ms: u64) -> Result<String, String> {
     CAPTURED_VK.store(0, Ordering::Relaxed);
     CAPTURED_MODS.store(0, Ordering::Relaxed);
     CAPTURED.store(false, Ordering::Release);
-    LONE_MODIFIER.store(0, Ordering::Relaxed);
 
     // SAFETY: 标准钩子安装；hmod 传 0 表示「本进程模块」，低级钩子允许。
     let hook =

@@ -194,7 +194,7 @@ CollectText 的实现要点（`kf-engine/src/collecttext.rs`）：
 
 | 步骤 | 动作 | 依据 |
 |---|---|---|
-| 1 | 运行时不再生成 `KeyFlux.ahk` / `abbr-hints.gen.txt` | 两者已无运行时消费者 |
+| 1 | 运行时不再生成 `KeyFlux.ahk` / `abbr-hints.gen.txt`；后者于 2026-12-13 **连读取一并删除**（备注改由动作 `comment` 提供） | 两者已无运行时消费者 |
 | 2 | `CommandInputSkin.txt` 仍照常生成 | 命令框 `resources.rs:23` 运行时读 |
 | 3 | `bin\AutoHotkey64.exe` 保留 | 见下方「为什么不能删」 |
 
