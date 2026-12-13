@@ -6,7 +6,7 @@
 
 > Windows 键盘效率工具 —— **让双手不必离开主键区**。
 >
-> 引擎由 Rust 实现，插件用 Lua 编写。
+> 引擎、设置面板、命令框、启动器全部由 Rust 实现。
 
 程序启动切换、键盘控制鼠标、按键重映射，一套键位覆盖大部分重复操作。
 
@@ -22,7 +22,7 @@
 
 1. 到 [Releases](https://github.com/Hermuc/KeyFlux/releases/latest) 下载并解压 📥
 2. 双击主程序 `KeyFlux.exe` 运行 ▶️
-3. 按 <kbd>CapsLock</kbd> + <kbd>S</kbd> + <kbd>E</kbd> 打开设置界面 ⚙️
+3. 按 <kbd>CapsLock</kbd> 唤起命令框，输入 <kbd>se</kbd> 回车打开设置界面 ⚙️
 
 📖 [快速入门](https://xianyukang.com/MyKeymap.html#mykeymap-%E7%AE%80%E4%BB%8B) · 🎬 [视频介绍](https://www.bilibili.com/video/BV1Sf4y1c7p8)
 
@@ -50,9 +50,11 @@
 
 - 💊 **黑客帝国代码雨**：直接运行 `bin\settings.exe` 时控制台显示「黑客帝国」风格代码雨动画（`options.hideMatrix` 可关闭）
 - ⚡ **选中动作（完整）**：
-  - **文件后缀**：`jpg`、`png` … 支持「常用分组快捷填入」，一键填入图片/文档/代码/压缩包/视频/音频等分组后缀，分组表可在配置文件自定义
+  - **文件后缀**：`jpg`、`png` … 支持「常用分组快捷填入」，一键填入图片/文档/代码/压缩包/视频/音频等分组后缀，分组表可在配置文件自定义；分组标签支持右键删除
   - **文本特征**：自动识别 链接 / 路径 / 磁力链接 / B 站视频号（AV 号 / BV 号） / 纯文本
   - **内置 5 类文本行为**：打开网址、打开路径（选中内容为注册表路径时自动定位到注册表编辑器对应项）、打开文件夹、磁力下载（唤起默认 BT 工具）、打开 B 站视频（用系统默认方式打开对应视频）
+- ⌨️ **热键捕获**：点页头键帽即进入捕获态，直接按下目标按键（单键或组合键）即可写入；已被占用的按键会即时提示
+- ↩️ **撤销**：<kbd>Ctrl</kbd>+<kbd>Z</kbd> 撤销上一步改动（连续输入合并为一步；结构性操作每次独立）
 - 🚪 **托盘唤出增强**：唤出后鼠标自动还原到唤起前位置；FlClash 最小化到状态栏保持可秒开，资源管理器冷启动与切换、AyuGram 动态标题同步
 - 🪟 **窗口标识符校验引导**：裸写 `xxx.exe` 会即时红字报错并提示正确写法（`ahk_exe` 前缀）；标题会变的软件建议用进程匹配
 - 📝 **使用指南页文档**：沿用 Web UI 版式，正文可直接选中复制，编辑入口在页面底部编辑区，保存即时回显
@@ -65,21 +67,26 @@
 
 ## 🧩 架构与扩展生态
 
-引擎由 Rust 实现，插件系统用 Lua：
+全 Rust 实现，没有脚本运行时依赖：
 
 | 模块 | 职责 |
 | --- | --- |
-| `kf-core/` | 纯逻辑：动作计划、缩写对账、模糊匹配、文本特征、搜索结果解析（零 Win32 依赖，可单测） |
-| `kf-engine/` | Win32 宿主：键盘钩子、模式机、命令框桥、Lua 插件宿主（`luahost`） |
+| `kf-core/` | 纯逻辑：动作计划、缩写对账、模糊匹配、文本特征、搜索结果解析、开放策略（零 Win32 依赖，可单测） |
+| `kf-engine/` | Win32 宿主：键盘钩子、模式机、命令框桥、插件宿主 |
 | `command-input/` | 命令框（独立 exe，KFR3 结果协议） |
 | `config-ui-reactor/` | 设置面板（Rust + windows-reactor / WinUI3）+ `settings.exe` 后端 |
 | `launcher/` | 用户双击的入口 `KeyFlux.exe`（调计划任务拉起引擎） |
-| `data/plugins/` | 随包插件（Lua）：`everything_search` / `quick_switch` |
+| `plugins/examples/` | 随包插件源码（12 个：11 个 `kind=builtin` + 1 个 `kind=exe` 示例） |
 
 - 📇 **缩写命令查表化**：运行时注册表查表，CapsLock / 分号两域隔离，并与配置声明的集合自动对账（`kf-core/abbrreconcile`），两侧不一致即时暴露
 - 📡 **事件总线**：模式进出 / 缩写提交 / 选中动作 / 插件生命周期统一广播
-- 📚 **插件开发**：示例插件与各自 `README.md` 在 `plugins/examples/`（`everything_search` 35 KB 文档含完整能力用法），`data/plugins/` 是随包副本；设计文档见 [DESIGN-LUA-PLUGIN](./docs/DESIGN-LUA-PLUGIN.md)，交接背景见 [HANDOFF-LUA-PLUGIN](./docs/HANDOFF-LUA-PLUGIN.md)
-- 🔌 **插件框架（Lua）**：`kf.*` 能力层共 12 张子表 —— `action` / `log` / `ui` / `selection` / `run` / `window` / `send` / `config` / `fs` / `now` / `everything` / `suggest`。其中 `selection` / `window` / `run` / `send` / `config` 五项受权限门控（未授权记日志并返回 nil，不抛出）；`fs` 读写限定在插件私有目录；`everything` 负责搜索、`suggest` 负责把候选投递给命令框，两者解耦 —— 任一插件都能用 `suggest` 显示自己的候选。权限模型另预留 `events` 命名空间（Lua 侧尚未挂载）。Lua 5.4 编译进引擎，插件无需外部运行时
+- 📚 **插件开发**：示例与各自 `README.md` 在 `plugins/examples/`（`everything_search` 35 KB 文档含完整能力用法），`data/plugins/` 是随包副本；架构说明见 [PLUGIN-ARCHITECTURE](./docs/PLUGIN-ARCHITECTURE.md)
+- 🔌 **插件形态（两种）**：
+  - **`kind=builtin`**：编译进主程序的 Rust 入口函数（随包的 11 个插件都是这种）
+  - **`kind=exe`**：独立进程 + JSON-RPC（`kf-plugin-host` / `kf-plugin-protocol` / `kf-plugin-sdk`），第三方插件走这条
+
+  > 旧的 Lua 插件系统已于 2026-12-12 移除（`mlua` 依赖删除）。清单里仍可写 `kind=lua`，
+  > 但解析层保留它只是为了让配置面板把旧插件列出来提示用户迁移，注册与执行都会明确拒绝。
 
 <details>
 <summary>🗺️ 功能进展</summary>
@@ -87,9 +94,9 @@
 | 功能 | 状态 |
 | --- | --- |
 | Rust 引擎 | ✅ 完成：键盘钩子、模式机、命令框桥、插件宿主全在 `kf-engine` |
-| Lua 插件系统 | ✅ 完成：`kf.*` 能力层 + 权限门控 + 受限 `require`，Lua 5.4 编译进引擎 |
-| Everything 本地搜索插件 | ✅ 已实现（Lua）：实时刷新候选、`es.exe` 查询、自动拉起 Everything |
-| 快速切换插件 | ✅ 已实现（Lua）：文件夹历史、候选浮层、自动跳转 |
+| 插件系统 | ✅ 完成：`kind=builtin`（编译进主程序）与 `kind=exe`（JSON-RPC 独立进程） |
+| Everything 本地搜索插件 | ✅ 已实现（builtin）：实时刷新候选、`es.exe` 查询、自动拉起 Everything |
+| 快速切换插件 | ✅ 已实现（builtin）：文件夹历史、候选浮层、自动跳转 |
 | 命令模糊输入 | ✅ 逐字符实时后缀校验（误输 `dfc` 时尾部命中 `fc` 立即执行，最长后缀优先）；编辑距离容错仍在规划 |
 | 插件市场 / 第三方插件分发 | 接口就绪，尚无分发渠道 |
 
@@ -100,10 +107,27 @@
 <details>
 <summary>🛠️ 构建说明（开发者）</summary>
 
-- **源码**：`config-ui-reactor/`（Rust + windows-reactor 0.100 / WinUI3），单元测试随源码（`cargo test`，427 项；全仓 6 个 crate 合计 1970 项）
-- **构建**：`make buildClientReactor`（完整构建 `make build` 已包含）——先跑三道闸门（`cargo fmt --check` / `clippy -D warnings` / `cargo test`）再发布；自包含 Windows App Runtime，产物整体拷入 `bin/ui/`（不入库）并改名为 `KeyFlux.Settings.exe`；工具链经 `config-ui-reactor/env.ps1` 注入
-- **运行原理**：GUI 拉起 `settings.exe --headless` 子进程（Mutex 单实例 + Job Object 兜底回收，`BREAKAWAY_OK` 保托盘存活），经 localhost HTTP 调用既有 API；GUI 不直接写 config.json
-- **入口**：`launcher/` 构建的 `KeyFlux.exe` 经计划任务拉起引擎；设置面板由托盘菜单或直接运行 `bin\ui\KeyFlux.Settings.exe` 打开
+**源码**：`config-ui-reactor/`（Rust + windows-reactor / WinUI3），单元测试随源码。
+
+**构建**（仓库根，Git Bash）：
+
+```bash
+make fetch-fonts        # 首次必须：拉取随包字体（第三方素材，48 MB，不入库）
+make buildClientReactor # 设置面板 → bin/ui/
+make kf-engine          # 引擎 → bin/kf-engine.exe
+make command-input      # 命令框 → bin/KeyFlux-CommandInput.exe
+make launcher           # 入口 → launcher/target/release/KeyFlux.exe
+make OUT_DIR=<部署树> sync-out   # 同步到部署目录（需先停引擎）
+```
+
+- `make fetch-fonts` 按 `tools/fonts-manifest.json` 下载并校验 sha256；也可以 `-FromLocal <dir>` 从已有副本复制
+- 门禁由 `tools/cargo-gates.ps1` 统一执行（`fmt --check` / `clippy -D warnings` / `test`），不在别处另抄一份
+- 工具链经 `config-ui-reactor/env.ps1` 注入（cargo 不在 PATH）
+- **构建产物不入库**：`bin/kf-engine.exe`、`bin/KeyFlux-CommandInput.exe`、`bin/settings.exe`、`bin/ui/`、随包字体全部在 `.gitignore` 里；新 clone 上这些文件不存在，先跑上面的构建命令
+
+**运行原理**：GUI 拉起 `settings.exe --headless` 子进程（Mutex 单实例 + Job Object 兜底回收，`BREAKAWAY_OK` 保托盘存活），经 localhost HTTP 调用既有 API；GUI 不直接写 config.json。
+
+**入口**：`launcher/` 构建的 `KeyFlux.exe` 经计划任务拉起引擎；设置面板由命令框 `se`、托盘菜单或直接运行 `bin\ui\KeyFlux.Settings.exe` 打开。
 
 </details>
 
