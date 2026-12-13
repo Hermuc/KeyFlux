@@ -88,3 +88,5 @@ bin/font/font.*.ttf
 #   config-ui-reactor/resources/fonts/*.ttf = MiSans Regular/Medium/Semibold/Bold（原始文件）
 bin/font/*.ttf
 config-ui-reactor/resources/fonts/*.ttf
+# 2026-12-13: DSH (Deep PTC) 的任务记录文件，工具生成，不属于本仓库。
+PROJECT-CARDS.md
