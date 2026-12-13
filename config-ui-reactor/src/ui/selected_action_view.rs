@@ -787,14 +787,47 @@ fn ext_token_rows(
                 .map(|(_, e)| e.clone())
                 .collect();
             let joined = remaining.join(",");
-            // 删除回调：走同一条 on_value（index, 新串）
-            let on_remove = {
+            // 🔴 2026-12-13 修（用户截图：jpg 比 ✕ 低一截）。
+            //
+            // 旧实现用 `icon_button`（Button + ghost 覆盖）。Button 的模板里有
+            // 自身的内边距与 content 对齐，字号 9 的字形在 22px 高的按钮里垂直居中后，
+            // 视觉中心与旁边字号 11 的裸 TextBlock 对不上 —— 用户看到「文字比 ✕ 低」。
+            //
+            // 改成与 `square_icon_button` 同源的 `Border + on_pointer_pressed + TextBlock`：
+            // 两边都是「裸 TextBlock 放在 Grid 单元格里」，行高由各自内容决定，
+            // `vertical_alignment(Center)` 就是同一套基线，不靠 margin 凑像素。
+            let remove: View = {
                 let cb = std::rc::Rc::clone(on_value);
-                move || {
-                    let _ = cb.call((current_index, joined.clone()));
-                }
+                let joined_for_remove = joined.clone();
+                // 🔴 必须补回 Button 模板的默认内边距（`8,4,8,4`）。
+                //
+                // 2026-12-13 用户实测：「怎么框变小了」——`ghost_button_overrides` 只覆盖
+                // 颜色、**不动 padding**，所以旧的 `icon_button` 一直吃着 WinUI Button
+                // 的默认内边距。换成裸 `Border + TextBlock` 后那圈留白消失，
+                // ✕ 的占位从约 25 DIP 缩到 11 DIP，整个 chip 跟着变窄。
+                let hit = Border::new()
+                    .corner_radius(CornerRadius::uniform(3.0))
+                    .padding(Thickness::new(8.0, 4.0, 8.0, 4.0))
+                    .vertical_alignment(VerticalAlignment::Center)
+                    .on_pointer_pressed(move |_info: PointerEventInfo| {
+                        let _ = cb.call((current_index, joined_for_remove.clone()));
+                    });
+                hit.content(
+                    TextBlock::new()
+                        .text("✕".to_string())
+                        // 🔴 必须与后缀文字**同字号（11）**，不能用 9/10。
+                        //
+                        // 2026-12-13 实测：字号不同时，两者的**行框高度**不同，
+                        // 各自 `vertical_alignment(Center)` 居中的是各自的行框中心，
+                        // 而 `✕` 无降部、`jpg` 的 j/g 有降部 ⇒ 墨迹中心差 10px（4x 图）≈ 2 DIP，
+                        // 用户看到的就是「文字比 ✕ 低」。
+                        // 同字号后行框一致，居中基准才真正相同。
+                        .font_size(11.0)
+                        .foreground(theme::solid(theme::STONE_GRAY))
+                        .horizontal_alignment(HorizontalAlignment::Center)
+                        .vertical_alignment(VerticalAlignment::Center),
+                )
             };
-            let remove: View = crate::ui::icon_button("✕", 9.0, theme::STONE_GRAY, true, on_remove);
             cells.push((cell_index, ext_token(ext, remove)));
         }
         rows.push((
