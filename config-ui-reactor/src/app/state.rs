@@ -328,11 +328,9 @@ impl Shell {
             return;
         }
         match edit {
-            OptEdit::SchemeName(..)
-            | OptEdit::SchemeHotkey(..)
-            | OptEdit::SchemeEnable(..)
-            | OptEdit::SchemeAdd
-            | OptEdit::SchemeDelete(..)
+            OptEdit::SchemeHotkeyById(..)
+            | OptEdit::SchemeEnableById(..)
+            | OptEdit::SchemeDeleteById(..)
             | OptEdit::SchemeDelay(..) => self.apply_opt_scheme(edit),
             OptEdit::CustomHotkey(..)
             | OptEdit::CustomHotkeyAdd
@@ -372,77 +370,57 @@ impl Shell {
         }
     }
 
-    /// 选项编辑：快捷键方案（名称/触发键/启停/增删/延时）。
+    /// 选项编辑：快捷键方案（按 id 改触发键/启停/删除，以及按下标的触发延时）。
+    ///
+    /// 三个按 id 的变体服务于**键位页页头**的内联控件 —— 选项页的方案卡已移除，
+    /// 方案管理搬到各方案自己的键位页，那里天然只有 `keymap_id` 而无渲染序下标。
+    /// `SchemeDelay` 仍按下标，因为它来自选项页「设置触发延时」分区的下拉选择。
     fn apply_opt_scheme(&mut self, edit: OptEdit) {
         let Some(config) = self.config.as_mut() else {
             return;
         };
         match edit {
-            OptEdit::SchemeName(index, value) => {
-                if let Some(keymap) = config.keymaps.iter_mut().filter(|km| km.id > 4).nth(index) {
-                    keymap.name = value;
-                }
-            }
-            OptEdit::SchemeHotkey(index, value) => {
-                if let Some(keymap) = config.keymaps.iter_mut().filter(|km| km.id > 4).nth(index) {
+            OptEdit::SchemeHotkeyById(id, value) => {
+                if let Some(keymap) = config.keymaps.iter_mut().find(|km| km.id == id) {
                     keymap.hotkey = value;
                 }
             }
-            OptEdit::SchemeEnable(index, value) => {
+            OptEdit::SchemeEnableById(id, value) => {
                 let changed = config
                     .keymaps
                     .iter_mut()
-                    .filter(|km| km.id > 4)
-                    .nth(index)
+                    .find(|km| km.id == id)
                     .map(|keymap| {
                         let changed = keymap.enable != value;
                         keymap.enable = value;
                         changed
                     })
                     .unwrap_or(false);
-                // 启停改变导航构成 ⇒ 重建导航（与保存后 BuildNav 同语义）
+                // 启停改变导航构成 ⇒ 重建导航（与保存后 BuildNav 同语义）。
                 if changed {
                     self.nav = build_nav(&config.keymaps);
                 }
             }
-            OptEdit::SchemeAdd => {
-                let mut next_id = 5;
-                while config.keymaps.iter().any(|km| km.id == next_id) {
-                    next_id += 1;
-                }
-                config.keymaps.push(Keymap {
-                    id: next_id,
-                    // 旧版新建 = 空名（IsNew），显示时回退触发键
-                    name: String::new(),
-                    enable: false,
-                    ..Default::default()
-                });
-                self.rebuild_nav();
-            }
-            OptEdit::SchemeDelete(index) => {
-                // 删除自定义方案（id>4 渲染序下标）：导航构成变化 ⇒ 重建导航。
-                // 方案对应触发键的绑定随 keymap 整体移除（保存链路持久化）。
-                // 已启用方案不可删（用户定版；按钮已灰化，此处兜底防绕过）。
+            OptEdit::SchemeDeleteById(id) => {
+                // 与旧方案卡同口径：已启用不可删（菜单项已灰化，这里兜底防绕过）。
                 let deletable = config
                     .keymaps
                     .iter()
-                    .filter(|km| km.id > 4)
-                    .nth(index)
+                    .find(|km| km.id == id)
                     .map(|km| !km.enable)
                     .unwrap_or(false);
-                let removed = deletable
-                    .then(|| {
-                        config
-                            .keymaps
-                            .iter()
-                            .filter(|km| km.id > 4)
-                            .nth(index)
-                            .map(|km| km.id)
-                    })
-                    .flatten();
-                if let Some(id) = removed {
+                if deletable {
                     config.keymaps.retain(|km| km.id != id);
-                    self.nav = build_nav(&config.keymaps);
+                    // 删的是当前页 ⇒ 切回首页（同 delete_mode 的收尾理由）。
+                    if matches!(
+                        self.nav.get(self.page_index).map(|entry| entry.kind),
+                        Some(PageKind::Keymap(current)) if current == id
+                    ) {
+                        self.page_index = 0;
+                        self.selected_hotkey = None;
+                        self.cmd_text.clear();
+                    }
+                    self.rebuild_nav();
                 }
             }
             OptEdit::SchemeDelay(index, value) => {

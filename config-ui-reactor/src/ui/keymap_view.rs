@@ -197,6 +197,13 @@ where
 
 /// 页头：模式名称 + 子模式上层信息（label:503）。标题字号对齐旧版 18。
 pub fn page_header(title: &str, parent_info: Option<&str>) -> View {
+    page_header_with(title, parent_info, View::empty())
+}
+
+/// 页头 + 右侧内联控件（键位页用它放触发键框与开关）。
+///
+/// 缩写页复用 [`page_header`]（无右侧控件），所以这里拆成可选项而不是改原签名。
+pub fn page_header_with(title: &str, parent_info: Option<&str>, trailing: View) -> View {
     let parent: View = match parent_info {
         Some(text) => TextBlock::new()
             .text(text.to_string())
@@ -218,6 +225,7 @@ pub fn page_header(title: &str, parent_info: Option<&str>) -> View {
                 .font_weight(FontWeight::SEMI_BOLD)
                 .foreground(theme::near_black()),
             parent,
+            trailing,
         ))
 }
 

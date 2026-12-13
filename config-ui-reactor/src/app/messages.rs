@@ -507,11 +507,15 @@ pub enum Message {
 /// `Group*` = `options.window_groups` 中 **id > 0** 分组的下标（哨兵 Exclude/Global 不进编辑器）。
 #[derive(Clone)]
 pub enum OptEdit {
-    SchemeName(usize, String),
-    SchemeHotkey(usize, String),
-    SchemeEnable(usize, bool),
-    SchemeAdd,
-    SchemeDelete(usize),
+    /// 键位页页头按 **keymap id** 改触发键（选项页方案卡已移除，方案管理搬到键位页）。
+    ///
+    /// 为什么不复用上面的下标变体：键位页天然只知道 `keymap_id`，换算成
+    /// 「id>4 渲染序下标」要多一层易错的转换，而这里直接按 id 定位。
+    SchemeHotkeyById(i32, String),
+    /// 键位页页头按 keymap id 切换启用。
+    SchemeEnableById(i32, bool),
+    /// 键位页页头按 keymap id 删除方案（仅未启用时可用）。
+    SchemeDeleteById(i32),
     SchemeDelay(usize, String),
     HideMatrix(bool),
     Language(usize),

@@ -1,11 +1,14 @@
-//! `app::pages::settings` —— 选项页：方案卡 + 手风琴分区（`section` 是本页专用的分区外壳）。
+//! `app::pages::settings` —— 选项页：手风琴分区栈（`section` 是本页专用的分区外壳）。
 //!
 //! 2026-10-08 自 `app/views.rs` 的 `impl Shell` 逐字搬移（模块化审查 #4）；
 //! 可见性 `pub(super)` -> `pub(in crate::app)`，方法体未改。
 //!
 //! 2026-10-09 结构优化：`settings_page` 原为单函数 496 行（整页 10 个分区全内联）。
 //! 现按 `self.section(...)` 的分区边界各抽一个私有方法（`settings_section_*`），
-//! 左列方案卡抽为 `settings_scheme_column`；`settings_page` 只负责**组合顺序**。
+//! `settings_page` 只负责**组合顺序**。
+//!
+//! 2026-12-14：左列「快捷键方案」卡整张移除（方案管理搬到各方案自己的键位页），
+//! `settings_scheme_column` 随之删除。
 //! 分区的 `sections.push` 先后与旧实现逐字一致（顺序敏感，见方法头注释）。
 
 use super::super::*;
@@ -33,7 +36,7 @@ impl Shell {
         )
     }
 
-    /// 选项页（keymap id=4）：左列「快捷键方案」卡 + 右列手风琴分区栈。
+    /// 选项页（keymap id=4）：手风琴分区栈（原左列「快捷键方案」卡已于 2026-12-14 移除）。
     ///
     /// 分区顺序对齐旧 `SettingsPageView.axaml`：其他设置 / 程序分组 / 自定义热键 /
     /// 鼠标参数 / 滚轮 / 键盘布局 / 触发延时 / 命令框皮肤 / 命令框字体 / 路径变量。
@@ -41,7 +44,6 @@ impl Shell {
         if self.config.is_none() {
             return TextBlock::new().text("配置未加载").into();
         }
-        let left = self.settings_scheme_column(context);
 
         // 右列：分区栈（下推顺序 = 显示顺序，改动前先确认用户定版）
         let mut sections: Vec<(usize, View)> = Vec::new();
@@ -131,71 +133,13 @@ impl Shell {
         // 右边距必须为 0：纵向滚动条贴在右列 ScrollViewer 的右缘，若这里再留 24，
         // 滚动条会悬在离窗口右缘 ~35px 处（使用指南页 ScrollViewer 是页面根、贴边，
         // 两页并排看滚动条位置不一致——2026-10-06 用户报障）。右列内容是 Left 对齐
-        // 的定宽 520 卡片列，右缘外扩不挪卡片；左列 560 定宽亦不受影响。
+        // 的定宽 520 卡片列，右缘外扩不挪卡片。
+        // 2026-12-14：左列「快捷键方案」卡已移除（方案管理搬到各方案的键位页），
+        // 因此右列直接独占整行，不再有 560 DIP 的左列。
         Grid::new()
             .margin(Thickness::new(24.0, 20.0, 0.0, 28.0))
-            .columns([GridLength::Pixel(560.0), GridLength::STAR])
-            .children((left, Border::new().grid_column(1).content(right)))
-    }
-
-    /// 左列：快捷键方案（915）——行内直接编辑名称/触发键/开关。
-    ///
-    /// 旧 `Border.leftPanel`（Ivory 面 + 淡冷边 2px + 圆角 14 + Padding 16）；
-    /// 标题 915 旧 16 SemiBold + 底距 12。
-    fn settings_scheme_column(&self, context: &mut ViewContext<Self>) -> View {
-        let Some(config) = self.config.as_ref() else {
-            return View::empty();
-        };
-        let schemes: Vec<&Keymap> = config.keymaps.iter().filter(|km| km.id > 4).collect();
-
-        let mut scheme_rows: Vec<(usize, View)> = Vec::new();
-        for (index, keymap) in schemes.iter().enumerate() {
-            scheme_rows.push((
-                index,
-                settings_view::scheme_row(
-                    &keymap.name,
-                    &keymap.hotkey,
-                    keymap.enable,
-                    !keymap.enable,
-                    context.callback(move |value: String| {
-                        Message::Opt(OptEdit::SchemeName(index, value))
-                    }),
-                    context.callback(move |value: String| {
-                        Message::Opt(OptEdit::SchemeHotkey(index, value))
-                    }),
-                    context.callback(move |value: bool| {
-                        Message::Opt(OptEdit::SchemeEnable(index, value))
-                    }),
-                    // 已启用方案不可删除（用户定版）：先关再删
-                    context.message(Message::Opt(OptEdit::SchemeDelete(index))),
-                ),
-            ));
-        }
-
-        Border::new()
-            .padding(theme::pad_md())
-            .margin(Thickness::new(0.0, 0.0, 16.0, 0.0))
-            .background(theme::ivory())
-            .border_brush(theme::border_faint())
-            .border_thickness(theme::card_border())
-            .corner_radius(theme::radius_card())
-            .vertical_alignment(VerticalAlignment::Top)
-            .content(
-                StackPanel::new().spacing(10.0).children((
-                    TextBlock::new()
-                        .text(i18n::t("915"))
-                        .font_size(theme::FONT_SECTION_TITLE)
-                        .font_weight(FontWeight::SEMI_BOLD)
-                        .foreground(theme::near_black())
-                        .margin(Thickness::new(0.0, 0.0, 0.0, 12.0)),
-                    settings_view::scheme_header(),
-                    StackPanel::new().keyed_children(scheme_rows),
-                    Button::new()
-                        .margin(Thickness::new(0.0, 10.0, 0.0, 0.0))
-                        .on_click(context.message(Message::Opt(OptEdit::SchemeAdd)))
-                        .content(TextBlock::new().text(i18n::t("405"))),
-                )),
-            )
+            .columns([GridLength::STAR])
+            .children((Border::new().grid_column(0).content(right),))
     }
 
     /// 505 其他设置：506 开机自启（命令入队，随保存生效）/ 901 隐藏矩阵 / 781 语言。
