@@ -2120,6 +2120,8 @@ pub enum AcceleratorKey {
     R,
     /// The letter S (VK_S). Used by the settings panel's Ctrl+S save shortcut.
     S,
+    /// The letter Z (VK_Z). Used by the settings panel's Ctrl+Z undo shortcut.
+    Z,
     NumberPad0,
     NumberPad1,
     NumberPad2,

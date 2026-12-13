@@ -74,6 +74,35 @@ impl Shell {
             )
     }
 
+    /// 「删除分组」确认框（待办 4：右键分组标签触发）。
+    ///
+    /// 与 `sa_delete_dialog` 分开是**故意的**：那个删的是「映射 + 专属行为」，
+    /// 这里删的是**分组本身**（`file_groups` 里的一项），后果与文案都不同。
+    pub(super) fn sa_group_delete_dialog(&self, context: &mut ViewContext<Self>) -> View {
+        let Some(name) = self.sa_group_delete.as_ref() else {
+            return View::empty();
+        };
+        ContentDialog::new()
+            .title(i18n::t("967"))
+            // 🔴 主按钮必须用 2628「确定」，不能用 610 —— 610 是「保存」，
+            //    会让人以为点一下就落盘（实际只是删除内存里的分组）。
+            .primary_button_text(i18n::t("2628"))
+            .close_button_text(i18n::t("611"))
+            .is_open(true)
+            .on_closed(context.callback(|result: ContentDialogResult| {
+                if result == ContentDialogResult::Primary {
+                    Message::SaGroupDeleteConfirmed
+                } else {
+                    Message::SaGroupDeleteCancelled
+                }
+            }))
+            .content(
+                TextBlock::new()
+                    .text(i18n::t_fmt("2626", &[name]))
+                    .text_wrapping(TextWrapping::Wrap)
+                    .min_width(360.0),
+            )
+    }
     /// 「删除映射」确认框（复刻 `ConfirmAsync`：1109 正文含规则名，确认才删除并保存）。
     pub(super) fn sa_delete_dialog(&self, context: &mut ViewContext<Self>) -> View {
         if !self.sa_delete_confirm {
@@ -97,7 +126,8 @@ impl Shell {
 
         ContentDialog::new()
             .title(i18n::t("967"))
-            .primary_button_text(i18n::t("610"))
+            // 同上：610 是「保存」，删除确认框的主按钮应是「确定」。
+            .primary_button_text(i18n::t("2628"))
             .close_button_text(i18n::t("611"))
             .is_open(true)
             .on_closed(context.callback(|result: ContentDialogResult| {

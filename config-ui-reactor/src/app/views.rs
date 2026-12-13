@@ -28,12 +28,19 @@ impl Shell {
     /// 2. 加速键的 scope owner 为 null 时作用域本就是整个窗口，挂根元素
     ///    与挂按钮的触发范围完全一致（PoC `doc/poc-archive/15-Phase3b-缩写页.md`
     ///    已用 Grid 验证过该通路）。
-    pub(super) fn save_accelerator(context: &mut ViewContext<Self>) -> KeyAccelerators {
-        KeyAccelerators::new([KeyAccelerator::new(
-            AcceleratorKey::S,
-            AcceleratorModifiers::Control,
-            context.message(Message::Save),
-        )])
+    pub(super) fn window_accelerators(context: &mut ViewContext<Self>) -> KeyAccelerators {
+        KeyAccelerators::new([
+            KeyAccelerator::new(
+                AcceleratorKey::S,
+                AcceleratorModifiers::Control,
+                context.message(Message::Save),
+            ),
+            KeyAccelerator::new(
+                AcceleratorKey::Z,
+                AcceleratorModifiers::Control,
+                context.message(Message::Undo),
+            ),
+        ])
     }
 
     /// 侧栏底部：分隔线 + 保存提示（成功绿 / 失败红）+ 保存按钮（旧 `DockPanel.Dock="Bottom"` 区）。

@@ -14,6 +14,13 @@ impl Shell {
     pub(in crate::app) fn handle_sa(&mut self, message: Message, context: &ComponentContext<Self>) {
         match message {
             Message::SaHotkey(text) => self.sa_set_hotkey(text),
+            Message::SaHotkeyCaptureStart => self.sa_hotkey_capture_start(context),
+            Message::SaHotkeyCaptured(chord) => self.sa_hotkey_captured(chord),
+            Message::SaGroupDeleteAsk { match_type, name } => {
+                self.sa_group_delete_ask(match_type, name)
+            }
+            Message::SaGroupDeleteConfirmed => self.sa_group_delete_confirmed(),
+            Message::SaGroupDeleteCancelled => self.sa_group_delete = None,
             Message::SaEnable(enabled) => self.sa_set_enable(enabled),
             Message::SaSelectToggle { match_type, id } => self.sa_select_toggle(match_type, id),
             Message::SaDeleteAsk => self.sa_delete_ask(),
@@ -48,7 +55,6 @@ impl Shell {
             } => self.sa_entry_working_dir(match_type, index, value),
             Message::SaPlayDone(result) => self.sa_play_done(result),
             Message::SaAddOpen => self.sa_add = Some(SaAddDraft::default()),
-            Message::SaHotkeyClear => self.sa_hotkey_clear(),
             Message::SaNewType { kind } => self.sa_new_type(kind),
             Message::SaAddCancel => self.sa_add = None,
             Message::SaAddType(selected) => self.sa_add_type(selected),
@@ -58,12 +64,84 @@ impl Shell {
                 self.sa_exts_edit_value(context, index, value)
             }
             Message::SaExtsEditCommit(generation) => self.sa_exts_edit_commit(generation),
+            Message::SaExtsAddOpen(index) => self.sa_exts_add_open(context, index),
+            Message::SaExtsAddFocus => self.sa_exts_add_focus(),
+            Message::SaExtsAddSubmit(index, value) => {
+                self.sa_exts_add_submit(context, index, value)
+            }
+            Message::SaExtsAddCancel => self.sa_exts_add_cancel(),
             _ => {}
         }
     }
 
     // ------------------------------------------------------- 抽取的纯逻辑（可测）
 
+    /// 开始捕获热键：起后台线程装钩子，等用户按键。
+    ///
+    /// 🔴 为什么放后台线程：`capture_blocking` 会装 `WH_KEYBOARD_LL` 并跑消息泵直到
+    ///    捕获或超时（最长 15s）。钩子回调在**安装它的线程**上被调用，所以必须是一
+    ///    个有消息循环的专用线程 —— 占了 UI 线程会让面板整个卡死 15 秒。
+    /// 右键分组标签：请求删除该分组。
+    ///
+    /// 只有 `group:` 前缀是可删的（文件后缀卡里用户自建/预设的分组）；
+    /// `type:` / `orphan:` 是预定义匹配类型与孤儿映射，不在此列 —— 直接提示不可删，
+    /// 而不是静默什么都不做（用户会以为右键坏了）。
+    fn sa_group_delete_ask(&mut self, _match_type: &'static str, name: String) {
+        let Some(group) = name.strip_prefix("group:") else {
+            self.notice = Some(i18n::t("2627"));
+            self.notice_error = true;
+            return;
+        };
+        self.sa_group_delete = Some(group.to_string());
+    }
+
+    /// 确认删除分组：只改内存，不自动保存（用户要求「不要自动保存」）。
+    ///
+    /// ⚠️ 不级联删引用该分组的映射：那属于「保存前的数据一致性」，由页脚保存时的
+    ///    归一逻辑处理；在这里顺手删会让「撤销」语义变复杂（一次撤销要还原两处）。
+    fn sa_group_delete_confirmed(&mut self) {
+        let Some(name) = self.sa_group_delete.take() else {
+            return;
+        };
+        if let Some(config) = self.config.as_mut() {
+            config.file_groups.retain(|group| group.name != name);
+        }
+        // 选中态可能正指向被删的分组 —— 清掉，让页面回落到第一个分组。
+        self.sa_file_sel = None;
+        self.exts_edit = None;
+        self.exts_adding = None;
+        self.notice = Some(format!("已删除分组「{name}」，点「保存」后写入配置"));
+        self.notice_error = false;
+    }
+    fn sa_hotkey_capture_start(&mut self, context: &ComponentContext<Self>) {
+        if self.hotkey_capturing {
+            return;
+        }
+        self.hotkey_capturing = true;
+        let _ =
+            context.spawn_background(|_token| {
+                match crate::platform::keyhook::capture_blocking(15_000) {
+                    Ok(chord) => Message::SaHotkeyCaptured(Some(chord)),
+                    Err(_) => Message::SaHotkeyCaptured(None),
+                }
+            });
+    }
+
+    /// 捕获结束：写回热键（冲突检查复用 `sa_set_hotkey`）。
+    ///
+    /// `sa_set_hotkey` 会把「与 keymap 的 hotkeys / 触发键重复」的情况标记成
+    /// `sa_hotkey_conflict`，页头提示条随即显示 1025 —— 正是用户要求的
+    /// 「已被定义为模式或自定义热键时要提醒」。
+    fn sa_hotkey_captured(&mut self, chord: Option<String>) {
+        self.hotkey_capturing = false;
+        match chord {
+            Some(text) => self.sa_set_hotkey(text),
+            None => {
+                self.notice = Some("未捕获到按键（等待超时或钩子被拦截）".to_string());
+                self.notice_error = true;
+            }
+        }
+    }
     fn sa_set_hotkey(&mut self, text: String) {
         if let Some(config) = self.config.as_mut() {
             // UsedHotkeys 冲突校验（复刻 `SelectedActionPageViewModel`）：
@@ -263,14 +341,6 @@ impl Shell {
         };
     }
 
-    fn sa_hotkey_clear(&mut self) {
-        self.sa_hotkey_conflict = false;
-        if let Some(config) = self.config.as_mut() {
-            config.selected_action.hotkey = String::new();
-        }
-        self.hotkey_pending_save = true;
-    }
-
     fn sa_new_type(&mut self, kind: &'static str) {
         self.mt_dialog = true;
         self.mt_status = None;
@@ -390,6 +460,81 @@ impl Shell {
                 Message::Noop
             }
         });
+    }
+
+    /// 展开后缀新增入口：把该分组的「＋」方块切成输入框，并把焦点送进去。
+    ///
+    /// 🔴 聚焦为什么延后 150ms：`ElementRef` 的绑定在元素**发布**时才建立，
+    ///    本函数跑在视图重建之前，此刻 `request_focus()` 只会返回 false（未绑定）。
+    ///    所以先睡眠一拍再发 `SaExtsAddFocus`，那时新输入框已经挂到原生树上了。
+    fn sa_exts_add_open(&mut self, context: &ComponentContext<Self>, index: usize) {
+        self.exts_adding = Some(index);
+        self.exts_add_opened_at = Some(Instant::now());
+        let _ = context.spawn_background(|_token| {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            Message::SaExtsAddFocus
+        });
+    }
+
+    /// 把焦点移到后缀新增输入框（仅当仍处于展开态）。
+    fn sa_exts_add_focus(&mut self) {
+        if self.exts_adding.is_some() {
+            let _ = self.exts_input_ref.request_focus();
+        }
+    }
+
+    /// 收起后缀新增入口（点击输入框外侧）。
+    ///
+    /// 不做任何副作用：只是把展开态清掉，输入框中尚未提交的内容随之丢弃 ——
+    /// 这正是「点外侧 = 放弃这次输入」的语义。
+    ///
+    /// 🔴 但必须吞掉「展开那一下自己的回声」：点击「＋」的 pointer 事件会继续冒泡到
+    ///    页面根容器，紧接着送来一条 cancel。若不加时间窗口，刚展开就被收起，
+    ///    表现就是「点了没反应」（用户实测）。200ms 足够区分「同一次点击」与「真的点外面」。
+    fn sa_exts_add_cancel(&mut self) {
+        if let Some(opened_at) = self.exts_add_opened_at {
+            if opened_at.elapsed() < std::time::Duration::from_millis(200) {
+                return;
+            }
+            self.exts_add_opened_at = None;
+        }
+        self.exts_adding = None;
+    }
+
+    /// 后缀新增入口的回车提交。
+    ///
+    /// reactor 的 `TextBox` 没有键盘事件回调（详见 `selected_action_view` 里
+    /// `ext_add_tail` 的注释）：判回车的办法是把 TextBox 设成 `accepts_return(true)`，
+    /// 回车会以换行符进入文本，`on_text_changed` 里检测到 `\n` / `\r` 即视为提交。
+    /// 这里先把换行符剥掉，再按逗号/空格/分号拆成多个后缀（支持一次粘贴一批）。
+    fn sa_exts_add_submit(&mut self, context: &ComponentContext<Self>, index: usize, raw: String) {
+        const SEPARATORS: [char; 5] = [',', ' ', ';', '，', '\r'];
+        // 收起输入态：无论这次有没有成功加入，都要回到「＋」方块，
+        // 否则用户会卡在输入框里（空输入回车不会产生任何 token，但入口必须复位）。
+        self.exts_adding = None;
+        self.exts_add_opened_at = None;
+
+        let cleaned: String = raw.chars().filter(|c| *c != '\n' && *c != '\r').collect();
+        let existing: Vec<String> = self
+            .config
+            .as_ref()
+            .and_then(|config| config.file_groups.get(index))
+            .map(|group| group.exts.clone())
+            .unwrap_or_default();
+        let mut merged = existing.clone();
+        for piece in cleaned.split(SEPARATORS) {
+            let piece = piece.trim().trim_start_matches('.');
+            if piece.is_empty() {
+                continue;
+            }
+            if !merged.iter().any(|item| item.eq_ignore_ascii_case(piece)) {
+                merged.push(piece.to_string());
+            }
+        }
+        if merged.len() == existing.len() {
+            return;
+        }
+        self.sa_exts_edit_value(context, index, merged.join(","));
     }
 
     fn sa_exts_edit_commit(&mut self, generation: u64) {

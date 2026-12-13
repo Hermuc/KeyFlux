@@ -935,10 +935,6 @@
     "zh": "纯文本",
     "en": "Plain Text"
   },
-  "1063": {
-    "zh": "快捷键",
-    "en": "Hotkey"
-  },
   "1077": {
     "zh": "热键已修改, 点击「保存」后才会生效",
     "en": "Hotkey changed; click \"Save\" to apply"
@@ -1622,5 +1618,25 @@
   "2623": {
     "zh": "AI 翻译走 OpenAI 兼容接口：OpenAI / DeepSeek / 通义 / 月之暗面等均可，填 Base URL + Key + 模型名",
     "en": "AI translation uses an OpenAI-compatible API (OpenAI / DeepSeek / Qwen / Moonshot...): base URL + key + model"
+  },
+  "2624": {
+    "zh": "{0} 组",
+    "en": "{0} groups"
+  },
+  "2625": {
+    "zh": "+ 后缀",
+    "en": "+ ext"
+  },
+  "2626": {
+    "zh": "确定删除分组「{0}」？删除后需点「保存」才会写入配置文件。",
+    "en": "Delete group \"{0}\"? It is only applied to the config file after you click Save."
+  },
+  "2627": {
+    "zh": "预定义匹配类型不可删除",
+    "en": "Predefined match types cannot be deleted"
+  },
+  "2628": {
+    "zh": "确定",
+    "en": "OK"
   }
 }

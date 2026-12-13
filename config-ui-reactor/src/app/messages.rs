@@ -163,6 +163,21 @@ pub enum Message {
     Retry,
     Save,
     SaveFinished(Result<String, save_pipeline::SaveFailure>),
+    /// 撤销上一步配置改动（Ctrl+Z）。
+    Undo,
+    /// 开始捕获热键（点页头键帽按钮）。
+    SaHotkeyCaptureStart,
+    /// 右键分组标签请求删除：`id` 是 toggle id（`group:xxx` / 其它）。
+    SaGroupDeleteAsk {
+        match_type: &'static str,
+        name: String,
+    },
+    /// 确认删除分组。
+    SaGroupDeleteConfirmed,
+    /// 取消删除分组。
+    SaGroupDeleteCancelled,
+    /// 捕获结束：`Some` = 抓到的 AHK 热键串；`None` = 超时/失败。
+    SaHotkeyCaptured(Option<String>),
     // ------------------------------------------------------------- 选中动作页
     /// 主热键输入（AHK 格式，手输）。
     SaHotkey(String),
@@ -223,8 +238,7 @@ pub enum Message {
     SaDeleteCancelled,
     /// 打开「添加映射」弹窗。
     SaAddOpen,
-    /// 清除选中动作热键（输入行尾 ✕，复刻旧 HotkeyCapture 的清除钮）。
-    SaHotkeyClear,
+
     /// 卡内「＋ 新建匹配类型」（2553）：直接打开匹配类型对话框并预置对应 kind 的草稿。
     SaNewType {
         kind: &'static str,
@@ -267,6 +281,14 @@ pub enum Message {
     /// 文件后缀卡内联编辑当前分组后缀串（仅 fileExt 卡渲染；预设分组、特殊场景修改）。
     SaExtsEditValue(usize, String),
     SaExtsEditCommit(u64),
+    /// 展开后缀新增入口（把「＋」方块切换成输入框）。
+    SaExtsAddOpen(usize),
+    /// 后缀新增入口的回车提交：(分组下标, 输入框原始文本)。
+    SaExtsAddSubmit(usize, String),
+    /// 收起后缀新增入口（点击输入框外侧时发出，放弃本次输入）。
+    SaExtsAddCancel,
+    /// 展开后请求把焦点移到输入框（元素发布后才能请求，故延后一拍）。
+    SaExtsAddFocus,
     /// 删除类型（级联删 `type:` 引用映射 + 同名专属行为包）。
     MtDelete,
     /// 「试一下」示例内容（`POST /api/selected-action/test`）。

@@ -79,6 +79,18 @@ pub const RING_SOFT: Color = Color::rgb(0xca, 0xcf, 0xd8);
 /// 控件强环 / 按下态 —— 旧 `ClaudeRingDeep` 的冷色对应（L* 77.61 → 77.57）。
 pub const RING_STRONG: Color = Color::rgb(0xbb, 0xc0, 0xc9);
 
+/// 分段控件轨道底色（2026-12-12 新增，对齐原型 track 色 #eceff5）。
+///
+/// 此前 toggles_row 误用 RING_SOFT（#cacfd8，描边色）当轨道底，比原型深一档，
+/// 轨道在卡片上像一条粗灰带。轨道是「底槽」不是描边，必须用更浅的专用色。
+pub const SEGMENT_TRACK: Color = Color::rgb(0xec, 0xef, 0xf5);
+
+/// 浅 chip 底色（2026-12-12 新增，对齐原型 chip 色 #eef1f7）。
+///
+/// 用于：组数徽标、序号小方块、轨道外「＋」按钮、后缀 token。
+/// 与 SAND（暖表面）不同 —— 这些是卡内的次级冷色块，刻意取冷。
+pub const CHIP_SOFT: Color = Color::rgb(0xee, 0xf1, 0xf7);
+
 /// 正向语义色（键格「已绑定」底 / 保存成功回显）—— 语义色，**不参与冷色化**。
 /// ⚠️ 已**不再**承载 ON 指示字：`ON` 走 [`ACCENT`]（主题强调色），
 /// 见 `crate::ui::on_off_indicator` / `crate::ui::on_off_color`。
@@ -161,7 +173,7 @@ pub fn radius_xl() -> CornerRadius {
     CornerRadius::uniform(16.0)
 }
 
-/// 内容卡（插件卡/热键卡/分区卡）统一圆角。
+/// 内容卡（插件卡/聚合卡）统一圆角。
 ///
 /// # 为什么是 4（2026-12-12 改）
 ///
@@ -277,6 +289,9 @@ mod tests {
         assert_eq!(BORDER_SOFT, Color::rgb(0xe1, 0xe6, 0xef));
         assert_eq!(RING_SOFT, Color::rgb(0xca, 0xcf, 0xd8));
         assert_eq!(RING_STRONG, Color::rgb(0xbb, 0xc0, 0xc9));
+        // 2026-12-12 新增：分段轨道与浅 chip（对齐原型 track / chip 色）
+        assert_eq!(SEGMENT_TRACK, Color::rgb(0xec, 0xef, 0xf5));
+        assert_eq!(CHIP_SOFT, Color::rgb(0xee, 0xf1, 0xf7));
     }
 
     /// 冷色化防回退闸门（2026-10-01）：描边 / 墨阶 / 强调色必须落在冷侧
@@ -289,6 +304,8 @@ mod tests {
             ("BORDER_SOFT", BORDER_SOFT),
             ("RING_SOFT", RING_SOFT),
             ("RING_STRONG", RING_STRONG),
+            ("SEGMENT_TRACK", SEGMENT_TRACK),
+            ("CHIP_SOFT", CHIP_SOFT),
             ("NEAR_BLACK", NEAR_BLACK),
             ("DARK_SLATE", DARK_SLATE),
             ("CHARCOAL", CHARCOAL),

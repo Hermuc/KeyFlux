@@ -1,4 +1,4 @@
-﻿# check-vendor-patch.ps1 -- verify the vendored windows-reactor patches are intact.
+# check-vendor-patch.ps1 -- verify the vendored windows-reactor patches are intact.
 #
 # Why: PATCHES.md:8-10 states the patches are invisible to the compiler, the
 # tests and CI (dependency crates get --cap-lints allow, and nothing compares
@@ -9,6 +9,10 @@
 #
 # Usage:  pwsh -NoProfile -File tools/check-vendor-patch.ps1 [-Update]
 #         -Update  re-records the manifest (only after an intentional change)
+# 🔴 2026-12-13 修：脚本一直用 `if ($Update)` 判断重录，但**没有 param 声明** ⇒
+#    `pwsh -File ... -Update` 传进来的开关落进 $args，`$Update` 恒为 $null，
+#    于是「-Update 重录」从来没生效过（实测：改了补丁文件后加 -Update 仍报 FAIL）。
+param([switch]$Update)
 $ErrorActionPreference = 'Stop'
 
 $root    = Join-Path $PSScriptRoot '..\config-ui-reactor\vendor\windows-reactor'

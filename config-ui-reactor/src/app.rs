@@ -126,6 +126,37 @@ pub struct Shell {
     mt_dialog: bool,
     /// 文件后缀卡内联后缀编辑器：(分组下标, 未落盘文本)——None = 干净态。
     exts_edit: Option<(usize, String)>,
+    /// 后缀新增入口的展开态：Some(分组下标) = 该分组的「＋」已展开成输入框。
+    /// None = 收起态（只显示「＋」方块）。
+    exts_adding: Option<usize>,
+    /// 后缀新增入口最近一次展开的时刻。
+    ///
+    /// 🔴 用途：点击「＋」时，这次 pointer 事件会**继续冒泡**到页面根容器的
+    ///    「点击外部收起」监听，紧接着又送来一条 `SaExtsAddCancel` ——
+    ///    若不处理，展开态会被自己的点击立刻收起（用户实测：「点＋后样式没变」）。
+    ///    展开后 200ms 内的 cancel 一律视为这次展开自身的回声，忽略。
+    exts_add_opened_at: Option<Instant>,
+    /// 热键捕获进行中（页头键帽显示「请按键…」并等待钩子返回）。
+    hotkey_capturing: bool,
+    /// 右键分组「删除」确认框里待删的分组名（`None` = 对话框未打开）。
+    sa_group_delete: Option<String>,
+    /// 撤销栈：每次配置变更**之前**的快照（栈顶 = 最近一次可撤销的状态）。
+    ///
+    /// 只存「变更前」，所以撤销 = 弹出栈顶覆盖当前 config。
+    /// 上限 50：每份是完整 `Config` 克隆，堆占用随条数线性增长。
+    undo_stack: Vec<Config>,
+    /// 上一条入栈操作的类型 + 时刻，用于把**连续同类操作**合并成一步。
+    ///
+    /// 典型场景：输入框逐字输入会为每个字符产生一条消息 —— 若不合并，
+    /// 撤销一次只退一个字符，用户体感是「撤销没反应」。800ms 内的同类消息
+    /// 视为同一次编辑，只保留最早的快照。
+    undo_last: Option<(std::mem::Discriminant<Message>, Instant)>,
+
+    /// 后缀新增输入框的元素引用（用于展开后**程序化聚焦**）。
+    ///
+    /// 🔴 为什么要它：点击「＋」只是把方块换成 TextBox，WinUI 不会自动把焦点移过去；
+    ///    不聚焦的话用户接着打字会落进上一个焦点控件（实测打进了页头热键框）。
+    exts_input_ref: ElementRef<TextBox>,
     /// 尾随归一代际（800ms 防抖只做**内存**归一，落盘统一走页脚保存）。
     exts_save_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// 匹配类型编辑草稿（`None` = 未进入编辑/已清）。
@@ -225,6 +256,13 @@ impl Component for Shell {
             pane_overlay_open: true,
             mt_dialog: false,
             exts_edit: None,
+            exts_adding: None,
+            exts_add_opened_at: None,
+            hotkey_capturing: false,
+            sa_group_delete: None,
+            undo_stack: Vec::new(),
+            undo_last: None,
+            exts_input_ref: ElementRef::new(),
             exts_save_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             mt_draft: None,
             mt_status: None,
@@ -259,7 +297,12 @@ impl Component for Shell {
     /// 由脚本按变体前缀机械迁移、逐字未改。仍 match 全部变体 ⇒ 穷尽性由编译器保证。
     fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
         use Message::*;
+        // 🔴 撤销快照：处理前留一份 config，处理完发现真的变了才入栈。
+        //    用 `discriminant` 识别「同类操作」以便合并连续输入（见 `undo_last` 文档）。
+        let undo_before = self.config.clone();
+        let undo_kind = std::mem::discriminant(&message);
         match message {
+            Undo => self.undo_last_change(),
             // 键位 / 选项 / 导航域
             Nav(..)
             | ToggleComments
@@ -294,6 +337,11 @@ impl Component for Shell {
             | OpenEngineLog => self.handle_misc(message, context),
             // 选中动作域
             SaHotkey(..)
+            | SaHotkeyCaptureStart
+            | SaHotkeyCaptured(..)
+            | SaGroupDeleteAsk { .. }
+            | SaGroupDeleteConfirmed
+            | SaGroupDeleteCancelled
             | SaEnable(..)
             | SaSelectToggle { .. }
             | SaDeleteAsk
@@ -309,14 +357,17 @@ impl Component for Shell {
             | SaEntryWorkingDir { .. }
             | SaPlayDone(..)
             | SaAddOpen
-            | SaHotkeyClear
             | SaNewType { .. }
             | SaAddCancel
             | SaAddType(..)
             | SaAddToggle(..)
             | SaAddConfirm
             | SaExtsEditValue(..)
-            | SaExtsEditCommit(..) => self.handle_sa(message, context),
+            | SaExtsEditCommit(..)
+            | SaExtsAddOpen(..)
+            | SaExtsAddSubmit(..)
+            | SaExtsAddCancel
+            | SaExtsAddFocus => self.handle_sa(message, context),
             // 匹配类型域
             MatchTypesOpen | MatchTypesClose | MatchTypesSelect(..) | MtNew | MtLabel(..)
             | MtLabelEn(..) | MtKind(..) | MtRuleOp(..) | MtRuleValue(..) | MtRuleAdd
@@ -348,6 +399,8 @@ impl Component for Shell {
                 self.handle_ps(message, context)
             }
         }
+        // 处理完才知道配置有没有真的变 —— 变了才记一笔可撤销状态。
+        self.record_undo(undo_before, undo_kind);
     }
 
     fn view(&self, _input: &(), context: &mut ViewContext<Self>) -> View {
@@ -428,13 +481,14 @@ impl Component for Shell {
             // 页脚按钮的 on_click 是当时唯一的保存触发点；i18n 507/938 的文案
             // 一直宣称 Ctrl+S 可用。挂在根 Grid 上，与窗口同样作用域，
             // 且不随页脚窄轨/展开两种形态切换而丢失）。
-            .key_accelerators(Self::save_accelerator(context))
+            .key_accelerators(Self::window_accelerators(context))
             .children((
                 title_bar,
                 nav,
                 self.market_dialog(context),
                 self.plugin_settings_dialog(context),
                 self.sa_delete_dialog(context),
+                self.sa_group_delete_dialog(context),
                 self.sa_add_dialog(context),
                 self.sa_match_types_dialog(context),
                 self.sa_behaviors_dialog(context),

@@ -54,6 +54,7 @@ tar -xzf wr.crate
 | P7 | **滚动条响应计时覆盖（隐式 ScrollBar 样式）** | `native/winui/app_shim.rs`（同上 hunk 续扩）· `src/app.rs`（1 / +3 中的 1 行）| 本次 | vendor `src/app.rs:809` |
 | P8 | **窗口居中通道（`WindowVisuals.centered`）** | `src/element.rs`（2 / +10）· `native/winui/bindings.rs`（2 / +23）· `native/winui/mod.rs`（6 / +55，含 diff 语义测试）| `2026-10-07` 用户报障：面板打开不在屏幕正中央 | 面板 `src/platform/mod.rs`（`WindowSpec::visuals` 恒 `centered(true)`）|
 | P9 | **`AcceleratorKey::S`（补 Ctrl+S 保存）** | `src/element.rs`（1 / +2，新增 `S` 变体）· `native/winui/mod.rs`（1 / +1，映射 `VirtualKey::S`）| `2026-11-09` 用户报障：设置面板 Ctrl+S 不保存 | 面板 `src/app/views.rs::save_accelerator`（挂在 `app.rs` 根 `Grid::key_accelerators`）|
+| P10 | **`AcceleratorKey::Z`（补 Ctrl+Z 撤销）** | `src/element.rs`（1 / +2，新增 `Z` 变体）· `native/winui/mod.rs`（1 / +1，映射 `VirtualKey::Z`）| `2026-12-13` 待办：设置面板要支持 Ctrl+Z 撤销 | 面板 `src/app/views.rs::window_accelerators`（Ctrl+S 与 Ctrl+Z 同一个 `KeyAccelerators`）|
 
 - `native/winui/app_shim.rs`：**一个 hunk，P1 / P5 / P7 都落在这里**（P7 引入后共
   约 `+740 −0`，其中约 530 行是 P7 的整段 XAML 字面量）——
@@ -86,6 +87,10 @@ tar -xzf wr.crate
   样式**：标量全部内联为字面量、BeginTime 归零、别名刷子解析到底层主题刷子键
   （保留浅色/深色运行时跟随；HighContrast 的 ScrollBar 专用重定向回落标准刷子）。
   模板来源与转换规则见 `app_shim.rs::install_scroll_bar_overrides` 文档注释。
+- **P10** —— 与 P9 同源：上游的 `AcceleratorKey` 是**封闭枚举**（只有 `R`/`S`/
+  小键盘/加减乘除/Enter），而它又是业务层**唯一**的键盘通路（`ViewContext` 不暴露
+  `KeyDown`，见面板 `app/views.rs` 的 `window_accelerators` 文档）。要加 Ctrl+Z 只能补一个
+  `Z` 变体 + 一条 `VirtualKey::Z` 映射。将来再加别的字母键，照这两行扩。
 
 ## 四、升级上游时怎么做
 
