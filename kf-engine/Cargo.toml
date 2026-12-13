@@ -59,6 +59,10 @@ windows = { version = "=0.62.2", features = [
     # 本地时区偏移（日界分组用）：GetTimeZoneInformation 在 System::Time 下。
     # 只是打开已有依赖的 feature，不新增 crate。
     "Win32_System_Time",
+    # 🔴 2026-12-13：`IShellLinkW::GetPath` 被这个 feature 门控。
+    # 命令框「打开程序」要解析 .lnk 的真实目标才能判断『窗口已存在就激活』；
+    # 不解析就只能无条件 ShellExecute（就是被修掉的那个重复启动 bug）。
+    "Win32_Storage_FileSystem",
     # SetThreadDpiAwarenessContext：对齐 AHK 的 per-monitor DPI 感知（KeyFlux.ahk:35）
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",

@@ -229,7 +229,14 @@ impl kf_core::enginehost::EngineHost for RealEngineHost {
     fn open_settings(&mut self) -> Result<(), String> {
         // AHK 的 KeyFluxOpenSettings 是 Run(bin\ui\KeyFlux.Settings.exe)。
         // 路径相对引擎工作目录，与 AHK 一致。
-        crate::winexec::shell_execute("bin\\ui\\KeyFlux.Settings.exe", None)
+        //
+        // 🔴 2026-12-13 修：面板已经开着时必须**激活**它，不能再开一个。
+        //    用户实测「大多数程序都能切窗口，只有 se 会打开新的设置面板」——
+        //    因为这条命令走的是内建 `KeyFluxAction::OpenSettings`，直接 ShellExecute，
+        //    没经过 `openpolicy`（此前只接了命令框应用搜索那条路）。
+        let mut env = crate::openenv::RealOpenEnv;
+        kf_core::openpolicy::open_or_activate(&mut env, "bin\\ui\\KeyFlux.Settings.exe", None, None)
+            .map(|_| ())
     }
 
     fn toggle_lock(&mut self) -> bool {

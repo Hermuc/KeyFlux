@@ -1159,24 +1159,34 @@ pub(crate) fn esearch_open_selected_as(mode: crate::esearchopen::OpenMode) {
                 r
             }
             SuggestAction::Open { target, args } => {
-                // 用 ShellExecuteW 打开：URL → 浏览器，路径 → 关联程序。
-                // 与 `kf.run.program` 同一条通道（`winexec::shell_execute`，
-                // 见 winexec.rs:660 的文档「支持 .lnk / 文件夹 / 网址 / exe」）。
+                // 🔴 2026-12-13 修：不能无条件 ShellExecute。
+                //    旧实现直接 `shell_execute`，程序已经开着时会**再开一个实例**
+                //    （用户报障「窗口存在却重新打开」）。
                 //
-                // `args` 走 lpParameters —— 进程结束插件靠它传 `/IM xxx /F`。
-                let r = match crate::winexec::shell_execute(&target, args.as_deref()) {
-                    Ok(()) => true,
+                //    现在走 `openpolicy::open_or_activate`：
+                //      · 能推导出进程名且进程在跑 ⇒ 激活它的窗口，**不启动**；
+                //      · 否则（或激活失败）⇒ 才 ShellExecute。
+                //    决策在 kf-core（可单测），平台查询在 `openenv`。
+                //
+                // `args` 仍走 lpParameters —— 进程结束插件靠它传 `/IM xxx /F`。
+                let mut env = crate::openenv::RealOpenEnv;
+                let decision =
+                    // 命令框的「打开」不需要工作目录：target 是完整路径或 URL。
+                    kf_core::openpolicy::open_or_activate(&mut env, &target, args.as_deref(), None);
+                match &decision {
+                    Ok(d) if !d.launched() => {
+                        crate::hooklog::push(format!(
+                            "  · 插件动作：已激活已有窗口 [{target}]（{d:?}）"
+                        ));
+                    }
+                    Ok(d) => {
+                        crate::hooklog::push(format!("  · 插件动作：已打开 [{target}]（{d:?}）"));
+                    }
                     Err(e) => {
                         crate::hooklog::push(format!("    · 打开失败: {e}"));
-                        false
                     }
-                };
-                crate::hooklog::push(if r {
-                    format!("  · 插件动作：已打开 [{target}]")
-                } else {
-                    format!("  ! 插件动作：打开失败 [{target}]")
-                });
-                r
+                }
+                decision.is_ok()
             }
         };
         // 与「打开文件」一致：执行成功就结束会话（命令框收起）。

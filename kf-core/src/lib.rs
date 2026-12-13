@@ -101,6 +101,7 @@ pub mod mouse;
 pub mod mousemove;
 pub mod mouserepeat;
 pub mod noise;
+pub mod openpolicy;
 pub mod planexpand;
 pub mod platform;
 pub mod pluginaction;
@@ -156,6 +157,7 @@ pub use mouse::{MouseAction, MouseSpeed};
 pub use mouserepeat::{
     Direction, HoldKind, HoldTracker, MoveStep, RepeatSession, RepeatSpec, ScrollDir,
 };
+pub use openpolicy::{open_or_activate, OpenDecision, OpenEnv};
 pub use platform::{FolderResolver, KnownFolder};
 pub use runpolicy::{activate_or_run, RunDecision, RunEnv};
 pub use sendseq::{parse_keys_to_send, parse_send_string, InputOp, SendParseError, SendStep};

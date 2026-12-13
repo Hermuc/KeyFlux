@@ -94,6 +94,7 @@ mod keychar;
 mod menusurface;
 mod mousetip;
 mod msgwin;
+mod openenv;
 mod paniclog;
 mod pathresolve;
 mod pluginai;
@@ -3188,10 +3189,18 @@ fn main() {
                                 // 没有版本握手。
                                 //
                                 // 判断是否同批：比较两个文件的 mtime 是否一致。
-                                if let Err(e) = winexec::shell_execute_in(
+                                //
+                                // 🔴 2026-12-13：改走 `openpolicy::open_or_activate` ——
+                                //    面板已经开着时**激活**它，而不是再开一个。
+                                //    与 `hosts::open_settings`（se 命令）同一条策略，
+                                //    避免两处各写一份「打开面板」而漂移。
+                                //    工作目录仍必须是 `bin`：面板以相对路径找后端 settings.exe。
+                                let mut open_env = crate::openenv::RealOpenEnv;
+                                if let Err(e) = kf_core::openpolicy::open_or_activate(
+                                    &mut open_env,
                                     &gui.to_string_lossy(),
                                     None,
-                                    &dir.to_string_lossy(),
+                                    Some(&dir.to_string_lossy()),
                                 ) {
                                     let msg = format!("打开设置面板失败：{e}");
                                     crate::hooklog::push(format!("  ✗ {msg}"));
