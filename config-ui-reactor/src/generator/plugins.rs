@@ -415,7 +415,8 @@ pub(crate) fn validate_manifest_body(manifest: &Manifest) -> Result<(), String> 
                 ));
             }
         }
-        // Lua 插件（DESIGN-LUA-PLUGIN.md）：入口是磁盘脚本，不走 AHK 生成。
+        // Lua 插件：入口是磁盘脚本，不走 AHK 生成。
+        // （Lua 运行时已于 2026-12-12 移除，此分支只用于识别旧清单并拒绝。）
         // 🔴 与 script 的关键差别：
         //   - 不需要 entry.func（那是 AHK 函数名）
         //   - 不需要 entry.late（晚初始化是 AHK 概念）

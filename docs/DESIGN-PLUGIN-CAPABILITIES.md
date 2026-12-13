@@ -106,7 +106,7 @@ kf.http.post_async(url, body, opts, function(resp, err) ... end)
 
 **安全模型（这是真正的难点）**
 
-现有设计铁律（`DESIGN-LUA-PLUGIN.md:30`）：「危险能力全是 Rust 函数，权限检查在那里」。
+现有设计铁律：「危险能力全是 Rust 函数，权限检查在那里」（源自已废弃的 Lua 设计文档，该文档已于 2026-12-12 随运行时移除而删除）。
 
 HTTP 是**数据外泄通道**，必须比 `kf.paths` 更严：
 
@@ -289,7 +289,7 @@ impl Permission {
 |---|---|---|---|
 | 1 | （隐含）后台线程可直接调 Lua 回调 | ❌ `QUERY_CALLBACKS` 是 `thread_local! + RefCell`（`luahost.rs:3443`），`RegistryKey` 不跨线程 | 改为「后台投递 → 主循环 drain → 主线程调回调」三步 |
 | 2 | `get_selection()` 在后台线程可能自锁（§5 未验证项 1） | ✅ **不会**。`InjectGuard` 是进程级 `AtomicUsize`（`inject.rs:24`），非线程局部 | 已实测确认安全 |
-| 3 | 方案引用 `kf.on_start` 作为插件初始化方式 | ❌ **该 API 不存在**（全仓 grep `on_start` 无匹配）；`DESIGN-LUA-PLUGIN.md:405` 是未实现的计划 | 探针改为脚本顶层直接调用 |
+| 3 | 方案引用 `kf.on_start` 作为插件初始化方式 | ❌ **该 API 不存在**（全仓 grep `on_start` 无匹配）；原 Lua 设计文档里的 `on_start` 只是未实现的计划 | 探针改为脚本顶层直接调用 |
 
 ### 7.3 仍然未验证的
 

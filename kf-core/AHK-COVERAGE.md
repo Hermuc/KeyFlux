@@ -7,8 +7,9 @@
 > **功能对照关系**（哪个 AHK 文件的能力搬到了哪个 Rust 模块），
 > 文中的「行数」「文件数」与「未移植」判断均已过时。
 >
-> 当前插件是 Lua（`data/plugins/*/main.lua`），见
-> `docs/DESIGN-LUA-PLUGIN.md`。
+> 插件现状：随包的 11 个是 `kind=builtin`（Rust 编译进主程序），第三方走
+> `kind=exe`（JSON-RPC 独立进程）。Lua 运行时已于 2026-12-12 移除，
+> 原指向的 `docs/DESIGN-LUA-PLUGIN.md` 已删除。
 
 > Round 88 实测（历史）。方法：解析 `bin/KeyFlux.ahk` 的 `#Include` 递归闭包，
 > 得到**引擎实际加载**的 61 个文件，再逐个对照 Rust 侧。

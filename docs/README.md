@@ -33,8 +33,7 @@
 | [design-ime-guard.md](./design-ime-guard.md) | 命令框的输入法守卫：何时锁 IME、何时放开 |
 | [design-text-feature-registry.md](./design-text-feature-registry.md) | 内置文本特征注册表，「plain 排除集」为何这样派生 |
 | [ACTION-LIBRARY-DESIGN.md](./ACTION-LIBRARY-DESIGN.md) | 动作库设计：动作类型、参数模型与面板呈现 |
-| [DESIGN-LUA-PLUGIN.md](./DESIGN-LUA-PLUGIN.md) | Lua 插件系统设计：能力层、沙箱、生命周期 |
-| [HANDOFF-LUA-PLUGIN.md](./HANDOFF-LUA-PLUGIN.md) | Lua 插件交接背景：为什么这样做、踩过哪些坑 |
+| [PLUGIN-MIGRATION.md](./PLUGIN-MIGRATION.md) | 从 Lua 迁移到 Rust：已迁移插件怎么写回 Rust（Lua 运行时已于 2026-12-12 移除） |
 
 ## 4. 各模块就地面文档
 

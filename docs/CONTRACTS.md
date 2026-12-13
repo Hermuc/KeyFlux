@@ -26,7 +26,8 @@
 > | `bin/lib/core/CommandInputHooks.ahk` | `command-input/`（独立 exe） |
 > | `tools/command_input_hooks_test.ahk`（探针） | 已删；行为由 `kf-engine` 测试守护 |
 >
-> **新写代码请以 `docs/DESIGN-LUA-PLUGIN.md` 与各 crate 源码为准。**
+> **新写代码请以 [PLUGIN-ARCHITECTURE.md](./PLUGIN-ARCHITECTURE.md) 与各 crate 源码为准。**
+> （原指向的 `DESIGN-LUA-PLUGIN.md` 已随 Lua 运行时移除而删除。）
 
 > 本文档是模块化重构的**唯一权威契约**。所有接口先在此定义并冻结,再迁移实现。
 > 状态:**骨架版(阶段 0)** — 接口签名已定,实现细节随阶段推进补充。
@@ -1088,12 +1089,14 @@ v4.1 焦点降级语义 + 延后收尾状态 + 终止字符强制投递语义) +
 }
 ```
 
-> 🔴 **2026-12-12 补记（实现真源变更）**：运行时插件已全部为 Lua
-> （`entry.kind = "lua"`，`{file}` 必填，`func` 不再使用）；上面的
-> `script` / `main.ahk` 示例是 AHK 时代历史。`"script"` 仍被解析层
-> 映射为 `Builtin` 以兼容旧清单，但新插件不应再使用它。
-> 单文件插件（`<plugins>/<id>.lua`，无 `plugin.json`）见
-> `DESIGN-LUA-PLUGIN.md §5.1 / §10`。
+> 🔴 **2026-12-13 补记（实现真源变更）**：运行时插件已全部为 **builtin**
+> （`entry.kind = "builtin"`，Rust 入口函数编译进主程序）；第三方插件走
+> `kind="exe"`（独立进程 + JSON-RPC）。上面的 `script` / `main.ahk` 示例是
+> AHK 时代历史，`"script"` 仍被解析层映射为 `Builtin` 以兼容旧清单，但新插件
+> 不应再使用它。
+>
+> **Lua 运行时已于 2026-12-12 移除**：`kind="lua"` 仍可写（解析层保留它，好让
+> 配置面板把旧插件列出来提示迁移），但注册与执行都会明确拒绝，不会静默成功。
 
 - 🔴 **id 词表(冻结)**: `^[a-z][a-z0-9_]{0,31}$` —— **下划线**分隔(如 `quick_switch`),
   不是连字符。随包内置 ID 集 = `BUILTIN_PLUGIN_IDS`(现仅 `quick_switch`; 导入 API 拒绝冒名,
