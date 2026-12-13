@@ -43,7 +43,10 @@ sync-templates:
 #   两个 GitHub workflow 全部调用它), 勿在本文件再抄一份。
 # 自包含: build.rs 的 as_self_contained() 把 pinned Windows App Runtime stage 进 target/release
 #   (exe + 28 DLL + 4 PRI + ~87 语言资源目录), 排除 cargo 中间产物后整体拷入 bin/ui
-#   ⇒ 实测 207 文件 / 65MB。
+#   ⇒ 实测 45 文件 / 92.7 MB（2026-12-13 复核）。
+#   ⚠️ 这两个数字**会随 Windows App Runtime 版本变化**，不要当成契约：
+#     旧注释写「207 文件 / 65MB」那组值早已过时（差一倍），读到异常先复核再下结论。
+#     构成大致是：面板 exe ~9 MB + 自包含运行时 ~52 MB + 4 个 MiSans 字体 ~31 MB。
 # ⚠️ 产物必须改名 KeyFlux.Settings.exe: 引擎按该文件名拉起面板
 #   (bin/lib/core/Functions.ahk: Run('...ui\KeyFlux.Settings.exe') / ProcessClose 同名)。
 # i18n 用 include_str! 编译期内嵌 (唯一真源 resources/i18n.json), 故无「散资源」拷贝;
