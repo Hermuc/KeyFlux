@@ -56,7 +56,12 @@ pub fn set_builtin(rows: Vec<SuggestRow>, actions: Vec<Option<SuggestAction>>) {
 }
 
 /// 取第 index 条候选行。
-#[allow(dead_code)] // 预览派发已随 Lua 移除
+///
+/// 生产路径不需要它：结果行由 `searchbridge` / `esearchcmd` 直接从命中表
+/// 生成载荷推送，不回读这里的候选表。它存在是为了让**测试**能断言
+/// 「某个 provider 产出了什么候选」—— 所以标 `cfg(test)` 而不是留一个
+/// `allow(dead_code)`：后者会把「没人用」和「只有测试用」混成同一件事。
+#[cfg(test)]
 pub fn row(index: usize) -> Option<SuggestRow> {
     SUGGEST_ROWS.with(|c| c.borrow().get(index).cloned())
 }

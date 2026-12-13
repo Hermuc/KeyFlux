@@ -28,10 +28,20 @@
         { "value": "bing", "label": "Bing" },
         { "value": "google", "label": "Google" },
         { "value": "baidu", "label": "百度" },
-        { "value": "duckduckgo", "label": "DuckDuckGo" }
+        { "value": "duckduckgo", "label": "DuckDuckGo" },
+        { "value": "custom", "label": "自定义（见下一项）" }
       ],
       "hint": "回车后用它打开搜索结果页。",
       "hintEn": "Opens results in this search engine."
+    },
+    {
+      "key": "customUrl",
+      "type": "text",
+      "label": "自定义搜索地址",
+      "labelEn": "Custom search URL",
+      "default": "",
+      "hint": "仅在搜索引擎选「自定义」时生效。必须是 http:// 或 https:// 开头并含 {} 占位符，例如 https://search.example.com/?q={}。地址无效时回落 Bing。",
+      "hintEn": "Only used when engine is custom. Must start with http(s):// and contain {} as the query placeholder; falls back to Bing otherwise."
     }
   ]
 }

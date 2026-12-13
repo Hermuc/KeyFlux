@@ -12,9 +12,21 @@
     "func": "SysCmdMain"
   },
   "permissions": [
-    "run"
+    "run",
+    "settings"
   ],
   "actionKeywords": [">"],
   "bundled": true,
-  "settings": []
+  "settings": [
+    {
+      "key": "customCommands",
+      "type": "text",
+      "label": "自定义命令",
+      "labelEn": "Custom commands",
+      "default": "",
+      "multiline": true,
+      "hint": "每行一条，格式 key|名称|目标（也可只写 key|目标，名称就用 key）。以 # 开头的行是注释。同名 key 会覆盖内置命令。例：vsc|VS Code|C:\\Program Files\\Microsoft VS Code\\Code.exe",
+      "hintEn": "One per line: key|name|target (or key|target). Lines starting with # are comments. A custom key overrides the built-in one."
+    }
+  ]
 }

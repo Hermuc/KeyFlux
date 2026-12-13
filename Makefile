@@ -313,8 +313,7 @@ check: sync-templates check-freshness check-texttypes check-plugins-mirror check
 	# abbr_reconcile 走与引擎完全相同的代码路径（command_mode_hotkeys +
 	# CommandTable::register），与 DumpPlan 的 abbr.capslock 比对，不需要 AHK。
 	bin/settings.exe DumpPlan "$(CHECK_CONFIG)" "$(DEPLOY_DIR)/data/_abbr_plan.json"
-	cargo run --quiet --offline --manifest-path kf-core/Cargo.toml --bin abbr_reconcile -- \
-		"$(CHECK_CONFIG)" "$(DEPLOY_DIR)/data/_abbr_plan.json"
+	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --offline --manifest-path kf-core/Cargo.toml --bin abbr_reconcile -- "$(CHECK_CONFIG)" "$(DEPLOY_DIR)/data/_abbr_plan.json"'
 	@rm -f "$(DEPLOY_DIR)/data/_abbr_plan.json"
 
 # parity: 生成端差分对账闸门 (P0, 见 docs/plan-rust-migration.md)。

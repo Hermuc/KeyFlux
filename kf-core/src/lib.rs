@@ -97,6 +97,7 @@ pub mod inject;
 pub mod inputtip;
 pub mod keyrepeat;
 pub mod langdetect;
+pub mod matchscore;
 pub mod mouse;
 pub mod mousemove;
 pub mod mouserepeat;

@@ -4,9 +4,13 @@
 //! 通过 kf_core::query::parse 做前缀路由，命中后直接把候选写进 suggest 的
 //! suggest 队列（与 kf.suggest.show 的最终数据同构），不走子进程。
 
+use std::cell::RefCell;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
+use kf_core::matchscore;
 use kf_core::query;
 
 use crate::suggest::{SuggestAction, SuggestRow};
@@ -165,6 +169,151 @@ const SETTINGS: &[SettingItem] = &[
         keywords: "关于 about",
         name: "关于本机",
         uri: "ms-settings:about",
+    },
+    SettingItem {
+        keywords: "背景 background wallpaper 壁纸",
+        name: "背景",
+        uri: "ms-settings:personalization-background",
+    },
+    SettingItem {
+        keywords: "颜色 color accent 主题色",
+        name: "颜色",
+        uri: "ms-settings:personalization-colors",
+    },
+    SettingItem {
+        keywords: "主题 theme",
+        name: "主题",
+        uri: "ms-settings:themes",
+    },
+    SettingItem {
+        keywords: "锁屏 lock screen lockscreen",
+        name: "锁屏界面",
+        uri: "ms-settings:lockscreen",
+    },
+    SettingItem {
+        keywords: "任务栏 taskbar",
+        name: "任务栏",
+        uri: "ms-settings:taskbar",
+    },
+    SettingItem {
+        keywords: "剪贴板 clipboard",
+        name: "剪贴板",
+        uri: "ms-settings:clipboard",
+    },
+    SettingItem {
+        keywords: "多任务 multitasking 分屏",
+        name: "多任务",
+        uri: "ms-settings:multitasking",
+    },
+    SettingItem {
+        keywords: "麦克风 microphone mic",
+        name: "麦克风",
+        uri: "ms-settings:privacy-microphone",
+    },
+    SettingItem {
+        keywords: "摄像头 camera webcam",
+        name: "摄像头隐私",
+        uri: "ms-settings:privacy-webcam",
+    },
+    SettingItem {
+        keywords: "位置 location gps",
+        name: "位置",
+        uri: "ms-settings:privacy-location",
+    },
+    SettingItem {
+        keywords: "语音 speech 语音识别",
+        name: "语音",
+        uri: "ms-settings:privacy-speech",
+    },
+    SettingItem {
+        keywords: "活动历史 activity history",
+        name: "活动历史记录",
+        uri: "ms-settings:privacy-activityhistorysyslog",
+    },
+    SettingItem {
+        keywords: "恢复 recovery reset 重置",
+        name: "恢复",
+        uri: "ms-settings:recovery",
+    },
+    SettingItem {
+        keywords: "激活 activation 产品密钥",
+        name: "激活",
+        uri: "ms-settings:activation",
+    },
+    SettingItem {
+        keywords: "代理 proxy",
+        name: "代理",
+        uri: "ms-settings:network-proxy",
+    },
+    SettingItem {
+        keywords: "vpn 虚拟专用网络",
+        name: "VPN",
+        uri: "ms-settings:network-vpn",
+    },
+    SettingItem {
+        keywords: "以太网 ethernet 有线",
+        name: "以太网",
+        uri: "ms-settings:network-ethernet",
+    },
+    SettingItem {
+        keywords: "移动热点 hotspot 热点",
+        name: "移动热点",
+        uri: "ms-settings:network-mobilehotspot",
+    },
+    SettingItem {
+        keywords: "相机 camera",
+        name: "相机",
+        uri: "ms-settings:camera",
+    },
+    SettingItem {
+        keywords: "笔 pen 手写",
+        name: "笔和 Windows Ink",
+        uri: "ms-settings:pen",
+    },
+    SettingItem {
+        keywords: "触摸板 touchpad",
+        name: "触摸板",
+        uri: "ms-settings:touchpad",
+    },
+    SettingItem {
+        keywords: "输入 typing 键盘输入",
+        name: "输入",
+        uri: "ms-settings:typing",
+    },
+    SettingItem {
+        keywords: "登录 signin password 密码 验证",
+        name: "登录选项",
+        uri: "ms-settings:signinoptions",
+    },
+    SettingItem {
+        keywords: "无障碍 easeofaccess 辅助功能 accessibility",
+        name: "辅助功能",
+        uri: "ms-settings:easeofaccess",
+    },
+    SettingItem {
+        keywords: "游戏栏 gamebar xbox",
+        name: "Xbox Game Bar",
+        uri: "ms-settings:gaming-gamebar",
+    },
+    SettingItem {
+        keywords: "游戏模式 gamemode",
+        name: "游戏模式",
+        uri: "ms-settings:gaming-gamemode",
+    },
+    SettingItem {
+        keywords: "可选功能 optionalfeatures 添加功能",
+        name: "可选功能",
+        uri: "ms-settings:optionalfeatures",
+    },
+    SettingItem {
+        keywords: "传递优化 delivery optimization 下载",
+        name: "传递优化",
+        uri: "ms-settings:delivery-optimization",
+    },
+    SettingItem {
+        keywords: "声音设备 sound devices 输出",
+        name: "声音设备",
+        uri: "ms-settings:sound-devices",
     },
 ];
 
@@ -501,8 +650,10 @@ fn fmt_number(v: f64) -> String {
 
 type TempConversion = (fn(f64) -> f64, fn(f64) -> f64, &'static str);
 
-/// 解析「数值[空格]源单位 目标单位」，允许 10km mi 这种紧贴写法。
-fn split_unit_query(q: &str) -> Option<(String, &str, &str)> {
+/// 解析「数值[空格]源单位[空格目标单位]」，允许 10km mi 这种紧贴写法。
+///
+/// 目标单位可省：`u 10 km` 与 `u 10km` 都合法，由调用方展开成同类单位全列。
+fn split_unit_query(q: &str) -> Option<(String, &str, Option<&str>)> {
     let bytes = q.as_bytes();
     let mut end = 0;
     let mut seen_dot = false;
@@ -521,13 +672,111 @@ fn split_unit_query(q: &str) -> Option<(String, &str, &str)> {
     }
     let number = q[..end].to_string();
     let rest = q[end..].trim_start();
-    let split = rest.find(char::is_whitespace)?;
-    let from = rest[..split].trim();
-    let to = rest[split..].trim();
-    if from.is_empty() || to.is_empty() {
+    if rest.is_empty() {
         return None;
     }
-    Some((number, from, to))
+    match rest.find(char::is_whitespace) {
+        Some(split) => {
+            let from = rest[..split].trim();
+            let to = rest[split..].trim();
+            if from.is_empty() {
+                return None;
+            }
+            Some((number, from, if to.is_empty() { None } else { Some(to) }))
+        }
+        // 紧贴写法：`10km`
+        None => Some((number, rest, None)),
+    }
+}
+
+/// 温度换算函数对：(摄氏→该单位, 该单位→摄氏, 显示名)。
+fn temperature(unit: &str) -> Option<TempConversion> {
+    match unit {
+        "c" => Some(((|v| v) as fn(f64) -> f64, (|v| v) as fn(f64) -> f64, "°C")),
+        "f" => Some((
+            (|v| (v - 32.0) * 5.0 / 9.0) as fn(f64) -> f64,
+            (|v| v * 9.0 / 5.0 + 32.0) as fn(f64) -> f64,
+            "°F",
+        )),
+        "k" => Some((
+            (|v| v - 273.15) as fn(f64) -> f64,
+            (|v| v + 273.15) as fn(f64) -> f64,
+            "K",
+        )),
+        _ => None,
+    }
+}
+
+/// 温度单位顺序：`u 100 c` 时按这个顺序列出其余两个。
+const TEMPERATURE_UNITS: &[&str] = &["c", "f", "k"];
+
+/// 源单位是否已知（温度表或 UNITS 表）。
+fn known_unit(unit: &str) -> bool {
+    temperature(unit).is_some() || UNITS.iter().any(|u| u.name == unit)
+}
+
+/// 未指定目标单位时，给出该源单位所属类别的其余单位。
+///
+/// 用户打 `u 10 km` 想看的显然是「10 公里等于多少其他长度」，
+/// 而不是一句「格式不对，请补目标单位」。
+fn sibling_units(from: &str) -> Vec<String> {
+    if temperature(from).is_some() {
+        return TEMPERATURE_UNITS
+            .iter()
+            .filter(|unit| **unit != from)
+            .map(|unit| (*unit).to_string())
+            .collect();
+    }
+    let Some(source) = UNITS.iter().find(|u| u.name == from) else {
+        return Vec::new();
+    };
+    UNITS
+        .iter()
+        .filter(|u| u.kind == source.kind && u.name != from)
+        .map(|u| u.name.to_string())
+        .collect()
+}
+
+/// 一步换算：返回 `(展示标题, 可复制的纯结果)`。
+///
+/// 温度是仿射换算（有偏移），与倍率换算分开走；跨类别返回可读错误，
+/// 而不是静默给个空表让用户以为没匹配上。
+fn convert_one(value: f64, from_raw: &str, to_raw: &str) -> Result<(String, String), String> {
+    let from = canon_unit(from_raw);
+    let to = canon_unit(to_raw);
+
+    if let (Some((to_celsius, _, from_label)), Some((_, from_celsius, to_label))) =
+        (temperature(&from), temperature(&to))
+    {
+        let result = fmt_number(from_celsius(to_celsius(value)));
+        return Ok((
+            format!("{}{from_label} = {result}{to_label}", fmt_number(value)),
+            result,
+        ));
+    }
+
+    // 温度是仿射量，与倍率单位不能混算。这条必须**先于**下面的查表报错：
+    // 「u 10 km c」该说「类别不同」，而不是「不认识 c」—— c 认识，只是不能这么换。
+    if temperature(&from).is_some() != temperature(&to).is_some() {
+        return Err(format!("不能跨类别换算：{from} 与 {to} 不是同一类"));
+    }
+
+    let (source, target) = match (
+        UNITS.iter().find(|u| u.name == from),
+        UNITS.iter().find(|u| u.name == to),
+    ) {
+        (Some(source), Some(target)) => (source, target),
+        (None, _) => return Err(format!("不认识的单位：{from_raw}")),
+        (_, None) => return Err(format!("不认识的单位：{to_raw}")),
+    };
+    if source.kind != target.kind {
+        return Err(format!(
+            "不能跨类别换算：{from} 属于 {}，{to} 属于 {}",
+            source.kind, target.kind
+        ));
+    }
+    let result = fmt_number(value * source.factor / target.factor);
+    Ok((format!("{value} {from_raw} = {result} {to_raw}"), result))
 }
 
 fn unitconv_query(q: &str) -> bool {
@@ -535,8 +784,8 @@ fn unitconv_query(q: &str) -> bool {
     if q.is_empty() {
         crate::suggest::set_builtin(
             vec![SuggestRow {
-                title: "单位换算：输入 数值 源单位 目标单位".to_string(),
-                subtitle: "如 10 km mi、100 c f、5 kg lb、1024 mb gb".to_string(),
+                title: "单位换算：输入 数值 源单位 [目标单位]".to_string(),
+                subtitle: "如 10 km mi、100 c f；省略目标单位会列出同类全部".to_string(),
                 path: String::new(),
                 is_folder: false,
             }],
@@ -544,11 +793,11 @@ fn unitconv_query(q: &str) -> bool {
         );
         return true;
     }
-    let Some((value, from_raw, to_raw)) = split_unit_query(q) else {
+    let Some((value_raw, from_raw, to_raw)) = split_unit_query(q) else {
         crate::suggest::set_builtin(
             vec![SuggestRow {
-                title: "格式：u 数值 源单位 目标单位".to_string(),
-                subtitle: format!("例：u 10 km mi（你输入了：{q}）"),
+                title: "格式：u 数值 源单位 [目标单位]".to_string(),
+                subtitle: format!("例：u 10 km mi、u 10 km（你输入了：{q}）"),
                 path: String::new(),
                 is_folder: false,
             }],
@@ -556,10 +805,10 @@ fn unitconv_query(q: &str) -> bool {
         );
         return true;
     };
-    let Ok(value) = value.parse::<f64>() else {
+    let Ok(value) = value_raw.parse::<f64>() else {
         crate::suggest::set_builtin(
             vec![SuggestRow {
-                title: format!("不是一个数字：{}", value),
+                title: format!("不是一个数字：{value_raw}"),
                 subtitle: "例：u 10 km mi".to_string(),
                 path: String::new(),
                 is_folder: false,
@@ -568,51 +817,12 @@ fn unitconv_query(q: &str) -> bool {
         );
         return true;
     };
+
     let from = canon_unit(from_raw);
-    let to = canon_unit(to_raw);
-
-    // 温度：仿射。
-    let temp = |u: &str| -> Option<TempConversion> {
-        match u {
-            "c" => Some(((|v| v) as fn(f64) -> f64, (|v| v) as fn(f64) -> f64, "°C")),
-            "f" => Some((
-                (|v| (v - 32.0) * 5.0 / 9.0) as fn(f64) -> f64,
-                (|v| v * 9.0 / 5.0 + 32.0) as fn(f64) -> f64,
-                "°F",
-            )),
-            "k" => Some((
-                (|v| v - 273.15) as fn(f64) -> f64,
-                (|v| v + 273.15) as fn(f64) -> f64,
-                "K",
-            )),
-            _ => None,
-        }
-    };
-    if let (Some((to_c, _, from_label)), Some((_, from_c, to_label))) = (temp(&from), temp(&to)) {
-        let out = from_c(to_c(value));
-        let result = fmt_number(out);
-        let row = SuggestRow {
-            title: format!("{}{from_label} = {result}{to_label}", fmt_number(value)),
-            subtitle: "回车复制结果".to_string(),
-            path: String::new(),
-            is_folder: false,
-        };
-        crate::suggest::set_builtin(vec![row], vec![Some(SuggestAction::Copy(result))]);
-        return true;
-    }
-
-    let find = |name: &str| UNITS.iter().find(|u| u.name == name);
-    let (Some(from_unit), Some(to_unit)) = (find(&from), find(&to)) else {
+    if !known_unit(&from) {
         crate::suggest::set_builtin(
             vec![SuggestRow {
-                title: format!(
-                    "不认识的单位：{}",
-                    if find(&from).is_none() {
-                        from_raw
-                    } else {
-                        to_raw
-                    }
-                ),
+                title: format!("不认识的单位：{from_raw}"),
                 subtitle: "试试 km / mi / kg / lb / c / f / mb / gb".to_string(),
                 path: String::new(),
                 is_folder: false,
@@ -620,31 +830,39 @@ fn unitconv_query(q: &str) -> bool {
             vec![None],
         );
         return true;
-    };
-    if from_unit.kind != to_unit.kind {
-        crate::suggest::set_builtin(
-            vec![SuggestRow {
-                title: format!(
-                    "不能跨类别换算：{} 属于 {}，{} 属于 {}",
-                    from, from_unit.kind, to, to_unit.kind
-                ),
-                subtitle: "长度/重量/数据/时间/速度 各自独立".to_string(),
-                path: String::new(),
-                is_folder: false,
-            }],
-            vec![None],
-        );
-        return true;
     }
-    let out = value * from_unit.factor / to_unit.factor;
-    let result = fmt_number(out);
-    let row = SuggestRow {
-        title: format!("{value} {from_raw} = {result} {to_raw}"),
-        subtitle: "回车复制结果".to_string(),
-        path: String::new(),
-        is_folder: false,
+
+    // 给了目标就只算那一条；没给就展开同类全部。
+    let targets = match to_raw {
+        Some(to) => vec![to.to_string()],
+        None => sibling_units(&from),
     };
-    crate::suggest::set_builtin(vec![row], vec![Some(SuggestAction::Copy(result))]);
+
+    let mut rows = Vec::with_capacity(targets.len());
+    let mut actions = Vec::with_capacity(targets.len());
+    for target in &targets {
+        match convert_one(value, from_raw, target) {
+            Ok((title, result)) => {
+                rows.push(SuggestRow {
+                    title,
+                    subtitle: "回车复制结果".to_string(),
+                    path: String::new(),
+                    is_folder: false,
+                });
+                actions.push(Some(SuggestAction::Copy(result)));
+            }
+            Err(message) => {
+                rows.push(SuggestRow {
+                    title: message,
+                    subtitle: "试试 km / mi / kg / lb / c / f / mb / gb".to_string(),
+                    path: String::new(),
+                    is_folder: false,
+                });
+                actions.push(None);
+            }
+        }
+    }
+    crate::suggest::set_builtin(rows, actions);
     true
 }
 
@@ -676,30 +894,17 @@ pub fn try_query(text: &str) -> bool {
 
 fn winsettings_query(q: &str) -> bool {
     let q = q.to_lowercase();
-    let mut hits: Vec<(i32, &SettingItem)> = Vec::new();
+    let mut hits: Vec<(u32, &SettingItem)> = Vec::new();
     for item in SETTINGS {
-        let keyword = item.keywords.to_lowercase();
-        let name = item.name.to_lowercase();
-        let mut score = 0;
-        if q.is_empty() {
-            score = 1;
+        // 空查询（刚敲完 `s` 还没打关键词）列出全部，给统一基础分。
+        // 否则名称与关键词表取较高者：`显示` 命中名称，`wifi` 命中关键词。
+        let score = if q.is_empty() {
+            1
         } else {
-            for word in keyword.split_whitespace() {
-                if word == q {
-                    score = 100;
-                    break;
-                }
-                if word.starts_with(&q) {
-                    score = score.max(70);
-                }
-            }
-            if score == 0 && name.contains(&q) {
-                score = 60;
-            }
-            if score == 0 && keyword.contains(&q) {
-                score = 30;
-            }
-        }
+            matchscore::score_normalised(&q, &item.name.to_lowercase()).max(
+                matchscore::score_normalised(&q, &item.keywords.to_lowercase()),
+            )
+        };
         if score > 0 {
             hits.push((score, item));
         }
@@ -789,7 +994,64 @@ fn collect_apps_from(root: &std::path::Path, out: &mut Vec<AppEntry>) {
     }
 }
 
-fn scan_start_menu() -> Vec<AppEntry> {
+/// 开始菜单应用列表的进程内缓存。
+///
+/// # 为什么用 TTL，而不是像 `pluginwatch` 那样做 mtime 指纹
+///
+/// 指纹要对**每个文件**各做一次 `metadata`，而扫开始菜单的主要成本正是
+/// `read_dir` + `metadata` 递归 —— 两者同价，指纹省不下来。TTL 直接跳过
+/// 整轮扫描，才是这笔开销的对症解法。
+///
+/// 🔴 空结果**不进缓存**：扫描失败（目录暂时不可访问、权限问题）不该被
+///    记住几十秒，否则用户会连续敲同一个前缀却始终看不到应用。
+struct AppListCache {
+    apps: Rc<Vec<AppEntry>>,
+    loaded_at: Option<Instant>,
+    ttl: Duration,
+}
+
+impl Default for AppListCache {
+    fn default() -> Self {
+        Self {
+            apps: Rc::new(Vec::new()),
+            loaded_at: None,
+            ttl: Duration::from_secs(30),
+        }
+    }
+}
+
+impl AppListCache {
+    fn get_or_refresh(&mut self, scan: impl FnOnce() -> Vec<AppEntry>) -> Rc<Vec<AppEntry>> {
+        let fresh = match self.loaded_at {
+            Some(at) => at.elapsed() < self.ttl,
+            None => false,
+        };
+        if !fresh {
+            let apps = scan();
+            self.loaded_at = if apps.is_empty() {
+                None
+            } else {
+                Some(Instant::now())
+            };
+            self.apps = Rc::new(apps);
+        }
+        Rc::clone(&self.apps)
+    }
+}
+
+thread_local! {
+    /// 开始菜单缓存。`try_query` 只在主循环线程上跑（见 `esearchcmd`），
+    /// 用线程局部即可，不必上锁；顺带让并行测试各拿各的缓存、互不串味。
+    static APP_LIST: RefCell<AppListCache> = RefCell::new(AppListCache::default());
+}
+
+/// 开始菜单应用列表（带缓存）。返回 `Rc` 让调用方零拷贝复用。
+fn scan_start_menu() -> Rc<Vec<AppEntry>> {
+    APP_LIST.with(|cell| cell.borrow_mut().get_or_refresh(scan_start_menu_uncached))
+}
+
+/// 真正扫盘的那一半：只有缓存过期才会走到这里。
+fn scan_start_menu_uncached() -> Vec<AppEntry> {
     let mut apps = Vec::new();
     let mut roots = Vec::new();
     if let Ok(program_data) = std::env::var("ProgramData") {
@@ -814,22 +1076,10 @@ fn scan_start_menu() -> Vec<AppEntry> {
 }
 
 fn search_apps(apps: &[AppEntry], q: &str) -> Vec<AppEntry> {
-    let q = q.to_lowercase();
-    let mut hits: Vec<(i32, &AppEntry)> = Vec::new();
+    let mut hits: Vec<(u32, &AppEntry)> = Vec::new();
     for app in apps {
-        let label = app.label.to_lowercase();
-        let path = app.path.to_lowercase();
-        let score = if label == q {
-            100
-        } else if label.starts_with(&q) {
-            80
-        } else if label.contains(&q) {
-            60
-        } else if path.contains(&q) {
-            30
-        } else {
-            0
-        };
+        // 名称优先，只在路径里出现时减半（见 matchscore::score_fields）。
+        let score = matchscore::score_fields(q, &app.label, &app.path);
         if score > 0 {
             hits.push((score, app));
         }
@@ -932,16 +1182,92 @@ fn collect_bookmarks(value: &serde_json::Value, out: &mut Vec<(String, String)>)
     }
 }
 
-fn load_bookmarks() -> Vec<(String, String)> {
-    let mut out = Vec::new();
-    let Ok(local) = std::env::var("LOCALAPPDATA") else {
-        return out;
+/// 书签文件指纹：`(路径, mtime 纳秒, 字节数)`。
+///
+/// 与 `pluginwatch` 同一思路 —— 书签是「少量、用户可见的文件」，
+/// stat 几个文件的成本远低于重新读取并解析整个 JSON。
+type Stamp = (PathBuf, u64, u64);
+
+fn stamp_bookmarks(files: &[PathBuf]) -> Vec<Stamp> {
+    files
+        .iter()
+        .filter_map(|path| {
+            let metadata = std::fs::metadata(path).ok()?;
+            let mtime = metadata
+                .modified()
+                .ok()?
+                .duration_since(std::time::UNIX_EPOCH)
+                .ok()?
+                .as_nanos() as u64;
+            Some((path.clone(), mtime, metadata.len()))
+        })
+        .collect()
+}
+
+/// 书签解析结果缓存：指纹没变就直接复用上次的结果。
+#[derive(Default)]
+struct BookmarksCache {
+    entries: Rc<Vec<(String, String)>>,
+    stamps: Vec<Stamp>,
+    loaded: bool,
+}
+
+impl BookmarksCache {
+    fn get_or_refresh(
+        &mut self,
+        files: &[PathBuf],
+        read: impl FnOnce(&[PathBuf]) -> Vec<(String, String)>,
+    ) -> Rc<Vec<(String, String)>> {
+        let stamps = stamp_bookmarks(files);
+        if !self.loaded || stamps != self.stamps {
+            self.entries = Rc::new(read(files));
+            self.stamps = stamps;
+            self.loaded = true;
+        }
+        Rc::clone(&self.entries)
+    }
+}
+
+thread_local! {
+    /// 书签缓存（主线程独占，理由同 `APP_LIST`）。
+    static BOOKMARKS: RefCell<BookmarksCache> = RefCell::new(BookmarksCache::default());
+}
+
+/// 列出某浏览器 `User Data` 目录下**所有 profile** 的 Bookmarks 文件。
+///
+/// 🔴 这里曾经写死 `User Data\Default\Bookmarks`，于是多账号用户的
+///    `Profile 1` / `Profile 2` 书签**完全搜不到** —— 用户可见的功能缺陷。
+///    现在按子目录探测：只要 `<profile>\Bookmarks` 存在就算一个 profile。
+fn collect_profile_bookmarks(user_data: &std::path::Path, out: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(user_data) else {
+        return;
     };
-    for rel in [
-        "Google\\Chrome\\User Data\\Default\\Bookmarks",
-        "Microsoft\\Edge\\User Data\\Default\\Bookmarks",
-    ] {
-        let Ok(text) = std::fs::read_to_string(std::path::Path::new(&local).join(rel)) else {
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let bookmarks = path.join("Bookmarks");
+        if bookmarks.is_file() {
+            out.push(bookmarks);
+        }
+    }
+}
+
+/// 收集 Chrome 与 Edge 所有 profile 的书签文件。
+fn bookmark_files_from(local_app_data: &std::path::Path) -> Vec<PathBuf> {
+    let mut files = Vec::new();
+    for rel in ["Google\\Chrome\\User Data", "Microsoft\\Edge\\User Data"] {
+        collect_profile_bookmarks(&local_app_data.join(rel), &mut files);
+    }
+    files
+}
+
+/// 解析给定的书签文件（不做 profile 探测，便于测试注入）。
+fn load_bookmarks_from(files: &[PathBuf]) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    for path in files {
+        let Ok(text) = std::fs::read_to_string(path) else {
             continue;
         };
         if let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) {
@@ -949,6 +1275,17 @@ fn load_bookmarks() -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// 书签条目（带缓存）。
+fn load_bookmarks() -> Rc<Vec<(String, String)>> {
+    BOOKMARKS.with(|cell| {
+        let files = std::env::var("LOCALAPPDATA")
+            .map(|local| bookmark_files_from(std::path::Path::new(&local)))
+            .unwrap_or_default();
+        cell.borrow_mut()
+            .get_or_refresh(&files, load_bookmarks_from)
+    })
 }
 
 fn bookmarks_query(q: &str) -> bool {
@@ -978,20 +1315,16 @@ fn bookmarks_query(q: &str) -> bool {
         );
         return true;
     }
-    let mut hits: Vec<(i32, &(String, String))> = Vec::new();
-    for item in &all {
-        let name = item.0.to_lowercase();
-        let url = item.1.to_lowercase();
-        let score = if name == q {
-            100
-        } else if name.starts_with(&q) {
-            80
-        } else if name.contains(&q) {
-            60
-        } else if url.contains(&q) {
-            30
-        } else {
-            0
+    let mut hits: Vec<(u32, &(String, String))> = Vec::new();
+    for item in all.iter() {
+        // q 已在函数开头小写化，这里走 score_normalised 复用，不再重复分配。
+        let score = {
+            let name_score = matchscore::score_normalised(&q, &item.0.to_lowercase());
+            if name_score > 0 {
+                name_score
+            } else {
+                matchscore::score_normalised(&q, &item.1.to_lowercase()) / 2
+            }
         };
         if score > 0 {
             hits.push((score, item));
@@ -1071,8 +1404,12 @@ fn killproc_query(q: &str) -> bool {
         "keyflux-commandinput.exe",
     ];
 
+    // exe -> (窗口数, 该进程的全部窗口标题)
+    //
+    // 🔴 标题要**全部**收下：用户可能搜的是第二个窗口的标题，只留第一个会让
+    //    「明明有这个窗口却搜不到」。展示时仍用第一条当样本。
     let mut order: Vec<String> = Vec::new();
-    let mut counts: std::collections::HashMap<String, (usize, String)> =
+    let mut counts: std::collections::HashMap<String, (usize, Vec<String>)> =
         std::collections::HashMap::new();
     for window in &windows {
         let exe = window.exe.to_lowercase();
@@ -1081,30 +1418,38 @@ fn killproc_query(q: &str) -> bool {
         }
         let entry = counts.entry(exe.clone()).or_insert_with(|| {
             order.push(exe.clone());
-            (0, window.title.clone())
+            (0, Vec::new())
         });
         entry.0 += 1;
+        entry.1.push(window.title.clone());
     }
 
-    let mut rows = Vec::new();
-    let mut actions = Vec::new();
+    // 进程名与全部窗口标题取最高分，再按分数降序（同分按名字）取前 10。
+    // q 已在函数开头小写化，走 score_normalised 复用。
+    let mut matched: Vec<(u32, &String, usize, String)> = Vec::new();
     let mut protected_hits = Vec::new();
     for exe in &order {
-        let (count, sample) = &counts[exe];
-        let hit = exe.contains(&q)
-            || windows.iter().any(|window| {
-                window.exe.to_lowercase() == *exe && window.title.to_lowercase().contains(&q)
-            });
-        if !hit {
+        let (count, titles) = &counts[exe];
+        let mut score = matchscore::score_normalised(&q, exe);
+        for title in titles {
+            score = score.max(matchscore::score_normalised(&q, &title.to_lowercase()));
+        }
+        if score == 0 {
             continue;
         }
         if PROTECTED.contains(&exe.as_str()) {
             protected_hits.push(exe.clone());
             continue;
         }
-        if rows.len() >= 10 {
-            continue;
-        }
+        let sample = titles.first().cloned().unwrap_or_default();
+        matched.push((score, exe, *count, sample));
+    }
+    matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+    matched.truncate(10);
+
+    let mut rows = Vec::with_capacity(matched.len());
+    let mut actions = Vec::with_capacity(matched.len());
+    for (_, exe, count, sample) in matched {
         rows.push(SuggestRow {
             title: format!("{exe}   （回车结束）"),
             subtitle: format!("{count} 个窗口 · {sample}"),
@@ -1141,6 +1486,31 @@ fn killproc_query(q: &str) -> bool {
     true
 }
 
+/// 默认搜索引擎模板（回落用）。
+const BING_TEMPLATE: &str = "https://www.bing.com/search?q={}";
+
+/// 校验并取用用户自定义的搜索源模板。
+///
+/// 返回 `None` 表示配置不可用，调用方必须回落默认引擎。
+///
+/// 🔴 三条都必须查：
+/// 1. 非空；
+/// 2. 含 `{}` 占位符 —— 没有占位符就等于「永远搜同一个页面」；
+/// 3. 以 `http://` 或 `https://` 开头 —— 这道门挡的是把 `file:`、
+///    `javascript:`、`ms-settings:` 之类交给 ShellExecute 直接执行。
+///    用户设置里有这个字段，就不能假设它一定是个网址。
+fn custom_search_template(raw: &str) -> Option<String> {
+    let template = raw.trim();
+    if template.is_empty() || !template.contains("{}") {
+        return None;
+    }
+    let lower = template.to_ascii_lowercase();
+    if !(lower.starts_with("https://") || lower.starts_with("http://")) {
+        return None;
+    }
+    Some(template.to_string())
+}
+
 fn websearch_query(q: &str) -> bool {
     if q.is_empty() {
         crate::suggest::set_builtin(
@@ -1155,11 +1525,31 @@ fn websearch_query(q: &str) -> bool {
         return true;
     }
     let engine = setting("websearch", "engine").unwrap_or_else(|| "bing".to_string());
-    let (name, template) = match engine.as_str() {
-        "google" => ("Google", "https://www.google.com/search?q={}"),
-        "baidu" => ("百度", "https://www.baidu.com/s?wd={}"),
-        "duckduckgo" => ("DuckDuckGo", "https://duckduckgo.com/?q={}"),
-        _ => ("Bing", "https://www.bing.com/search?q={}"),
+    let (name, template) = if engine == "custom" {
+        match custom_search_template(&setting("websearch", "customUrl").unwrap_or_default()) {
+            Some(template) => ("自定义".to_string(), template),
+            // 配置坏了不静默失败：明确回落 Bing，用户才看得出「自定义没生效」。
+            None => (
+                "Bing（自定义地址无效，已回落）".to_string(),
+                BING_TEMPLATE.to_string(),
+            ),
+        }
+    } else {
+        match engine.as_str() {
+            "google" => (
+                "Google".to_string(),
+                "https://www.google.com/search?q={}".to_string(),
+            ),
+            "baidu" => (
+                "百度".to_string(),
+                "https://www.baidu.com/s?wd={}".to_string(),
+            ),
+            "duckduckgo" => (
+                "DuckDuckGo".to_string(),
+                "https://duckduckgo.com/?q={}".to_string(),
+            ),
+            _ => ("Bing".to_string(), BING_TEMPLATE.to_string()),
+        }
     };
     let encoded = kf_core::uriencode::uri_encode(q);
     let url = template.replace("{}", &encoded);
@@ -1219,32 +1609,111 @@ fn calculator_query(q: &str) -> bool {
     true
 }
 
+/// 一条系统命令：内置表与用户自定义共用同一形状。
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CustomCommand {
+    key: String,
+    name: String,
+    target: String,
+}
+
+/// 解析 `customCommands`：每行 `key|名称|目标`，两段时名称取 key。
+///
+/// 容错口径：
+/// - 空行、`#` 开头的注释行 → 跳过；
+/// - 少于两段、关键字段为空 → 整行丢弃；
+/// - 三段但目标为空 → 整行丢弃（那多半是手滑多打了个 `|`）。
+///
+/// 用户手写的配置不该让 provider 崩掉，也不该静默变成半条命令。
+fn parse_custom_commands(raw: &str) -> Vec<CustomCommand> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .filter_map(|line| {
+            let mut parts = line.split('|').map(str::trim);
+            let key = parts.next()?;
+            let second = parts.next()?;
+            if key.is_empty() || second.is_empty() {
+                return None;
+            }
+            let (name, target) = match parts.next() {
+                Some(third) => {
+                    if third.is_empty() {
+                        return None;
+                    }
+                    (second.to_string(), third.to_string())
+                }
+                None => (key.to_string(), second.to_string()),
+            };
+            Some(CustomCommand {
+                key: key.to_string(),
+                name,
+                target,
+            })
+        })
+        .collect()
+}
+
+/// 内置命令表 + 用户自定义命令合并。
+///
+/// 自定义在前：同名 key 覆盖内置（用户显式配置优先于出厂默认）。
+fn merged_syscmds(raw: &str) -> Vec<CustomCommand> {
+    let mut merged = parse_custom_commands(raw);
+    for item in SYSCMDS {
+        if merged
+            .iter()
+            .any(|custom| custom.key.eq_ignore_ascii_case(item.key))
+        {
+            continue;
+        }
+        merged.push(CustomCommand {
+            key: item.key.to_string(),
+            name: item.name.to_string(),
+            target: item.target.to_string(),
+        });
+    }
+    merged
+}
+
 fn syscmd_query(q: &str) -> bool {
     let q = q.to_lowercase();
-    let mut rows = Vec::new();
-    let mut actions = Vec::new();
-    for item in SYSCMDS {
-        if rows.len() >= 10 {
-            break;
+    let commands = merged_syscmds(&setting("syscmd", "customCommands").unwrap_or_default());
+
+    let mut scored: Vec<(u32, &CustomCommand)> = Vec::new();
+    for command in &commands {
+        let score = if q.is_empty() {
+            1
+        } else {
+            // 键与名称都看：「task」命中键，「任务管理器」命中名称。
+            matchscore::score_normalised(&q, &command.key.to_lowercase()).max(
+                matchscore::score_normalised(&q, &command.name.to_lowercase()),
+            )
+        };
+        if score > 0 {
+            scored.push((score, command));
         }
-        let hit = q.is_empty() || item.key.starts_with(&q) || item.name.to_lowercase().contains(&q);
-        if hit {
-            rows.push(SuggestRow {
-                title: format!("{:<8} {}", item.key, item.name),
-                subtitle: item.target.to_string(),
-                path: item.target.to_string(),
-                is_folder: false,
-            });
-            actions.push(Some(SuggestAction::Open {
-                target: item.target.to_string(),
-                args: None,
-            }));
-        }
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.key.cmp(&b.1.key)));
+    scored.truncate(10);
+
+    let mut rows = Vec::with_capacity(scored.len());
+    let mut actions = Vec::with_capacity(scored.len());
+    for (_, command) in scored {
+        rows.push(SuggestRow {
+            title: format!("{:<8} {}", command.key, command.name),
+            subtitle: command.target.clone(),
+            path: command.target.clone(),
+            is_folder: false,
+        });
+        actions.push(Some(SuggestAction::Open {
+            target: command.target.clone(),
+            args: None,
+        }));
     }
     if rows.is_empty() {
         rows.push(SuggestRow {
             title: format!("没有匹配的系统命令：{q}"),
-            subtitle: "试试 >cmd / >task / >ctrl".to_string(),
+            subtitle: "试试 >cmd / >task / >ctrl；可在设置里加自定义命令".to_string(),
             path: String::new(),
             is_folder: false,
         });
@@ -1342,6 +1811,145 @@ mod tests {
         assert_eq!(out[1].0, "本地");
     }
 
+    /// 开始菜单缓存：TTL 内连续查询只扫一次盘。
+    #[test]
+    fn app_list_cache_scans_once_within_ttl() {
+        let mut cache = AppListCache::default();
+        let mut scans = 0;
+        for _ in 0..3 {
+            let count = cache
+                .get_or_refresh(|| {
+                    scans += 1;
+                    vec![AppEntry {
+                        label: "Alpha".to_string(),
+                        path: "C:/Alpha.lnk".to_string(),
+                    }]
+                })
+                .len();
+            assert_eq!(count, 1);
+        }
+        assert_eq!(scans, 1, "TTL 内应当只扫一次");
+    }
+
+    /// 空扫描结果不进缓存：否则一次失败会把用户卡住几十秒。
+    #[test]
+    fn app_list_cache_does_not_cache_empty_scan() {
+        let mut cache = AppListCache::default();
+        let mut scans = 0;
+        for _ in 0..2 {
+            let count = cache
+                .get_or_refresh(|| {
+                    scans += 1;
+                    Vec::new()
+                })
+                .len();
+            assert_eq!(count, 0);
+        }
+        assert_eq!(scans, 2, "空结果不缓存");
+    }
+
+    /// TTL 到期必须重扫（ttl 置零即每轮都过期）。
+    #[test]
+    fn app_list_cache_rescans_after_ttl() {
+        let mut cache = AppListCache {
+            apps: Rc::new(Vec::new()),
+            loaded_at: None,
+            ttl: Duration::ZERO,
+        };
+        let mut scans = 0;
+        for _ in 0..2 {
+            let _ = cache.get_or_refresh(|| {
+                scans += 1;
+                vec![AppEntry {
+                    label: "Alpha".to_string(),
+                    path: "C:/Alpha.lnk".to_string(),
+                }]
+            });
+        }
+        assert_eq!(scans, 2, "ttl 到期应重扫");
+    }
+
+    /// 多 profile：Chrome 的 Default 与 Profile 1、Edge 的 Default 都要读到。
+    #[test]
+    fn reads_bookmarks_from_every_profile() {
+        let root =
+            std::env::temp_dir().join(format!("kf-bookmark-profiles-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write_profile = |browser: &[&str], profile: &str, name: &str, url: &str| {
+            let mut dir = root.clone();
+            for part in browser {
+                dir = dir.join(part);
+            }
+            let dir = dir.join("User Data").join(profile);
+            std::fs::create_dir_all(&dir).unwrap();
+            let body = serde_json::json!({
+                "roots": {
+                    "bookmark_bar": {
+                        "children": [
+                            { "type": "url", "name": name, "url": url }
+                        ]
+                    }
+                }
+            });
+            std::fs::write(dir.join("Bookmarks"), body.to_string()).unwrap();
+        };
+        write_profile(&["Google", "Chrome"], "Default", "A", "https://a.example");
+        write_profile(&["Google", "Chrome"], "Profile 1", "B", "https://b.example");
+        write_profile(&["Microsoft", "Edge"], "Default", "C", "https://c.example");
+
+        let files = bookmark_files_from(&root);
+        assert_eq!(files.len(), 3, "三个 profile 都该被发现: {files:?}");
+
+        let entries = load_bookmarks_from(&files);
+        let names: Vec<&str> = entries.iter().map(|(name, _)| name.as_str()).collect();
+        for expected in ["A", "B", "C"] {
+            assert!(names.contains(&expected), "缺 {expected}: {names:?}");
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 书签缓存：指纹不变不重读，文件内容变化后才重解析。
+    #[test]
+    fn bookmarks_cache_rereads_only_when_file_changes() {
+        let root = std::env::temp_dir().join(format!("kf-bookmark-cache-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let dir = root
+            .join("Google")
+            .join("Chrome")
+            .join("User Data")
+            .join("Default");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("Bookmarks");
+        std::fs::write(
+            &file,
+            r#"{"roots":{"bookmark_bar":{"children":[{"type":"url","name":"A","url":"https://a.example"}]}}}"#,
+        )
+        .unwrap();
+
+        let files = vec![file.clone()];
+        let mut cache = BookmarksCache::default();
+        let mut reads = 0;
+        for _ in 0..2 {
+            let count = cache
+                .get_or_refresh(&files, |paths| {
+                    reads += 1;
+                    load_bookmarks_from(paths)
+                })
+                .len();
+            assert_eq!(count, 1);
+        }
+        assert_eq!(reads, 1, "指纹未变不该重读");
+
+        // 换成长度不同的内容：mtime 分辨率不足时靠 len 兜底触发失效。
+        std::fs::write(
+            &file,
+            r#"{"roots":{"bookmark_bar":{"children":[{"type":"url","name":"A","url":"https://a.example"},{"type":"url","name":"B","url":"https://b.example"}]}}}"#,
+        )
+        .unwrap();
+        let count = cache.get_or_refresh(&files, load_bookmarks_from).len();
+        assert_eq!(count, 2, "文件变化后应重读");
+        let _ = std::fs::remove_dir_all(&root);
+    }
     #[test]
     fn matches_bookmarks_prefix() {
         crate::suggest::clear_rows();
@@ -1364,6 +1972,95 @@ mod tests {
         let row = crate::suggest::row(0).expect("应有候选");
         assert!(row.title.contains("rust"));
         assert!(row.path.starts_with("https://"));
+    }
+
+    /// 省略目标单位时列出同类全部，而不是报「格式不对」。
+    #[test]
+    fn unitconv_lists_siblings_when_target_omitted() {
+        crate::suggest::clear_rows();
+        crate::suggest::clear_actions();
+        assert!(try_query("u 10 km"));
+        let count = crate::suggest::action_count();
+        assert!(count >= 5, "长度类应列出多个候选，实际 {count}");
+        let first = crate::suggest::row(0).expect("应有候选");
+        assert!(first.title.contains("10 km ="), "实际 {:?}", first.title);
+    }
+
+    /// 显式给了目标单位时仍然只算一条。
+    #[test]
+    fn unitconv_keeps_single_result_when_target_given() {
+        crate::suggest::clear_rows();
+        crate::suggest::clear_actions();
+        assert!(try_query("u 10 km mi"));
+        assert_eq!(crate::suggest::action_count(), 1);
+    }
+
+    /// 温度只列另外两个单位（摄氏、华氏、开尔文三选二）。
+    #[test]
+    fn unitconv_temperature_lists_two_targets() {
+        crate::suggest::clear_rows();
+        crate::suggest::clear_actions();
+        assert!(try_query("u 100 c"));
+        assert_eq!(crate::suggest::action_count(), 2);
+    }
+
+    /// 自定义搜索源只接受 http(s) 且必须含 {} 占位符。
+    #[test]
+    fn custom_search_template_rejects_unsafe_schemes() {
+        assert_eq!(
+            custom_search_template("https://example.com/?q={}"),
+            Some("https://example.com/?q={}".to_string())
+        );
+        assert_eq!(
+            custom_search_template("https://example.com/"),
+            None,
+            "缺占位符"
+        );
+        assert_eq!(
+            custom_search_template("file:///C:/x?q={}"),
+            None,
+            "非 http(s)"
+        );
+        assert_eq!(custom_search_template("javascript:alert(1)?q={}"), None);
+        assert_eq!(custom_search_template("   "), None);
+    }
+
+    /// 自定义命令支持两段与三段写法，坏行整行丢弃而不是 panic。
+    #[test]
+    fn parses_custom_commands_with_two_or_three_fields() {
+        let parsed = parse_custom_commands(
+            "vsc|VS Code|C:/Code.exe\n\n# 注释行\nfoo|C:/foo.exe\nbad\n||\nbar|名称|",
+        );
+        assert_eq!(parsed.len(), 2, "实际 {parsed:?}");
+        assert_eq!(parsed[0].key, "vsc");
+        assert_eq!(parsed[0].name, "VS Code");
+        assert_eq!(parsed[0].target, "C:/Code.exe");
+        assert_eq!(parsed[1].key, "foo");
+        assert_eq!(parsed[1].name, "foo", "两段时名称取 key");
+        assert_eq!(parsed[1].target, "C:/foo.exe");
+    }
+
+    /// 自定义命令与内置同名时覆盖内置，其余内置不受影响。
+    #[test]
+    fn custom_commands_override_builtin_with_same_key() {
+        let merged = merged_syscmds("cmd|我的终端|C:/Windows/System32/cmd.exe");
+        let cmd = merged.iter().find(|c| c.key == "cmd").expect("应有 cmd");
+        assert_eq!(cmd.name, "我的终端");
+        assert_eq!(cmd.target, "C:/Windows/System32/cmd.exe");
+        assert!(
+            merged.iter().any(|c| c.key == "task"),
+            "内置命令不该被自定义挤掉"
+        );
+    }
+
+    /// 扩表后的新条目能被搜到。
+    #[test]
+    fn matches_extended_winsettings_entries() {
+        crate::suggest::clear_rows();
+        crate::suggest::clear_actions();
+        assert!(try_query("s 触摸板"));
+        let row = crate::suggest::row(0).expect("应有候选");
+        assert_eq!(row.path, "ms-settings:touchpad");
     }
 
     #[test]
