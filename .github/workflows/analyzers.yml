@@ -62,6 +62,7 @@ jobs:
             kf-engine/target
           key: cargo-${{ runner.os }}-${{ hashFiles('config-ui-reactor/Cargo.lock', 'command-input/Cargo.lock', 'devtools/Cargo.lock', 'kf-core/Cargo.lock', 'kf-engine/Cargo.lock', 'launcher/Cargo.lock') }}
 
+      - uses: ./.github/actions/fetch-fonts
       - name: 'Cargo gates (fmt + clippy + test) -- config-ui-reactor (single source: tools/cargo-gates.ps1)'
         shell: pwsh
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1
@@ -173,6 +174,8 @@ jobs:
             config-ui-reactor/target
           key: cargo-${{ runner.os }}-${{ hashFiles('config-ui-reactor/Cargo.lock') }}
 
+      - uses: ./.github/actions/fetch-fonts
+
       # 注: 此处刻意**不传** -Version —— parity 的对账物是 DumpPlan / GenerateAHK 产物，
       # 不含 GET /config 的 keyfluxVersion 字段（那是 api-parity 的对账物），故与版本无关
       # （api-parity job 则必须带 -Version，见该 job 段注释）。2026-10-08 批 P 复核澄清，
@@ -229,6 +232,7 @@ jobs:
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "KeyFlux version from Makefile: ${VERSION}"
 
+      - uses: ./.github/actions/fetch-fonts
       - name: 'Build settings.exe (cargo gates + release, version via option_env!)'
         shell: pwsh
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Release -Version ${{ steps.ver.outputs.version }}

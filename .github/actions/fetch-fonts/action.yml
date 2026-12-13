@@ -1,0 +1,25 @@
+name: Fetch bundled fonts
+description: >-
+  随包字体（5 个文件 / 48 MB）自 2026-12-13 起不入库，改由 release 的 fonts-v1
+  资产按 tools/fonts-manifest.json 的 sha256 清单拉取。任何会构建 config-ui-reactor
+  并跑 cargo test 的 job 都必须在闸门之前执行本步骤，否则 platform::fonts 的两个
+  测试会因缺字体而失败（2026-12-13 起 analyzers 连续 8 次红即此因）。
+
+  幂等：文件已存在且 sha256 匹配时脚本直接走 skip 快路径，配合下面的缓存，
+  命中缓存的 job 只需几百毫秒。
+runs:
+  using: composite
+  steps:
+    - name: Cache bundled fonts
+      uses: actions/cache@v4
+      with:
+        path: |
+          bin/font
+          config-ui-reactor/resources/fonts
+        # 固定 key：manifest 的 version 字段或字体内容变更时手工改成 v2。
+        # 不用 hashFiles —— 缓存的正确性不该依赖表达式在 composite 里的求值面；
+        # 即使缓存是旧的，fetch-fonts 的 sha256 校验也会发现并重新下载覆盖。
+        key: fonts-v1
+    - name: Fetch bundled fonts (sha256 verified)
+      shell: pwsh
+      run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/fetch-fonts.ps1
