@@ -36,6 +36,13 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
+      # 🔴 2026-12-13：随包字体已移出仓库（第三方素材，48 MB / 5 个，见 .gitignore）。
+      # checkout 后必须先把它们拉回来，否则：面板 build 出来的 bin/ui/fonts 是空的，
+      # 命令框 exe 找不到 bin/font/font.ttf（它按相对路径取，缺了就回落系统字体）。
+      # 资源与 sha256 清单在 tools/fonts-manifest.json，落在 release 的 fonts-v1 tag 下。
+      - name: Fetch bundled fonts
+        run: make fetch-fonts
+
       - name: Derive version (tag v2.0-beta34 -> 2.0-beta34; 手动触发留空则取 Makefile 单一真源)
         id: ver
         shell: bash
@@ -109,6 +116,15 @@ jobs:
       - name: Build kf-engine (fresh, so the package ships the real engine)
         run: make kf-engine
 
+      # 🔴 2026-12-13 补：此前**没有任何步骤构建启动器**，打包段的 `cp KeyFlux.exe` 拷的
+      # 是仓库根那份 2026-09-12 入库的 **AHK 壳**（1.37 MB，含内嵌 .ahk 字符串）。
+      # AHK 引擎 2026-12-01 已退场，那个壳在包里根本跑不起来 —— 上面 kf-engine 那步的
+      # 注释其实已经点出「发布包只有 AHK 壳」，但只修了引擎，壳本身一直没换。
+      # launcher/ 的 Rust 产物只有 322 KB，且必须由 build.rs 调 rc.exe 嵌入图标
+      # （windows-latest 自带 SDK，满足该条件）。
+      - name: Build launcher (fresh, so the package ships the Rust entry point)
+        run: make launcher
+
       - name: Verify deploy legs (built == staged, and the legs differ)
         run: make verify-deploy
 
@@ -132,7 +148,10 @@ jobs:
           cp -r data "$FOLDER/"
           cp -r bin "$FOLDER/"
           cp -r tools "$FOLDER/"
-          cp KeyFlux.exe "$FOLDER/"
+          # 2026-12-13 修：此前拷仓库根那份 AHK 壳（2026-09-12 入库，含内嵌 .ahk）。
+          # AHK 引擎已于 2026-12-01 退场，那个壳在包里跑不起来；真正的启动器是
+          # 上面 `Build launcher` 步骤产出的 Rust 版（与 sync-out 口径一致）。
+          cp launcher/target/release/KeyFlux.exe "$FOLDER/"
           cp -- *.bat "$FOLDER/"
 
       - name: Install 7-Zip

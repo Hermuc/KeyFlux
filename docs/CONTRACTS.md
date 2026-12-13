@@ -535,10 +535,18 @@ class CommandDisplay {
 
 ### 3.11.1 命令框字体 (2026-09-20 冻结, 同日数次改定)
 
-**当前字体 = `Sthginkra` 加粗版 (轮廓膨胀 r=12)** —— SHA `b6f98778…289c`, 21,174,484 B,
-33072 字形。由源 `D:\UserData\Downloads\Sthginkra.otf` (CFF/OTF) 经 **`otf2ttf` 转为 glyf
-真 TrueType** + **元数据改造对齐 BOLD(700)** + **几何加粗 (轮廓膨胀)** 三步生成,
-详见下方硬约束 2/3/4。生成脚本已固化: `tools/font_otf2ttf.py`、`tools/font_embolden.py`。
+**当前字体 = `JetBrains Maple Mono`** —— SHA256 `e074b78c…b75963f023`, 17,042,900 B,
+族名 `JetBrains Maple Mono`。CJK:拉丁 advance **恰为 2:1**(JetBrains Mono 0.6em 拉丁 +
+Maple Mono 1.2em CJK), OFL-1.1 可随仓库分发。
+
+> 🔴 **2026-12-13 更正**: 本节此前写的是 `Sthginkra` 加粗版(21,174,484 B / `b6f98778…`),
+> 那是 2026-09-20 的状态; 字族此后换了三次(更纱黑体 SC → 等距更纱黑体 SC → MiWithJBMono
+> → **JetBrains Maple Mono**, 见 `docs/CHANGELOG.md` 2026-10-30/10-31 两条)。
+> 原文一直没有跟着改, 属文档滞后。
+
+> 📦 **2026-12-13 起字体不入库**: 5 个字体文件(48.5 MB)已从 git 移出(第三方素材,
+> 不是源码)。`make fetch-fonts` 按 `tools/fonts-manifest.json` 下载并校验 sha256;
+> 缺失时 `buildClientReactor` / `sync-out` 会明确报错。逐文件清单见该 manifest。
 
 > ⚠ **本节描述的"当前字体"是仓库基线**。用户在自己的部署树里可通过设置页选择任意
 > 字体 + 5 档字重 (见下方「配置写入端」与硬约束 7), 此时部署树 `bin/font/font.ttf`
@@ -552,7 +560,11 @@ class CommandDisplay {
 | 1 | 得意黑 Smiley Sans Oblique | 用户下载 | `2e4ce734…` | 斜体设计; 需改元数据 |
 | 2 | MiSans-Bold | 仓库 `Assets/Fonts/` | `250fb5c8…` | 原生精确匹配, 零改造 |
 | 3 | Sthginkra (CFF→glyf) | 用户下载 `.otf` | `d758c7b4…` | 笔画偏细 (竖干 80 单位) |
-| 4 | **Sthginkra 膨胀 r=12 (当前)** | 由 3 加粗 | `b6f98778…` | 竖干 80→104; 2.01x 体积 |
+| 4 | Sthginkra 膨胀 r=12 | 由 3 加粗 | `b6f98778…` | 竖干 80→104; 2.01x 体积 |
+| 5 | 更纱黑体 SC (Sarasa Gothic) | 用户下载 | 见 CHANGELOG 2026-10-30 | 拉丁比例宽, 候选词列不对齐 |
+| 6 | 等距更纱黑体 SC (Sarasa Mono) | 上游 | 见 CHANGELOG 2026-10-30 | 拉丁 0.5em, 等宽 |
+| 7 | MiWithJBMono (过渡版) | 组合 | — | JetBrains Mono 拉丁 + MiSans CJK |
+| 8 | **JetBrains Maple Mono (当前)** | 上游 OFL-1.1 | `e074b78c…` | CJK:拉丁 恰 2:1 |
 
 选择理由 (历代): ①与软件 UI 视觉统一 (配置界面全局 `AppUiFont` = MiSans);
 ②正体非斜体; ③字符覆盖; ④优先原生 `usWeightClass=700` ⇒ 免改造。
@@ -852,20 +864,21 @@ exe 硬编码请求 `BOLD(700)` 且不可改, 故"调字重"只能在**字形**�
    - 守门人: `font_test.go::TestCommandBoxAppearanceFromConfigFile` **6 例** (正常读出两段 /
      **皮肤改动可被检出** / 文件缺失退化 / JSON 非法退化 / 缺 options 段退化 /
      零值≠用户选择) + `proc_test.go::TestStopProcessByName_MissingIsIdempotent` (1 例)。
-8. **回滚**: 历史字体各存一份, **均在部署树** `bin/font/`:
-   - `font.ttf.bak-iosevka` —— 原始 Iosevka Bold 2.3.3 (`deebc76e…`, 539,832 B)
-   - `font.ttf.bak-smiley` —— 得意黑 (`2e4ce734…`, 2,629,764 B)
-   - `font.ttf.bak-misans` —— MiSans-Bold (`250fb5c8…`, 7,804,780 B)
-   - `font.ttf.bak-sthginkra-thin` —— Sthginkra 细体 (`d758c7b4…`, 10,511,648 B)
-   另有 `git checkout HEAD~ -- bin/font/font.ttf` 回到上一个已提交版本。
+8. **回滚**:
+   - 2026-12-13 起字体**不入库**, 旧版可用 `git checkout <commit> -- bin/font/font.ttf`
+     取回(该路径在 2026-12-13 之前的提交里仍有文件)。
+   - 历史字体副本按需保留在部署树 `bin/font/*.bak-*`(非仓库内容):
+     `bak-iosevka`(Iosevka Bold 2.3.3) / `bak-smiley`(得意黑) /
+     `bak-misans`(MiSans-Bold) / `bak-sthginkra-thin`(Sthginkra 细体)。
 
-**当前状态**: `bin/font/font.ttf` = **Sthginkra 加粗版 (膨胀 r=12)**,
-SHA256 `b6f98778…289c`, 21,174,484 B, 33072 字形, 族名 `Sthginkra`,
-`usWeightClass=700` / `fsSelection=0x01A0` / `macStyle=0x01` / `italicAngle=0`,
-`sfntVersion=0x00010000` (真 TrueType), `maxp maxPoints=722 maxContours=34`。
-三方一致 (仓库 = 部署树 = 构建产物)。
-**注意**: 该 SHA 与源文件 `D:\UserData\Downloads\Sthginkra.otf` **不同** —— 差异即
-CFF→glyf 转换 + 元数据改造 + 轮廓膨胀三步。
+**当前状态** (2026-12-13 复核): `bin/font/font.ttf` = **`JetBrains Maple Mono`**,
+SHA256 `e074b78c4e02cd80…b75963f023`, 17,042,900 B, 族名 `JetBrains Maple Mono`,
+`usWeightClass=700`(SemiBold 轮廓 + 元数据对齐单 face), OFL-1.1。
+**仓库 = 部署树 = 构建产物** 三方一致(以 `tools/fonts-manifest.json` 的 sha256 为准)。
+**注意**: 该文件是**改造版**——上游 JetBrains Maple Mono 原始档需经元数据对齐
+(`usWeightClass` → 700、子族名 → Regular, 目的是让 GDI `CreateFontW` 精确命中单 face、
+不触发合成加粗), 所以与任何上游原档的 SHA 都不会相同。改字体后必须同步更新
+`tools/fonts-manifest.json` 的 size + sha256, 否则 `make fetch-fonts` 会判定为损坏。
 **注意 (2)**: 若用户在设置页为 `options.commandFont.sourcePath` 选了字体, 生成端会把它复制
 覆盖到该路径 —— 此时"三方一致"仅指**仓库与部署树在未被配置覆盖时**相同; 用户配置生效后
 部署树字体为**用户所选文件的字节**, 与仓库副本可能不同 (这是预期行为)。

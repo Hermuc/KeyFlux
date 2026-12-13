@@ -20,6 +20,19 @@ endif
 # (2026-10-06 自 config-server/templates 迁出, Go 后端同日退役)。
 # settings.exe 本体由 cargo 直接产出 (config-ui-reactor, bin 目标 settings),
 # 版本注入走 KEYFLUX_VERSION 环境变量 (见 tools/cargo-gates.ps1 -Version)。
+# fetch-fonts: 拉取不再入库的随包字体（5 个 / 48 MB），按 tools/fonts-manifest.json 校验 sha256。
+#
+# 🔴 2026-12-13：字体是**第三方素材**（JetBrains Maple Mono = OFL-1.1；MiSans = 小米授权），
+#    不属于源码，已从仓库移出（见 .gitignore）。它们仍然必须存在：
+#      bin/font/font.ttf                      —— 命令框 exe 内烧录的唯一字体路径（相对 exe 目录）
+#      config-ui-reactor/resources/fonts/*.ttf —— 面板 buildClientReactor 时拷进 bin/ui/fonts
+#    缺失时 `make fetch-fonts` 从 release 附件下载并逐个校验；也可以 `-FromLocal <dir>`
+#    从已有副本复制（换机器/离线时用）。
+#
+# 幂等：已存在且 sha256 匹配的文件会被跳过（48 MB 的哈希约 1 秒），所以挂在构建前置是安全的。
+fetch-fonts:
+	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/fetch-fonts.ps1
+
 sync-templates:
 	rm -f -r bin/templates
 	cp -r templates bin/templates
@@ -36,7 +49,7 @@ sync-templates:
 # i18n 用 include_str! 编译期内嵌 (唯一真源 resources/i18n.json), 故无「散资源」拷贝;
 #   键数与语义一致性由 i18n 单测闸门守护 (cargo test)。
 # robocopy 退出码 0-7 均为成功 (与 deploy 目标同一约定)。
-buildClientReactor:
+buildClientReactor: fetch-fonts
 	rm -f -r bin/ui
 	mkdir bin/ui
 	# 🔴 -Version 不可省 (2026-10-07 补): 版本经 KEYFLUX_VERSION 注入 settings.exe / 面板
@@ -59,6 +72,7 @@ buildClientReactor:
 	@test -f bin/ui/KeyFlux.Settings.exe || (echo "[FAIL] missing bin/ui/KeyFlux.Settings.exe"; exit 1)
 
 copyFiles:
+	@test -f launcher/target/release/KeyFlux.exe || (echo "[FAIL] missing launcher/target/release/KeyFlux.exe -- run: make launcher"; exit 1)
 	rm -f -r $(folder)
 	mkdir $(folder)
 	mkdir $(folder)/shortcuts
@@ -69,7 +83,11 @@ copyFiles:
 	cp -r data $(folder)/
 	cp -r bin $(folder)/
 	cp -r tools $(folder)/
-	cp KeyFlux.exe $(folder)/
+	# 🔴 2026-12-13 修：此前这里是 `cp KeyFlux.exe` —— 拷的是**仓库根那份 AHK 壳**
+	#    （2026-09-12 入库，含内嵌 .ahk 字符串，1.37 MB）。AHK 引擎已于 2026-12-01 退场，
+	#    那个壳在新包里根本跑不起来；而真正的 Rust 启动器是 launcher/ 的产物（322 KB）。
+	#    改为从构建产物取，与 sync-out 的口径一致（那边一直是 launcher/target/release）。
+	cp launcher/target/release/KeyFlux.exe $(folder)/
 	cp 误报病毒时执行这个.bat $(folder)/
 
 
@@ -79,7 +97,7 @@ rust-plugins:
 check-plugins-rust:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo test --manifest-path plugins/Cargo.toml --workspace --quiet'
 
-build: sync-templates buildClientReactor rust-plugins copyFiles
+build: sync-templates buildClientReactor rust-plugins launcher copyFiles
 	cd bin; ./settings.exe ChangeVersion $(version)
 	rm -f KeyFlux-*.7z
 	7z.exe a $(zip) $(folder)
@@ -358,6 +376,11 @@ sync-plugins: rust-plugins | $(OUT_DIR)
 # 守卫 ① 「部署树已就绪」(check-deploy-tree): 见该目标注释 —— 防止 OUT_DIR 写错后在别的
 #   地方静默造出一棵新树, 或把产物同步到不存在的部署树上。
 # 守卫 ② 「引擎已停止」: 覆盖 bin/*.exe / bin/ui 之前必须先确认引擎与命令框 exe 未在运行。
+#   🔴 2026-12-13 修「sync-out 卡死」：本目标下面三条 robocopy（templates / site / bin-ui）
+#      此前**都没带 /R /W**，用的是 robocopy 默认 `/R:1000000 /W:30` —— 遇到被占用的目标文件
+#      就是「重试 100 万次、每次等 30 秒」，表现为 make 挂十几分钟不结束（实测复现：锁住目标文件
+#      后默认参数 20 秒仍不返回；加 /R:2 /W:1 后 2.5 秒返回 exit=8 明确报错）。
+#      三条都已补 `/R:2 /W:1`，与下面白名单那条口径一致。
 #   🔴 实测经验 (2026-09-30): robocopy 遇到被独占打开(运行中 exe 自锁)的目标文件**不报错,
 #      而是无限重试**(默认 /R:1000000 /W:30 ≈ 每次等 30 秒), 表现为 make 卡死而非失败 ——
 #      与本文件其它「失败即失败」的闸门语义完全相反, 只能靠前置检测兜住。
@@ -367,14 +390,25 @@ sync-plugins: rust-plugins | $(OUT_DIR)
 #      部署树 (实测把部署树命令框回退), 且随后 `patch-commandinput` 必失败 (哨兵不符, 见下)
 #      ⇒ make 在**破坏之后**才中断。/XF 后该路径整体消失, keycap patch 亦无重施必要。
 sync-out: sync-plugins | check-deploy-tree $(OUT_DIR)
+	# 🔴 先停掉**面板与后端**（2026-12-13 补）：
+	#    `settings.exe` 是引擎拉起的后端服务，运行时会锁住部署树的 bin/settings.exe；
+	#    面板 KeyFlux.Settings.exe 锁着 bin/ui。两者都不在 Assert-KfEngineStopped 的名单里
+	#    （它只管主程序），于是 robocopy 写目标时被占用 —— 实测表现为 settings.exe 静默不同步，
+	#    面板每次都要手工补拷。这两个进程停掉是安全的：引擎下次唤起会自己重建。
+	@pwsh -NoProfile -Command 'Stop-Process -Name settings,KeyFlux.Settings -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 500'
 	# 🔴 启动器落在部署树**根目录**（用户双击的就是它），不是 bin/。
 	#    bin/ 的 '*.exe' 白名单 robocopy 碰不到根目录，所以单独一条。
 	@test -f launcher/target/release/KeyFlux.exe || (echo "[FAIL] 先跑 make launcher"; exit 1)
+	# 🔴 2026-12-13：这些产物已从仓库移出（.gitignore），新 clone 上没有。
+	#    不检查就会走到下面的白名单 robocopy —— 它按 `*.exe` 匹配，源文件不存在时
+	#    **静默跳过并返回 0**，部署树于是留着一份旧的或干脆没有，而 make 报成功。
+	@test -f bin/kf-engine.exe || (echo "[FAIL] missing bin/kf-engine.exe -- run: make kf-engine"; exit 1)
+	@test -f bin/font/font.ttf || (echo "[FAIL] missing bin/font/font.ttf -- run: make fetch-fonts"; exit 1)
 	MSYS_NO_PATHCONV=1 cp launcher/target/release/KeyFlux.exe $(OUT_DIR)/KeyFlux.exe
 	@pwsh -NoProfile -Command '. ./tools/lib/kf-tools.ps1; Assert-KfEngineStopped; Write-Host "[ok] engine not running: bin/*.exe can be overwritten"'
-	MSYS_NO_PATHCONV=1 robocopy bin/templates $(OUT_DIR)/bin/templates /MIR /NFL /NDL /NJH /NJS; [ $$? -le 7 ]
-	MSYS_NO_PATHCONV=1 robocopy site-assets $(OUT_DIR)/bin/site /MIR /NFL /NDL /NJH /NJS; [ $$? -le 7 ]
-	MSYS_NO_PATHCONV=1 robocopy bin/ui $(OUT_DIR)/bin/ui /MIR /NFL /NDL /NJH /NJS; [ $$? -le 7 ]
+	MSYS_NO_PATHCONV=1 robocopy bin/templates $(OUT_DIR)/bin/templates /MIR /R:2 /W:1 /NFL /NDL /NJH /NJS; [ $$? -le 7 ]
+	MSYS_NO_PATHCONV=1 robocopy site-assets $(OUT_DIR)/bin/site /MIR /R:2 /W:1 /NFL /NDL /NJH /NJS; [ $$? -le 7 ]
+	MSYS_NO_PATHCONV=1 robocopy bin/ui $(OUT_DIR)/bin/ui /MIR /R:2 /W:1 /NFL /NDL /NJH /NJS; [ $$? -le 7 ]
 	# 文件模式必须加引号: 否则在 make 工作目录(仓库根)被 shell 展开, *.exe 会变成根目录下的 KeyFlux.exe,
 	# 导致 bin/settings.exe 等永远同步不到部署目录 (历史遗留缺陷)
 	# 同步白名单: 只复制源码树里真实存在的产物类型。**不**含 *.ahk ——
@@ -384,7 +418,33 @@ sync-out: sync-plugins | check-deploy-tree $(OUT_DIR)
 #   整个 sound 目录不会被复制 ⇒ `SND_NODEFAULT` 下 PlaySoundW 静默失败 ⇒
 #   弹出/关闭/打字/退格**四个音效全哑**，且编译期毫无提示。
 #   这正是「音效 bug 修了好几次总复发」的一半原因：代码改对了，文件没部署过去。
-MSYS_NO_PATHCONV=1 robocopy bin $(OUT_DIR)/bin '*.exe' '*.ps1' '*.txt' '*.dll' '*.wav' /XF KeyFlux-CommandInput.exe /NFL /NDL /NJH /NJS; [ $$? -le 7 ]
+	# 🔴 2026-12-13 修真凶：这一行**此前没有 tab 前缀**，从来就不是 make 的 recipe 行，
+	#    于是 bin/*.exe（含 settings.exe）**从来没有被 sync-out 同步过** —— 面板走的是
+	#    上面那条 bin/ui 的 /MIR，后端则一直停在旧构建，每次都要手工 Copy-Item。
+	#    旁边那段「文件模式必须加引号」的注释描述的是同一行的另一个历史 bug（缺引号被
+	#    shell 展开），两处都修好后这行才真正生效。
+	# 🔴 2026-12-13 补 `/S`：robocopy **默认不递归子目录**（实测这条命令统计到 `Dirs: 1`，
+	#    只扫 bin/ 这一层）。于是 `bin/sound/*.wav`、`bin/font/*` 这些子目录里的文件从来不归
+	#    这条命令管 —— 上面「*.wav 必须在内」那段注释描述的修复，其实只覆盖 bin/ 根目录的 wav。
+	#    实测部署树缺 `bin/font/LICENSE-JetBrainsMapleMono.txt` 即由此而来（其它子目录的文件是
+	#    历史上手工复制过去的，不是这条命令的功劳）。加 /S 后与「把 bin 当整体产物树同步」的
+	#    意图一致；ui/ 已有单独的 /MIR，重复复制无害。
+	#    同时把 `*.ttf` 补进白名单：`bin/font/font.ttf` 是命令框 exe 按**相对路径**取的
+	#    唯一字体源，漏同步会让部署树回落到系统字体（而仓库侧一切正常，很难发现）。
+	MSYS_NO_PATHCONV=1 robocopy bin $(OUT_DIR)/bin '*.exe' '*.ps1' '*.txt' '*.dll' '*.wav' '*.ttf' /S /XF KeyFlux-CommandInput.exe /R:2 /W:1 /NFL /NDL /NJH /NJS; [ $$? -le 7 ]
+	# 🔴 后端 settings.exe 再**显式补一条 + 自校验**（2026-12-13 补）：
+	#    上面那条 robocopy 是白名单批量复制，一旦目标被占用它会**静默跳过**该文件
+	#    （/NFL /NDL /NJS 把提示全关掉了，看起来像成功）。实测连续两次部署后面板是新的、
+	#    后端却停在旧构建，每次都要手工 Copy-Item —— 那条静默路径就是根因。
+	#    这里单独 cp 一次并断言存在，让「后端没更新」变成显式失败而不是静默。
+	MSYS_NO_PATHCONV=1 cp bin/settings.exe $(OUT_DIR)/bin/settings.exe
+	@test -f $(OUT_DIR)/bin/settings.exe || (echo "[FAIL] missing $(OUT_DIR)/bin/settings.exe"; exit 1)
+	@pwsh -NoProfile -Command 'Write-Host ("[ok] backend settings.exe -> deploy  md5=" + (Get-FileHash "$(OUT_DIR)/bin/settings.exe" -Algorithm MD5).Hash)'
+	# 🔴 命令框**不在** sync-out 的同步范围内（上面 /XF 排除，理由见注释），所以这里必须
+	#   主动把「仓库那份是不是当前源码的构建」报出来 —— 否则它会像 2026-12-13 那样停在两个
+	#   月前的版本，而 release.yml 的 `cp -r bin` 会把它原样打进发布包。
+	#   只告警不失败：sync-out 的职责确实不含命令框，让整条部署因它中断反而逼人绕过。
+	@pwsh -NoProfile -Command '$$b="bin/KeyFlux-CommandInput.exe"; $$t="command-input/target/release/keyflux-command-input.exe"; if ((Test-Path $$t) -and (Test-Path $$b) -and ((Get-FileHash $$b).Hash -ne (Get-FileHash $$t).Hash)) { Write-Host "[warn] command-input staged != built -- run: make command-input (release.yml packs bin/ as-is)" }'
 
 # patch-commandinput: 对**闭源上游**命令框 exe 重施「抑制八角 keycap」数据 patch (契约 §3.11)。
 # 🔴 现状 (2026-10-07): 命令框已是自研 Rust 产物 (command-input/), 不含上游那段 0x1CCA0
@@ -463,6 +523,12 @@ out: sync-templates buildClientReactor sync-out
 	@echo "------------------------- out ok -> $(OUT_DIR) -------------------------------"
 
 # deploy: 回归通过后编译并同步到部署目录, 重启实例 (robocopy 退出码 0-7 均为成功)
+#   🔴 2026-12-13 补 `command-input` 前置：
+#   此前 deploy 的前置里**没有** command-input，而 sync-out 又用 /XF 把命令框排除在同步之外 ⇒
+#   两条路都不更新仓库的 bin/KeyFlux-CommandInput.exe，它停在 2026-10-31，而 command-input/
+#   源码此后有 26 个提交。后果是 release.yml 的 `cp -r bin` 会把**两个多月前的命令框**打进发布包
+#   （verify-deploy 的 leg C 一直能报 STALE，但没人跑它，也没挂进任何主链路）。
+#   加上它之后，`make deploy` 会先重建命令框并收编到 bin/，再同步其余产物。
 # 2026-10-08 (报告 #5): 顺序由 `check buildClientReactor sync-out` 改为
 #   `buildClientReactor check sync-out` —— 两处理由:
 #   ① check 用 bin/settings.exe 生成/校验, 而 bin/settings.exe 是 buildClientReactor 的产物;
@@ -475,7 +541,7 @@ out: sync-templates buildClientReactor sync-out
 #   (实测 make Error 1; 此时前置步骤其实已全部成功, 只是实例没被重启)。
 #   改为**单引号**包裹载荷 (与 buildClientAvalonia 的 i18n 校验行同款): 单引号阻断 sh 展开,
 #   make 的 $$ 折半后原样送进 pwsh; 载荷内只用双引号与 ASCII。
-deploy: buildClientReactor kf-engine launcher check sync-out
+deploy: buildClientReactor kf-engine launcher command-input check sync-out
 	@pwsh -NoProfile -Command '$$d=(Resolve-Path "$(OUT_DIR)").Path; Stop-Process -Name KeyFlux,KeyFlux-CommandInput -Force -ErrorAction SilentlyContinue; Start-Sleep 1; Start-Process (Join-Path $$d "KeyFlux.exe") -WorkingDirectory $$d'
 
 # verify-deploy: 部署「双腿」一致性机械校验 (多维度优化报告 #6)。

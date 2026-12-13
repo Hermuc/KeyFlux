@@ -179,8 +179,12 @@ function Invoke-KfReactorStaging {
 # Rationale (make sync-out): robocopy retries a locked destination file forever, so
 # overwriting bin/*.exe while KeyFlux holds them open turns into a silent hang instead
 # of an error. Fail fast with a message that names the offending processes.
-# The settings panel (KeyFlux.Settings.exe) is not listed: it lives in bin/ui, which the
-# /MIR step re-copies, and it is launched/closed by the engine rather than held open.
+# 2026-12-13 补注：面板 KeyFlux.Settings.exe 与后端 settings.exe **也不在名单里**，
+#   原因不是「不会被锁」，而是 sync-out 的**第一条 recipe** 就主动 Stop-Process 掉这两个
+#  （它们是引擎拉起的附属进程，停掉安全、下次唤起自建）。
+#  🔴 历史教训：此前注释写的是「面板不会被持有」—— 事实是后端 settings.exe 会锁住
+#     bin/settings.exe，导致 robocopy /NFL /NDL /NJS 静默跳过该文件，连续多次部署后
+#     面板是新的、后端却停在旧构建，每次都得手工 Copy-Item。
 #
 # 🔴 2026-11-29 补 'kf-engine'（审计 T21/BD-01）：计划任务实际跑的是 bin\kf-engine.exe
 #    （实测 Action.Execute = D:\PortableApps\KeyFlux-compiled\bin\kf-engine.exe），

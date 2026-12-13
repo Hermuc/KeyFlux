@@ -9,6 +9,17 @@ bin/templates
 bin/keyflux-settings-server
 bin/keyflux-settings-server.exe
 bin/settings.exe
+# 🔴 2026-12-13：**有源码的构建产物一律不入库**（此前它们被 `make` 目标「收编到 bin/」
+#    后提交了，等于把编译结果当源码管理）。三者都有对应 crate，且 release.yml 每次都会
+#    重建（`Build kf-engine` / `Build command-input` / `Build launcher`）：
+#      bin/kf-engine.exe        ← kf-engine/   （make kf-engine）
+#      bin/KeyFlux-CommandInput.exe ← command-input/（make command-input）
+#    启动器 KeyFlux.exe 打在包根，同样不入库（见下方 launcher 条）。
+#    首次 clone 后须跑 `make kf-engine command-input launcher` 才有这些文件；
+#    `make deploy` 自带这些前置，`make sync-out` 单跑则会在下面的白名单里缺文件（有意暴露）。
+bin/kf-engine.exe
+bin/KeyFlux-CommandInput.exe
+/KeyFlux.exe
 *.7z
 todo.md
 .idea
@@ -71,3 +82,9 @@ bin/font/font.*.ttf
 .codebuddy/
 # ZCode 本地工作数据 (工作流草稿/运行记录/逆向分析副本, 不入库)
 .zcode/
+# 2026-12-13: 随包字体是第三方素材（OFL-1.1 / MiSans 授权），不属于源码，移出仓库。
+# 48 MB / 5 个文件；make fetch-fonts 按 tools/fonts-manifest.json 下载并校验 sha256。
+#   bin/font/font.ttf                      = JetBrains Maple Mono（半粗轮廓 + 元数据对齐 700 的单 face 改造版）
+#   config-ui-reactor/resources/fonts/*.ttf = MiSans Regular/Medium/Semibold/Bold（原始文件）
+bin/font/*.ttf
+config-ui-reactor/resources/fonts/*.ttf

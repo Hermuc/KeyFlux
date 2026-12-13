@@ -18,6 +18,10 @@
 
 - 计划任务只有一个 **`KeyFlux`**（`RunLevel=Highest`，**只能这样启动**，普通权限会被 UIPI 挡）。
 - `KeyFlux.exe`（crate `launcher`）在部署树**根目录**；引擎 `bin\kf-engine.exe`；命令框 `bin\KeyFlux-CommandInput.exe`（crate `cmdinput`）；面板 `bin\ui\KeyFlux.Settings.exe` + `bin\settings.exe`（crate `config-ui-reactor`）。
+- 🔴 **2026-12-13 起，上面前三个产物 + 5 个字体都不入库**（见 `.gitignore`）：
+  它们是可重建的构建产物或第三方素材。**新 clone 上它们不存在**，先跑
+  `make kf-engine command-input launcher fetch-fonts` 才会有（`make deploy` 自带这些前置）。
+  仓库里 `bin/` 只剩运行时 DLL 与插件 CLI。
 - 插件**唯一手改点** `plugins/examples/<id>` → 单向同步到 `data/plugins/<id>`，过 `check-plugins-mirror`。
 
 ## 2. 构建与部署
@@ -30,9 +34,11 @@
 
 - 🔴 `settings.exe` 必须带 `KEYFLUX_VERSION=1.0-beta1` 编译（`option_env!` 编译期烘焙），否则 api-parity 假红。用 `tools/cargo-gates.ps1 -Release -Version 1.0-beta1 -EnvScript config-ui-reactor/env.ps1`。
 - 🔴 `make sync-out` **只能在 Git Bash 跑**；在 PowerShell 里会半途失败却「看起来成功」。
-- 🔴 部署后必须**手工补拷两个文件**，sync-out 不会带：
-  - `bin\KeyFlux-CommandInput.exe` —— 被 `/XF` 显式排除；
-  - `bin\font\font.ttf` —— 白名单只有 `*.exe *.ps1 *.txt *.dll *.wav`，**不含 ttf**。
+- 🔴 部署后必须**手工补拷一个文件**，sync-out 不会带：
+  - `bin\KeyFlux-CommandInput.exe` —— 被 `/XF` 显式排除（命令框由 `make command-input` 收编、人工复制）。
+- ✅ `bin\font\font.ttf` 自 2026-12-13 起**不再需要手工补拷**：白名单 robocopy 已加 `/S`
+  （此前不递归子目录，子目录里的文件从来不同步）+ 把 `*.ttf` 纳入白名单，
+  且在 sync-out 前置用 `test -f bin/font/font.ttf` 挡住「仓库侧就没有」的情况。
 - 收尾：`Start-ScheduledTask -Name KeyFlux` → md5 两树一致 + `logs\kf-engine.log` 无新增错误。
 
 ## 3. 命令框协议（0x4xx）

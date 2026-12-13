@@ -28,6 +28,10 @@ struct Target {
 }
 
 enum Kind {
+    /// 单文件。2026-12-13 起 `TARGETS` 里暂时只剩 `Tree` —— 两个原本走这条的
+    /// 预编译 exe（SoundControl / Rexplorer）已随重构删除。保留该变体是刻意的：
+    /// 将来要重新盯某个 vendored 文件时不用再改 enum 与 `hash_of` 的分支。
+    #[allow(dead_code)]
     File,
     Tree,
 }
@@ -38,18 +42,16 @@ const TARGETS: &[Target] = &[
     // 两者随 AHK 引擎退场一并删除（前者是 AHK 的显示器配置类库，
     // 后者是 AHK 运行时）。它们已不存在，保留条目只会让门禁报
     // "missing vendored file"。
-    Target {
-        key: "file:bin/SoundControl.exe",
-        kind: Kind::File,
-        path: "bin/SoundControl.exe",
-        exclude: &[],
-    },
-    Target {
-        key: "file:tools/Rexplorer_x64.exe",
-        kind: Kind::File,
-        path: "tools/Rexplorer_x64.exe",
-        exclude: &[],
-    },
+    //
+    // 2026-12-13: 再移除 bin/SoundControl.exe 与 tools/Rexplorer_x64.exe ——
+    // 同样是「已无任何代码调用的预编译二进制」：
+    //   * SoundControl 动作走自建 `kf-engine/src/volumepanel.rs`，
+    //     静音动作走 Core Audio COM（`kf-engine/src/audio.rs`）；
+    //   * 重启 Explorer 由 `winexec.rs` 自己 `TerminateProcess` + 重拉。
+    // `kf_core::sysaction::needs_third_party_binary()` 的全部条目都返回 false，
+    // 并有单测把「第三方 exe 依赖为空集」钉住。
+    // 这两个条目此前仍被本清单保护（= 给死文件套了一层「必须存在」的门禁），
+    // 所以它们一直没被清理掉。
     Target {
         key: "tree:config-ui-reactor/vendor/windows-reactor",
         kind: Kind::Tree,
@@ -253,12 +255,15 @@ pub fn run(args: &[String]) -> i32 {
 mod tests {
     use super::*;
 
+    /// 验证的是**排序语义**，与 vendored 条目无关 —— 用中性文件名，
+    /// 免得读者以为这两个 exe 还在清单里。
     #[test]
     fn ps_sort_is_case_insensitive_primary() {
-        let mut v = vec!["SoundControl.exe", "Rexplorer_x64.exe"];
+        let mut v = vec!["Zulu.exe", "alpha.exe", "Mike.exe"];
         v.sort_by(|a, b| ps_less(a, b));
-        // 文化感知（大小写不敏感）：a < l < s，而非字节序的 A < S < l
-        assert_eq!(v, vec!["Rexplorer_x64.exe", "SoundControl.exe"]);
+        // 文化感知（大小写不敏感）：alpha < Mike < Zulu，
+        // 而非字节序的 Mike < Zulu < alpha（大写字母的 ASCII 更小）。
+        assert_eq!(v, vec!["alpha.exe", "Mike.exe", "Zulu.exe"]);
     }
 
     #[test]
