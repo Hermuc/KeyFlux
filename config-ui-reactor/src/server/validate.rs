@@ -11,6 +11,7 @@
 //!
 //! 错误文案逐字对照 Go（面向用户的中文提示），HTTP 400 响应体依赖这些文案。
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use serde::Deserialize;
@@ -93,6 +94,13 @@ pub(crate) struct RuleRef {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ValidationCatalog {
     packs: Vec<RawPack>,
+    /// 插件声明的一等动作 ID（`plugin:<插件>:<动作>`）。
+    ///
+    /// 它们**不进 `packs`**：插件动作没有 `appliesTo` 维度（见
+    /// `kf-core/src/selectedaction.rs` 关于 `plugin:` 直连的说明），覆盖校验对它
+    /// 无解。但它是否**存在**是能查的 —— 配置里写错插件 id 或动作 id 时，
+    /// 保存就该报错，而不是等运行时静默不生效。
+    plugin_actions: HashSet<String>,
 }
 
 impl ValidationCatalog {
@@ -290,16 +298,45 @@ fn load_validation_dir(dir: &Path, source: &str) -> Vec<RawPack> {
 
 /// Go `server.loadBehaviorCatalog`（behaviors.go:41-47）：内置 = exe 同级
 /// `behaviors/`，用户 = `../data/behaviors`。两来源拼接，先到者胜。
-pub(crate) fn load_validation_catalog(builtin_dir: &Path, user_dir: &Path) -> ValidationCatalog {
+pub(crate) fn load_validation_catalog(
+    builtin_dir: &Path,
+    user_dir: &Path,
+    plugins_dir: &Path,
+) -> ValidationCatalog {
     let mut packs = load_validation_dir(builtin_dir, "builtin");
     packs.extend(load_validation_dir(user_dir, "user"));
-    ValidationCatalog { packs }
+    ValidationCatalog {
+        packs,
+        plugin_actions: collect_plugin_actions(plugins_dir),
+    }
+}
+
+/// 收集插件声明的一等动作（`plugin:<插件>:<动作>`）。
+///
+/// 复用生成端的清单加载（`generator::plugins::load_catalog`）：它已经处理了
+/// 「目录名与 manifest id 一致」「坏 manifest 隔离」，校验层不必再写一遍。
+fn collect_plugin_actions(plugins_dir: &Path) -> HashSet<String> {
+    let catalog = crate::generator::plugins::load_catalog(plugins_dir);
+    let mut ids = HashSet::new();
+    for plugin in catalog.plugins {
+        let plugin_id = plugin.id;
+        let Some(provides) = plugin.provides else {
+            continue; // 不提供动作的插件（纯查询类）没有可引用的东西
+        };
+        for action in provides.actions {
+            ids.insert(format!("plugin:{plugin_id}:{}", action.id));
+        }
+    }
+    ids
 }
 
 /// 从完整 manifest 投影构建校验目录（服务端 CRUD 链路复用同一覆盖/删除语义；
 /// Go 侧 behaviors.Pack 本就全字段，此处按需投影到校验面）。
 pub(crate) fn catalog_from_packs(packs: Vec<RawPack>) -> ValidationCatalog {
-    ValidationCatalog { packs }
+    ValidationCatalog {
+        packs,
+        ..Default::default()
+    }
 }
 
 // --------------------------------------------------------------------------- 引用解析
@@ -605,6 +642,21 @@ pub(crate) fn validate_selected_action(
             if is_builtin_action(&entry.behavior) && cat.get(&entry.behavior).is_none() {
                 continue;
             }
+            // 插件动作（`plugin:<插件>:<动作>`）不在行为包目录里 —— 它没有
+            // `appliesTo` 维度，覆盖校验对它无解。但「插件/动作是否存在」是能查的：
+            // 写错插件 id 或动作 id 时保存就该报错，而不是等运行时静默不生效。
+            if entry.behavior.starts_with("plugin:") {
+                if !cat.plugin_actions.contains(&entry.behavior) {
+                    return Err(format!(
+                        "{}「{}」第 {} 项: 插件动作「{}」未在任何插件的 provides.actions 中声明",
+                        match_type_name(&mapping.match_type),
+                        mapping.match_value,
+                        entry_index + 1,
+                        entry.behavior
+                    ));
+                }
+                continue;
+            }
             if !cat.covers(&entry.behavior, &match_type, &values) {
                 return Err(format!(
                     "{}「{}」第 {} 项: 动作「{}」与该匹配条件不匹配",
@@ -822,7 +874,10 @@ mod tests {
 
     /// P2 补测专用：从「若干前提」直接建 catalog（原有 pack 只支持单前提）。
     fn cat(packs: Vec<RawPack>) -> ValidationCatalog {
-        ValidationCatalog { packs }
+        ValidationCatalog {
+            packs,
+            ..Default::default()
+        }
     }
 
     fn pk(id: &str, applies: Vec<RawAppliesToEntry>) -> RawPack {
@@ -1067,6 +1122,59 @@ mod tests {
             validate_selected_action(Some(&sa), None, &cfg).unwrap_err(),
             "文本特征「url」没有行为, 请至少添加一个行为"
         );
+    }
+
+    /// 插件动作：插件清单里声明了 → 放行。
+    ///
+    /// 覆盖校验对插件动作不适用（它没有 appliesTo 维度），但存在性必须能查 ——
+    /// 否则用户只能靠运行时才发现「选了动作却什么都不发生」。
+    #[test]
+    fn plugin_action_is_accepted_when_declared() {
+        let cfg = config_with_refs();
+        let sa = SelectedAction {
+            hotkey: "^!s".into(),
+            enable: false,
+            translate: None,
+            mappings: vec![SelectedMapping {
+                match_type: "textType".into(),
+                match_value: "plain".into(),
+                entries: vec![entry("plugin:translate:translate")],
+            }],
+        };
+        let mut catalog = cat(vec![]);
+        catalog
+            .plugin_actions
+            .insert("plugin:translate:translate".into());
+        assert!(validate_selected_action(Some(&sa), Some(&catalog), &cfg).is_ok());
+    }
+
+    /// 插件动作：拼错或未声明 → 保存时就报错，且文案点明原因。
+    #[test]
+    fn plugin_action_is_rejected_when_not_declared() {
+        let cfg = config_with_refs();
+        let sa = SelectedAction {
+            hotkey: "^!s".into(),
+            enable: false,
+            translate: None,
+            mappings: vec![SelectedMapping {
+                match_type: "textType".into(),
+                match_value: "plain".into(),
+                entries: vec![entry("plugin:transalte:translate")],
+            }],
+        };
+        let catalog = cat(vec![]);
+        let err = validate_selected_action(Some(&sa), Some(&catalog), &cfg).unwrap_err();
+        assert!(
+            err.contains("未在任何插件的 provides.actions 中声明"),
+            "错误应点明插件动作未声明，实际 {err}"
+        );
+    }
+
+    /// 插件目录缺失 → 动作集合为空即可，不得 panic（异常部署也要能走到别的校验）。
+    #[test]
+    fn missing_plugins_dir_yields_empty_plugin_actions() {
+        let ids = collect_plugin_actions(Path::new("../data/no-such-plugins-dir"));
+        assert!(ids.is_empty(), "目录不存在时不应有任何插件动作");
     }
 
     #[test]

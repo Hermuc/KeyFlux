@@ -24,6 +24,7 @@
 //! 架构铁律：本模块组全部在 **lib**，`bin/settings.rs` 只做参数分派。
 
 pub mod bridge;
+pub mod comment_resolve;
 pub mod dto;
 pub mod handlers_behaviors;
 pub mod handlers_config;

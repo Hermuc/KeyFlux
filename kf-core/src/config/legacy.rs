@@ -173,6 +173,22 @@ pub struct LegacyAction {
     pub condition_type: i64,
 }
 
+impl LegacyAction {
+    /// 可直接展示给用户看的一句动作描述（候选列表右侧的备注）。
+    ///
+    /// `comment` 是配置里唯一的自由文本描述字段。历史配置里它可能是
+    /// `label:N` 占位符（设置面板保存时会消解成文案，见
+    /// `config-ui-reactor/src/server/comment_resolve.rs`）。**未消解的占位符
+    /// 不显示** —— 候选右侧出现 `label:19` 比空白更糟。
+    pub fn display_note(&self) -> Option<&str> {
+        let comment = self.comment.as_deref()?.trim();
+        if comment.is_empty() || comment.starts_with("label:") {
+            return None;
+        }
+        Some(comment)
+    }
+}
+
 /// 全局选项。只建模重构需要的部分。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct Options {
@@ -660,6 +676,46 @@ impl LegacyConfig {
 mod tests {
     use super::*;
 
+    // ── display_note：候选列表右侧的备注 ──
+
+    fn action_with_comment(comment: Option<&str>) -> LegacyAction {
+        LegacyAction {
+            comment: comment.map(str::to_string),
+            ..Default::default()
+        }
+    }
+
+    /// 真文案原样返回。
+    #[test]
+    fn display_note_returns_handwritten_text() {
+        assert_eq!(
+            action_with_comment(Some("打开 steam")).display_note(),
+            Some("打开 steam")
+        );
+    }
+
+    /// 未消解的 `label:N` 占位符**不显示** —— 候选右侧出现内部记号比空白更糟。
+    #[test]
+    fn display_note_hides_unresolved_label() {
+        assert_eq!(action_with_comment(Some("label:19")).display_note(), None);
+    }
+
+    /// 缺字段、空串、纯空白都不算备注。
+    #[test]
+    fn display_note_is_none_for_blank() {
+        assert_eq!(action_with_comment(None).display_note(), None);
+        assert_eq!(action_with_comment(Some("")).display_note(), None);
+        assert_eq!(action_with_comment(Some("   ")).display_note(), None);
+    }
+
+    /// 前后空白会被裁掉（配置里手写的多半带缩进）。
+    #[test]
+    fn display_note_trims_surrounding_space() {
+        assert_eq!(
+            action_with_comment(Some("  打开微信  ")).display_note(),
+            Some("打开微信")
+        );
+    }
     #[test]
     fn parses_minimal_config() {
         let cfg = LegacyConfig::from_json(r#"{"keymaps":[],"options":{}}"#).unwrap();

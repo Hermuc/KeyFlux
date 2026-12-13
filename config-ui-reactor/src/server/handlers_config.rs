@@ -17,6 +17,7 @@ use serde::Deserialize;
 use crate::generator::config::{parse_config, save_config_file};
 use crate::generator::model::{CommandFontOption, CommandInputSkin};
 
+use super::comment_resolve;
 use super::dto::{bind_config_dto, config_to_dto, dto_to_config, marshal_go_json};
 use super::validate::{
     load_validation_catalog, validate_file_groups, validate_match_types, validate_selected_action,
@@ -199,10 +200,25 @@ pub(crate) fn put_config(ctx: &super::ServerContext, body: &[u8]) -> HttpReply {
         Err(_) => return HttpReply::empty(500),
     };
     // DTO→model 映射在校验与落盘之前
-    let config = dto_to_config(&dto);
+    let mut config = dto_to_config(&dto);
+    // `label:N` 是 Go 时代的文案引用，全仓无人解析。落盘前消解成真文案，
+    // 否则候选备注永远空白（详见 comment_resolve 的模块文档）。
+    comment_resolve::resolve(&mut config);
 
     // 校验选中动作组合合法性（entry 引用的行为必须存在且覆盖匹配前提）
-    let catalog = load_validation_catalog(&ctx.paths.builtin_behaviors, &ctx.paths.user_behaviors);
+    // 插件目录与配置同级（`<data>/plugins`）：选中动作可以直接引用插件动作
+    // （`plugin:<插件>:<动作>`），那些动作不在行为包目录里，需要单独查存在性。
+    let plugins_dir = ctx
+        .paths
+        .config_file
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new("."))
+        .join("plugins");
+    let catalog = load_validation_catalog(
+        &ctx.paths.builtin_behaviors,
+        &ctx.paths.user_behaviors,
+        &plugins_dir,
+    );
     if let Err(error) =
         validate_selected_action(config.selected_action.as_ref(), Some(&catalog), &config)
     {
