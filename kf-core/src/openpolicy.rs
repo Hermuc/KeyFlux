@@ -46,6 +46,25 @@ pub trait OpenEnv {
     /// 激活该进程的任一可见顶层窗口；成功返回 `true`。
     fn activate_by_process(&mut self, exe: &str) -> bool;
 
+    /// 启动之后把目标的窗口**带到前台**，`wait_ms` 内尽量完成。
+    ///
+    /// # 为什么「启动」还不够
+    ///
+    /// `ShellExecute` 只是**创建进程**，不保证它的窗口拿到前台。Windows 的
+    /// 前台锁只豁免「持有最近输入事件」的进程 —— 引擎从命令框触发动作时常常不满足，
+    /// 于是新窗口落在后台（用户实测：「se 打开的面板总在后台」）。
+    ///
+    /// # 语义约定
+    ///
+    /// * 返回 `true` = 已确认拿到前台；`false` = 超时没抢到 —— 但**窗口已经起来了**，
+    ///   所以调用方不得把它当成「打开失败」。
+    /// * 必须在 `launch` 之后调用：此时进程可能还没建好窗口，实现方应轮询。
+    ///
+    /// 默认实现返回 `false`，方便纯逻辑测试与不关心置前的环境。
+    fn bring_to_front(&mut self, _exe: &str, _wait_ms: u64) -> bool {
+        false
+    }
+
     /// 真正启动目标（平台层的 ShellExecute 等价物）。
     ///
     /// `working_dir` 为 `None` 表示用平台默认（引擎自己的 cwd）。
@@ -109,14 +128,25 @@ pub fn open_or_activate<E: OpenEnv>(
     };
     if !env.process_exists(&exe) {
         env.launch(target, args, working_dir)?;
+        // 🔴 启动 ≠ 出现在前台：ShellExecute 不保证前台，这里补一次「等窗口+置前」。
+        //    失败不影响结论（窗口已经起来了）。
+        env.bring_to_front(&exe, LAUNCH_FOCUS_WAIT_MS);
         return Ok(OpenDecision::LaunchedBecauseNotRunning);
     }
     if env.activate_by_process(&exe) {
         return Ok(OpenDecision::ActivatedExisting);
     }
     env.launch(target, args, working_dir)?;
+    // 退化为启动时同样要置前 —— 这条路径的窗口是新起来的，最可能在后台。
+    env.bring_to_front(&exe, LAUNCH_FOCUS_WAIT_MS);
     Ok(OpenDecision::LaunchedBecauseActivationFailed)
 }
+
+/// 启动后等待窗口出现并置前的预算（毫秒）。
+///
+/// 冷启动一个 WinUI 程序要拉起整套 App Runtime，实测首次约 1~3 秒；4 秒覆盖大多数情况，
+/// 又不至于让命令框在异常时挂太久（超时只是没抢到前台，窗口仍在）。
+pub const LAUNCH_FOCUS_WAIT_MS: u64 = 4000;
 
 #[cfg(test)]
 mod tests {
@@ -129,6 +159,10 @@ mod tests {
         running: bool,
         activate_ok: bool,
         launches: Vec<(String, Option<String>, Option<String>)>,
+        /// 记录 `bring_to_front` 调用（exe, wait_ms）—— 断言「启动后必须置前」。
+        focused: Vec<(String, u64)>,
+        /// `bring_to_front` 是否成功（默认 false，模拟抢不到前台的情形）。
+        focus_ok: bool,
     }
 
     impl OpenEnv for FakeEnv {
@@ -140,6 +174,10 @@ mod tests {
         }
         fn activate_by_process(&mut self, _exe: &str) -> bool {
             self.activate_ok
+        }
+        fn bring_to_front(&mut self, exe: &str, wait_ms: u64) -> bool {
+            self.focused.push((exe.to_string(), wait_ms));
+            self.focus_ok
         }
         fn launch(
             &mut self,
@@ -174,9 +212,12 @@ mod tests {
         );
     }
 
-    /// 没在运行 ⇒ 必须启动。
+    /// 没在运行 ⇒ 必须启动，**且启动后必须尝试置前**。
+    ///
+    /// 🔴 这条断言是 2026-12-13 的 bug 回归防线：
+    ///    此前只 `launch` 不置前，用户实测「se 打开的面板总在后台」。
     #[test]
-    fn not_running_program_is_launched() {
+    fn not_running_program_is_launched_then_brought_to_front() {
         let mut env = FakeEnv {
             exe: Some("chrome.exe".into()),
             running: false,
@@ -185,6 +226,47 @@ mod tests {
         let d = open_or_activate(&mut env, r"C:\x\Chrome.lnk", None, None).unwrap();
         assert_eq!(d, OpenDecision::LaunchedBecauseNotRunning);
         assert_eq!(env.launches.len(), 1);
+        assert_eq!(
+            env.focused.len(),
+            1,
+            "启动后必须调用一次 bring_to_front，否则新窗口会落在后台"
+        );
+        assert_eq!(env.focused[0].0, "chrome.exe");
+        assert_eq!(
+            env.focused[0].1, LAUNCH_FOCUS_WAIT_MS,
+            "置前预算应是 LAUNCH_FOCUS_WAIT_MS"
+        );
+    }
+
+    /// 进程在但激活失败 ⇒ 退化为启动，**同样要置前**。
+    #[test]
+    fn activation_failure_launches_then_brings_to_front() {
+        let mut env = FakeEnv {
+            exe: Some("foo.exe".into()),
+            running: true,
+            activate_ok: false,
+            ..Default::default()
+        };
+        let d = open_or_activate(&mut env, r"C:\x\foo.exe", None, None).unwrap();
+        assert_eq!(d, OpenDecision::LaunchedBecauseActivationFailed);
+        assert_eq!(env.launches.len(), 1);
+        assert_eq!(env.focused.len(), 1, "退化启动的窗口最可能在后台，必须置前");
+    }
+
+    /// 已激活的分支**不该**再调置前：那条路径窗口本来就已经在前台。
+    #[test]
+    fn already_activated_does_not_touch_focus() {
+        let mut env = FakeEnv {
+            exe: Some("chrome.exe".into()),
+            running: true,
+            activate_ok: true,
+            focus_ok: true,
+            ..Default::default()
+        };
+        let d = open_or_activate(&mut env, r"C:\x\Chrome.lnk", None, None).unwrap();
+        assert_eq!(d, OpenDecision::ActivatedExisting);
+        assert!(env.launches.is_empty());
+        assert!(env.focused.is_empty(), "已激活就不要再抢前台（会打断用户）");
     }
 
     /// 拿不到进程名（目录 / URL / 协议）⇒ 直接打开，且**不**做进程查询。

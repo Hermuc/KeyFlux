@@ -470,6 +470,77 @@ pub fn activate_window_by_process(process: &str) -> Result<(), ExecError> {
     }
 }
 
+/// 按进程名找它的可见顶层窗口，**强制置前**（不最小化）。
+///
+/// # 与 [`activate_window_by_process`] 的区别（关键）
+///
+/// 那个函数走的是 `activate_or_minimize`：**窗口已在前台**时它会「切到已开窗口」地
+/// 把它**最小化**（AHK 单窗口分支的语义，用户连按两次命令的期望）。
+/// 而本函数用于「刚启动一个程序，把它拉到前台」—— 此时窗口多半**不在**前台，
+/// 但极端情况下（启动极快 + 前台锁宽松）它可能已经是前台，那时最小化就是反效果。
+/// 所以这里只做 `force_foreground`，绝不动最小化。
+///
+/// 返回 `true` 表示**回读确认**拿到了前台；找不到窗口或抢不到都返回 `false`。
+pub fn focus_window_by_process(process: &str) -> bool {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM};
+    use windows::Win32::UI::WindowsAndMessaging::{EnumWindows, IsWindowVisible};
+
+    struct Ctx<'a> {
+        target: &'a str,
+        found: Option<HWND>,
+    }
+
+    unsafe extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: lparam 是 Ctx 指针，生命周期覆盖 EnumWindows 调用。
+        let ctx = unsafe { &mut *(lparam.0 as *mut Ctx) };
+        // SAFETY: hwnd 由系统提供。
+        if !unsafe { IsWindowVisible(hwnd).as_bool() } {
+            return BOOL(1);
+        }
+        if process_exe_name(hwnd).eq_ignore_ascii_case(ctx.target) {
+            ctx.found = Some(hwnd);
+            return BOOL(0);
+        }
+        BOOL(1)
+    }
+
+    let mut ctx = Ctx {
+        target: process,
+        found: None,
+    };
+    // SAFETY: 回调与上下文均在本栈帧内有效。
+    unsafe {
+        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    match ctx.found {
+        Some(h) => force_foreground(h),
+        None => false,
+    }
+}
+
+/// 轮询等某进程的窗口出现，并强制置前。
+///
+/// # 为什么要轮询而不是 sleep 一个固定值
+///
+/// 刚 `ShellExecute` 出去的进程，建窗口耗时波动很大（冷启动 / 首次加载 WinUI 运行时
+/// 可能要一两秒）。固定等 300ms 在快机器上白等、在慢机器上不够 —— 这与
+/// [`wait_and_foreground`] 当初拆出来的理由相同。
+///
+/// 超时返回 `false`：调用方应把「没抢到前台」当作**非致命**（窗口至少已经起来了）。
+pub fn wait_and_focus_by_process(process: &str, wait_ms: u64) -> bool {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(wait_ms);
+    loop {
+        if focus_window_by_process(process) {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(30));
+    }
+}
+
 /// 把窗口带到前台，**并回读确认是否真的拿到前台**。
 ///
 /// # 🔴 为什么必须 `AttachThreadInput`

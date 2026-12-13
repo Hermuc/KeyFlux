@@ -47,6 +47,14 @@ impl OpenEnv for RealOpenEnv {
         crate::winexec::activate_window_by_process(exe).is_ok()
     }
 
+    /// 启动后轮询等窗口出现，再强制置前。
+    ///
+    /// 🔴 用 `wait_and_focus_by_process` 而**不是** `activate_window_by_process`：
+    ///    后者的语义是「已在前台就最小化」（切窗口用），对「刚启动的东西」是反效果。
+    fn bring_to_front(&mut self, exe: &str, wait_ms: u64) -> bool {
+        crate::winexec::wait_and_focus_by_process(exe, wait_ms)
+    }
+
     fn launch(
         &mut self,
         target: &str,
@@ -186,6 +194,40 @@ mod tests {
         );
     }
 
+    /// 本机端到端：面板**没开着**时，`open_or_activate` 应启动它并把它带到前台。
+    ///
+    /// 手动跑：先关掉设置面板，再 `cargo test real_open_settings -- --ignored --nocapture`
+    /// 然后立刻检查任务栏：面板应该在最前面（而不是缩在后台）。
+    #[test]
+    #[ignore = "本机端到端：需先关闭设置面板"]
+    fn real_open_settings_brings_panel_to_front() {
+        use kf_core::openpolicy::OpenDecision;
+        let mut env = RealOpenEnv;
+        assert!(
+            !env.process_exists("KeyFlux.Settings.exe"),
+            "先关掉设置面板再跑这条"
+        );
+        // 🔴 用**绝对路径**：`hosts::open_settings` 里的 `bin\ui\KeyFlux.Settings.exe` 是相对
+        //    引擎 cwd（= 部署树 bin/）的；测试进程的 cwd 是 kf-engine/，相对路径找不到文件。
+        //    这是测试环境的差异，不是生产缺陷 —— 生产由计划任务以部署树为 cwd 启动。
+        let target = r"D:\PortableApps\KeyFlux-compiled\bin\ui\KeyFlux.Settings.exe";
+        assert!(
+            std::path::Path::new(target).is_file(),
+            "找不到面板 exe：{target}（先 make sync-out 部署）"
+        );
+        let d = kf_core::openpolicy::open_or_activate(&mut env, target, None, None)
+            .expect("open_or_activate 不该失败");
+        println!("decision={d:?}");
+        assert_eq!(
+            d,
+            OpenDecision::LaunchedBecauseNotRunning,
+            "面板没开时应该走启动分支"
+        );
+        assert!(
+            env.process_exists("KeyFlux.Settings.exe"),
+            "启动后进程应存在"
+        );
+    }
     /// 本机端到端验证：设置面板已开着时，`se` 那条路径必须激活而不是新开。
     ///
     /// 手动跑：先启动面板，再 `cargo test real_open_settings -- --ignored --nocapture`
