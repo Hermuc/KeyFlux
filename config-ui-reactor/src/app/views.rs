@@ -28,8 +28,8 @@ impl Shell {
     /// 2. 加速键的 scope owner 为 null 时作用域本就是整个窗口，挂根元素
     ///    与挂按钮的触发范围完全一致（PoC `doc/poc-archive/15-Phase3b-缩写页.md`
     ///    已用 Grid 验证过该通路）。
-    pub(super) fn window_accelerators(context: &mut ViewContext<Self>) -> KeyAccelerators {
-        KeyAccelerators::new([
+    pub(super) fn window_accelerators(&self, context: &mut ViewContext<Self>) -> KeyAccelerators {
+        let mut items = vec![
             KeyAccelerator::new(
                 AcceleratorKey::S,
                 AcceleratorModifiers::Control,
@@ -40,7 +40,25 @@ impl Shell {
                 AcceleratorModifiers::Control,
                 context.message(Message::Undo),
             ),
-        ])
+        ];
+        // Esc 只在重命名期间挂：它是**窗口级**加速器，常驻会抢走其它控件的 Esc
+        // （弹窗关闭、菜单收起都依赖它）。
+        if self.renaming.is_some() {
+            items.push(KeyAccelerator::new(
+                AcceleratorKey::Escape,
+                AcceleratorModifiers::None,
+                context.message(Message::RenameCancel),
+            ));
+            // Enter 作为**兜底**通路保留：焦点在 TextBox 时回车会被它消费、不冒泡
+            // （实测引擎停跑也复现，与 kf-engine 无关），真正的提交靠输入框
+            // `accepts_return` 的换行检测 —— 见 `app.rs::nav_menu` 的注释。
+            items.push(KeyAccelerator::new(
+                AcceleratorKey::Enter,
+                AcceleratorModifiers::None,
+                context.message(Message::RenameCommit),
+            ));
+        }
+        KeyAccelerators::new(items)
     }
 
     /// 侧栏底部：分隔线 + 保存提示（成功绿 / 失败红）+ 保存按钮（旧 `DockPanel.Dock="Bottom"` 区）。
@@ -68,6 +86,23 @@ impl Shell {
             None => View::empty(),
         };
 
+        // 未保存的模式改动（新增的 `Keymap::is_new` 或本会话删过）：页脚一行轻提示。
+        // 新增与删除都要提示：只看 `is_new` 会漏掉「删了一项」的场景（用户实测反馈）。
+        let has_new_mode = self
+            .config
+            .as_ref()
+            .is_some_and(|config| config.keymaps.iter().any(|km| km.is_new));
+        let unsaved_mode: View = if has_new_mode || self.modes_removed {
+            TextBlock::new()
+                .text(i18n::t("2632"))
+                .font_size(theme::FONT_CAPTION)
+                .foreground(theme::accent_solid())
+                .text_wrapping(TextWrapping::Wrap)
+                .into()
+        } else {
+            View::empty()
+        };
+
         StackPanel::new()
             .spacing(8.0)
             .margin(theme::pad_md())
@@ -77,6 +112,7 @@ impl Shell {
                     .background(theme::border_faint())
                     .content(TextBlock::new().text("")),
                 notice,
+                unsaved_mode,
                 Button::new()
                     .on_click(context.message(Message::Save))
                     .content(

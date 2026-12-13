@@ -46,6 +46,73 @@ impl PageKind {
     }
 }
 
+/// 导航分组（`Some` ⇒ 该项在侧栏收进对应分组的**可展开父项**）。
+///
+/// 分组只影响渲染层级：`Shell::nav` 仍是扁平叶子数组、`page_index` 仍按它索引，
+/// 因此选中保持、页面分发与撤销记录都不受影响。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NavGroup {
+    /// 「模式」组。
+    Modes,
+}
+
+/// 「模式」父项的 tag。**刻意不进** `Shell::nav` ⇒ `nav_to` 查不到它，
+/// 点父项不会切页（父项另设 `SelectsOnInvoked=false`，不产生选中事件）。
+pub const GROUP_MODES_TAG: &str = "group-modes";
+
+/// 「模式」父项标题的 i18n key。
+pub const GROUP_MODES_LABEL: &str = "2629";
+
+/// 方案归哪个分组：**按配置里的方案名**判定，名字含「模式」即入「模式」组。
+///
+/// 用户裁定用统一名字规则而非 id 白名单 —— 新启用的模式方案自动进组，不必再改
+/// 代码；CapsLock 方案也因此改名为「CapsLock 模式」以满足该规则。
+pub fn nav_group_of(name: &str) -> Option<NavGroup> {
+    name.contains("模式").then_some(NavGroup::Modes)
+}
+
+/// 解析「删除模式「X」」菜单项回传的 label → 目标模式名。
+///
+/// 菜单的 on_click 只回传 label（不传 `MenuItem` 的 key），所以删除目标只能编码在
+/// label 里；这里与 `Shell::nav_menu` 里的构造严格成对，改动必须同改。
+pub fn parse_delete_label(label: &str) -> Option<String> {
+    let prefix = format!("{}「", i18n::t("2633"));
+    label
+        .strip_prefix(&prefix)?
+        .strip_suffix('」')
+        .map(str::to_string)
+}
+
+/// 归一化「模式」名称：空 → 默认名；不含「模式」→ 补后缀；与其它方案重名 → 追加序号。
+///
+/// 「补后缀」不是装饰：分组判定只认名字（[`nav_group_of`]），少了这一步，
+/// 用户把新模式改名成 `foo` 保存后，它下一帧就会掉出「模式」分组。
+pub fn unique_mode_name(keymaps: &[Keymap], raw: &str, exclude: Option<i32>) -> String {
+    let mut base = raw.trim().to_string();
+    if base.is_empty() {
+        base = i18n::t("2631");
+    }
+    if !base.contains("模式") {
+        base.push_str(" 模式");
+    }
+    let taken = |name: &str| {
+        keymaps
+            .iter()
+            .any(|km| Some(km.id) != exclude && km.name == name)
+    };
+    if !taken(&base) {
+        return base;
+    }
+    let mut index = 2;
+    loop {
+        let candidate = format!("{base} {index}");
+        if !taken(&candidate) {
+            return candidate;
+        }
+        index += 1;
+    }
+}
+
 /// 导航条目。
 #[derive(Clone, Debug)]
 pub struct NavEntry {
@@ -53,6 +120,8 @@ pub struct NavEntry {
     pub(super) tag: String,
     pub(super) label: String,
     pub(super) kind: PageKind,
+    /// 所属分组（`None` = 留在侧栏顶层）。
+    pub(super) group: Option<NavGroup>,
 }
 
 /// 导航构建（复刻 `MainViewModel.BuildNav`）：
@@ -65,16 +134,19 @@ pub fn build_nav(keymaps: &[Keymap]) -> Vec<NavEntry> {
             tag: "home".to_string(),
             label: i18n::t("913"),
             kind: PageKind::Guide,
+            group: None,
         },
         NavEntry {
             tag: "action".to_string(),
             label: i18n::t("914"),
             kind: PageKind::SelectedAction,
+            group: None,
         },
         NavEntry {
             tag: "plugins".to_string(),
             label: i18n::t("2418"),
             kind: PageKind::Plugins,
+            group: None,
         },
     ];
 
@@ -101,6 +173,7 @@ pub fn build_nav(keymaps: &[Keymap]) -> Vec<NavEntry> {
             tag: format!("keymap-{}", keymap.id),
             label,
             kind,
+            group: nav_group_of(&keymap.name),
         });
     }
 
@@ -114,6 +187,22 @@ pub type SessionSlot = Arc<Mutex<Option<BackendSession>>>;
 pub enum Message {
     /// 导航切换（`None` = 列表重建导致的瞬时清空 ⇒ 忽略，对齐旧版防闪白逻辑）。
     Nav(Option<String>),
+    /// 侧栏「模式」分组的右键菜单被点选（`Menu` 回调只回传被选项的 label）。
+    NavMenu(String),
+    /// 新增模式：往内存配置里 push 一个临时方案并进入重命名态。
+    AddMode,
+    /// 删除模式（仅内存；保存后才从配置里去掉）。
+    DeleteMode(i32),
+    /// 重命名输入变化。
+    RenameText(String),
+    /// 重命名提交（Enter；值为**已去掉换行**的文本）。
+    RenameSubmit(String),
+    /// 重命名取消（Esc）：整体撤销这次新增。
+    RenameCancel,
+    /// 重命名提交（Enter 加速器路径：提交 `rename_text` 的当前值）。
+    RenameCommit,
+    /// 重命名输入框程序化聚焦（延后一拍发出，见 `add_mode`）。
+    RenameFocus,
     /// 点选键格 / 缩写条目（复刻 `Key.vue` click；禁用键已在状态层拦住）。
     SelectKey(String),
     /// 键位/缩写页右侧备注汇总折叠 ⇄ 展开（布局优先保证键盘网格完整显示）。

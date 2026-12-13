@@ -691,6 +691,12 @@ impl MenuItem {
 pub struct Menu {
     pub(crate) items: Vec<MenuItem>,
     pub(crate) on_click: Callback<String>,
+    /// P12：允许在菜单项内部挂载（跳过「祖先里不能有 Menu」的检查）。
+    ///
+    /// 该检查防的是「菜单嵌菜单」的非法结构；而 `NavigationViewItem` 的子项天生位于
+    /// 父项的 Menu 节点之下，若不允许跳过，子项就永远挂不上右键菜单。置位后本菜单
+    /// 只会落到 `UIElement.ContextFlyout`，不会成为任何控件的子菜单。
+    pub(crate) nested_ok: bool,
 }
 
 impl Menu {
@@ -702,7 +708,14 @@ impl Menu {
         Self {
             items: items.into_iter().collect(),
             on_click: on_click.into_payload_callback(),
+            nested_ok: false,
         }
+    }
+
+    /// 标记本菜单可在菜单项内部挂载（见 [`Menu::nested_ok`]）。
+    pub fn nested_ok(mut self) -> Self {
+        self.nested_ok = true;
+        self
     }
 }
 
@@ -2138,6 +2151,8 @@ pub enum AcceleratorKey {
     Add,
     Decimal,
     Enter,
+    /// Escape (VK_ESCAPE). Used to cancel inline rename in the settings panel.
+    Escape,
 }
 
 /// Modifier keys for a keyboard accelerator.

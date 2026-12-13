@@ -532,7 +532,8 @@ impl<R: NativeRuntime> Pump<R> {
                         OwnedMenuKind::DropDownButtonFlyout
                     }
                     NodeKind::Native(MountedKind::MenuBarItem) => OwnedMenuKind::MenuBarItem,
-                    _ => return Err(PumpError::StructureUnsupported),
+                    // P11：其余任何控件都挂右键上下文菜单。
+                    _ => OwnedMenuKind::ContextFlyout,
                 };
                 tree.set_kind(owner, NodeKind::Menu(kind));
                 plan.push(Command::SetOwnedMenu {

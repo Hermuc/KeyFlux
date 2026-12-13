@@ -969,11 +969,14 @@ impl RecordingRuntime {
                     .ok_or(RuntimeError::MissingNode(*target))?
                     .kind;
                 let expected = match kind {
-                    OwnedMenuKind::ButtonFlyout => MountedKind::Button,
-                    OwnedMenuKind::DropDownButtonFlyout => MountedKind::DropDownButton,
-                    OwnedMenuKind::MenuBarItem => MountedKind::MenuBarItem,
+                    OwnedMenuKind::ButtonFlyout => Some(MountedKind::Button),
+                    OwnedMenuKind::DropDownButtonFlyout => Some(MountedKind::DropDownButton),
+                    OwnedMenuKind::MenuBarItem => Some(MountedKind::MenuBarItem),
+                    OwnedMenuKind::ContextFlyout => None,
                 };
-                if target_kind != Some(expected) {
+                if let Some(expected) = expected
+                    && target_kind != Some(expected)
+                {
                     return Err(RuntimeError::UnsupportedKind);
                 }
                 if let Some(items) = items {

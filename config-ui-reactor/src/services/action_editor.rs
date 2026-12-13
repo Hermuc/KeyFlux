@@ -446,6 +446,46 @@ pub struct PluginActionItem {
     pub label: String,
 }
 
+/// 配置里的 `plugin:<插件>:<动作>` → 插件声明的显示名。
+///
+/// # 为什么需要
+///
+/// 选中动作的 behavior 允许直接填插件动作 id（引擎侧 `selectedaction.rs` 支持
+/// `plugin:` 直连）。但插件动作**不在行为目录里**，`SaCatalog::label_for` 查不到
+/// 就回退原值 —— 界面上会直接露出 `plugin:translate:translate` 这种内部 ID，
+/// 与同列表里的「打开 B 站视频」风格不一致。
+///
+/// # 注意两种 id 格式
+///
+/// * 配置里：`plugin:<pluginId>:<actionId>`（冒号，本函数处理这种）
+/// * 编辑器内部：`<pluginId>.<actionId>`（点号，见 [plugin_action_groups]）
+///
+/// 解析失败返回 `None`，调用方回退原值 —— 脏值恒可见，便于排查。
+pub fn plugin_action_label(catalog: Option<&PluginListResponse>, behavior: &str) -> Option<String> {
+    let rest = behavior.strip_prefix("plugin:")?;
+    let (plugin_id, action_id) = rest.split_once(':')?;
+    let plugin = catalog?
+        .plugins
+        .iter()
+        .find(|manifest| manifest.id == plugin_id)?;
+    let action = plugin
+        .provides
+        .as_ref()?
+        .actions
+        .iter()
+        .find(|action| action.id == action_id)?;
+    if i18n::language() == i18n::Lang::En {
+        action
+            .label_en
+            .as_deref()
+            .filter(|text| !text.is_empty())
+            .map(str::to_string)
+            .or_else(|| Some(action.label.clone()))
+    } else {
+        Some(action.label.clone())
+    }
+}
+
 /// 从插件目录聚合 type 9 的动态组：**每个声明了 `provides.actions` 的插件一组**
 ///（内置快路径 1-8 保持编译期直连，不经此处 —— 快路径红线）。
 /// 目录未加载 / 无插件声明 ⇒ 空Vec（编辑器不渲染插件动作区）。
@@ -476,6 +516,46 @@ pub fn plugin_action_groups(catalog: Option<&PluginListResponse>) -> Vec<Vec<Plu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn catalog_with_translate() -> PluginListResponse {
+        serde_json::from_str(
+            r#"{"plugins":[{"id":"translate","provides":{"actions":[{"id":"translate","label":"翻译选中文本"}]}}]}"#,
+        )
+        .expect("测试 JSON 应可解析")
+    }
+
+    /// 配置里的 `plugin:<插件>:<动作>` 应解析成插件声明的显示名。
+    #[test]
+    fn plugin_action_label_resolves_declared_action() {
+        let catalog = catalog_with_translate();
+        assert_eq!(
+            plugin_action_label(Some(&catalog), "plugin:translate:translate").as_deref(),
+            Some("翻译选中文本")
+        );
+    }
+
+    /// 解析不了就返回 None，由调用方回退原值（脏值恒可见）。
+    #[test]
+    fn plugin_action_label_returns_none_when_unresolvable() {
+        let catalog = catalog_with_translate();
+        assert_eq!(
+            plugin_action_label(Some(&catalog), "plugin:translate:nope"),
+            None
+        );
+        assert_eq!(
+            plugin_action_label(Some(&catalog), "plugin:nope:translate"),
+            None
+        );
+        assert_eq!(plugin_action_label(Some(&catalog), "open_url"), None);
+        assert_eq!(
+            plugin_action_label(Some(&catalog), "plugin:translate"),
+            None
+        );
+        assert_eq!(
+            plugin_action_label(None, "plugin:translate:translate"),
+            None
+        );
+    }
     use crate::models::{Options, WindowGroup};
 
     fn action_with(type_id: i32, value_id: i32, group_id: i32) -> Action {

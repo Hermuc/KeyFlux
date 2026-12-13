@@ -157,6 +157,17 @@ pub struct Shell {
     /// 🔴 为什么要它：点击「＋」只是把方块换成 TextBox，WinUI 不会自动把焦点移过去；
     ///    不聚焦的话用户接着打字会落进上一个焦点控件（实测打进了页头热键框）。
     exts_input_ref: ElementRef<TextBox>,
+    /// 正在内联重命名的模式（keymap id；`None` = 不在编辑态）。
+    renaming: Option<i32>,
+    /// 重命名输入框当前内容（Enter 定稿时以它为准）。
+    rename_text: String,
+    /// 重命名输入框的元素引用（新增后程序化聚焦）。
+    rename_input_ref: ElementRef<TextBox>,
+    /// 本次会话删过模式（仅内存；保存成功后复位）。
+    ///
+    /// 为什么单独记：删除是「配置里少了一项」，没有 `is_new` 那样的项级标记可查，
+    /// 页脚提示需要它才能覆盖删除场景（用户实测反馈过漏提示）。
+    modes_removed: bool,
     /// 尾随归一代际（800ms 防抖只做**内存**归一，落盘统一走页脚保存）。
     exts_save_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// 匹配类型编辑草稿（`None` = 未进入编辑/已清）。
@@ -263,6 +274,10 @@ impl Component for Shell {
             undo_stack: Vec::new(),
             undo_last: None,
             exts_input_ref: ElementRef::new(),
+            renaming: None,
+            rename_text: String::new(),
+            rename_input_ref: ElementRef::new(),
+            modes_removed: false,
             exts_save_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             mt_draft: None,
             mt_status: None,
@@ -295,6 +310,11 @@ impl Component for Shell {
     ///
     /// 本函数只做**路由**, 不含业务逻辑: 各域臂体在 `app/handlers/<域>.rs`,
     /// 由脚本按变体前缀机械迁移、逐字未改。仍 match 全部变体 ⇒ 穷尽性由编译器保证。
+    ///
+    /// `too_many_lines` 豁免：本函数是**纯路由分发表**，新增一个消息就多一行臂，
+    /// 行数随消息变体线性增长而非逻辑复杂度 —— 再拆只能多套一层转发，反而把
+    /// 「哪个变体归哪个域」从一处摊到两处。
+    #[allow(clippy::too_many_lines)]
     fn update(&mut self, message: Message, context: &ComponentContext<Self>) {
         use Message::*;
         // 🔴 撤销快照：处理前留一份 config，处理完发现真的变了才入栈。
@@ -307,6 +327,14 @@ impl Component for Shell {
             Undo => self.undo_last_change(),
             // 键位 / 选项 / 导航域
             Nav(..)
+            | NavMenu(..)
+            | AddMode
+            | DeleteMode(..)
+            | RenameText(..)
+            | RenameSubmit(..)
+            | RenameCommit
+            | RenameCancel
+            | RenameFocus
             | ToggleComments
             | PaneOverlay(..)
             | AcrylicToggle(..)
@@ -422,24 +450,8 @@ impl Component for Shell {
             .preferred_height(WindowTitleBarHeight::Standard)
             .into();
 
-        // 导航项：tag 驱动选中匹配，文案来自配置/ i18n。
-        let menu: Vec<(String, View)> = self
-            .nav
-            .iter()
-            .map(|entry| {
-                let item: View = NavigationViewItem::new().tag(entry.tag.clone()).slots([
-                    SlotView::new(
-                        NavigationViewItemSlot::Icon,
-                        FontIcon::new().glyph(entry.kind.glyph()),
-                    ),
-                    SlotView::new(
-                        NavigationViewItemSlot::Content,
-                        TextBlock::new().text(entry.label.clone()),
-                    ),
-                ]);
-                (entry.tag.clone(), item)
-            })
-            .collect();
+        // 导航项：tag 驱动选中匹配，文案来自配置/ i18n；模式类方案收进「模式」父项。
+        let menu: Vec<(String, View)> = self.nav_menu(context);
 
         let nav: View = NavigationView::new()
             .grid_row(1)
@@ -448,7 +460,8 @@ impl Component for Shell {
             .is_back_button_visible(NavigationViewBackButtonVisible::Collapsed)
             .pane_title("KeyFlux")
             // 侧栏宽度：WinUI NavigationView 默认 OpenPaneLength=320，明显宽于旧设计
-            // （旧 Avalonia `ColumnDefinitions="264,*"` ⇒ theme::SIDEBAR_WIDTH=264）⇒ 显式收紧。
+            // （旧 Avalonia `ColumnDefinitions="264,*"` ⇒ 264；先收窄到 198，2026-12-13
+            //  按用户要求加宽 1/10 ⇒ 218）⇒ 显式指定。
             .open_pane_length(theme::SIDEBAR_WIDTH)
             // 展开/折叠由**状态驱动显示模式切换**（实测口径，2026-09-29/30）：
             //  * 展开态 = Left + IsPaneOpen(true)：带文字并推开内容（原默认观感）；
@@ -483,7 +496,7 @@ impl Component for Shell {
             // 页脚按钮的 on_click 是当时唯一的保存触发点；i18n 507/938 的文案
             // 一直宣称 Ctrl+S 可用。挂在根 Grid 上，与窗口同样作用域，
             // 且不随页脚窄轨/展开两种形态切换而丢失）。
-            .key_accelerators(Self::window_accelerators(context))
+            .key_accelerators(self.window_accelerators(context))
             .children((
                 title_bar,
                 nav,
@@ -497,6 +510,129 @@ impl Component for Shell {
                 self.guide_edit_dialog(context),
                 self.custom_hotkey_dialog(context),
             ))
+    }
+}
+
+impl Shell {
+    /// 侧栏菜单（含分组父项）。
+    ///
+    /// `nav` 是扁平叶子序，这里只按 [`NavGroup`] 把组内项收进父项的 `MenuItems`
+    /// 槽：父项不承载页面、不可被选中（`SelectsOnInvoked=false`），所以不会产生
+    /// `group-modes` 的选中事件 —— `page_index` 的语义完全不动。
+    fn nav_menu(&self, context: &mut ViewContext<Self>) -> Vec<(String, View)> {
+        let mut top: Vec<(String, View)> = Vec::with_capacity(self.nav.len() + 1);
+        let mut modes: Vec<(String, View)> = Vec::new();
+        // 父项的删除项要逐个列出模式名 —— `Menu` 回调只回传 label，故这里按渲染序
+        // 存下名字，点选后按名字反查 keymap id（`unique_mode_name` 保证不重名）。
+        let mut mode_names: Vec<String> = Vec::new();
+        // 父项插在**组内第一项原来的位置**，侧栏顺序与收纳前一致。
+        let mut modes_at: Option<usize> = None;
+
+        for entry in &self.nav {
+            // 新增模式一落地就进编辑态：该项的 Content 换成输入框。
+            let content: View = if matches!(
+                entry.kind,
+                PageKind::Keymap(id) if Some(id) == self.renaming
+            ) {
+                TextBox::new()
+                    .element_ref(&self.rename_input_ref)
+                    // 🔴 必须开 `accepts_return`：这是**唯一**能拿到回车的通路 —— 焦点在
+                    //    TextBox 时回车被它处理、不会冒泡到窗口加速器（引擎停跑也复现，
+                    //    故与 kf-engine 的钩子无关）。回车落成 `\n` 后由下面检测并提交。
+                    //    P6：AcceptsReturn 必须先于 Text 挂，否则程序化文本会吞换行。
+                    .accepts_return(true)
+                    .text(self.rename_text.clone())
+                    .on_text_changed(context.callback(|value: String| {
+                        if value.contains('\n') || value.contains('\r') {
+                            Message::RenameSubmit(
+                                value.trim_end_matches(['\r', '\n']).to_string(),
+                            )
+                        } else {
+                            Message::RenameText(value)
+                        }
+                    }))
+                    .into()
+            } else {
+                TextBlock::new().text(entry.label.clone()).into()
+            };
+            // ⚠️ 子项挂 `.menu()` 必须配 `nested_ok()`（见下）：`ViewKind::Menu` 挂载前会
+            //    遍历祖先，遇到 `NodeKind::Menu` 就报 `StructureUnsupported`（2026-12-13
+            //    实测面板启动即退出）—— 而子项天生在父项的 Menu 节点之下。
+            let item: View = NavigationViewItem::new().tag(entry.tag.clone()).slots([
+                SlotView::new(
+                    NavigationViewItemSlot::Icon,
+                    FontIcon::new().glyph(entry.kind.glyph()),
+                ),
+                SlotView::new(NavigationViewItemSlot::Content, content),
+            ]);
+            // 模式子项：右键只弹它自己的删除项。`nested_ok()` 让菜单跳过「祖先里不能有
+            // Menu」的检查 —— 否则子项（在父项 Menu 节点之下）挂菜单会让面板启动即退出。
+            let item: View = match (entry.group, entry.kind) {
+                (Some(NavGroup::Modes), PageKind::Keymap(id)) => item.menu(
+                    Menu::new(
+                        [MenuItem::item(
+                            format!("delete-{id}"),
+                            format!("{}「{}」", i18n::t("2633"), entry.label),
+                        )],
+                        context.callback(|label: String| Message::NavMenu(label)),
+                    )
+                    .nested_ok(),
+                ),
+                _ => item,
+            };
+            match entry.group {
+                Some(NavGroup::Modes) => {
+                    modes_at.get_or_insert(top.len());
+                    modes.push((entry.tag.clone(), item));
+                    mode_names.push(entry.label.clone());
+                }
+                None => top.push((entry.tag.clone(), item)),
+            }
+        }
+
+        if let Some(index) = modes_at {
+            // 展开态：用户裁定「默认展开」。属性写回做 diff（值不变不重设）⇒ 首挂载
+            // 设 true 之后由原生控件自己维护，用户手动收起不会被后续重渲染打回
+            // （与 `is_pane_open` 的受控要求相反，这里**不能**做成受控属性）。
+            let group: View = NavigationViewItem::new()
+                .tag(GROUP_MODES_TAG)
+                .selects_on_invoked(false)
+                .is_expanded(true)
+                .slots([
+                    SlotView::new(
+                        NavigationViewItemSlot::Icon,
+                        FontIcon::new().glyph("\u{E8B7}"),
+                    ),
+                    SlotView::new(
+                        NavigationViewItemSlot::Content,
+                        TextBlock::new().text(i18n::t(GROUP_MODES_LABEL)),
+                    ),
+                    SlotView::collection(NavigationViewItemSlot::MenuItems, modes),
+                ])
+                // 右键菜单：P11 让 `MenuExt` 落到 `UIElement.ContextFlyout`，
+                // 所以这里挂的是**真右键**菜单（非 Button 的点击弹出）。
+                .menu(Menu::new(
+                    {
+                        let mut items = vec![MenuItem::item("add-mode", i18n::t("2630"))];
+                        if !mode_names.is_empty() {
+                            items.push(MenuItem::separator("sep"));
+                            // 每个模式一行「删除「X」」：扁平列出而不是塞进子菜单 ——
+                            // 子菜单要多一次悬停，而这本就是个两次点击的操作。
+                            for name in &mode_names {
+                                items.push(MenuItem::item(
+                                    name.clone(),
+                                    format!("{}「{}」", i18n::t("2633"), name),
+                                ));
+                            }
+                        }
+                        items
+                    },
+                    context.callback(|label: String| Message::NavMenu(label)),
+                ));
+            top.insert(index, (GROUP_MODES_TAG.to_string(), group));
+        }
+
+        top
     }
 }
 
@@ -576,5 +712,129 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(build_nav(&config.keymaps).len(), 3);
+    }
+
+    /// 「模式」组的成员判定：**只看配置里的方案名**是否含「模式」。
+    ///
+    /// 这是用户裁定的规则（不按 id 白名单）—— 所以 CapsLock 方案被改名为
+    /// 「CapsLock 模式」；若把它改回「CapsLock」，它会静默掉出分组。
+    #[test]
+    fn nav_group_rule_is_name_based() {
+        assert_eq!(nav_group_of("F 模式"), Some(NavGroup::Modes));
+        assert_eq!(nav_group_of("CapsLock 模式"), Some(NavGroup::Modes));
+        assert_eq!(nav_group_of("Tab 模式"), Some(NavGroup::Modes));
+        assert_eq!(nav_group_of("CapsLock"), None, "旧名字不含「模式」⇒ 不进组");
+        assert_eq!(nav_group_of("Command"), None);
+        assert_eq!(nav_group_of(""), None);
+    }
+
+    /// 组内项仍以扁平顺序留在 nav 里（page_index 依赖它），只是带上分组标记。
+    #[test]
+    fn nav_marks_mode_keymaps_for_grouping() {
+        let config = Config {
+            keymaps: vec![
+                keymap(5, "CapsLock 模式", "*CapsLock", true),
+                keymap(9, "F 模式", "f", true),
+                keymap(2, "Command", "capslockAbbr", true),
+                keymap(7, "禁用模式", "l", false),
+            ],
+            ..Default::default()
+        };
+        let nav = build_nav(&config.keymaps);
+
+        let grouped: Vec<&str> = nav
+            .iter()
+            .filter(|entry| entry.group == Some(NavGroup::Modes))
+            .map(|entry| entry.label.as_str())
+            .collect();
+        assert_eq!(grouped, vec!["CapsLock 模式", "F 模式"]);
+
+        // 未启用的方案既不进导航也不进组。
+        assert!(nav.iter().all(|entry| entry.label != "禁用模式"));
+        // 固定页与特殊方案留在顶层。
+        assert_eq!(nav[0].group, None);
+        assert!(
+            nav.iter()
+                .any(|entry| entry.label == "Command" && entry.group.is_none())
+        );
+    }
+
+    /// 新增/改名时的名称归一化：补「模式」后缀、空名兜底、重名加序号。
+    ///
+    /// 这几条是「新增模式」最容易出错的地方 —— 补后缀漏了会让项掉出分组，
+    /// 重名漏了会让两个模式在侧栏完全同名。
+    #[test]
+    fn unique_mode_name_normalizes_and_dedups() {
+        let mut keymaps = vec![keymap(5, "CapsLock 模式", "*CapsLock", true)];
+        // 空名 / 全空白 ⇒ 默认名
+        assert_eq!(unique_mode_name(&keymaps, "", None), "新模式");
+        assert_eq!(unique_mode_name(&keymaps, "   ", None), "新模式");
+        // 不含「模式」⇒ 补后缀（否则会掉出分组）
+        assert_eq!(unique_mode_name(&keymaps, "foo", None), "foo 模式");
+        assert_eq!(unique_mode_name(&keymaps, "  foo  ", None), "foo 模式");
+        // 已经带「模式」不重复加
+        assert_eq!(unique_mode_name(&keymaps, "F 模式", None), "F 模式");
+        // 重名 ⇒ 追加序号
+        keymaps.push(keymap(18, "新模式", "", true));
+        assert_eq!(unique_mode_name(&keymaps, "", None), "新模式 2");
+        // 排除自身 ⇒ 改名不会和自己撞
+        assert_eq!(unique_mode_name(&keymaps, "新模式", Some(18)), "新模式");
+    }
+
+    /// 删除菜单项的 label 解析必须与 `nav_menu` 的构造严格成对。
+    #[test]
+    fn parse_delete_label_extracts_mode_name() {
+        let del = i18n::t("2633");
+        assert_eq!(
+            parse_delete_label(&format!("{del}「F 模式」")),
+            Some("F 模式".to_string())
+        );
+        assert_eq!(
+            parse_delete_label(&format!("{del}「CapsLock 模式」")),
+            Some("CapsLock 模式".to_string())
+        );
+        // 不是删除项 ⇒ 不认，避免误删
+        assert_eq!(parse_delete_label(&i18n::t("2630")), None);
+        assert_eq!(parse_delete_label(&del), None);
+    }
+
+    /// 删除只改内存：命中项被移除；删的是当前页则选中回到首页。
+    #[test]
+    fn delete_mode_removes_and_moves_off_its_page() {
+        let mut shell = Shell {
+            config: Some(Config {
+                keymaps: vec![
+                    keymap(5, "CapsLock 模式", "*CapsLock", true),
+                    keymap(9, "F 模式", "f", true),
+                ],
+                ..Default::default()
+            }),
+            ..Shell::default()
+        };
+        let keymaps = shell.config.as_ref().unwrap().keymaps.clone();
+        shell.nav = build_nav(&keymaps);
+        shell.page_index = shell
+            .nav
+            .iter()
+            .position(|entry| entry.tag == "keymap-9")
+            .expect("F 模式应入导航");
+
+        shell.delete_mode(9);
+
+        assert!(
+            shell
+                .config
+                .as_ref()
+                .unwrap()
+                .keymaps
+                .iter()
+                .all(|km| km.id != 9),
+            "F 模式必须从内存配置里移除"
+        );
+        assert_eq!(shell.page_index, 0, "删的是当前页 ⇒ 选中回到首页");
+        assert!(
+            shell.nav.iter().all(|entry| entry.tag != "keymap-9"),
+            "导航不应再含已删项"
+        );
     }
 }

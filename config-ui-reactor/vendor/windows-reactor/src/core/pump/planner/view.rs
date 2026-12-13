@@ -452,7 +452,8 @@ impl<R: NativeRuntime> Pump<R> {
                         OwnedMenuKind::DropDownButtonFlyout
                     }
                     NodeKind::Native(MountedKind::MenuBarItem) => OwnedMenuKind::MenuBarItem,
-                    _ => return Err(PumpError::StructureUnsupported),
+                    // P11：其余任何控件都挂右键上下文菜单。
+                    _ => OwnedMenuKind::ContextFlyout,
                 };
                 tree.set_kind(node, NodeKind::Menu(kind));
                 validate_menu_items(&menu.items)?;
@@ -1995,19 +1996,23 @@ impl<R: NativeRuntime> Pump<R> {
                 Ok((node, vec![*target]))
             }
             ViewKind::Menu { target, menu } => {
-                let mut current = logical_parent;
-                while let Some(parent) = current {
-                    if matches!(
-                        tree.kind(parent),
-                        NodeKind::Tooltip(_)
-                            | NodeKind::Flyout(_)
-                            | NodeKind::Menu(_)
-                            | NodeKind::CommandBarFlyout
-                            | NodeKind::ContentDialog(_)
-                    ) {
-                        return Err(PumpError::StructureUnsupported);
+                // P12：`nested_ok` 的菜单（导航子项的右键菜单）跳过祖先检查 —— 它只会
+                // 落到 `ContextFlyout`，不会成为别人的子菜单，不构成「菜单嵌菜单」。
+                if !menu.nested_ok {
+                    let mut current = logical_parent;
+                    while let Some(parent) = current {
+                        if matches!(
+                            tree.kind(parent),
+                            NodeKind::Tooltip(_)
+                                | NodeKind::Flyout(_)
+                                | NodeKind::Menu(_)
+                                | NodeKind::CommandBarFlyout
+                                | NodeKind::ContentDialog(_)
+                        ) {
+                            return Err(PumpError::StructureUnsupported);
+                        }
+                        current = tree.parent(parent);
                     }
-                    current = tree.parent(parent);
                 }
                 validate_menu_items(&menu.items)?;
                 let node = tree.insert_menu(logical_parent, key, OwnedMenuKind::ButtonFlyout, menu);
@@ -2029,7 +2034,8 @@ impl<R: NativeRuntime> Pump<R> {
                         OwnedMenuKind::DropDownButtonFlyout
                     }
                     NodeKind::Native(MountedKind::MenuBarItem) => OwnedMenuKind::MenuBarItem,
-                    _ => return Err(PumpError::StructureUnsupported),
+                    // P11：其余任何控件都挂右键上下文菜单。
+                    _ => OwnedMenuKind::ContextFlyout,
                 };
                 tree.set_kind(node, NodeKind::Menu(kind));
                 let menu = tree.owned_menu(node).to_vec();

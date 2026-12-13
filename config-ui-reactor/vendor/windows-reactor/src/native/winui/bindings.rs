@@ -19028,6 +19028,34 @@ impl windows_core::RuntimeType for IUIElement {
         windows_core::imp::ConstBuffer::for_interface::<Self>();
 }
 impl IUIElement {
+    /// P11：右键上下文菜单（`UIElement.ContextFlyout`）。
+    ///
+    /// 上游只生成了 vtable 槽位（`IUIElement_Vtbl::SetContextFlyout`），没有这一步
+    /// 封装方法；照 `IButton::SetFlyout` 的形状补上，供 `MenuExt` 的右键通路调用。
+    /// P11: right-click context menu (UIElement.ContextFlyout).
+    ///
+    /// Upstream only emitted a vtable slot (`IUIElement_Vtbl::SetContextFlyout:
+    /// usize`) with no typed signature -- windows-rs types only the slots it
+    /// actually uses. The slot still holds the real pointer, so read it out and
+    /// transmute it back to a function pointer. Slot order follows the field order
+    /// of `IUIElement_Vtbl`, which mirrors the WinRT interface layout.
+    pub(crate) fn SetContextFlyout<P0>(&self, value: P0) -> windows_core::Result<()>
+    where
+        P0: windows_core::Param<FlyoutBase>,
+    {
+        unsafe {
+            let set: unsafe extern "system" fn(
+                *mut core::ffi::c_void,
+                *mut core::ffi::c_void,
+            ) -> windows_core::HRESULT =
+                core::mem::transmute(windows_core::Interface::vtable(self).SetContextFlyout);
+            set(
+                windows_core::Interface::as_raw(self),
+                value.param().abi(),
+            )
+            .ok()
+        }
+    }
     pub(crate) fn SetAllowDrop(&self, value: bool) -> windows_core::Result<()> {
         unsafe {
             (windows_core::Interface::vtable(self).SetAllowDrop)(

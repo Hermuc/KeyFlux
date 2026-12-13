@@ -452,4 +452,7 @@ pub enum OwnedMenuKind {
     ButtonFlyout,
     DropDownButtonFlyout,
     MenuBarItem,
+    /// P11：右键上下文菜单（`UIElement.ContextFlyout`）。与上面三种不同，它不绑定
+    /// 特定控件类型 —— 任何 UIElement 都能挂。
+    ContextFlyout,
 }

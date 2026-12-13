@@ -31,8 +31,10 @@ tar -xzf wr.crate
 
 实测结果：
 
-- **真实代码差异 = 8 个文件**（2026-10-01 实测为 7 个文件 / 21 个 hunk / `+221 −1`；
-  2026-10-07 起 +P8 新增 `src/element.rs` 差异，逐文件行数见第三节各行）（见第三节）
+- **真实代码差异 = 12 个文件**（2026-10-01 实测为 7 个文件 / 21 个 hunk / `+221 −1`；
+  2026-12-13 起 +P11 纳入 `src/core/runtime.rs`、`src/core/pump/planner/view.rs`、
+  `src/core/pump/planner/topology.rs`、`src/test/recording.rs`；同日 +P12 再改
+  `src/element.rs` 与 `src/core/pump/planner/view.rs`（文件不增）。逐文件行数见第三节各行）
 - **另有 39 个文件只是行尾不同**：本目录工作面是 **CRLF**（仓库 `core.autocrlf=true`），
   而 crates.io tarball 是 LF。⚠️ **裸 `diff -r` 会把 `src/element.rs`（±2503 行）与
   `src/lib.rs`（±22 行）报成「整个文件都改了」—— 那是行尾假阳性，不是补丁。**
@@ -55,6 +57,8 @@ tar -xzf wr.crate
 | P8 | **窗口居中通道（`WindowVisuals.centered`）** | `src/element.rs`（2 / +10）· `native/winui/bindings.rs`（2 / +23）· `native/winui/mod.rs`（6 / +55，含 diff 语义测试）| `2026-10-07` 用户报障：面板打开不在屏幕正中央 | 面板 `src/platform/mod.rs`（`WindowSpec::visuals` 恒 `centered(true)`）|
 | P9 | **`AcceleratorKey::S`（补 Ctrl+S 保存）** | `src/element.rs`（1 / +2，新增 `S` 变体）· `native/winui/mod.rs`（1 / +1，映射 `VirtualKey::S`）| `2026-11-09` 用户报障：设置面板 Ctrl+S 不保存 | 面板 `src/app/views.rs::save_accelerator`（挂在 `app.rs` 根 `Grid::key_accelerators`）|
 | P10 | **`AcceleratorKey::Z`（补 Ctrl+Z 撤销）** | `src/element.rs`（1 / +2，新增 `Z` 变体）· `native/winui/mod.rs`（1 / +1，映射 `VirtualKey::Z`）| `2026-12-13` 待办：设置面板要支持 Ctrl+Z 撤销 | 面板 `src/app/views.rs::window_accelerators`（Ctrl+S 与 Ctrl+Z 同一个 `KeyAccelerators`）|
+| P11 | **`MenuExt` 右键通路（`UIElement.ContextFlyout`）+ `AcceleratorKey::Escape`** | `src/core/runtime.rs`（1 / +3）· `src/core/pump/planner/view.rs`（2 / ±4）· `src/core/pump/planner/topology.rs`（1 / ±2）· `native/winui/bindings.rs`（1 / +24）· `native/winui/mod.rs`（3 / +32）· `src/test/recording.rs`（1 / ±8）· `src/element.rs`（1 / +2，`Escape` 变体）| `2026-12-13` 用户要求「模式」分组右键新增 | 面板 `src/app.rs::nav_menu`（右键菜单「新增模式」）；`app/views.rs::window_accelerators`（Esc 取消改名）|
+| P12 | **菜单可在菜单项内挂载（`Menu::nested_ok`）** | `src/element.rs`（1 / +11，`Menu::nested_ok` 字段与方法）· `src/core/pump/planner/view.rs`（1 / ±14，祖先检查加开关）| `2026-12-13` 用户要求「右键子项只显示它自己的删除项」 | 面板 `src/app.rs::nav_menu`（模式子项的右键菜单）|
 
 - `native/winui/app_shim.rs`：**一个 hunk，P1 / P5 / P7 都落在这里**（P7 引入后共
   约 `+740 −0`，其中约 530 行是 P7 的整段 XAML 字面量）——
@@ -91,7 +95,23 @@ tar -xzf wr.crate
   小键盘/加减乘除/Enter），而它又是业务层**唯一**的键盘通路（`ViewContext` 不暴露
   `KeyDown`，见面板 `app/views.rs` 的 `window_accelerators` 文档）。要加 Ctrl+Z 只能补一个
   `Z` 变体 + 一条 `VirtualKey::Z` 映射。将来再加别的字母键，照这两行扩。
+- **P11** —— 上游 `MenuExt::menu` 只认 `Button` / `MenuBarItem`，其余控件在判定处直接
+  返回 `StructureUnsupported`；而 `bindings.rs` 里 `IUIElement_Vtbl::SetContextFlyout`
+  **只生成了一个 `usize` 槽位**（windows-rs 只类型化它实际调用的槽，未用的留占位，
+  槽内仍是真实函数指针）。补丁做两件事：① 给 `IUIElement` 补 `SetContextFlyout` 封装
+  —— 取该槽位的值 transmute 回 `fn(this, value) -> HRESULT` 再调用，槽序由
+  `IUIElement_Vtbl` 的字段序保证（= WinRT 接口布局）；② `OwnedMenuKind` 增加
+  `ContextFlyout` 分支，三处判定（`planner/view.rs` 两处、`planner/topology.rs` 一处）
+  把「非 Button、非 MenuBarItem」一律路由到 `UIElement.ContextFlyout`，于是任意
+  `View` 的 `.menu()` 都变成**真右键**菜单。附带 `Escape` 变体（内联改名的取消键）。
+  ⚠️ 升级上游时**先查新版是否已原生支持 `ContextFlyout`**：若已支持，整条删掉、别重复
+  实现（重复会让 `Menu` 在两处被挂载）。
 
+- **P12** —— 上游 `ViewKind::Menu` 挂载前会遍历**所有祖先**，遇到 `NodeKind::Menu`
+  就报 `StructureUnsupported`（本意是禁止「菜单嵌菜单」）。但 `NavigationViewItem`
+  的子项天生在父项的 Menu 节点之下 ⇒ 子项永远挂不上右键菜单（实测：面板启动即退出，
+  日志 `StructureUnsupported`）。`Menu::nested_ok()` 置位后跳过该祖先检查 —— 这类
+  菜单只会落到 `ContextFlyout`，不会成为任何控件的子菜单，不构成嵌套。
 ## 四、升级上游时怎么做
 
 1. 取新版原包（`static.crates.io/crates/windows-reactor/windows-reactor-<ver>.crate`）解包；

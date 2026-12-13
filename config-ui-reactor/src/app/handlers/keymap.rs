@@ -19,6 +19,21 @@ impl Shell {
     ) {
         match message {
             Message::Nav(tag) => self.nav_to(tag, context),
+            Message::NavMenu(label) => self.nav_menu_selected(label, context),
+            Message::AddMode => self.add_mode(context),
+            Message::DeleteMode(id) => self.delete_mode(id),
+            Message::RenameText(text) => self.rename_text = text,
+            Message::RenameSubmit(value) => self.rename_submit(&value),
+            Message::RenameCommit => {
+                let text = self.rename_text.clone();
+                self.rename_submit(&text);
+            }
+            Message::RenameCancel => self.rename_cancel(),
+            Message::RenameFocus => {
+                if self.renaming.is_some() {
+                    let _ = self.rename_input_ref.request_focus();
+                }
+            }
             // 禁用键的判断已在状态层完成，这里再兜一道（复刻 `KeymapEditorCore.SelectKey` 的
             // 空值/禁用键 guard：键盘网格页与未来入口共用该消息）
             Message::ToggleComments => self.comments_collapsed = !self.comments_collapsed,
@@ -75,6 +90,121 @@ impl Shell {
                 self.reload_plugins(context);
             }
         }
+    }
+
+    // ------------------------------------------- 侧栏「模式」分组（右键新增）
+
+    /// 右键菜单被点选（`Menu` 回调只给 label，故按文案分派）。
+    fn nav_menu_selected(&mut self, label: String, context: &ComponentContext<Self>) {
+        if label == i18n::t("2630") {
+            self.add_mode(context);
+            return;
+        }
+        // 删除项的 label 形如「删除模式「F 模式」」：剥掉前后缀拿模式名，
+        // 再按名字反查 id。重名由 `unique_mode_name` 在新增/改名时排除。
+        let Some(name) = parse_delete_label(&label) else {
+            return;
+        };
+        let target = self.config.as_ref().and_then(|config| {
+            config
+                .keymaps
+                .iter()
+                .find(|km| km.name == name)
+                .map(|km| km.id)
+        });
+        if let Some(id) = target {
+            self.delete_mode(id);
+        }
+    }
+
+    /// 删除一个模式 —— **只改内存，不落盘**（落盘仍走页脚保存 / Ctrl+S）。
+    ///
+    /// 两个收尾必须做：① 删的若是当前页，把选中切回首页（否则 `rebuild_nav`
+    /// 按 tag 保持时找不到该项，`page_index` 会指向错位的项）；② 清掉编辑态。
+    pub(crate) fn delete_mode(&mut self, id: i32) {
+        let Some(config) = self.config.as_mut() else {
+            return;
+        };
+        if !config.keymaps.iter().any(|km| km.id == id) {
+            return;
+        }
+        config.keymaps.retain(|km| km.id != id);
+        self.modes_removed = true;
+        let deleting_current = matches!(
+            self.nav.get(self.page_index).map(|entry| entry.kind),
+            Some(PageKind::Keymap(current)) if current == id
+        );
+        if deleting_current {
+            self.page_index = 0;
+            self.selected_hotkey = None;
+            self.cmd_text.clear();
+        }
+        if self.renaming == Some(id) {
+            self.renaming = None;
+            self.rename_text.clear();
+        }
+        self.rebuild_nav();
+    }
+
+    /// 新增一个模式 —— **只改内存，不落盘**。
+    ///
+    /// * `enable = true` 才进 `build_nav`（未启用方案不进侧栏）；
+    /// * `hotkey` 留空 ⇒ `generator/plan.rs` 会跳过它，引擎侧不产生键位，
+    ///   所以「未绑热键的临时方案」对运行中的引擎完全无副作用；
+    /// * `is_new = true` 是前端标记（`serde(skip)`），Esc 取消时据此整体撤销。
+    fn add_mode(&mut self, context: &ComponentContext<Self>) {
+        let Some(config) = self.config.as_mut() else {
+            return;
+        };
+        let id = config.keymaps.iter().map(|km| km.id).max().unwrap_or(0) + 1;
+        let name = unique_mode_name(&config.keymaps, "", None);
+        config.keymaps.push(Keymap {
+            id,
+            name: name.clone(),
+            enable: true,
+            hotkey: String::new(),
+            parent_id: 0,
+            is_new: true,
+            ..Default::default()
+        });
+        self.renaming = Some(id);
+        self.rename_text = name;
+        self.rebuild_nav();
+        // 聚焦延后一拍：`ElementRef` 在元素**发布**时才绑定，此刻 request_focus
+        // 只会返回 false（与 `sa_exts_add_open` 同一教训）。
+        let _ = context.spawn_background(|_token| {
+            std::thread::sleep(std::time::Duration::from_millis(150));
+            Message::RenameFocus
+        });
+    }
+
+    /// 提交重命名：归一化后写回内存配置并退出编辑态（**不落盘**）。
+    fn rename_submit(&mut self, value: &str) {
+        let Some(id) = self.renaming else {
+            return;
+        };
+        let Some(config) = self.config.as_mut() else {
+            return;
+        };
+        let name = unique_mode_name(&config.keymaps, value, Some(id));
+        if let Some(km) = config.keymaps.iter_mut().find(|km| km.id == id) {
+            km.name = name;
+        }
+        self.renaming = None;
+        self.rename_text.clear();
+        self.rebuild_nav();
+    }
+
+    /// Esc：撤销整个新增（该模式是临时项，直接移除）。
+    fn rename_cancel(&mut self) {
+        let Some(id) = self.renaming.take() else {
+            return;
+        };
+        if let Some(config) = self.config.as_mut() {
+            config.keymaps.retain(|km| km.id != id);
+        }
+        self.rename_text.clear();
+        self.rebuild_nav();
     }
 
     fn acrylic_toggle(&mut self, value: bool) {
@@ -241,6 +371,18 @@ impl Shell {
                 self.hotkey_pending_save = false;
                 self.notice_error = false;
                 self.notice = Some(text);
+                // 新增模式转正：`is_new` 只是前端临时标记，落盘成功后清掉；
+                // 删除标记同理 —— 两者共同驱动页脚的未保存提示。
+                self.modes_removed = false;
+                if let Some(config) = self.config.as_mut() {
+                    for keymap in config.keymaps.iter_mut() {
+                        keymap.is_new = false;
+                    }
+                }
+                // 保存完成 ⇒ 退出内联编辑态：未提交的输入不生效（Enter 才暂存），
+                // 界面跟随落盘结果，避免「框里是 foo、配置里是 新模式」的不一致。
+                self.renaming = None;
+                self.rename_text.clear();
                 // 保存成功 ⇒ 导航即时重建（方案启停等变化反映到侧栏，复刻 BuildNav）
                 self.rebuild_nav();
                 // 暂存变更已提交 ⇒ 从后端重拉目录，两份快照与服务端最终态对齐

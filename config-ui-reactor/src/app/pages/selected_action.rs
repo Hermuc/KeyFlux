@@ -380,7 +380,15 @@ impl Shell {
             let switch_selected = if current_in_covering {
                 covering.iter().position(|pack| pack.id == behavior)
             } else {
-                switch_items.push(self.catalog.label_for(&behavior));
+                // 插件动作（plugin:<插件>:<动作>）不在行为目录里，先用插件清单里的
+                // label 兜底，免得下拉直接显示内部 ID；解析失败仍回退原值。
+                switch_items.push(
+                    crate::services::action_editor::plugin_action_label(
+                        self.plugin_catalog.as_ref(),
+                        &behavior,
+                    )
+                    .unwrap_or_else(|| self.catalog.label_for(&behavior)),
+                );
                 Some(switch_items.len() - 1)
             };
             rows.push((

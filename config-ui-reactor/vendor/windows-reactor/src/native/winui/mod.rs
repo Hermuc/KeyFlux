@@ -1344,6 +1344,7 @@ impl WinUiRuntime {
                     AcceleratorKey::Add => VirtualKey::Add,
                     AcceleratorKey::Decimal => VirtualKey::Decimal,
                     AcceleratorKey::Enter => VirtualKey::Enter,
+                    AcceleratorKey::Escape => VirtualKey::Escape,
                 })
                 .map_err(native_error)?;
             value
@@ -2284,6 +2285,16 @@ impl WinUiRuntime {
                                 .and_then(|items| items.Clear())
                                 .map_err(native_error)?;
                         }
+                        // P11: tear down the right-click context menu.
+                        OwnedMenuKind::ContextFlyout => {
+                            let element = self
+                                .ui_element(previous.target)?
+                                .cast::<IUIElement>()
+                                .map_err(native_error)?;
+                            element
+                                .SetContextFlyout(None::<&FlyoutBase>)
+                                .map_err(native_error)?;
+                        }
                     }
                 }
                 let Some(items) = items else {
@@ -2321,6 +2332,23 @@ impl WinUiRuntime {
                             &mut revokers,
                         )?;
                         None
+                    }
+                    // P11: right-click context menu on any UIElement.
+                    OwnedMenuKind::ContextFlyout => {
+                        let flyout = MenuFlyout::new().map_err(native_error)?;
+                        build_menu_items(
+                            items,
+                            *owner,
+                            *revision,
+                            &sink,
+                            &flyout.Items().map_err(native_error)?,
+                            &mut revokers,
+                        )?;
+                        self.ui_element(*target)?
+                            .cast::<IUIElement>()
+                            .and_then(|element| element.SetContextFlyout(&flyout))
+                            .map_err(native_error)?;
+                        Some(flyout)
                     }
                 };
                 self.owned_menus.insert(

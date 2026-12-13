@@ -2,7 +2,7 @@
   "keymaps": [
     {
       "id": 5,
-      "name": "CapsLock",
+      "name": "CapsLock 模式",
       "enable": true,
       "hotkey": "*CapsLock",
       "parentID": 0,
