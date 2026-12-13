@@ -301,6 +301,8 @@ impl Component for Shell {
         //    用 `discriminant` 识别「同类操作」以便合并连续输入（见 `undo_last` 文档）。
         let undo_before = self.config.clone();
         let undo_kind = std::mem::discriminant(&message);
+        // 结构性操作不许与上一步合并；撤销本身不记录（见 handlers/undo.rs 的 UndoMode 文档）。
+        let undo_mode = Self::undo_mode(&message);
         match message {
             Undo => self.undo_last_change(),
             // 键位 / 选项 / 导航域
@@ -400,7 +402,7 @@ impl Component for Shell {
             }
         }
         // 处理完才知道配置有没有真的变 —— 变了才记一笔可撤销状态。
-        self.record_undo(undo_before, undo_kind);
+        self.record_undo(undo_before, undo_kind, undo_mode);
     }
 
     fn view(&self, _input: &(), context: &mut ViewContext<Self>) -> View {
