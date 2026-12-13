@@ -919,8 +919,12 @@ fn ext_add_tail(
 ///
 /// 返回每行包含的**全局下标**，供删除逻辑反查要剔除的是哪一个。
 fn wrap_ext_tokens(exts: &[String]) -> Vec<Vec<usize>> {
-    // 卡片内容宽约 736（内容区上限 760 减两侧内距），留余量防末位被裁。
-    const MAX_WIDTH: f64 = 700.0;
+    // 卡片内容宽约 736（内容区上限 760 减两侧内距）。
+    //
+    // 2026-12-13：从 700 收到 660。理由是**估算永远不可能精确**（字号渲染、DPI、
+    // 抗锯齿都会漂），而低估的后果是「末位被裁」这种用户一眼可见的缺陷，
+    // 高估只是行尾多留白。留 76 DIP 的安全余量换「不可能溢出」。
+    const MAX_WIDTH: f64 = 660.0;
     const GAP: f64 = 5.0;
 
     let mut rows: Vec<Vec<usize>> = Vec::new();
@@ -950,14 +954,26 @@ fn wrap_ext_tokens(exts: &[String]) -> Vec<Vec<usize>> {
 
 /// 单个后缀 token 的估宽（11px 字号下的经验值）。
 ///
-/// 估小会让行尾多挤一个 token 而被裁，估大只是少放一个，故两系数取略大值。
+/// # 2026-12-13 修正：原系数严重偏低，行尾溢出被裁
+///
+/// 用户截图报「右侧后缀框被裁切」。按截图实测（125% 缩放，1 DIP = 1.25 px）：
+/// `cpp` / `tsx` 这类 3 字符 token 实测约 77 px ≈ **61.6 DIP**，
+/// 而原公式给出 `3 × 6.2 + 32 = 50.6 DIP` —— **低估 18%**。
+/// 一行排 10 个 token 就累积少算约 110 DIP，末位必然被裁。
+///
+/// 原值 6.2 / 32.0 是照「无 padding 的纯文字」估的，漏掉了：
+/// chip 两侧内距（8 + 5）、✕ 按钮的实际占位（约 22 DIP 而非 14）、
+/// 以及 11px 字号下 ASCII 字符的真实步进（约 9 DIP/字符，不是 6.2）。
+///
+/// 估小会让行尾多挤一个 token 而被裁（**用户可见的缺陷**），
+/// 估大只是少放一个（行尾留白），故一律取偏大值。
 fn estimate_ext_width(ext: &str) -> f64 {
     let text: f64 = ext
         .chars()
-        .map(|character| if character.is_ascii() { 6.2 } else { 11.5 })
+        .map(|character| if character.is_ascii() { 9.0 } else { 13.0 })
         .sum();
-    // 左内距 8 + 右内距 5 + ✕ 约 14 + 内部间距 5
-    text + 32.0
+    // chip 左内距 8 + 右内距 5 + ✕ 按钮约 22 + 内部间距 8
+    text + 43.0
 }
 
 /// 未配置类型的「待配置」提示（2537 + 专属行为缺位提示 2517）。
@@ -998,3 +1014,67 @@ pub fn pending_hint(has_dedicated: bool) -> View {
 // （`IntoUnitCallback`/`IntoPayloadCallback` 只为 `Callback` 实现），单测环境无法构造。
 // 可判定的部分（toggles/覆盖推导/目录推导）已在 `services::selected_action` 覆盖；
 // 视图层由真机 UIA + 截图验收（见 `16-Phase3b-选中动作页.md`）。
+
+#[cfg(test)]
+mod wrap_tests {
+    use super::*;
+
+    /// 🔴 换行的硬约束：**任何一行都不能超过 `MAX_WIDTH`**。
+    ///
+    /// 2026-12-13 用户报「右侧后缀框被裁切」，根因就是估宽偏小导致行尾溢出。
+    /// 这条测试用真实的后缀清单（代码组 20 个）钉住「不超限 + 不丢 token」。
+    #[test]
+    fn wrap_never_exceeds_max_width() {
+        // 上限与 GAP 必须与 `wrap_ext_tokens` 内部一致。
+        const MAX_WIDTH: f64 = 660.0;
+        const GAP: f64 = 5.0;
+        let exts: Vec<String> = [
+            "c", "cpp", "h", "hpp", "java", "py", "js", "ts", "jsx", "tsx", "php", "html", "css",
+            "scss", "json", "xml", "yml", "yaml", "sh", "bash",
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+
+        let rows = wrap_ext_tokens(&exts);
+
+        // 1) 一个都不能丢
+        let total: usize = rows.iter().map(|row| row.len()).sum();
+        assert_eq!(total, exts.len(), "换行不能丢 token");
+
+        // 2) 顺序不能乱
+        let flat: Vec<usize> = rows.iter().flat_map(|row| row.iter().copied()).collect();
+        assert_eq!(
+            flat,
+            (0..exts.len()).collect::<Vec<_>>(),
+            "换行后顺序必须保持"
+        );
+
+        // 3) 每行宽度不超上限 —— 这条是用户可见缺陷的回归防线
+        for (index, row) in rows.iter().enumerate() {
+            let width: f64 = row
+                .iter()
+                .map(|i| estimate_ext_width(&exts[*i]))
+                .sum::<f64>()
+                + (row.len().saturating_sub(1) as f64) * GAP;
+            assert!(
+                width <= MAX_WIDTH,
+                "第 {index} 行宽 {width} 超过上限 {MAX_WIDTH}，会被裁切：{row:?}"
+            );
+        }
+    }
+
+    /// 3 字符 token 的估宽必须贴近实测（约 61 DIP）。
+    ///
+    /// 原公式给 50.6，低估 18% —— 这是行尾被裁的直接原因。
+    #[test]
+    fn estimate_is_not_lower_than_measured() {
+        for ext in ["cpp", "tsx", "hpp", "css"] {
+            let estimated = estimate_ext_width(ext);
+            assert!(
+                estimated >= 60.0,
+                "{ext} 估宽 {estimated} 低于实测的约 61 DIP，会导致累积溢出"
+            );
+        }
+    }
+}
