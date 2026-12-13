@@ -3293,8 +3293,14 @@ fn main() {
                     abbr_session.backspace(&abbr_table, &abbr_registry)
                 {
                     let payload = kf_core::resultpayload::candidates_to_payload(&cands, -1);
+                    // 推送失败只留痕，不降级到提示窗。
+                    //
+                    // 「命令框忙」是 10ms 推送超时（commandbox::POST_RESULTS_TIMEOUT_MS），
+                    // 下一帧会整表覆盖；再弹一个小窗只会和命令框里的列表打架。
+                    // 判据（2026-12-13 实测日志）：「命令框未运行」0 次、
+                    // 「命令框忙（推送超时）」21 次 —— 兜底从未救急，只被超时误触发。
                     if let Err(e) = commandbox::post_results(&payload) {
-                        tipflow::fallback_tip(&mut tip, &mut tip_renderer, &cands, &e);
+                        crate::hooklog::push(format!("  ✗ 显示候选失败: {e}"));
                     }
                 }
             }
@@ -3810,7 +3816,7 @@ fn main() {
         // 插件回调跑在本循环里，拿不到 `tip`/`tip_renderer`（都被这里持有），
         // 所以它只往 tiptqueue 投递文本，由这里取走并画到屏幕上。
         //
-        // 一次取走全部、逐条显示：show_tip 的 addition=false 会替换上一条，
+        // 一次取走全部、逐条显示：show_tip 每次都整条替换，不会追加，
         // 所以用户最终看到的是最后一条 —— 提示表达「当前状态」，
         // 不是消息流。日志里每一条都在，排查时不会丢。
         // 🔴 去重：相同文本不重复调用 show_tip。
@@ -3869,14 +3875,14 @@ fn main() {
             if last.as_deref() == Some(text.as_str()) {
                 continue;
             }
-            tipflow::show_tip(&mut tip, &mut tip_renderer, &text, false);
+            tipflow::show_tip(&mut tip, &mut tip_renderer, &text);
             *last = Some(text);
             lua_tip_deadline = Some(std::time::Instant::now() + LUA_TIP_TTL);
         }
         // 🔴 到期前先确认「当前显示的仍是我那条」。
         //
         // tip / tip_renderer 是**同一实例**，QuickSwitch 的跳转提示
-        // （main.rs:2932 fallback_tip、TipPair.show）也用它们。
+        // （TipPair.show）也用它们。
         // 若 QuickSwitch 在我的 TTL 内覆盖了提示，直接 hide 会把**它的**
         // 提示也收掉 —— 那是别的功能正在显示的内容。
         //
@@ -4403,7 +4409,7 @@ struct TipPair<'a> {
 impl TipPair<'_> {
     /// 显示一条提示（替换上一次，不叠加）。
     fn show(&mut self, text: &str) {
-        tipflow::show_tip(self.state, self.renderer, text, false);
+        tipflow::show_tip(self.state, self.renderer, text);
     }
 }
 
