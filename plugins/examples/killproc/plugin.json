@@ -6,6 +6,7 @@
   "specVersion": 1,
   "description": "输入 kill 加进程名结束有窗口的进程，如 kill chrome。只列出当前有可见窗口的进程。",
   "author": "KeyFlux",
+  "icon": "icon.svg",
   "entry": {
     "kind": "builtin",
     "file": "builtin",

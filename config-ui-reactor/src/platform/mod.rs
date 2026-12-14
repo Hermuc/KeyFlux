@@ -33,6 +33,18 @@ pub mod shell;
 /// 窗口拾取「准星」会话（WH_MOUSE_LL/WH_KEYBOARD_LL + 高亮框 + 十字光标；移植自旧 Avalonia）。
 pub mod window_picker;
 
+/// 面板当前主题是否为深色 —— **"主题是否深色"的唯一查询点**。
+///
+/// 🔴 KeyFlux 面板**强制浅色**（[`WindowSpec::default`] 的 `theme = WindowTheme::Light`），
+/// 故这里恒 `false`。将来引入深色主题时**只改这一个函数**：
+/// 图标选路（`services::plugin_icon::select`）等消费方拿到真实值后自动生效，无需改动。
+///
+/// 之所以要一个函数而不是让消费方写死 `false`：写死会在多处重复同一个决策，
+/// 接入深色主题时得逐处找出来改（本仓库已付过"同一事实抄多份"的代价）。
+pub fn is_dark_theme() -> bool {
+    false
+}
+
 /// 一个窗口的声明式描述。所有开窗点都应经由它，避免逐处硬编码。
 pub struct WindowSpec {
     pub title: String,

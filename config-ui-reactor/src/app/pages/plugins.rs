@@ -17,6 +17,14 @@ impl Shell {
         let english = matches!(i18n::language(), i18n::Lang::En);
         let catalog = self.plugin_catalog.clone().unwrap_or_default();
         let cards = plugins::build_cards(config, &catalog);
+        // 图标解析需要插件根目录：与后端 `ServerPaths::user_plugins` 同一口径
+        // （`<deploy>/data/plugins`）。直连模式拿不到部署根时为 `None` ⇒ 全部占位。
+        let plugins_dir = self
+            .data_root
+            .as_deref()
+            .map(|root| root.join("data").join("plugins"));
+        // 主题只从唯一查询点取：面板当前恒浅色，接入深色主题时这里零改动。
+        let dark_mode = crate::platform::is_dark_theme();
 
         let mut rows: Vec<(usize, View)> = Vec::new();
         rows.push((
@@ -37,6 +45,22 @@ impl Shell {
             let is_builtin = card.is_builtin;
             let delete_id = card.id.clone();
             let configure_id = card.id.clone();
+            // 先按主题选声明（浅色取 icon、深色取 iconDark，缺一互补回落），
+            // 再解析成绝对路径 —— 两个纯函数各自可测，页面只做组合。
+            let declaration = crate::services::plugin_icon::select(
+                card.icon.as_deref(),
+                card.icon_dark.as_deref(),
+                dark_mode,
+            );
+            let icon = crate::ui::plugin_icon::icon_view(
+                &card.id,
+                &card.display_name(english),
+                crate::services::plugin_icon::resolve(
+                    plugins_dir.as_deref(),
+                    &card.id,
+                    declaration,
+                ),
+            );
             rows.push((
                 rows.len(),
                 plugins_view::plugin_card(
@@ -51,6 +75,7 @@ impl Shell {
                     context.callback(move |_info: PointerEventInfo| {
                         Message::PluginConfigure(configure_id.clone())
                     }),
+                    icon,
                 ),
             ));
         }

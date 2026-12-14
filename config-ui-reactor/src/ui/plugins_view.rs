@@ -75,23 +75,9 @@ fn badge(text: &str, color: Color) -> View {
         )
 }
 
-/// 插件卡。
-///
-/// `on_configure` 挂在**信息区**（复刻旧版点卡片开配置）；不可配置时该区域点击无效。
-pub fn plugin_card<T, D, P>(
-    card: &PluginCard,
-    english: bool,
-    on_toggle: T,
-    on_delete: D,
-    on_configure: P,
-) -> View
-where
-    T: IntoPayloadCallback<bool>,
-    D: IntoUnitCallback,
-    P: IntoPayloadCallback<PointerEventInfo>,
-{
+/// 标题行：名称 15 SemiBold + 版本徽标（Sand 胶囊 11）+ 运行时标注（仅用户插件，2421）。
+fn title_row(card: &PluginCard, english: bool) -> View {
     let version = card.version_text();
-    // 标题行：名称 15 SemiBold + 版本徽标（Sand 胶囊 11）+ 运行时标注（仅用户插件，2421）
     let mut title_items: Vec<(usize, View)> = Vec::new();
     title_items.push((
         title_items.len(),
@@ -116,7 +102,14 @@ where
         .orientation(Orientation::Horizontal)
         .spacing(8.0)
         .keyed_children(title_items);
+    title
+}
 
+/// 说明区（描述 + 作者），整体可点 ⇒ 打开配置；不可配置时点击无效。
+fn info_block<P: IntoPayloadCallback<PointerEventInfo>>(
+    card: &PluginCard,
+    on_configure: P,
+) -> View {
     // 说明区（描述 13 olive + 作者 11 stone），整体可点 ⇒ 打开配置
     let mut details: Vec<(usize, View)> = Vec::new();
     if !card.description.is_empty() {
@@ -155,7 +148,15 @@ where
     } else {
         Border::new().content(inner)
     };
+    info
+}
 
+/// 头部开关块：开关 + ON/OFF 状态字 + 删除钮（不可删除时不渲染，不留空槽）。
+fn toggle_block<T: IntoPayloadCallback<bool>, D: IntoUnitCallback>(
+    card: &PluginCard,
+    on_toggle: T,
+    on_delete: D,
+) -> View {
     // 紧凑开关（修 WinUI 默认 MinWidth=154，否则状态字被推远；见 ui::compact_switch）
     let switch: View = crate::ui::compact_switch(card.enabled, on_toggle);
     // 状态字在开关**正右边**（用户定版：不再放开关下方），且走共享实现 `ui::on_off_indicator`
@@ -193,7 +194,12 @@ where
         .orientation(Orientation::Horizontal)
         .spacing(10.0)
         .keyed_children(toggle_items);
+    toggle_block
+}
 
+/// 插件卡（由 `title_row` / `info_block` / `toggle_block` 三块组装）。
+fn assemble_card(card: &PluginCard, english: bool, icon: View, info: View, toggles: View) -> View {
+    let title = title_row(card, english);
     let header: View = Grid::new()
         .columns([GridLength::STAR, GridLength::Auto])
         .children((
@@ -201,10 +207,22 @@ where
             Border::new()
                 .grid_column(1)
                 .margin(Thickness::new(0.0, 0.0, 12.0, 0.0))
-                .content(toggle_block),
+                .content(toggles),
         ));
 
-    let rows: Vec<(usize, View)> = vec![(0, header), (1, info)];
+    // 两列：图标列与内容列。图标跨两行、垂直居中，右侧 14px 与内容隔开。
+    let body: View = Grid::new()
+        .columns([GridLength::Auto, GridLength::STAR])
+        .rows([GridLength::Auto, GridLength::Auto])
+        .children((
+            Border::new()
+                .grid_row_span(2)
+                .margin(Thickness::new(0.0, 0.0, 14.0, 0.0))
+                .vertical_alignment(VerticalAlignment::Center)
+                .content(icon),
+            Border::new().grid_column(1).grid_row(0).content(header),
+            Border::new().grid_column(1).grid_row(1).content(info),
+        ));
 
     // 旧 `Border.pluginCard`：Ivory 面 + 淡冷边 2px + 圆角 14 + Padding 20,16 + 底距 10
     Border::new()
@@ -214,7 +232,36 @@ where
         .border_brush(theme::border_faint())
         .border_thickness(theme::card_border())
         .corner_radius(theme::radius_card())
-        .content(StackPanel::new().spacing(0.0).keyed_children(rows))
+        .content(body)
+}
+
+/// 插件卡。
+///
+/// `on_configure` 挂在**信息区**（复刻旧版点卡片开配置）；不可配置时该区域点击无效。
+///
+/// 布局：`[图标 32×32] [标题行 / 说明区 / 开关块]` 两列网格。图标**跨两行**并垂直居中
+/// —— 对齐 Windows 11 设置页应用列表（图标居中于整张卡，而不是只贴着标题行）。
+/// 三块分别在 `title_row` / `info_block` / `toggle_block` 构建，本函数只做组装。
+pub fn plugin_card<T, D, P>(
+    card: &PluginCard,
+    english: bool,
+    on_toggle: T,
+    on_delete: D,
+    on_configure: P,
+    icon: View,
+) -> View
+where
+    T: IntoPayloadCallback<bool>,
+    D: IntoUnitCallback,
+    P: IntoPayloadCallback<PointerEventInfo>,
+{
+    assemble_card(
+        card,
+        english,
+        icon,
+        info_block(card, on_configure),
+        toggle_block(card, on_toggle, on_delete),
+    )
 }
 
 /// 加载中（2439）：旧版为纯文字 13。

@@ -3,6 +3,7 @@
   "name": "Hello Rust",
   "version": "0.1.0",
   "specVersion": 1,
+  "icon": "icon.svg",
   "runtime": "rust",
   "protocol": 1,
   "entry": { "kind": "exe", "file": "bin/hello_rust.exe" },

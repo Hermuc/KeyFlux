@@ -55,6 +55,8 @@ fn everything_search_parses_from_the_real_file() {
     assert_eq!(p.entry_late, "", "该插件没有 late");
     // 真实权限列表
     assert_eq!(p.manifest.permissions, vec!["selection", "run", "settings"]);
+    // 2026-12-14：随包清单声明了 icon（面板展示用；引擎解析但不消费）。
+    assert_eq!(p.icon, "icon.svg", "真实清单应声明 icon.svg");
 }
 
 #[test]

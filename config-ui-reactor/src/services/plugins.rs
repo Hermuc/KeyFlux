@@ -31,6 +31,12 @@ pub struct PluginCard {
     /// 是否可打开配置对话框（声明了 settings 即可配；内置与用户卡同口径，P6 起）。
     pub can_configure: bool,
     pub enabled: bool,
+    /// 清单声明的图标路径（插件目录内相对路径）；`None` = 未声明 ⇒ 面板显示占位图。
+    /// 解析与回退见 `services::plugin_icon`。
+    pub icon: Option<String>,
+    /// 图标的深色主题变体；`None` = 未声明（深色下回落 `icon`）。
+    /// 选路规则见 `services::plugin_icon::select`。
+    pub icon_dark: Option<String>,
 }
 
 impl PluginCard {
@@ -115,6 +121,8 @@ pub fn card_from(config: &Config, manifest: &PluginManifest) -> PluginCard {
             .disabled
             .iter()
             .any(|id| id == &manifest.id),
+        icon: manifest.icon.clone(),
+        icon_dark: manifest.icon_dark.clone(),
     }
 }
 
@@ -520,6 +528,20 @@ mod tests {
         assert!(card.is_builtin, "bundled 标记 ⇒ 内置判定 (P7b 动态真源)");
         assert!(card.can_delete, "内置卡可删除 (P4 放行)");
         assert!(card.can_configure, "有 settings 声明 ⇒ 可配置");
+    }
+
+    /// 清单的 `icon` / `iconDark` 原样进卡片模型；未声明 ⇒ `None`（面板据此显示占位图）。
+    #[test]
+    fn card_carries_manifest_icon() {
+        let config = Config::default();
+        let mut manifest = manifest("a", "A", None, 0);
+        assert_eq!(card_from(&config, &manifest).icon, None, "未声明 ⇒ None");
+        assert_eq!(card_from(&config, &manifest).icon_dark, None);
+        manifest.icon = Some("icon.svg".to_string());
+        manifest.icon_dark = Some("icon-dark.svg".to_string());
+        let card = card_from(&config, &manifest);
+        assert_eq!(card.icon.as_deref(), Some("icon.svg"));
+        assert_eq!(card.icon_dark.as_deref(), Some("icon-dark.svg"));
     }
 
     #[test]

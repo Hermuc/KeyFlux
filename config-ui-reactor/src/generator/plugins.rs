@@ -193,6 +193,18 @@ pub struct Manifest {
     pub provides: Option<Provides>,
     /// 随包分发标记（P7b）：仅随软件分发的插件 manifest 携带；导入包声明即拒绝。
     pub bundled: bool,
+    /// 插件图标：**插件目录内**的图片文件相对路径（如 `"icon.svg"`）；空 = 无图标。
+    ///
+    /// 纯展示字段，引擎不消费 —— 解析后由设置面板直读渲染，缺失/损坏只退回占位图，
+    /// 不影响插件加载。校验口径见 `validate_manifest_body`：只管路径安全，不管格式。
+    #[serde(rename = "icon")]
+    pub icon: String,
+    /// 插件图标的**深色主题变体**（2026-12-14）：同一插件目录内的相对路径。
+    ///
+    /// 与 `icon` 一样是纯展示字段、引擎不消费；两者缺一互补回落
+    /// （见 `config-ui-reactor/src/services/plugin_icon.rs` 的 `select`）。
+    #[serde(rename = "iconDark")]
+    pub icon_dark: String,
 }
 
 impl Manifest {
@@ -478,7 +490,37 @@ pub(crate) fn validate_manifest_body(manifest: &Manifest) -> Result<(), String> 
         }
     }
     validate_settings(manifest)?;
-    validate_provides(manifest)
+    validate_provides(manifest)?;
+    validate_icon(manifest)
+}
+
+/// 图标路径安全校验（2026-12-14）：`icon` **与** `iconDark` 都必须是插件目录内的相对路径。
+///
+/// 与 `entry.file` 同一口径（复用 `safe_plugin_rel_file`）—— 拒绝绝对路径、盘符、
+/// `..` 穿越。**不校验文件存在与格式**：那是展示期的事，加载期拒绝会让一个
+/// 纯装饰字段的笔误导致整个插件不可用（与 `actionKeywords` 的"宽容到只管安全"
+/// 口径一致）。
+///
+/// 两个字段走同一个 [`validate_icon_path`]，加第三个变体时只加一行调用。
+fn validate_icon(manifest: &Manifest) -> Result<(), String> {
+    validate_icon_path(manifest, "icon", &manifest.icon)?;
+    validate_icon_path(manifest, "iconDark", &manifest.icon_dark)
+}
+
+/// 单个图标字段的路径安全校验（`icon` / `iconDark` 共用同一口径）。
+///
+/// 抽出共用是为了**两个字段不会各自漂移** —— 加第三个变体时只加一行调用。
+fn validate_icon_path(manifest: &Manifest, field: &str, value: &str) -> Result<(), String> {
+    if value.is_empty() {
+        return Ok(());
+    }
+    if !safe_plugin_rel_file(value) {
+        return Err(format!(
+            "插件「{}」的 {field} {value:?} 不安全 (须为插件目录内的相对路径)",
+            manifest.id
+        ));
+    }
+    Ok(())
 }
 
 /// Go `plugins.validateProvides`（P7a）：加载期拦坏声明，坏包在目录加载时即隔离。
@@ -613,6 +655,84 @@ mod tests {
 
     fn examples_dir() -> PathBuf {
         PathBuf::from("../plugins/examples")
+    }
+
+    /// 带指定 `icon` 的**合法**最小清单。必须是合法清单：否则会先在 entry 校验被拒，
+    /// 根本测不到 icon 分支。
+    fn manifest_with_icon(icon: &str) -> Manifest {
+        // icon 用 serde 转义：路径里的反斜杠直接拼进 JSON 会变成非法转义。
+        let icon = serde_json::to_string(icon).unwrap();
+        let raw = format!(
+            r#"{{"id":"a","name":"A","specVersion":1,"icon":{icon},"entry":{{"kind":"builtin","file":"builtin","func":"F"}}}}"#
+        );
+        serde_json::from_str(&raw).unwrap()
+    }
+
+    /// `icon` 缺省 = 空串（未声明），不影响加载。
+    #[test]
+    fn icon_defaults_to_empty() {
+        let manifest: Manifest =
+            serde_json::from_str(r#"{"id":"a","name":"A","specVersion":1,"entry":{"kind":"builtin","file":"builtin","func":"F"}}"#)
+                .unwrap();
+        assert_eq!(manifest.icon, "");
+        assert!(validate_manifest_body(&manifest).is_ok());
+    }
+
+    /// `iconDark` 与 `icon` **共用同一校验口径**：非法路径必须被拒，且错误指明字段名。
+    ///
+    /// 这条用例守的是「两个字段各自漂移」这个风险 —— 校验逻辑已抽成 `validate_icon_path`，
+    /// 但没有人钉住「它确实被两个字段都用上」的话，将来加字段仍可能漏接。
+    #[test]
+    fn icon_dark_rejects_unsafe_paths() {
+        let with_icons = |icon: &str, dark: &str| -> Manifest {
+            let raw = format!(
+                r#"{{"id":"a","name":"A","specVersion":1,"icon":{},"iconDark":{},"entry":{{"kind":"builtin","file":"builtin","func":"F"}}}}"#,
+                serde_json::to_string(icon).unwrap(),
+                serde_json::to_string(dark).unwrap()
+            );
+            serde_json::from_str(&raw).unwrap()
+        };
+
+        // 合法的深色变体：通过
+        assert!(
+            validate_manifest_body(&with_icons("icon.svg", "icon-dark.svg")).is_ok(),
+            "合法的 iconDark 不应被拒"
+        );
+        // 未声明：通过（互补回落，缺一份完全合法）
+        assert!(validate_manifest_body(&with_icons("icon.svg", "")).is_ok());
+
+        for bad in ["../dark.svg", "C:\\a.svg", "/abs.svg", "a/../b.svg"] {
+            let error = validate_manifest_body(&with_icons("icon.svg", bad))
+                .expect_err("不安全的 iconDark 必须被拒绝");
+            assert!(
+                error.contains("iconDark"),
+                "错误必须指明是 iconDark 字段（否则用户不知道改哪个）: {error}"
+            );
+        }
+    }
+
+    /// `icon` 合法相对路径 ⇒ 通过；路径穿越 / 绝对路径 / 盘符 ⇒ 拒绝，且错误带插件 id。
+    #[test]
+    fn icon_rejects_unsafe_paths() {
+        for good in ["icon.svg", "assets/icon.png", "img\\logo.svg"] {
+            let manifest = manifest_with_icon(good);
+            assert!(
+                validate_manifest_body(&manifest).is_ok(),
+                "{good} 是合法的包内相对路径"
+            );
+        }
+        for bad in [
+            "/abs/icon.svg",
+            "C:\\icons\\a.svg",
+            "../a.svg",
+            "a/../b.svg",
+            ".",
+        ] {
+            let manifest = manifest_with_icon(bad);
+            let error =
+                validate_manifest_body(&manifest).expect_err("不安全的 icon 路径必须被拒绝");
+            assert!(error.contains("icon"), "错误应指明是 icon 字段: {error}");
+        }
     }
 
     /// 目录扫描：读到 everything_search + quick_switch（2026-10-01 P2 起

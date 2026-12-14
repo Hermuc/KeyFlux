@@ -13,6 +13,7 @@ pub mod action_editor;
 pub mod doc_assets;
 pub mod keymap_view;
 pub mod markdown_view;
+pub mod plugin_icon;
 pub mod plugins_view;
 pub mod selected_action_view;
 pub mod settings_view;

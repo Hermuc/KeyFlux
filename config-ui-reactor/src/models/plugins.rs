@@ -39,6 +39,14 @@ pub struct PluginManifest {
     /// 随包分发标记（P7b）：随包插件为 true，「内置/用户」判定真源。
     #[serde(default)]
     pub bundled: bool,
+    /// 插件图标：插件目录内的图片文件相对路径（如 `"icon.svg"`）；`None` = 未声明。
+    ///
+    /// 纯展示字段。解析与回退策略见 `services::plugin_icon`。
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// 图标深色主题变体（插件目录内相对路径）；`None` = 未声明（回落 `icon`）。
+    #[serde(default)]
+    pub icon_dark: Option<String>,
 }
 
 /// 插件入口声明。
@@ -324,5 +332,24 @@ mod tests {
         let list: PluginListResponse =
             serde_json::from_str(r#"{"plugins":[]}"#).expect("errors 缺失也应可解析");
         assert_eq!(list.errors, None);
+    }
+
+    /// `icon` 可省略（旧插件清单零改动即可解析）。
+    #[test]
+    fn manifest_icon_is_optional() {
+        let manifest: PluginManifest =
+            serde_json::from_str(r#"{"id":"a","name":"A"}"#).expect("最简载荷也应可解析");
+        assert_eq!(manifest.icon, None, "未声明 icon ⇒ None");
+    }
+
+    /// 声明了 `icon` ⇒ 原样读出；序列化时字段名保持 `icon`。
+    #[test]
+    fn manifest_icon_round_trips() {
+        let manifest: PluginManifest =
+            serde_json::from_str(r#"{"id":"a","name":"A","icon":"icon.svg"}"#)
+                .expect("应能反序列化");
+        assert_eq!(manifest.icon.as_deref(), Some("icon.svg"));
+        let value = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(value["icon"], "icon.svg");
     }
 }

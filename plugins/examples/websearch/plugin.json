@@ -6,6 +6,7 @@
   "specVersion": 1,
   "description": "在命令框输入 g 加关键词直接搜网页，回车用浏览器打开。支持 Bing / Google / 百度 / 自定义。",
   "author": "KeyFlux",
+  "icon": "icon.svg",
   "entry": {
     "kind": "builtin",
     "file": "builtin",

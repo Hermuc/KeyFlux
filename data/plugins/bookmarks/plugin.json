@@ -6,6 +6,7 @@
   "specVersion": 1,
   "description": "输入 b 加关键词搜索浏览器书签，如 b github。支持 Chrome 与 Edge。",
   "author": "KeyFlux",
+  "icon": "icon.svg",
   "entry": { "kind": "builtin", "file": "builtin", "func": "BookmarksMain" },
   "permissions": ["paths", "run"],
   "actionKeywords": ["b"],

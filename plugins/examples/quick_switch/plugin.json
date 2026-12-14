@@ -6,6 +6,7 @@
   "specVersion": 1,
   "description": "在文件对话框出现时自动收集最近使用的文件夹, 提供一键跳转与候选浮层。",
   "author": "KeyFlux",
+  "icon": "icon.svg",
   "entry": {
     "kind": "builtin",
     "file": "builtin",

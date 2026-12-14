@@ -60,6 +60,23 @@ pub struct ParsedPlugin {
     /// 真正允许访问哪些 host 由这个列表决定。两者缺一不可 ——
     /// 只给 network 不给 httpHosts，等于允许访问任意地址。
     pub http_hosts: Vec<String>,
+    /// 插件图标：`plugin.json` 的 `icon`（插件目录内的相对路径）。空 = 未声明。
+    ///
+    /// # 解析但不消费 —— 与 `entry_late` 同一留白口径
+    ///
+    /// 图标是**纯展示字段**：唯一消费方是设置面板，它读的是自己的目录扫描
+    /// (`config-ui-reactor` 的 `services::plugin_icon`)，不经过本结构。
+    /// 引擎侧仍然把它解析出来，是为了让 `tests/real_plugins.rs` 能用**真实清单**
+    /// 守住"字段名没写错"—— 单测里的 JSON 是手抄的，抄错一个字母测试照样绿。
+    ///
+    /// 解析宽容：非字符串 / 空白 / 非 `icon` 键名一律回落空串，**绝不**让
+    /// 一个装饰字段的笔误导致插件加载失败。
+    pub icon: String,
+    /// 图标的**深色主题变体**（`plugin.json` 的 `iconDark`）。空 = 未声明。
+    ///
+    /// 与 [`Self::icon`] 完全同一留白口径：解析但不消费，唯一消费方是设置面板的
+    /// 主题选路（`services::plugin_icon::select`）。
+    pub icon_dark: String,
 }
 
 /// 解析失败的原因。
@@ -84,6 +101,20 @@ pub enum ParseError {
 /// - `entry` 缺失 → 同上（`:299`）
 ///
 /// 解析层报错能带上目录路径，注册层报错只能带 id。
+/// 取一个**展示用路径属性**（`icon` / `iconDark`）：去首尾空白，非字符串或空白 ⇒ 空串。
+///
+/// 宽容是刻意的：这两个字段只影响设置面板画不画图标，任何形态的笔误都不该
+/// 让插件加载失败。路径安全由面板侧渲染前再校验（引擎不读文件）。
+fn display_path_prop(value: &Value, key: &str) -> String {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .unwrap_or("")
+        .to_string()
+}
+
 pub fn parse_manifest(text: &str, dir: &str) -> Result<ParsedPlugin, ParseError> {
     let v: Value = serde_json::from_str(text).map_err(|e| ParseError::BadJson(e.to_string()))?;
 
@@ -196,6 +227,12 @@ pub fn parse_manifest(text: &str, dir: &str) -> Result<ParsedPlugin, ParseError>
     };
     let protocol = v.get("protocol").and_then(|x| x.as_u64()).unwrap_or(0) as u32;
 
+    // icon / iconDark：纯展示字段，宽容解析 —— 只有"非空字符串"才算声明，
+    // 其它形态一律视为未声明。路径安全（绝对路径 / `..`）由面板侧在渲染前再校验一次；
+    // 引擎不消费，故不在此拒绝。两个字段共用同一解析口径，避免各自漂移。
+    let icon = display_path_prop(&v, "icon");
+    let icon_dark = display_path_prop(&v, "iconDark");
+
     let actions: Vec<PluginActionDecl> = v
         .get("provides")
         .and_then(|p| p.get("actions"))
@@ -250,6 +287,8 @@ pub fn parse_manifest(text: &str, dir: &str) -> Result<ParsedPlugin, ParseError>
         entry_late,
         dir: dir.to_string(),
         http_hosts,
+        icon,
+        icon_dark,
     })
 }
 
@@ -258,6 +297,63 @@ mod tests {
     use super::*;
 
     /// 缺省无 actionKeywords → 全局插件（空列表）。
+    #[test]
+    fn missing_icon_means_none() {
+        let p = parse_manifest(r#"{"id":"x","entry":{"func":"F"}}"#, "/x").unwrap();
+        assert_eq!(p.icon, "", "未声明 icon ⇒ 空串（面板据此显示占位图）");
+    }
+
+    /// 声明了 icon ⇒ 去首尾空白后保留原文（不解析、不校验格式）。
+    #[test]
+    fn parses_icon_verbatim() {
+        let p = parse_manifest(
+            r#"{"id":"x","entry":{"func":"F"},"icon":"  icon.svg  "}"#,
+            "/x",
+        )
+        .unwrap();
+        assert_eq!(p.icon, "icon.svg");
+    }
+
+    /// iconDark：与 icon 同一宽容口径 —— 声明则原样读出，未声明/空白/非字符串 ⇒ 空串。
+    #[test]
+    fn parses_icon_dark_with_same_tolerance() {
+        let p = parse_manifest(
+            r#"{"id":"x","entry":{"func":"F"},"icon":"a.svg","iconDark":"  a-dark.svg  "}"#,
+            "/x",
+        )
+        .unwrap();
+        assert_eq!(p.icon, "a.svg");
+        assert_eq!(p.icon_dark, "a-dark.svg", "两侧空白不计入路径");
+
+        // 未声明 ⇒ 空（面板据此回落 light）
+        let p = parse_manifest(r#"{"id":"x","entry":{"func":"F"}}"#, "/x").unwrap();
+        assert_eq!(p.icon_dark, "");
+
+        // 非字符串 / 空白 ⇒ 空，且不报错
+        for json in [
+            r#"{"id":"x","entry":{"func":"F"},"iconDark":42}"#,
+            r#"{"id":"x","entry":{"func":"F"},"iconDark":"   "}"#,
+            r#"{"id":"x","entry":{"func":"F"},"iconDark":null}"#,
+        ] {
+            let p = parse_manifest(json, "/x").unwrap();
+            assert_eq!(p.icon_dark, "", "{json} 应视为未声明");
+        }
+    }
+
+    /// 非字符串 / 空白 / null ⇒ 视为未声明，**不报错**（装饰字段不得拖垮加载）。
+    #[test]
+    fn non_string_or_blank_icon_degrades_to_none() {
+        for json in [
+            r#"{"id":"x","entry":{"func":"F"},"icon":"   "}"#,
+            r#"{"id":"x","entry":{"func":"F"},"icon":42}"#,
+            r#"{"id":"x","entry":{"func":"F"},"icon":null}"#,
+            r#"{"id":"x","entry":{"func":"F"},"icon":["a.svg"]}"#,
+        ] {
+            let p = parse_manifest(json, "/x").unwrap();
+            assert_eq!(p.icon, "", "{json} 应视为未声明");
+        }
+    }
+
     #[test]
     fn missing_action_keywords_means_global() {
         let json = r#"{"id":"x","entry":{"func":"F"}}"#;

@@ -169,6 +169,12 @@ pub(crate) struct WireManifest {
     /// Go `Manifest.Bundled`（P7b；omitempty ⇒ false 不出场）。
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub bundled: bool,
+    /// 插件图标（插件目录内的相对路径；omitempty ⇒ 未声明不出场，旧 wire 零漂移）。
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub icon: String,
+    /// 图标深色变体（同上：omitempty，未声明不出场）。
+    #[serde(default, rename = "iconDark", skip_serializing_if = "String::is_empty")]
+    pub icon_dark: String,
 }
 
 impl WireSetting {
@@ -254,6 +260,8 @@ impl WireManifest {
                     .collect(),
             }),
             bundled: self.bundled,
+            icon: self.icon.clone(),
+            icon_dark: self.icon_dark.clone(),
         }
     }
 }
