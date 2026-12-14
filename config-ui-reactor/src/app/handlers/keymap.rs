@@ -38,6 +38,8 @@ impl Shell {
             // 空值/禁用键 guard：键盘网格页与未来入口共用该消息）
             Message::PaneOverlay(open) => self.pane_overlay_open = open,
             Message::AcrylicToggle(value) => self.acrylic_toggle(value),
+            Message::SchemeHotkeyCaptureStart(id) => self.scheme_hotkey_capture_start(id, context),
+            Message::SchemeHotkeyCaptured(id, chord) => self.scheme_hotkey_captured(id, chord),
             Message::SelectKey(hotkey) => self.select_key(hotkey),
             Message::CmdText(text) => self.cmd_text(text),
             Message::Noop => {}
@@ -113,6 +115,40 @@ impl Shell {
         });
         if let Some(id) = target {
             self.delete_mode(id);
+        }
+    }
+
+    /// 模式页触发键捕获开始（2026-12-14）。
+    ///
+    /// 与选中动作页同款链路：reactor 没有键盘事件，唯一能拿到「用户按了什么键」的
+    /// 办法是进程内低级键盘钩子（`platform::keyhook::capture_blocking`，15 秒超时）。
+    /// 捕获在后台线程阻塞等待，结果经 `SchemeHotkeyCaptured` 回主线程。
+    ///
+    /// `scheme_capturing` 记 keymap id 而非 bool：模式页有多行，必须区分是哪一行的
+    /// 键帽在等按键（否则所有模式会一起显示「请按键…」）。
+    fn scheme_hotkey_capture_start(&mut self, id: i32, context: &ComponentContext<Self>) {
+        if self.scheme_capturing.is_some() {
+            return;
+        }
+        self.scheme_capturing = Some(id);
+        let _ =
+            context.spawn_background(
+                move |_token| match crate::platform::keyhook::capture_blocking(15_000) {
+                    Ok(chord) => Message::SchemeHotkeyCaptured(id, Some(chord)),
+                    Err(_) => Message::SchemeHotkeyCaptured(id, None),
+                },
+            );
+    }
+
+    /// 捕获结束：写回内存配置（**不落盘**，仍走页脚保存 / Ctrl+S）。
+    fn scheme_hotkey_captured(&mut self, id: i32, chord: Option<String>) {
+        self.scheme_capturing = None;
+        match chord {
+            Some(text) => self.apply_opt(OptEdit::SchemeHotkeyById(id, text)),
+            None => {
+                self.notice = Some("未捕获到按键（等待超时或钩子被拦截）".to_string());
+                self.notice_error = true;
+            }
         }
     }
 

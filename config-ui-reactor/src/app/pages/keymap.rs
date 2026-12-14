@@ -6,42 +6,27 @@
 use super::super::*;
 
 impl Shell {
-    /// 页头右侧内联控件：触发键输入框 + 启用开关（含 ON/OFF 指示）。
+    /// 页头右侧内联控件：触发键**捕获按钮** + 启用开关（含 ON/OFF 指示）。
     ///
     /// 这两项原先在选项页的「快捷键方案」卡里（每行一个方案）。方案卡已移除，
     /// 编辑能力随方案搬到它自己的键位页 —— 在这里改的就是「当前这一页的方案」。
+    ///
+    /// 2026-12-14：触发键由 `TextBox` 手输改为**捕获按钮**，与选中动作页同款
+    /// （用户要求「这个框改成和图2选择动作页面一样的按钮」）。手输对组合键很不友好
+    /// （`*CapsLock`、`CapsLock + F` 这类写法要记格式），捕获则是「按一下你要的键」。
     fn scheme_inline_controls(&self, context: &mut ViewContext<Self>, keymap: &Keymap) -> View {
         let id = keymap.id;
-        // 触发键：原先在选项页「快捷键方案」卡的第 2 列。
-        let hotkey_box: View =
-            TextBox::new()
-                .text(keymap.hotkey.clone())
-                .min_width(110.0)
-                .min_height(32.0)
-                .vertical_alignment(VerticalAlignment::Center)
-                .on_text_changed(context.callback(move |value: String| {
-                    Message::Opt(OptEdit::SchemeHotkeyById(id, value))
-                }))
-                .into();
-        // 开关 + ON/OFF 指示：原先在方案卡的第 3 列。
-        let switch: View = StackPanel::new()
-            .orientation(Orientation::Horizontal)
-            .spacing(8.0)
-            .vertical_alignment(VerticalAlignment::Center)
-            .children((
-                crate::ui::compact_switch(
-                    keymap.enable,
-                    context.callback(move |value: bool| {
-                        Message::Opt(OptEdit::SchemeEnableById(id, value))
-                    }),
-                ),
-                crate::ui::on_off_indicator(keymap.enable),
-            ));
-        StackPanel::new()
-            .orientation(Orientation::Horizontal)
-            .spacing(10.0)
-            .vertical_alignment(VerticalAlignment::Center)
-            .children((hotkey_box, switch))
+        // 触发键：捕获按钮。捕获态按 keymap id 区分（本行在等按键才显示「请按键…」）。
+        let capturing = self.scheme_capturing == Some(id);
+        // 🔴 `hotkey_strip` 返回的是「键帽 + 开关 + ON/OFF」三件整体（与选中动作页
+        //    完全同款），所以下面**不再另拼开关** —— 重复拼接会渲染出两个开关。
+        crate::ui::selected_action_view::hotkey_strip(
+            &keymap.hotkey,
+            keymap.enable,
+            capturing,
+            context.callback(move |_| Message::SchemeHotkeyCaptureStart(id)),
+            context.callback(move |value: bool| Message::Opt(OptEdit::SchemeEnableById(id, value))),
+        )
     }
 
     /// 页头尾部的「⋯」菜单：方案级的增删入口。

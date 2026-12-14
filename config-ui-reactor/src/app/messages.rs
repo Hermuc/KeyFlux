@@ -268,6 +268,10 @@ pub enum Message {
     Undo,
     /// 开始捕获热键（点页头键帽按钮）。
     SaHotkeyCaptureStart,
+    /// 模式页触发键捕获开始（携带 keymap id）。
+    SchemeHotkeyCaptureStart(i32),
+    /// 模式页触发键捕获结束（`None` = 超时/被拦截）。
+    SchemeHotkeyCaptured(i32, Option<String>),
     /// 右键分组标签请求删除：`id` 是 toggle id（`group:xxx` / 其它）。
     SaGroupDeleteAsk {
         match_type: &'static str,

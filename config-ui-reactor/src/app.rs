@@ -136,6 +136,11 @@ pub struct Shell {
     exts_add_opened_at: Option<Instant>,
     /// 热键捕获进行中（页头键帽显示「请按键…」并等待钩子返回）。
     hotkey_capturing: bool,
+    /// 模式页触发键捕获进行中（`Some(keymap id)` = 该模式的键帽显示「请按键…」）。
+    ///
+    /// 与 [`Self::hotkey_capturing`]（选中动作页）分开记：两页各自有捕获入口，
+    /// 而模式页有多个 keymap，必须按 id 区分是哪一行在等待按键。
+    scheme_capturing: Option<i32>,
     /// 右键分组「删除」确认框里待删的分组名（`None` = 对话框未打开）。
     sa_group_delete: Option<String>,
     /// 撤销栈：每次配置变更**之前**的快照（栈顶 = 最近一次可撤销的状态）。
@@ -272,6 +277,7 @@ impl Component for Shell {
             exts_adding: None,
             exts_add_opened_at: None,
             hotkey_capturing: false,
+            scheme_capturing: None,
             sa_group_delete: None,
             undo_stack: Vec::new(),
             undo_last: None,
@@ -338,6 +344,8 @@ impl Component for Shell {
             | RenameCommit
             | RenameCancel
             | RenameFocus
+            | SchemeHotkeyCaptureStart(..)
+            | SchemeHotkeyCaptured(..)
             | PaneOverlay(..)
             | AcrylicToggle(..)
             | SelectKey(..)
