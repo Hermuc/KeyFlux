@@ -381,8 +381,21 @@ impl Shell {
         };
         match edit {
             OptEdit::SchemeHotkeyById(id, value) => {
-                if let Some(keymap) = config.keymaps.iter_mut().find(|km| km.id == id) {
-                    keymap.hotkey = value;
+                let changed = config
+                    .keymaps
+                    .iter_mut()
+                    .find(|km| km.id == id)
+                    .map(|keymap| {
+                        let changed = keymap.hotkey != value;
+                        keymap.hotkey = value;
+                        changed
+                    })
+                    .unwrap_or(false);
+                // 2026-12-14 自查修复：侧栏标签在 `name` 为空时回退取 `hotkey`
+                // （见 `messages::build_nav`）⇒ 改了热键必须重建导航，否则侧栏仍显示旧值。
+                // 与 `SchemeEnableById` 同口径：只改内存，落盘仍走页脚保存 / Ctrl+S。
+                if changed {
+                    self.rebuild_nav();
                 }
             }
             OptEdit::SchemeEnableById(id, value) => {
@@ -923,5 +936,49 @@ mod tests {
         // 拨回原值：提示应自动消失（快照比较的好处）。
         shell.apply_opt(OptEdit::SchemeEnableById(9, true));
         assert!(!shell.has_unsaved_mode_changes());
+    }
+
+    /// 2026-12-14 自查修复：改触发键后侧栏标签必须跟着变。
+    ///
+    /// `messages::build_nav` 在 `name` 为空时回退取 `hotkey` 当标签 ⇒ 只改
+    /// `keymap.hotkey` 而不重建导航，侧栏会一直显示旧的热键（改完看不到反馈）。
+    /// 本用例锁死这条链路：名字为空 ⇒ 标签 = hotkey，改 hotkey 后标签同步。
+    #[test]
+    fn scheme_hotkey_change_refreshes_nav_label() {
+        use crate::app::messages::{OptEdit, build_nav};
+
+        let config = crate::models::Config {
+            keymaps: vec![crate::models::Keymap {
+                id: 10,
+                // 名字为空 ⇒ 标签回退用 hotkey（这正是容易漏刷新的分支）
+                name: String::new(),
+                hotkey: "3".to_string(),
+                enable: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut shell = Shell {
+            nav: build_nav(&config.keymaps),
+            config: Some(config),
+            ..Shell::default()
+        };
+        assert!(
+            shell
+                .nav
+                .iter()
+                .any(|e| e.tag == "keymap-10" && e.label == "3"),
+            "初始标签应等于 hotkey"
+        );
+
+        shell.apply_opt(OptEdit::SchemeHotkeyById(10, "*3".to_string()));
+
+        assert!(
+            shell
+                .nav
+                .iter()
+                .any(|e| e.tag == "keymap-10" && e.label == "*3"),
+            "改热键后侧栏标签必须同步（否则用户看不到反馈）"
+        );
     }
 }

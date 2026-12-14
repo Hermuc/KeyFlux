@@ -284,7 +284,10 @@ pub enum Message {
     /// 捕获结束：`Some` = 抓到的 AHK 热键串；`None` = 超时/失败。
     SaHotkeyCaptured(Option<String>),
     // ------------------------------------------------------------- 选中动作页
-    /// 主热键输入（AHK 格式，手输）。
+    /// 主热键输入（AHK 格式的按键串）。
+    ///
+    /// ⚠️ 2026-12-13 起界面已改为捕获按钮（`SaHotkeyCaptureStart`），本变体只作为
+    /// 写回通道保留；界面上不再有手输入口。
     SaHotkey(String),
     /// 启用开关（立即保存，对齐旧版语义）。
     SaEnable(bool),
