@@ -35,6 +35,17 @@
 //!   ⚠️ 例外：**状态指示字 `ON` 不算语义色**（2026-10-01 由绿改为 [`ACCENT`]）——
 //!   它表示"当前处于开启"，与开关本体（系统强调蓝）同排出现，取主题强调色才统一。
 //!
+//! ### ③ 表面 + 已绑定键底（2026-12-14，第三轮）
+//!
+//! 用户报「图片里的这些颜色是不是带有一点黄色？看上去脏脏的」。前两轮刻意**保留**了
+//! 三个表面令牌与 `MUTED_GREEN_SOFT`，残留的暖相就是那层「脏」：表面 `#F5F4ED` /
+//! `#FAF9F5` 红蓝差 +5（暖侧），已绑定键底 `#E7EBE3` 是黄绿（色相 ≈100°、饱和度仅 3%），
+//! 在冷灰的 Mica 底上既不够暖成米色、也不够冷成灰白，观感发灰浊。
+//!
+//! 修法 = 表面三色按用户选定的**冷蓝灰**重定（`#F2F5FA` / `#F9FBFE` / `#E8EEF5`，
+//! 红蓝差全部翻到冷侧），已绑定键底改为**青绿** `#E3ECEC` —— 保留「已绑定」的绿语义
+//! 与可辨识度，但去掉黄相。`WHITE` 与危险红 / 状态绿回显色不动。
+//!
 //! 对比度基线（WCAG 非文字元素 3:1；相对卡片底 `Ivory`）——Phase 5 视觉验收判据：
 //! `BorderFaint` 1.10（几乎不可见，仅作分隔）· `BorderSoft` 1.19 · `RingSoft` 1.48 ·
 //! `RingStrong` 1.73 · `StoneGray` 3.47 ✅ · `Accent` 3.70 ✅ · `AccentHover` 2.96（聚焦环）。
@@ -42,11 +53,12 @@
 use windows_reactor::{Brush, Color, CornerRadius, Thickness};
 
 // ---------------------------------------------------------------- 色板
-// 表面三色逐色对齐旧皮肤；描边 / 墨阶 / 强调色为冷色（见模块头「冷色化沿革」）。
+// 表面三色自 2026-12-14 起为冷蓝灰；描边 / 墨阶 / 强调色自 2026-10-01 起为冷色
+// （见模块头「冷色化沿革」）。
 
-pub const PARCHMENT: Color = Color::rgb(0xf5, 0xf4, 0xed);
-pub const IVORY: Color = Color::rgb(0xfa, 0xf9, 0xf5);
-pub const SAND: Color = Color::rgb(0xe8, 0xe6, 0xdc);
+pub const PARCHMENT: Color = Color::rgb(0xf2, 0xf5, 0xfa);
+pub const IVORY: Color = Color::rgb(0xf9, 0xfb, 0xfe);
+pub const SAND: Color = Color::rgb(0xe8, 0xee, 0xf5);
 /// 正文墨色（旧 `#141413` 冷色对位，L* 6.3 不变）。
 pub const NEAR_BLACK: Color = Color::rgb(0x12, 0x14, 0x15);
 /// 次级墨色（旧 `ClaudeCharcoalWarm #4D4C48` 的冷色对位，L* 32.3 → 32.2）。
@@ -68,7 +80,7 @@ pub const ERROR_CRIMSON: Color = Color::rgb(0xb5, 0x33, 0x33);
 /// 纯白（键格选中态底色）。
 pub const WHITE: Color = Color::rgb(0xff, 0xff, 0xff);
 /// 柔和暖绿（键格「已绑定」底色）—— 语义色，**不参与冷色化**。
-pub const MUTED_GREEN_SOFT: Color = Color::rgb(0xe7, 0xeb, 0xe3);
+pub const MUTED_GREEN_SOFT: Color = Color::rgb(0xe3, 0xec, 0xec);
 /// 组件框淡描边（2px 卡框）—— 旧 `ClaudeBorderCream` 的**冷色对应**（L* 94.05 → 94.01）。
 pub const BORDER_FAINT: Color = Color::rgb(0xea, 0xee, 0xf6);
 /// 次级描边 / 分隔线 —— 旧 `ClaudeBorderWarm` 的冷色对应（L* 91.20 → 91.16）。
@@ -265,9 +277,11 @@ mod tests {
     #[test]
     fn palette_tokens_match_pinned_values() {
         // 表面色逐色对齐旧 Claude.axaml / ClaudePalette.cs（改值即视为主题重设计，需同步此断言）
-        assert_eq!(PARCHMENT, Color::rgb(0xf5, 0xf4, 0xed));
-        assert_eq!(IVORY, Color::rgb(0xfa, 0xf9, 0xf5));
-        assert_eq!(SAND, Color::rgb(0xe8, 0xe6, 0xdc));
+        // 表面色（2026-12-14 第三轮冷色化）：旧暖值 PARCHMENT #F5F4ED / IVORY #FAF9F5 /
+        // SAND #E8E6DC 已按用户裁定改为冷蓝灰，见模块头「### ③ 表面」。
+        assert_eq!(PARCHMENT, Color::rgb(0xf2, 0xf5, 0xfa));
+        assert_eq!(IVORY, Color::rgb(0xf9, 0xfb, 0xfe));
+        assert_eq!(SAND, Color::rgb(0xe8, 0xee, 0xf5));
         // 强调色 / 墨阶 = 冷色版（2026-10-01 第二轮）：旧暖值为 NEAR_BLACK #141413 /
         // DARK_WARM #3D3D3A / CHARCOAL_WARM #4D4C48 / OLIVE_GRAY #5E5D59 / STONE_GRAY #87867F /
         // TERRACOTTA #C96442 / CORAL #D97757。L* 必须与旧值一致，仅色相搬到冷侧。
@@ -282,7 +296,8 @@ mod tests {
         assert_eq!(ERROR_CRIMSON, Color::rgb(0xb5, 0x33, 0x33));
         assert_eq!(MUTED_GREEN, Color::rgb(0x5e, 0x7d, 0x5a));
         assert_eq!(WHITE, Color::rgb(0xff, 0xff, 0xff));
-        assert_eq!(MUTED_GREEN_SOFT, Color::rgb(0xe7, 0xeb, 0xe3));
+        // 2026-12-14 第三轮：已绑定键底由暖绿 #E7EBE3 冷化为青绿（仍可辨为「已绑定」）
+        assert_eq!(MUTED_GREEN_SOFT, Color::rgb(0xe3, 0xec, 0xec));
         // 描边色板 = 冷色版（2026-10-01 第一轮）：旧暖值为 #F0EEE6 / #E8E6DC / #D1CFC5 / #C2C0B6，
         // 见模块头「### ① 描边」；L* 与 WCAG 对比度必须与旧值一致，仅色相翻到冷侧。
         assert_eq!(BORDER_FAINT, Color::rgb(0xea, 0xee, 0xf6));
@@ -295,10 +310,10 @@ mod tests {
     }
 
     /// 冷色化防回退闸门（2026-10-01）：描边 / 墨阶 / 强调色必须落在冷侧
-    /// （蓝分量 >= 红分量），表面色必须仍为暖色（红 > 蓝）。
+    /// （蓝分量 >= 红分量）；表面色自 2026-12-14 第三轮起同样必须落在冷侧。
     /// 语义色（危险红 / 状态绿）**不在此闸门内** —— 它们是功能语义，允许偏暖。
     #[test]
-    fn decorative_palette_is_cool_surfaces_stay_warm() {
+    fn decorative_and_surface_palette_are_cool() {
         for (name, c) in [
             ("BORDER_FAINT", BORDER_FAINT),
             ("BORDER_SOFT", BORDER_SOFT),
@@ -323,8 +338,8 @@ mod tests {
         }
         for (name, c) in [("PARCHMENT", PARCHMENT), ("IVORY", IVORY), ("SAND", SAND)] {
             assert!(
-                c.r > c.b,
-                "{name} 为表面令牌，应保持暖色（红 > 蓝），实测 r={} b={}",
+                c.b > c.r,
+                "{name} 为表面令牌，应落在冷侧（蓝 > 红），实测 r={} b={}",
                 c.r,
                 c.b
             );
