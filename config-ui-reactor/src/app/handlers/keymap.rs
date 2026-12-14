@@ -148,7 +148,8 @@ impl Shell {
 
     /// 新增一个模式 —— **只改内存，不落盘**。
     ///
-    /// * `enable = true` 才进 `build_nav`（未启用方案不进侧栏）；
+    /// * `enable = true` 只是默认启用；模式组成员即使禁用也留在侧栏（灰显），
+    ///   见 `messages::build_nav`；
     /// * `hotkey` 留空 ⇒ `generator/plan.rs` 会跳过它，引擎侧不产生键位，
     ///   所以「未绑热键的临时方案」对运行中的引擎完全无副作用；
     /// * `is_new = true` 是前端标记（`serde(skip)`），Esc 取消时据此整体撤销。
@@ -317,6 +318,7 @@ impl Shell {
     ) {
         self.acrylic = ui_prefs.acrylic;
         self.nav = build_nav(&config.keymaps);
+        self.saved_enable = config.keymaps.iter().map(|km| (km.id, km.enable)).collect();
         self.config = Some(*config);
         self.port = Some(port);
         self.doc_md = doc_md;
@@ -379,6 +381,12 @@ impl Shell {
                         keymap.is_new = false;
                     }
                 }
+                // 启用态快照跟着落盘结果刷新：页脚提示据此归零。
+                self.saved_enable = self
+                    .config
+                    .as_ref()
+                    .map(|config| config.keymaps.iter().map(|km| (km.id, km.enable)).collect())
+                    .unwrap_or_default();
                 // 保存完成 ⇒ 退出内联编辑态：未提交的输入不生效（Enter 才暂存），
                 // 界面跟随落盘结果，避免「框里是 foo、配置里是 新模式」的不一致。
                 self.renaming = None;

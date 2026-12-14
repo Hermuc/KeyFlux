@@ -396,9 +396,10 @@ impl Shell {
                         changed
                     })
                     .unwrap_or(false);
-                // 启停改变导航构成 ⇒ 重建导航（与保存后 BuildNav 同语义）。
+                // 启停只改内存（落盘仍走页脚保存 / Ctrl+S）；重建导航更新禁用项灰显。
+                // 模式组成员不会因禁用而消失，`rebuild_nav` 按 tag 保住当前页。
                 if changed {
-                    self.nav = build_nav(&config.keymaps);
+                    self.rebuild_nav();
                 }
             }
             OptEdit::SchemeDeleteById(id) => {
@@ -838,6 +839,23 @@ impl Shell {
             self.page_index = index;
         }
     }
+
+    /// 是否存在**未保存**的模式改动：新增（`is_new`）/ 本次删除（`modes_removed`）
+    /// / 启用态与上次落盘快照不同。页脚提示与保存语义共用这一个判据。
+    pub(super) fn has_unsaved_mode_changes(&self) -> bool {
+        let Some(config) = self.config.as_ref() else {
+            return false;
+        };
+        if self.modes_removed || config.keymaps.iter().any(|km| km.is_new) {
+            return true;
+        }
+        // 用快照比较而非项级标记：把开关拨回原值时提示应自动消失。
+        config.keymaps.iter().any(|km| {
+            self.saved_enable
+                .iter()
+                .any(|(id, saved)| *id == km.id && *saved != km.enable)
+        })
+    }
 }
 
 #[cfg(test)]
@@ -863,5 +881,47 @@ mod tests {
         assert!(shell.mt_status.is_none());
         assert!(shell.mt_test_result.is_none());
         assert!(shell.mt_test.is_empty());
+    }
+
+    /// 2026-12-14：模式开关只改内存，且禁用后仍留在侧栏。
+    ///
+    /// 三个契约一起断言（用户需求「只是模式被禁用，侧栏仍看得到，保存才落盘」）：
+    /// ① `enable` 变 false；② 导航条目仍在且标记未启用（灰显）；③ 落盘快照未变
+    /// ⇒ 页脚判定「有未保存改动」，只有保存入口才会真正提交。
+    #[test]
+    fn scheme_enable_toggle_is_memory_only_and_keeps_nav_entry() {
+        use crate::app::messages::{OptEdit, build_nav};
+
+        let config = crate::models::Config {
+            keymaps: vec![crate::models::Keymap {
+                id: 9,
+                name: "F 模式".to_string(),
+                hotkey: "f".to_string(),
+                enable: true,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let mut shell = Shell {
+            nav: build_nav(&config.keymaps),
+            config: Some(config),
+            saved_enable: vec![(9, true)],
+            ..Shell::default()
+        };
+
+        shell.apply_opt(OptEdit::SchemeEnableById(9, false));
+
+        let config = shell.config.as_ref().expect("config");
+        assert!(!config.keymaps[0].enable, "开关应只把模式置为禁用");
+        assert!(
+            shell.nav.iter().any(|e| e.tag == "keymap-9" && !e.enabled),
+            "禁用后侧栏仍应保留该模式（灰显）"
+        );
+        assert_eq!(shell.saved_enable, vec![(9, true)], "落盘快照不应被改动");
+        assert!(shell.has_unsaved_mode_changes(), "页脚应提示未保存改动");
+
+        // 拨回原值：提示应自动消失（快照比较的好处）。
+        shell.apply_opt(OptEdit::SchemeEnableById(9, true));
+        assert!(!shell.has_unsaved_mode_changes());
     }
 }

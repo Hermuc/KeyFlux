@@ -168,6 +168,11 @@ pub struct Shell {
     /// 为什么单独记：删除是「配置里少了一项」，没有 `is_new` 那样的项级标记可查，
     /// 页脚提示需要它才能覆盖删除场景（用户实测反馈过漏提示）。
     modes_removed: bool,
+    /// 上次落盘时各模式的启用态（`(keymap id, enable)` 快照）。
+    ///
+    /// 用途：开关只改内存，页脚要能判断「启用态是否有未保存的改动」。
+    /// 用快照而非项级标记：用户把开关拨回原值时应自动消掉提示。
+    saved_enable: Vec<(i32, bool)>,
     /// 尾随归一代际（800ms 防抖只做**内存**归一，落盘统一走页脚保存）。
     exts_save_gen: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// 匹配类型编辑草稿（`None` = 未进入编辑/已清）。
@@ -278,6 +283,7 @@ impl Component for Shell {
             rename_text: String::new(),
             rename_input_ref: ElementRef::new(),
             modes_removed: false,
+            saved_enable: Vec::new(),
             exts_save_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             mt_draft: None,
             mt_status: None,
@@ -553,7 +559,13 @@ impl Shell {
                     }))
                     .into()
             } else {
-                TextBlock::new().text(entry.label.clone()).into()
+                let text = TextBlock::new().text(entry.label.clone());
+                if entry.enabled {
+                    text.into()
+                } else {
+                    // 已禁用的模式：条目留在侧栏，用灰字区分「关掉了」与「在用」。
+                    text.foreground(theme::stone_gray()).into()
+                }
             };
             // ⚠️ 子项挂 `.menu()` 必须配 `nested_ok()`（见下）：`ViewKind::Menu` 挂载前会
             //    遍历祖先，遇到 `NodeKind::Menu` 就报 `StructureUnsupported`（2026-12-13
@@ -665,14 +677,15 @@ mod tests {
     }
 
     #[test]
-    fn nav_includes_enabled_keymaps_except_id_one() {
+    fn nav_includes_all_modes_and_only_enabled_others() {
         let config = Config {
             options: Options::default(),
             keymaps: vec![
                 keymap(1, "Custom", "f1", true),   // id=1 不入导航
                 keymap(5, "我的模式", "j", true),  // 自定义 name
                 keymap(6, "", "k", true),          // name 空 ⇒ 用 hotkey
-                keymap(7, "禁用模式", "l", false), // 未启用 ⇒ 不入导航
+                keymap(7, "禁用模式", "l", false), // 模式组：禁用仍在侧栏（灰显）
+                keymap(8, "快捷键", "m", false),   // 非模式：未启用 ⇒ 不入导航
             ],
             ..Default::default()
         };
@@ -680,11 +693,16 @@ mod tests {
         let tags: Vec<&str> = nav.iter().map(|entry| entry.tag.as_str()).collect();
         assert_eq!(
             tags,
-            vec!["home", "action", "plugins", "keymap-5", "keymap-6"]
+            vec![
+                "home", "action", "plugins", "keymap-5", "keymap-6", "keymap-7"
+            ]
         );
         assert_eq!(nav[3].label, "我的模式");
         assert_eq!(nav[4].label, "k", "name 为空时回退 hotkey");
         assert_eq!(nav[3].kind, PageKind::Keymap(5));
+        assert!(nav[3].enabled && nav[4].enabled, "启用项标记为 enabled");
+        assert!(!nav[5].enabled, "禁用模式仍在侧栏，但标记为未启用（灰显）");
+        assert_eq!(nav[5].group, Some(NavGroup::Modes));
     }
 
     #[test]
@@ -747,10 +765,17 @@ mod tests {
             .filter(|entry| entry.group == Some(NavGroup::Modes))
             .map(|entry| entry.label.as_str())
             .collect();
-        assert_eq!(grouped, vec!["CapsLock 模式", "F 模式"]);
+        assert_eq!(
+            grouped,
+            vec!["CapsLock 模式", "F 模式", "禁用模式"],
+            "禁用的模式仍留在组内"
+        );
 
-        // 未启用的方案既不进导航也不进组。
-        assert!(nav.iter().all(|entry| entry.label != "禁用模式"));
+        // 禁用的模式留在组内，只是标记为未启用。
+        assert!(
+            nav.iter()
+                .any(|entry| entry.label == "禁用模式" && !entry.enabled)
+        );
         // 固定页与特殊方案留在顶层。
         assert_eq!(nav[0].group, None);
         assert!(

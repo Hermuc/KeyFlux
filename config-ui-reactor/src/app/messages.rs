@@ -122,10 +122,13 @@ pub struct NavEntry {
     pub(super) kind: PageKind,
     /// 所属分组（`None` = 留在侧栏顶层）。
     pub(super) group: Option<NavGroup>,
+    /// 该条目对应的模式当前是否启用（固定页恒 `true`）。仅用于侧栏灰显。
+    pub(super) enabled: bool,
 }
 
 /// 导航构建（复刻 `MainViewModel.BuildNav`）：
-/// 使用指南 + 选中动作 + 插件 + **所有 `enable && id != 1` 的 keymap**。
+/// 使用指南 + 选中动作 + 插件 + `id != 1` 的 keymap：
+/// **「模式」组成员无论启用与否都进导航**（禁用只在侧栏灰显，不消失），其余方案仍只收启用的。
 ///
 /// `id == 1`（自定义热键）不入导航 —— 2026-09-08 起迁入设置页「其他设置」卡片。
 pub fn build_nav(keymaps: &[Keymap]) -> Vec<NavEntry> {
@@ -135,22 +138,31 @@ pub fn build_nav(keymaps: &[Keymap]) -> Vec<NavEntry> {
             label: i18n::t("913"),
             kind: PageKind::Guide,
             group: None,
+            enabled: true,
         },
         NavEntry {
             tag: "action".to_string(),
             label: i18n::t("914"),
             kind: PageKind::SelectedAction,
             group: None,
+            enabled: true,
         },
         NavEntry {
             tag: "plugins".to_string(),
             label: i18n::t("2418"),
             kind: PageKind::Plugins,
             group: None,
+            enabled: true,
         },
     ];
 
-    for keymap in keymaps.iter().filter(|km| km.enable && km.id != 1) {
+    for keymap in keymaps.iter().filter(|km| km.id != 1) {
+        // 模式成员的启用态只影响灰显与引擎生成，不影响它在侧栏的存在：
+        // 用户点开关是「禁用模式」，不是「删除模式」。其他方案沿用「未启用不显示」。
+        let is_mode = nav_group_of(&keymap.name).is_some();
+        if !is_mode && !keymap.enable {
+            continue;
+        }
         let label = if keymap.id == 4 {
             // id=4（设置页入口）标题固定取 i18n：config 里的 name 是数据字段
             // （会被 generators.go 写进生成的 AHK），改它会连带 golden/oracle 与用户 live config。
@@ -174,6 +186,7 @@ pub fn build_nav(keymaps: &[Keymap]) -> Vec<NavEntry> {
             label,
             kind,
             group: nav_group_of(&keymap.name),
+            enabled: keymap.enable,
         });
     }
 

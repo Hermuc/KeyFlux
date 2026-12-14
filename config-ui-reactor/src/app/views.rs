@@ -86,13 +86,9 @@ impl Shell {
             None => View::empty(),
         };
 
-        // 未保存的模式改动（新增的 `Keymap::is_new` 或本会话删过）：页脚一行轻提示。
+        // 未保存的模式改动（新增 `is_new` / 本会话删过 / 启用态与落盘快照不同）：页脚一行轻提示。
         // 新增与删除都要提示：只看 `is_new` 会漏掉「删了一项」的场景（用户实测反馈）。
-        let has_new_mode = self
-            .config
-            .as_ref()
-            .is_some_and(|config| config.keymaps.iter().any(|km| km.is_new));
-        let unsaved_mode: View = if has_new_mode || self.modes_removed {
+        let unsaved_mode: View = if self.has_unsaved_mode_changes() {
             TextBlock::new()
                 .text(i18n::t("2632"))
                 .font_size(theme::FONT_CAPTION)
