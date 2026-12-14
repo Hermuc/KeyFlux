@@ -146,18 +146,34 @@ mod tests {
 
     const ROOT: &str = r"D:\KeyFlux\data\plugins";
 
-    /// 建一个**固定路径**的临时目录：先清空再建，保证内容干净。
+    /// 测试用临时目录：**离开作用域即删除**。
     ///
-    /// 🔴 路径里不能带进程 id：那会让每次 `cargo test` 都新建一个目录且**永不清理** ——
-    /// 2026-12-14 自查实测，跑几轮就堆了 19 个 `kf-icon-test-*`，属于单测自己制造的
-    /// 临时产物泄漏。固定路径 = 同一个 tag 永远复用同一目录，下次进来先清空。
-    ///
-    /// tag 在单个 test 二进制内唯一 ⇒ 并行测试线程互不干扰。
-    fn temp_dir(tag: &str) -> PathBuf {
+    /// 🔴 两处都踩过坑，缘于同一个疏忽 —— 测试自造的临时产物没人清：
+    /// ① 路径带进程 id ⇒ 每次 `cargo test` 新建一个且永不回收（实测堆了 19 个）；
+    /// ② 改成固定路径后不增长，但**每轮仍留 3 个**。
+    /// 现在路径固定 + `Drop` 自动删除：跑完零残留，并行测试也不会互踩
+    /// （tag 在单个 test 二进制内唯一）。
+    struct TempDir(PathBuf);
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            // 清理失败只可能是句柄未释放 / 权限问题，对测试结论无影响，静默即可。
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn temp_dir(tag: &str) -> TempDir {
         let dir = std::env::temp_dir().join(format!("kf-icon-test-{tag}"));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
-        dir
+        TempDir(dir)
     }
 
     fn declared_path(source: &IconSource) -> &Path {
