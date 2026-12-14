@@ -18,7 +18,8 @@
 //!
 //! 材质选型依据（2026-09-30 调研 + 实测，MS Learn《System backdrops》/《Materials》）：
 //! * 关 = `Mica` + 全不透明表面（未引入毛玻璃前的默认观感，逐像素一致）；
-//! * 开 = `MicaAlt`（壁纸采样更浓的资源管理器同族材质）+ 表面按 alpha 稀释。
+//! * 开 = `Mica` + 表面按 alpha 稀释（2026-12-14 P1 起由 `MicaAlt` 换回裸 Mica，
+//!   理由见下方沿革补记）。
 //!   此前开 = `Acrylic`（`DesktopAcrylicBackdrop` 默认参数，不可调）在浅色主题下
 //!   呈奶白，用户反馈「不够透明」；Mica Alt 由系统处理节电/「透明效果」关闭时的
 //!   自动回退，无需手管 `FallbackColor`。
@@ -36,6 +37,12 @@
 //! `LayerFillColorDefault`（浅色 #80FFFFFF = 白 50%）、卡片用
 //! `CardBackgroundFillColorDefault`（#B3FFFFFF = 白 70%）—— 按此取值后配色
 //! 由令牌主导、壁纸只做微弱渗透。
+//!
+//! 沿革补记（2026-12-14，P1）：背板 `MicaAlt` → 裸 `Mica`。Mica Alt 的壁纸着色
+//! 更浓，失焦时回退到 `SolidBackgroundFillColorBaseAlt`（#DADADA），与聚焦态的
+//! 距离比裸 Mica 回退到 `SolidBackgroundFillColorBase`（#F3F3F3）更大 ⇒ 失焦瞬间
+//! 观感跳变更明显。官方把「失焦回退」设计成表达焦点的特性（不对抗），本改动只
+//! 缩小回退前后的距离。代价：壁纸融合感略弱于 Mica Alt。
 
 use windows_reactor::{Color, ResourceOverrides};
 
@@ -48,7 +55,7 @@ pub enum GlassBackdrop {
     Mica,
     /// Mica Alt（壁纸染色更浓，资源管理器同族）。
     MicaAlt,
-    /// 桌面亚克力（`DesktopAcrylicBackdrop` 默认参数；首轮观感，已被 MicaAlt 取代）。
+    /// 桌面亚克力（`DesktopAcrylicBackdrop` 默认参数；首轮观感，已退役）。
     Acrylic,
 }
 
@@ -77,7 +84,12 @@ const OPAQUE: GlassPolicy = GlassPolicy {
 
 /// 开：Mica Alt 背板 + 表面按 alpha 稀释（色相不变）。
 const GLASS: GlassPolicy = GlassPolicy {
-    backdrop: GlassBackdrop::MicaAlt,
+    // 2026-12-14 第四轮（P1）：Mica Alt → 裸 Mica。
+    // Mica Alt 的壁纸着色更浓，失焦回退到 SolidBackgroundFillColorBaseAlt（#DADADA）
+    // 时色差比裸 Mica 回退到 #F3F3F3 更大 —— 用户报「失焦时颜色变化明显」。
+    // 官方把「失焦回退」当作表达焦点的特性（MS Learn《Mica》），我们不对抗它，
+    // 只把回退前后的**距离**缩小：裸 Mica 的基底本身更中性。
+    backdrop: GlassBackdrop::Mica,
     // 2026-12-14 第三轮：对齐微软官方 Fluent 2 材质分层配比。
     // 旧值 31/97/77/36（12%/38%/30%/14%）是 2026-09-30 为「更透」调的，代价是
     // 页面仅 12% 不透明 ⇒ 88% 的颜色由壁纸材质决定，令牌色几乎不起作用，观感
@@ -150,7 +162,8 @@ mod tests {
         assert!(matches!(OPAQUE.backdrop, GlassBackdrop::Mica));
         assert!(OPAQUE.page == 255 && OPAQUE.card == 255);
         assert!(OPAQUE.secondary == 255 && OPAQUE.pane == 255);
-        assert!(matches!(GLASS.backdrop, GlassBackdrop::MicaAlt));
+        // 2026-12-14 P1：开毛玻璃也用裸 Mica（失焦回退色差更小）。
+        assert!(matches!(GLASS.backdrop, GlassBackdrop::Mica));
         assert!(GLASS.card > GLASS.secondary && GLASS.secondary > GLASS.page);
         // 2026-12-14：alpha 对齐官方 Fluent 2 配比（页面 50% / 卡片 70%）。
         // 锚定具体档位，防止有人凭手感把「更透」调回来 —— 那正是本轮修掉的病根。
