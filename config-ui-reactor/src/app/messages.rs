@@ -219,7 +219,6 @@ pub enum Message {
     /// 点选键格 / 缩写条目（复刻 `Key.vue` click；禁用键已在状态层拦住）。
     SelectKey(String),
     /// 键位/缩写页右侧备注汇总折叠 ⇄ 展开（布局优先保证键盘网格完整显示）。
-    ToggleComments,
     /// 导航窗格浮层展开态回写（LeftCompact 模式下汉堡切换；驱动页脚窄轨/完整切换）。
     PaneOverlay(bool),
     /// 选项页「亚克力毛玻璃效果」开关：更新状态并持久化到面板私有偏好文件。

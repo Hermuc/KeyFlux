@@ -36,7 +36,6 @@ impl Shell {
             }
             // 禁用键的判断已在状态层完成，这里再兜一道（复刻 `KeymapEditorCore.SelectKey` 的
             // 空值/禁用键 guard：键盘网格页与未来入口共用该消息）
-            Message::ToggleComments => self.comments_collapsed = !self.comments_collapsed,
             Message::PaneOverlay(open) => self.pane_overlay_open = open,
             Message::AcrylicToggle(value) => self.acrylic_toggle(value),
             Message::SelectKey(hotkey) => self.select_key(hotkey),

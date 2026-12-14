@@ -368,27 +368,16 @@ impl Shell {
         StackPanel::new().spacing(0.0).keyed_children(rows)
     }
 
-    /// 键位/缩写页右侧备注汇总列（可折叠）。
+    /// 键位/缩写页右侧备注汇总列（恒展开，2026-12-14 起移除收起功能）。
     ///
-    /// 展开时**定宽 340**：默认 1200 窗宽下左列（STAR）仍能完整容纳键盘网格
+    /// **定宽 300**：默认 1200 窗宽下左列（STAR）仍能完整容纳键盘网格
     /// （最宽行 ~700px，旧 `[STAR, STAR]` 半窗 ~564px 会横向裁切键格）；
-    /// 折叠时窄轨按钮，左列近乎全宽。点按钮往复切换。
+    /// 用户裁定：备注栏只在需要时看一眼，收起态反而增加一次点击，故彻底去掉切换。
     pub(in crate::app) fn comments_column(
         &self,
-        context: &mut ViewContext<Self>,
+        _context: &mut ViewContext<Self>,
         entries: &[keymap::CommentEntry],
     ) -> View {
-        if self.comments_collapsed {
-            return Border::new()
-                .grid_column(1)
-                .margin(Thickness::new(12.0, 20.0, 8.0, 28.0))
-                .vertical_alignment(VerticalAlignment::Top)
-                .content(
-                    Button::new()
-                        .on_click(context.message(Message::ToggleComments))
-                        .content(TextBlock::new().text("« 备注")),
-                );
-        }
         let comments: View = if entries.is_empty() {
             keymap_view::comment_empty_hint()
         } else {
@@ -396,28 +385,15 @@ impl Shell {
         };
         // ⚠️ 必须用 Grid 行约束而非 StackPanel：StackPanel 给子级无限高度，
         // ScrollViewer 拿不到边界 ⇒ 不滚动、列表底部溢出窗口被裁（2026-09-29 实测）。
+        //
+        // 2026-12-14：原先这里是一个两行 Grid —— 第 0 行放「收起 »」按钮，第 1 行放备注。
+        // 用户裁定彻底去掉收起功能，按钮随之移除；而标题「备注」本来就由
+        // `keymap_view::comment_summary` 自带（i18n 305），所以第 0 行整个删掉，
+        // 不能补一个同名文本（会渲染成两个「备注」）。
         Border::new()
             .grid_column(1)
             .width(300.0)
             .margin(Thickness::new(20.0, 20.0, 4.0, 28.0))
-            .content(
-                Grid::new()
-                    .rows([GridLength::Auto, GridLength::STAR])
-                    .children((
-                        Border::new()
-                            .grid_row(0)
-                            .margin(Thickness::new(0.0, 0.0, 0.0, 4.0))
-                            .content(
-                                Button::new()
-                                    .on_click(context.message(Message::ToggleComments))
-                                    .horizontal_alignment(HorizontalAlignment::Right)
-                                    // 两个状态（收起 » / « 备注）同用默认字号与前景色，
-                                    // 保证点击前后按钮尺寸一致（用户定版 2026-10-03：
-                                    // 此前收起态 12 号小字，比备注态小一圈）
-                                    .content(TextBlock::new().text("收起 »")),
-                            ),
-                        Border::new().grid_row(1).content(comments),
-                    )),
-            )
+            .content(comments)
     }
 }

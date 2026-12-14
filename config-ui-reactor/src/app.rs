@@ -115,8 +115,6 @@ pub struct Shell {
     sa_status: Option<(String, bool)>,
     /// 「添加映射」弹窗草稿（`None` = 关闭）。
     sa_add: Option<SaAddDraft>,
-    /// 键位/缩写页右侧备注汇总是否折叠（默认展开；折叠以优先保证键盘网格完整显示）。
-    comments_collapsed: bool,
     /// 选项页「亚克力毛玻璃效果」状态（持久化于面板私有偏好文件 `data/ui-prefs.json`）。
     acrylic: bool,
     /// 导航窗格是否展开（true = Left 模式带文字并推开内容；false = LeftCompact 图标窄轨）。
@@ -267,7 +265,6 @@ impl Component for Shell {
             sa_delete_confirm: false,
             sa_status: None,
             sa_add: None,
-            comments_collapsed: false,
             acrylic: false,
             pane_overlay_open: true,
             mt_dialog: false,
@@ -341,7 +338,6 @@ impl Component for Shell {
             | RenameCommit
             | RenameCancel
             | RenameFocus
-            | ToggleComments
             | PaneOverlay(..)
             | AcrylicToggle(..)
             | SelectKey(..)
