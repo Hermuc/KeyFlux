@@ -27,6 +27,12 @@ pub fn translate_blocking(cfg: &TranslateConfig, text: &str) -> Result<String, T
 }
 
 /// 发送任意 JSON POST（内置翻译动作复用同一传输层）。
+///
+/// ⚠️ 2026-12-14 起划词翻译改走 [`translate_blocking`]（四家服务的请求构造与
+/// 响应解析统一在 `kf_core::translate`），本函数暂时没有调用者。保留是因为它是
+/// 传输层唯一的「任意 JSON POST」入口，新增需要自定义请求体的动作（如带工具调用的
+/// AI 动作）会直接用上；删掉再写一遍不划算。
+#[allow(dead_code)]
 pub(crate) fn post_json(
     url: &str,
     headers: &[(String, String)],

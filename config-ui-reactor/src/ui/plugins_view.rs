@@ -490,6 +490,10 @@ pub fn market_entry<C: IntoUnitCallback>(
 
 /// 声明式设置行：标签 + 提示 + 编辑器（`char`/`text`/`number`/`file` 用文本框；
 /// `bool` 用开关且并入标签行右侧，无标签时独立成行）。
+///
+/// 编辑器选型（2026-12-14 补 `select`）：`bool` → 开关、`select` → 下拉、
+/// 其余 → 文本框。三种分支互斥，同一时刻只渲染一个。
+#[allow(clippy::too_many_lines)] // 三种编辑器分支 + 标签/提示/范围三块文字，线性铺开比拆函数更好读
 pub fn setting_row<C: IntoPayloadCallback<String>, T: IntoPayloadCallback<bool>>(
     setting: &crate::models::PluginSetting,
     value: &str,
@@ -498,6 +502,9 @@ pub fn setting_row<C: IntoPayloadCallback<String>, T: IntoPayloadCallback<bool>>
     on_toggle: T,
 ) -> View {
     let mut children: Vec<(usize, View)> = Vec::new();
+    // `on_change` 在两条互斥分支里各用一次（select 下拉 / 普通文本框），
+    // 提前转成同一个回调对象，避免 move 冲突。
+    let on_change = on_change.into_payload_callback();
 
     let label = crate::services::plugins::setting_label(setting, english);
     // `bool` 类型（2026-10-01 协议扩展）：渲染成开关，**不是**文本框。
@@ -570,12 +577,40 @@ pub fn setting_row<C: IntoPayloadCallback<String>, T: IntoPayloadCallback<bool>>
     // `bool` 且无标签：开关单独成行（有标签时已并入标签行，见上）
     if let Some(standalone) = switch {
         children.push((children.len(), standalone));
+    } else if crate::services::plugins::is_select(setting) {
+        // `select`（2026-12-14 补）：此前**没有分支**，`select` 会掉进下面的
+        // 文本框分支 —— 用户得手打 `openai`/`baidu` 这种内部值。
+        // 划词翻译的「翻译服务」正是第一个真实消费者，于是补上。
+        //
+        // 回调仍走同一条字符串通道：`ComboBox` 给下标，这里翻成选项的**落盘值**。
+        // 索引与选项表同源（`select_options` / `select_index`），不会错位。
+        let options = crate::services::plugins::select_options(setting, english);
+        let texts: Vec<String> = options.iter().map(|(_, text)| text.clone()).collect();
+        let values: Vec<String> = options.iter().map(|(value, _)| value.clone()).collect();
+        let index = crate::services::plugins::select_index(setting, value);
+        let editor: View = ComboBox::new()
+            .items_source(texts)
+            .selected_index(Some(index))
+            .min_width(280.0)
+            .on_selection_changed(move |picked: Option<usize>| {
+                if let Some(i) = picked
+                    && let Some(landed) = values.get(i)
+                {
+                    // `Callback::call` 返回值标了 `#[must_use]`（框架用它表达
+                    // 「事件是否被消费」），这里不关心 ⇒ 显式丢弃。
+                    let _ = on_change.call(landed.clone());
+                }
+            })
+            .into();
+        children.push((children.len(), editor));
     } else if !is_bool {
         // ⚠️ 0.100.0 的 TextBox 无 `MaxLength`（长度上限由保存前的校验兜底，口径同后端）
         let mut editor = TextBox::new()
             .text(value.to_string())
             .min_width(280.0)
-            .on_text_changed(on_change);
+            .on_text_changed(move |text: String| {
+                let _ = on_change.call(text);
+            });
         // `text` 且声明 `multiline`（2026-10-02 P5）：接受回车 + 换行分隔值
         // （首个消费方 = quick_switch.excludedPrefixes），复用 action_editor 的形态。
         if crate::services::plugins::is_multiline(setting) {
@@ -610,6 +645,23 @@ pub fn setting_row<C: IntoPayloadCallback<String>, T: IntoPayloadCallback<bool>>
 }
 
 /// 一次性操作回显（导入/删除成功提示）：旧版 13 SemiBold terracotta，现走主题强调色（冷蓝）。
+/// 设置分组标题（2026-12-14）。
+///
+/// 声明式设置协议里**没有**分组字段，只能靠声明顺序 + 键名前缀来分节。
+/// 划词翻译有 12 个设置项、横跨四家服务，平铺下来分不清哪几项属于谁 ——
+/// 所以在渲染侧按「键名前缀 → 节标题」插一条视觉分隔。
+///
+/// 没匹配到前缀的设置项原样留在原节里（不丢项、不重排）。
+pub fn setting_group_header(title: &str) -> View {
+    TextBlock::new()
+        .text(title.to_string())
+        .font_size(theme::FONT_BODY)
+        .font_weight(FontWeight::SEMI_BOLD)
+        .foreground(theme::solid(theme::DARK_SLATE))
+        .margin(Thickness::new(0.0, 6.0, 0.0, 8.0))
+        .into()
+}
+
 pub fn status_banner(message: &str) -> View {
     TextBlock::new()
         .text(message.to_string())

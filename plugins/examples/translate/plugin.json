@@ -2,9 +2,9 @@
   "id": "translate",
   "name": "划词翻译",
   "nameEn": "Selection Translate",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "specVersion": 1,
-  "description": "选中任意非中文文本按热键，用 AI 翻译成中文并在面板里显示。支持任何 OpenAI 兼容接口（DeepSeek / Ollama / OneAPI 等）。",
+  "description": "选中任意非中文文本按热键，翻译成中文并在结果窗里显示。支持百度、彩云、有道与任意 OpenAI 兼容接口（DeepSeek / Ollama / OneAPI 等）。",
   "author": "KeyFlux",
   "icon": "icon.svg",
   "entry": {
@@ -20,6 +20,9 @@
   "httpHosts": [
     "api.deepseek.com",
     "api.openai.com",
+    "fanyi-api.baidu.com",
+    "api.interpreter.caiyunai.com",
+    "openapi.youdao.com",
     "127.0.0.1",
     "localhost"
   ],
@@ -36,31 +39,91 @@
   "bundled": true,
   "settings": [
     {
-      "key": "baseUrl",
-      "type": "text",
-      "label": "接口地址",
-      "labelEn": "API base URL",
-      "default": "https://api.deepseek.com/chat/completions",
-      "hint": "任何 OpenAI 兼容的 /chat/completions 地址。本地 Ollama 可填 http://127.0.0.1:11434/v1/chat/completions",
-      "hintEn": "Any OpenAI-compatible /chat/completions endpoint."
+      "key": "provider",
+      "type": "select",
+      "label": "翻译服务",
+      "labelEn": "Provider",
+      "default": "openai",
+      "hint": "选哪家就用哪家的凭据；其余留空即可。",
+      "hintEn": "Only the selected provider is used; leave the others empty.",
+      "options": [
+        { "value": "openai", "label": "AI 翻译（OpenAI 兼容）", "labelEn": "AI (OpenAI-compatible)" },
+        { "value": "baidu", "label": "百度翻译", "labelEn": "Baidu" },
+        { "value": "caiyun", "label": "彩云小译", "labelEn": "Caiyun" },
+        { "value": "youdao", "label": "有道智云", "labelEn": "Youdao" }
+      ]
     },
     {
-      "key": "apiKey",
+      "key": "openaiBaseUrl",
       "type": "text",
-      "label": "API Key",
-      "labelEn": "API key",
+      "label": "AI 接口地址",
+      "labelEn": "AI base URL",
+      "default": "https://api.deepseek.com/v1",
+      "hint": "填到版本根（含 /v1），请求路径自动追加 /chat/completions。本地 Ollama 可填 http://127.0.0.1:11434/v1",
+      "hintEn": "Version root including /v1; /chat/completions is appended automatically."
+    },
+    {
+      "key": "openaiApiKey",
+      "type": "text",
+      "label": "AI API Key",
+      "labelEn": "AI API key",
       "default": "",
       "hint": "本地 Ollama 可留空。",
       "hintEn": "Leave empty for local Ollama."
     },
     {
-      "key": "model",
+      "key": "openaiModel",
       "type": "text",
-      "label": "模型",
-      "labelEn": "Model",
+      "label": "AI 模型",
+      "labelEn": "AI model",
       "default": "deepseek-chat",
       "hint": "如 deepseek-chat / gpt-4o-mini / qwen2.5:7b",
       "hintEn": "e.g. deepseek-chat / gpt-4o-mini / qwen2.5:7b"
+    },
+    {
+      "key": "baiduAppid",
+      "type": "text",
+      "label": "百度 AppID",
+      "labelEn": "Baidu AppID",
+      "default": "",
+      "hint": "百度翻译开放平台的 APP ID。",
+      "hintEn": "App ID from the Baidu Translate open platform."
+    },
+    {
+      "key": "baiduKey",
+      "type": "text",
+      "label": "百度密钥",
+      "labelEn": "Baidu secret key",
+      "default": "",
+      "hint": "百度翻译开放平台的密钥。",
+      "hintEn": "Secret key from the Baidu Translate open platform."
+    },
+    {
+      "key": "caiyunToken",
+      "type": "text",
+      "label": "彩云 Token",
+      "labelEn": "Caiyun token",
+      "default": "",
+      "hint": "彩云小译的 API token。",
+      "hintEn": "API token from Caiyun."
+    },
+    {
+      "key": "youdaoAppKey",
+      "type": "text",
+      "label": "有道 AppKey",
+      "labelEn": "Youdao AppKey",
+      "default": "",
+      "hint": "有道智云的应用 ID。",
+      "hintEn": "App key from Youdao Zhiyun."
+    },
+    {
+      "key": "youdaoAppSecret",
+      "type": "text",
+      "label": "有道 AppSecret",
+      "labelEn": "Youdao AppSecret",
+      "default": "",
+      "hint": "有道智云的应用密钥。",
+      "hintEn": "App secret from Youdao Zhiyun."
     },
     {
       "key": "targetLang",
@@ -68,8 +131,26 @@
       "label": "目标语言",
       "labelEn": "Target language",
       "default": "简体中文",
-      "hint": "直接写语言名，模型按它输出。常用：简体中文 / 繁體中文 / English / 日本語 / 한국어。也可写更具体的，如「文言文」「粤语」「简体中文，保留英文术语」。",
-      "hintEn": "Free-form language name. Common: Simplified Chinese / English / Japanese. Can also be specific, e.g. \"Classical Chinese\" or \"Simplified Chinese, keep English terms\"."
+      "hint": "直接写语言名。常用：简体中文 / 繁體中文 / English / 日本語。AI 服务可按它输出任意语言。",
+      "hintEn": "Free-form language name for AI providers."
+    },
+    {
+      "key": "maxChars",
+      "type": "number",
+      "label": "单次最大字符数",
+      "labelEn": "Max characters per request",
+      "default": "5000",
+      "hint": "超出直接拒绝，不发请求。",
+      "hintEn": "Longer selections are rejected without sending a request."
+    },
+    {
+      "key": "timeoutMs",
+      "type": "number",
+      "label": "超时（毫秒）",
+      "labelEn": "Timeout (ms)",
+      "default": "8000",
+      "hint": "网络请求超时。",
+      "hintEn": "Network request timeout."
     }
   ]
 }

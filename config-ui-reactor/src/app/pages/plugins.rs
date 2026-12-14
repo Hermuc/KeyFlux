@@ -6,6 +6,30 @@
 use super::super::*;
 
 impl Shell {
+    /// 设置项 → 分组标题（`None` = 不单独成节）。
+    /// 设置项 → 分组标题（`None` = 不单独成节）。
+    ///
+    /// 声明式设置协议没有分组字段（`PluginSetting` 只有 key/label/hint/type），
+    /// 所以分组只能从键名前缀推。这里只覆盖划词翻译这一套命名，其它插件的
+    /// 键名不匹配任何前缀 ⇒ 全部归入「无分组」，渲染与改动前完全一致。
+    fn plugin_setting_group(key: &str) -> Option<&'static str> {
+        if key == "provider" {
+            Some("服务选择")
+        } else if key.starts_with("openai") {
+            Some("AI 翻译（OpenAI 兼容）")
+        } else if key.starts_with("baidu") {
+            Some("百度翻译")
+        } else if key.starts_with("caiyun") {
+            Some("彩云小译")
+        } else if key.starts_with("youdao") {
+            Some("有道智云")
+        } else if key == "targetLang" || key == "maxChars" || key == "timeoutMs" {
+            Some("通用")
+        } else {
+            None
+        }
+    }
+
     /// 插件设置的内联展开区（2026-12-14）。
     ///
     /// 只有「`ps_open` 且 `ps_id` 等于本卡 id」时才返回内容，否则 `None`（卡片不展开）。
@@ -24,6 +48,9 @@ impl Shell {
         }
         let english = matches!(i18n::language(), i18n::Lang::En);
         let mut rows: Vec<(usize, View)> = Vec::new();
+        // 当前已插入的分组（`None` = 尚未插过 / 落在无分组区）。
+        // 只在**前缀变化时**插一条标题，同一节内连续排。
+        let mut last_group: Option<&'static str> = None;
         if let Some(error) = &self.ps_error {
             rows.push((
                 rows.len(),
@@ -48,6 +75,16 @@ impl Shell {
             ));
         }
         for (index, (setting, value)) in self.ps_rows.iter().enumerate() {
+            // 分节标题（2026-12-14）：声明式设置协议没有分组字段，按「键名前缀 →
+            // 节标题」在渲染侧插视觉分隔。划词翻译 12 项横跨四家服务，平铺会分不清
+            // 哪几项属于谁。只在**前缀变化时**插一条，同一节内连续排。
+            let group = Self::plugin_setting_group(&setting.key);
+            if group != last_group {
+                if let Some(title) = group {
+                    rows.push((rows.len(), plugins_view::setting_group_header(title)));
+                }
+                last_group = group;
+            }
             rows.push((
                 rows.len(),
                 plugins_view::setting_row(
@@ -179,5 +216,56 @@ impl Shell {
                 .margin(Thickness::new(36.0, 32.0, 36.0, 40.0))
                 .keyed_children(rows),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Shell;
+
+    /// 2026-12-14：设置项按前缀分节，划词翻译的 12 项要落到五节里。
+    ///
+    /// 声明式设置协议没有分组字段，分组靠这条前缀规则推 —— 它错了会让
+    /// 设置项挂到错误的标题下（或该有标题却没有）。
+    #[test]
+    fn translate_settings_group_by_prefix() {
+        let cases = [
+            ("provider", Some("服务选择")),
+            ("openaiBaseUrl", Some("AI 翻译（OpenAI 兼容）")),
+            ("openaiApiKey", Some("AI 翻译（OpenAI 兼容）")),
+            ("openaiModel", Some("AI 翻译（OpenAI 兼容）")),
+            ("baiduAppid", Some("百度翻译")),
+            ("baiduKey", Some("百度翻译")),
+            ("caiyunToken", Some("彩云小译")),
+            ("youdaoAppKey", Some("有道智云")),
+            ("youdaoAppSecret", Some("有道智云")),
+            ("targetLang", Some("通用")),
+            ("maxChars", Some("通用")),
+            ("timeoutMs", Some("通用")),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(
+                Shell::plugin_setting_group(key),
+                expected,
+                "设置项「{key}」的分组不对"
+            );
+        }
+    }
+
+    /// 其它插件的键名不该被误分节（否则它们的设置区会冒出无意义标题）。
+    #[test]
+    fn unrelated_plugin_keys_have_no_group() {
+        for key in [
+            "everythingPath",
+            "triggerKey",
+            "autoShow",
+            "excludedPrefixes",
+        ] {
+            assert_eq!(
+                Shell::plugin_setting_group(key),
+                None,
+                "「{key}」不该有分组标题"
+            );
+        }
     }
 }
