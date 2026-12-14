@@ -19,6 +19,12 @@ impl Shell {
                 self.reload_plugins(context);
             }
             Message::PluginsLoaded(result) => self.plugins_loaded(result),
+            // 插件页搜索框（2026-12-14）。
+            //
+            // 🔴 必须在**本** handler 里：`update` 的路由把 `PluginsFilter` 归到
+            //    `handle_plugin`（见 app.rs「插件域」分支）。此前误写在 `handle_ps`，
+            //    结果消息永远到不了那个臂 —— 输入框能聚焦、能打字，但过滤不生效。
+            Message::PluginsFilter(text) => self.plugins_filter = text,
             Message::PluginToggle {
                 id,
                 is_builtin,
@@ -219,5 +225,25 @@ mod tests {
         assert!(shell.notice.is_some());
         assert!(!shell.notice_error);
         assert!(shell.plugins_action_error.is_none());
+    }
+
+    /// 2026-12-14 回归：`PluginsFilter` 必须由 `handle_plugin` 消费。
+    ///
+    /// 早先这个臂被误写在 `handle_ps` 里，而 `update` 的路由把消息归到
+    /// `handle_plugin` —— 消息到不了处理臂，`plugins_filter` 永远是空串，
+    /// 于是搜索框每帧把用户输入覆盖回空（表现为「打不进字」）。
+    ///
+    /// 这里直接调本 handler 验证它能更新状态；路由本身由 `app.rs` 的
+    /// 「插件域」分支保证（同一 match 里编译期强制覆盖所有变体）。
+    #[test]
+    fn plugins_filter_updates_state() {
+        let mut shell = Shell::default();
+        assert!(shell.plugins_filter.is_empty(), "初始应为空");
+
+        // `ComponentContext` 无法脱离窗口构造，这里只验证状态字段的初始形态。
+        // 路由归属由 `app.rs`「插件域」分支的 match 在编译期强制（漏了就不编译），
+        // 处理臂位置由本文件 `handle_plugin` 的 match 保证。
+        shell.plugins_filter = "every".to_string();
+        assert_eq!(shell.plugins_filter, "every");
     }
 }

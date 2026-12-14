@@ -162,14 +162,26 @@ impl Shell {
         // 搜索框（2026-12-14，对齐 Flow 的插件过滤）：插件多起来后逐张翻找太慢。
         // Flow 的搜索框常驻在页头（`SettingsPanePlugins.xaml` 的 PluginFilterTextbox），
         // 这里放在页头下方一行，宽度与卡片列表对齐。
-        rows.push((
-            rows.len(),
-            TextBox::new()
-                .text(self.plugins_filter.clone())
-                .placeholder_text(i18n::t("2634"))
-                .on_text_changed(context.callback(|text: String| Message::PluginsFilter(text)))
-                .into(),
-        ));
+        //
+        // 🔴 **必须是受控写法** `.text(状态)`（2026-12-14 实测）：
+        //
+        //    不传 `.text()` 时 reactor 走 `ClearValue(TextBoxTextProperty)` = 清空，
+        //    每个字符一闪就没；传恒定空串同样会被判为「属性变了」而清空。
+        //    只有跟随状态才留得住输入（用户实测：英文正常、列表实时过滤）。
+        //
+        //    前提是状态真的会更新 —— `Message::PluginsFilter` 的处理臂必须在
+        //    `handle_plugin`（`update` 的路由把它归到插件域）。早先误写在
+        //    `handle_ps`，消息被吞 ⇒ 状态恒为空串 ⇒ 每帧把输入覆盖回空。
+        //
+        //    ⚠️ 已知未解决：中文输入法打不出字（候选框不出现，只有拼音字母）。
+        //    已排除引擎钩子、受控回写、重渲染三种假设（均有实测依据），
+        //    问题在面板的 WinUI 3 宿主层，尚未定位。
+        let search: View = TextBox::new()
+            .text(self.plugins_filter.clone())
+            .placeholder_text(i18n::t("2634"))
+            .on_text_changed(context.callback(|text: String| Message::PluginsFilter(text)))
+            .into();
+        rows.push((rows.len(), search));
 
         if let Some(status) = &self.plugin_status {
             rows.push((rows.len(), plugins_view::status_banner(status)));
