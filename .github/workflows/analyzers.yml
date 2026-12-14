@@ -1,0 +1,315 @@
+name: analyzers
+
+# 代码风格/静态闸门 —— 风格漂移与契约回归。
+#
+# 为什么**独立于 release.yml** (2026-09-16 建):
+#   风格问题不该拦住发布 —— 本 workflow 只在 push / PR 上给红灯, 打 tag 出包不受影响。
+#   对应地, release.yml 保持原样未动。
+#
+# 历史: 2026-09-16~09-27 期间是 .NET (config-ui-avalonia + KeyFlux.Settings.Tests) 的
+#   dotnet format 闸门; 2026-09-28 Avalonia 客户端退役, 改为 Rust 侧三道闸门
+#   (fmt --check / clippy -D warnings / cargo test), 与 Makefile 的 buildClientReactor
+#   严格一致 —— 本地 `make analyzers` 复现前两道, `make buildClientReactor` 复现全部。
+#   旧 C# 单测的契约覆盖已迁移为 config-ui-reactor 的 cargo 单测 (models/services)。
+#
+# 2026-09-30 审计补口 (P1「防流程腐化」):
+#   - reactor-gates 不再内联 cargo 序列, 改为调用 tools/cargo-gates.ps1 (单一真源),
+#     否则「闸门在本地与 CI 各写一份」必然漂移;
+#   - 新增 lint / check-texttypes / api-parity 三个 job —— 这三个 make 目标此前在 CI
+#     零引用: 其中 api-parity 是唯一同时覆盖「Go 基线漂移」与「Go/Rust 双实现分叉」的闸门,
+#     躺在仓库里没人跑 (Makefile 里也刚补上同名目标)。
+# 2026-10-06 Go 后端退役: parity-gate / api-parity 的 Go 构建腿 (setup-go + go build)
+#   删除, settings.exe 统一由 cargo 产出 (config-ui-reactor bin 目标); api-parity 收敛为
+#   "Rust 实现 vs Go 时代冻结基线" 的单实现口径。
+#
+# 注: 本 workflow 假定 runner 自带 GNU make (windows-latest 镜像的 Build Tools 含 make),
+#   lint / check-texttypes / api-parity job 直接复用 Makefile 目标, 避免把配方抄第二份。
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  # 两个 Rust crate (config-ui-reactor + command-input) 三道闸门。
+  # 说明: build.rs 的 windows_reactor_setup 在构建期会拉取 pinned Windows App Runtime
+  #   (NuGet 缓存), GitHub 托管机自带网络与 MSVC, 无需额外准备。
+  #   cargo-gates.ps1 自己切到 -Project 指定的 crate 目录, 故不需要 defaults.working-directory。
+  #   刻意**不传** -EnvScript: config-ui-reactor/env.ps1 钉的是本机的 MSVC/SDK 路径,
+  #   在 runner 上找不到会直接 throw (runner 的 cargo/rustc 本来就在 PATH 上)。
+  reactor-gates:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Rust toolchain (channel = stable, per rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            config-ui-reactor/target
+            command-input/target
+            devtools/target
+            kf-core/target
+            kf-engine/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('config-ui-reactor/Cargo.lock', 'command-input/Cargo.lock', 'devtools/Cargo.lock', 'kf-core/Cargo.lock', 'kf-engine/Cargo.lock', 'launcher/Cargo.lock') }}
+
+      - name: 'Cargo gates (fmt + clippy + test) -- config-ui-reactor (single source: tools/cargo-gates.ps1)'
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1
+
+      # command-input 此前**零闸门**（cargo-gates 硬编码 config-ui-reactor）：它装着全部
+      # Win32 unsafe 并产出正式发布的 bin/KeyFlux-CommandInput.exe，却从不被 fmt/clippy 检查
+      # （2026-10-09 补齐）。同一脚本、同一序列，仅换 -Project。
+      - name: 'Cargo gates (fmt + clippy + test) -- command-input (same single source)'
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project command-input
+
+      # devtools = 原 tools/*.py 脚本的 Rust 移植（2026-10-08）；同口径纳入 fmt/clippy/test 闸门。
+      - name: 'Cargo gates (fmt + clippy + test) -- devtools (same single source)'
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project devtools
+
+      # 2026-11-29 审计 BD-02: kf-core + kf-engine 装着全部钩子/执行/插件代码，
+      # 却**从不**跑 fmt/clippy/test —— make check 全绿不代表引擎能编译。
+      # 同一脚本、同一序列，仅换 -Project（与 command-input 补齐时同款理由）。
+      - name: 'Cargo gates (fmt + clippy + test) -- kf-core (same single source)'
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project kf-core
+
+      - name: 'Cargo gates (fmt + clippy + test) -- kf-engine (same single source)'
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project kf-engine
+
+      # launcher = 用户双击的入口 KeyFlux.exe。它虽小（一个 schtasks 调用），
+      # 但**是用户唯一的启动路径** —— 编译不过等于程序打不开。
+      # 2026-11-30 接入：此前它在仓库里没有构建目标，也没有任何门禁。
+      - name: 'Cargo gates (fmt + clippy + test) -- launcher (same single source)'
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project launcher
+
+  # 标识符冲突静态闸门 = `make lint`。
+  #   AHK 大小写不敏感, 「局部变量遮蔽同名函数」是纯运行时崩溃, /Validate 查不出;
+  #   扫描 bin/lib 下全部 AHK 源, 有 ERROR 即非零退出。
+  lint:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      # make lint 现走独立轻量 crate devtools/（原 tools/lint_ident.py 的 Rust 移植）⇒
+      # 本 job 需自带 Rust 工具链（此前依赖 runner 内置 Python，零 setup）。
+      - name: Setup Rust toolchain (channel = stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry & devtools target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            devtools/target
+          key: devtools-${{ runner.os }}-${{ hashFiles('devtools/Cargo.lock') }}
+
+      - name: make lint
+        run: make lint
+
+  # 内置文本特征三端一致性闸门 = `make check-texttypes`。
+  #   Go 注册表 ⇄ AHK TextFeatureSpecs ⇄ 共享向量 (值/大小写/正则/顺序 + 运行时逐字提取)。
+  check-texttypes:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      # 同 lint：make check-texttypes 现走 devtools crate（原 tools/texttype_conformance.py）。
+      - name: Setup Rust toolchain (channel = stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry & devtools target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            devtools/target
+          key: devtools-${{ runner.os }}-${{ hashFiles('devtools/Cargo.lock') }}
+
+      - name: make check-texttypes
+        run: make check-texttypes
+
+  # 生成端差分对账 (P0, docs/plan-rust-migration.md §4)。
+  #   用当前构建的 settings.exe (Rust —— 2026-10-06 Go 后端退役后唯一实现) 复现
+  #   tools/parity/reference 的逐字节基线 (录制自 Go 版, 现为冻结契约):
+  #   生成规则改动未重新录制 reference 即红。
+  parity-gate:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Rust toolchain (channel = stable, per rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            config-ui-reactor/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('config-ui-reactor/Cargo.lock') }}
+
+      # 注: 此处刻意**不传** -Version —— parity 的对账物是 DumpPlan / GenerateAHK 产物，
+      # 不含 GET /config 的 keyfluxVersion 字段（那是 api-parity 的对账物），故与版本无关
+      # （api-parity job 则必须带 -Version，见该 job 段注释）。2026-10-08 批 P 复核澄清，
+      # 防止将来被误判为「缺版本注入的确定性缺陷」。
+      - name: 'Build settings.exe (cargo gates + release)'
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Release
+
+      # 消费方按**文件名**调用 bin\settings.exe (对账脚本缺省亦然), 先按名落位
+      - name: Stage settings.exe to bin/ (by-name contract)
+        shell: pwsh
+        run: |
+          Copy-Item "config-ui-reactor/target/release/settings.exe" "bin/settings.exe" -Force
+          if (!(Test-Path "bin/settings.exe")) { Write-Error "missing bin/settings.exe"; exit 1 }
+
+      - name: Parity gate (reference reproduction)
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File ./tools/parity/run_parity.ps1
+
+  # API 级差分对账 (P0/P1) —— 唯一覆盖「基线漂移 vs 实现分叉」的闸门。
+  #   2026-10-06 Go 后端退役后收敛为单实现口径: 用 Rust settings.exe 对
+  #   tools/api-parity/reference (录制自 Go 版的冻结契约快照) 做 -Check;
+  #   脚本口径: 候选 exe 未实现的端点记 MISSING_ENDPOINT (不算工具失败), 字节不一致记
+  #   MISMATCH (exit 1)。
+  #   ⚠️ settings.exe 必须带 KEYFLUX_VERSION 构建 (option_env! 注入), 否则 GET /config 的
+  #      keyfluxVersion 字段与基线不同字节 ⇒ step 2 会因版本串不同报 MISMATCH —— 那是
+  #      构建口径问题, 不是实现分叉。
+  api-parity:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+
+      - name: Setup Rust toolchain (channel = stable, per rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache cargo registry & target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            config-ui-reactor/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('config-ui-reactor/Cargo.lock') }}
+
+      - name: 'Read version (single source: Makefile)'
+        id: ver
+        shell: bash
+        run: |
+          VERSION="$(sed -n 's/^version[[:space:]]*=[[:space:]]*//p' Makefile | head -1)"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "KeyFlux version from Makefile: ${VERSION}"
+
+      - name: 'Build settings.exe (cargo gates + release, version via option_env!)'
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Release -Version ${{ steps.ver.outputs.version }}
+
+      # 沙箱源树: bin/behaviors 与 data/config.json 已入库; bin/templates 由
+      # sync-templates 产出 (2026-10-06 Go buildServer 退役后的等价目标);
+      # data/plugins 是忽略项 (部署/启动产物), 这里用官方示例插件补齐, 否则 GET /api/plugins
+      # 会因「少一个内置插件」在 step 5 报 MISMATCH。
+      - name: Sync templates
+        run: make sync-templates
+
+      - name: Stage plugin examples for the sandbox
+        shell: bash  # `cp -r src/. dst` 是 POSIX 语义; Windows runner 缺省 shell 是
+                     # pwsh, Copy-Item 对结尾的 `/.` 解析为空拷贝 (CI 实测 data/plugins
+                     # 落空 -> GET /api/plugins 19/23 假红)。
+        run: |
+          mkdir -p data/plugins
+          cp -r plugins/examples/. data/plugins/
+          ls data/plugins
+
+      - name: API parity vs settings.exe (frozen Go-era baseline)
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/api-parity/run_api_parity.ps1 -Check -Exe config-ui-reactor/target/release/settings.exe
+  # 断链护栏一: 「全仓 make 目标可解析」冒烟 (2026-10-07 加)。
+  #   背景: `check-hooks` 目标的说明行曾漏了行首 `#`, 被 make 当成前置依赖 ⇒
+  #   `make check-hooks` / `make check` / `make deploy` 静默停摆 5 天, 而本 workflow
+  #   从不调用这些目标 ⇒ 断链在 CI 完全隐形。`-n` 只解析不执行, 成本极低,
+  #   却能一次性兜住所有「目标名/依赖拼写」类断链。
+  make-parse:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - name: 'make -n check (parse every prerequisite, no side effects)'
+        run: make -n check
+
+  # 2026-12-01: check-hooks job 已删除。
+  #   它跑 `make check-hooks` → `bin/AutoHotkey64.exe tools/command_input_hooks_test.ahk`，
+  #   守的是 AHK 特有的「obj.Method 不绑定 this」缺陷。AHK 引擎退场后
+  #   该目标、探针、解释器三者都已删除，故 job 必须一并移除。
+  #   断链护栏仍有 make-parse：它 `make -n check` 只解析不执行，
+  #   能兜住「目标名/依赖拼写」类断链 —— 正是当初加这两个 job 的初衷。
+  # 断链护栏三: 「官方插件两树镜像」闸门 (2026-10-07 加)。
+  #   plugins/examples 与 data/plugins 必须逐字节一致: 前者是规范源 (sync-plugins / CI 沙箱 /
+  #   cargo 生成器测试都读它), 后者被 .gitignore 反选放行、是发布打包 (copyFiles / release.yml
+  #   的 `cp -r data`) 的唯一来源 —— 两树历史上曾静默分叉。为何不整树去重见 Makefile 目标注释。
+  check-plugins-mirror:
+    runs-on: windows-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v5
+      - name: 'make check-plugins-mirror (bundled plugin trees must be byte-identical)'
+        run: make check-plugins-mirror
+  # 断链护栏四: 第三方随包内容「勿改」hash 门禁 = `make check-vendor` (2026-10-08, 报告 #13)。
+  #   Monitor.ahk / AHK 运行时 / 小工具 / windows-reactor fork 逐个 SHA256 对账 —— 防"好人误修正"
+  #   上游(拼写、看似死代码的分支、格式)。清单与理由 = vendor/README.md;
+  #   有意变更后须 `devtools check-vendor-hashes -Write` 重录并在提交里说明。
+  vendor-hashes:
+    runs-on: windows-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5
+
+      # make check-vendor 现走 devtools crate（原 tools/check-vendor-hashes.ps1）⇒ 需自带 Rust。
+      - name: Setup Rust toolchain (channel = stable)
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo registry & devtools target
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            devtools/target
+          key: devtools-${{ runner.os }}-${{ hashFiles('devtools/Cargo.lock') }}
+
+      - name: 'make check-vendor (vendored third-party content unchanged)'
+        run: make check-vendor
+
+      # check-vendor 只说「树变了」，这个说「哪个补丁文件变了」。
+      # PATCHES.md:8-10 自述补丁对编译器/测试/CI 全都不可见 ⇒ 丢了不会有任何信号。
+      # 2026-11-30 接入：此前该脚本存在但没有任何门禁调用它。
+      - name: 'make check-vendor-patch (the 8 patched files are intact)'
+        run: make check-vendor-patch

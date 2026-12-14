@@ -1,0 +1,2 @@
+# Rust 构建产物不入库（与 kf-core/.gitignore 等同一约定）
+/target

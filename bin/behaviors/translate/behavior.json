@@ -1,0 +1,18 @@
+{
+  "id": "translate",
+  "name": "翻译成中文",
+  "nameEn": "Translate to Chinese",
+  "version": "1.0.0",
+  "specVersion": 1,
+  "description": "把选中的非中文文本翻译成中文，贴鼠标小窗显示译文；中文与纯符号不翻译",
+  "appliesTo": [
+    {
+      "type": "textType",
+      "value": "plain"
+    }
+  ],
+  "entry": {
+    "kind": "builtin",
+    "action": "translate"
+  }
+}

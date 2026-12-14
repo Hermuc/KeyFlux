@@ -1,0 +1,23 @@
+# KeyFlux 启动器 —— 用户双击的入口。
+#
+# 职责单一：调 `schtasks /run /tn KeyFlux`，让计划任务以最高权限拉起 kf-engine。
+#
+# 为什么不做成「直接 spawn kf-engine」：
+#   引擎要装 WH_KEYBOARD_LL，必须管理员权限。普通进程 spawn 出来的子进程
+#   继承同样的令牌，装钩子会被 UIPI 拒绝。计划任务配了 RunLevel=HighestAvailable，
+#   由它拉起才能拿到高完整性令牌。
+
+[package]
+name = "keyflux-launcher"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.98"
+description = "KeyFlux launcher - starts the engine through its scheduled task"
+license = "GPL-3.0-only"
+publish = false
+
+[[bin]]
+name = "KeyFlux"
+path = "src/main.rs"
+
+[dependencies]

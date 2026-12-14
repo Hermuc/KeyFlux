@@ -1,0 +1,73 @@
+# kf-engine —— KeyFlux Rust 引擎（阶段 2：影子记录器 + 受控执行）。
+
+[package]
+name = "kf-engine"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.98"
+description = "KeyFlux Rust engine - shadow recorder and controlled executor"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+kf-core = { path = "../kf-core" }
+serde_json = "1.0"
+# 划词翻译的 HTTP 客户端。与 config-ui-reactor 同版本、同 platform-verifier
+# （走系统证书库：内置 webpki-roots 在代理/企业根证书环境下会 UnknownIssuer）。
+ureq = { version = "3.4.2", features = ["platform-verifier"] }
+
+# Lua 插件运行时（设计文档 DESIGN-LUA-PLUGIN.md）。
+#   lua54   —— 5.4 而非 5.1/LuaJIT：mlua 对 5.4 支持最完整，且 5.1 的
+#              setfenv 语义与 mlua 的沙箱设计不匹配。
+#   vendored —— 随包编译 Lua 源码，不依赖系统已装 Lua；便携分发必需。
+# 实测（2026-11-30）：release exe 1,798,144 B → 见 docs/DESIGN-LUA-PLUGIN.md
+#   的 M0 记录。体积与延迟指标以本仓实测为准，不用交接文档的转引值。
+mlua = { version = "0.12", features = ["lua54", "vendored"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Gdi",
+    # DWM：窗口圆角（DWMWA_WINDOW_CORNER_PREFERENCE）。
+    # 🔴 必须用 DWM 而不是 SetWindowRgn/WS_EX_LAYERED —— 微软文档明确这两类窗口
+    #    "cannot ever be rounded"（apply-rounded-corners，Windows apps 文档）。
+    "Win32_Graphics_Dwm",
+    # GDI+：剪贴板卡片的抗锯齿圆角（GDI 的 Region 是二值的，边缘有锯齿）
+    "Win32_Graphics_GdiPlus",
+    # WIC：文件预览的图片解码（previewwin/content.rs）。
+    # 2026-12-05 U2 spike 实测可用：CreateDecoderFromFilename →
+    # CreateFormatConverter(32bppPBGRA) → CopyPixels，产出预乘 BGRA 可直接上屏。
+    "Win32_Graphics_Imaging",
+    "Win32_Media_Audio",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Variant",
+    # QS-02：Shell.Application 枚举要 VARIANT / DISPPARAMS / IDispatch::Invoke。
+    # 这几个类型在 windows crate 里被 Win32_System_Ole 门控（见 Variant/mod.rs:742）。
+    "Win32_System_Ole",
+    "Win32_Security",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Power",
+    # 选中动作的 open_path 分支要读 LastKey 并启动 regedit（sahandlers.rs）。
+    "Win32_System_Registry",
+    "Win32_System_Shutdown",
+  # MultiByteToWideChar：地址栏 ANSI 文本按系统代码页解码（中文路径必需）
+  "Win32_Globalization",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    # 本地时区偏移（日界分组用）：GetTimeZoneInformation 在 System::Time 下。
+    # 只是打开已有依赖的 feature，不新增 crate。
+    "Win32_System_Time",
+    # SetThreadDpiAwarenessContext：对齐 AHK 的 per-monitor DPI 感知（KeyFlux.ahk:35）
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    # IInitializeWithFile：系统预览处理器按文件初始化（自建预览窗用，
+    # 见 previewwin/handler.rs）。只是打开已有依赖的 feature，不新增 crate。
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }

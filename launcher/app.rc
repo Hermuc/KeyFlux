@@ -1,0 +1,36 @@
+// KeyFlux launcher - Windows resource script.
+//
+// Two jobs: embed the icon and write version info.
+//
+// RULES (learned the hard way):
+//   1. ASCII ONLY. Writing UTF-8 Chinese makes rc.exe decode it as the
+//      system code page (GBK) and the strings come out as mojibake.
+//   2. CRLF line endings. LF-only files hit RC1004 'unexpected end of file'.
+
+1 ICON "keyflux.ico"
+
+1 VERSIONINFO
+FILEVERSION 0,1,0,0
+PRODUCTVERSION 0,1,0,0
+FILEOS 0x40004L
+FILETYPE 0x1L
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "CompanyName",      "KeyFlux\0"
+            VALUE "FileDescription",  "KeyFlux Launcher\0"
+            VALUE "FileVersion",      "0.1.0.0\0"
+            VALUE "InternalName",     "KeyFlux\0"
+            VALUE "OriginalFilename", "KeyFlux.exe\0"
+            VALUE "ProductName",      "KeyFlux\0"
+            VALUE "ProductVersion",   "0.1.0.0\0"
+            VALUE "LegalCopyright",   "GPL-3.0-only\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

@@ -1,0 +1,19 @@
+{{/* 本模板的键名顺序与 else 兜底字面量必须与以下三处逐字段一致, 改动任一处须同步其余各处: command-input/src/skin.rs (Skin 字段序 + apply 臂 + DEFAULT)、config-ui-reactor/src/models/config.rs (CommandInputSkin wire 序)、config-ui-reactor/src/generator/config.rs (default_command_input_skin)。守护 = config-ui-reactor/tests/skin_contract.rs 的跨 crate 契约测试 (2026-10-08 建立; 原 Go 侧 internal/script/skin_defaults_test.go 已随 Go 后端退役, 见 36ccb83)。注: Rust settings.exe 按模板**文件名**分派到硬编码渲染器 (generator/template.rs), 不再解析本文件内容, 故此处仅作规格文档; 模板真源 = 仓库根 templates/ (make sync-templates 单向复制到 bin/templates)。 */}}
+backgroundColor         = {{ if .Options.CommandInputSkin.BackgroundColor       }}{{ .Options.CommandInputSkin.BackgroundColor       }}{{ else }}#FFFFFF{{ end }}
+backgroundOpacity       = {{ if .Options.CommandInputSkin.BackgroundOpacity     }}{{ .Options.CommandInputSkin.BackgroundOpacity     }}{{ else }}0.9{{ end }}
+borderWidth             = {{ if .Options.CommandInputSkin.BorderWidth           }}{{ .Options.CommandInputSkin.BorderWidth           }}{{ else }}3{{ end }}
+borderColor             = {{ if .Options.CommandInputSkin.BorderColor           }}{{ .Options.CommandInputSkin.BorderColor           }}{{ else }}#FFFFFF{{ end }}
+borderOpacity           = {{ if .Options.CommandInputSkin.BorderOpacity         }}{{ .Options.CommandInputSkin.BorderOpacity         }}{{ else }}1.0{{ end }}
+borderRadius            = {{ if .Options.CommandInputSkin.BorderRadius          }}{{ .Options.CommandInputSkin.BorderRadius          }}{{ else }}10{{ end }}
+cornerColor             = {{ if .Options.CommandInputSkin.CornerColor           }}{{ .Options.CommandInputSkin.CornerColor           }}{{ else }}#000000{{ end }}
+cornerOpacity           = {{ if .Options.CommandInputSkin.CornerOpacity         }}{{ .Options.CommandInputSkin.CornerOpacity         }}{{ else }}0.0{{ end }}
+gridlineColor           = {{ if .Options.CommandInputSkin.GridlineColor         }}{{ .Options.CommandInputSkin.GridlineColor         }}{{ else }}#2843AD{{ end }}
+gridlineOpacity         = {{ if .Options.CommandInputSkin.GridlineOpacity       }}{{ .Options.CommandInputSkin.GridlineOpacity       }}{{ else }}0.04{{ end }}
+keyColor                = {{ if .Options.CommandInputSkin.KeyColor              }}{{ .Options.CommandInputSkin.KeyColor              }}{{ else }}#000000{{ end }}
+keyOpacity              = {{ if .Options.CommandInputSkin.KeyOpacity            }}{{ .Options.CommandInputSkin.KeyOpacity            }}{{ else }}1.0{{ end }}
+hideAnimationDuration   = {{ if .Options.CommandInputSkin.HideAnimationDuration }}{{ .Options.CommandInputSkin.HideAnimationDuration }}{{ else }}0.34{{ end }}
+windowYPos              = {{ if .Options.CommandInputSkin.WindowYPos            }}{{ .Options.CommandInputSkin.WindowYPos            }}{{ else }}0.25{{ end }}
+windowWidth             = {{ if .Options.CommandInputSkin.WindowWidth           }}{{ .Options.CommandInputSkin.WindowWidth           }}{{ else }}700{{ end }}
+windowShadowColor       = {{ if .Options.CommandInputSkin.WindowShadowColor     }}{{ .Options.CommandInputSkin.WindowShadowColor     }}{{ else }}#000000{{ end }}
+windowShadowOpacity     = {{ if .Options.CommandInputSkin.WindowShadowOpacity   }}{{ .Options.CommandInputSkin.WindowShadowOpacity   }}{{ else }}0.5{{ end }}
+windowShadowSize        = {{ if .Options.CommandInputSkin.WindowShadowSize      }}{{ .Options.CommandInputSkin.WindowShadowSize      }}{{ else }}3.0{{ end }}

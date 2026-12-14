@@ -1,0 +1,19 @@
+{
+  "id": "syscmd",
+  "name": "系统命令",
+  "nameEn": "System Commands",
+  "version": "1.0.0",
+  "specVersion": 1,
+  "description": "输入 > 加短名快速打开常用系统程序（cmd / powershell / 任务管理器 / 控制面板等），如 >cmd。",
+  "author": "KeyFlux",
+  "entry": {
+    "kind": "lua",
+    "file": "main.lua"
+  },
+  "permissions": [
+    "run"
+  ],
+  "actionKeywords": [">"],
+  "bundled": true,
+  "settings": []
+}

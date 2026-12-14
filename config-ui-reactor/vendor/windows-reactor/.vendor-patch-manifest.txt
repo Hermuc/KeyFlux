@@ -1,0 +1,24 @@
+# windows-reactor 补丁文件基线
+#
+# 用途：PATCHES.md 第三节列出的 8 个补丁文件，任何改动/丢失都应被 check-vendor-patch 发现。
+#
+# 为什么需要：PATCHES.md:8-10 自述「补丁对编译器、测试、CI 全都是不可见的
+# （依赖 crate 会被 --cap-lints allow，且没有任何闸门比对上游）」——
+# 补丁丢了或被覆盖了不会有任何提示。本基线补上「防意外改动」这一层。
+#
+# ⚠️ 这只是「防意外改动」，不是「与上游的真差异」。后者仍需按 PATCHES.md
+#    第五节脚本拉上游 tarball 比对。
+#
+# 路径口径：相对 vendor 根。（PATCHES.md 里混用了「相对 vendor 根」与「相对 src」
+# 两种写法，例如 P4 写 `src/generated.rs` 而 P2 写 `native/winui/generated.rs`。）
+#
+# 更新时机：PATCHES.md 第三节有变动时同步重录。
+
+bb984edc6d99188c3d1ea89cc41a2ebabbf108b80e34c682127e4f5cbe1e7204  src/native/winui/app_shim.rs
+220a9c251cb2b038a23045fc31389c86b3018ea8ed4bc5078c080c88061e20b3  src/native/winui/bindings.rs
+00875d6943bd81f2eaa1867eb59924f1fbc8645f334f29c890a82d9bd43425a2  src/native/winui/generated.rs
+d9d58c499d1197027d97f7cfcceef8f3433dbc75ca87fa8ade762b516ad73b25  src/native/winui/content_dialog.rs
+dd3cf3d17bcbad35b806a2591c451a7f17b883752f1fee40b6787fdd87ca1092  src/native/winui/mod.rs
+c10019d53f9d8e57bcce19ae7d4a1e638e17dffa34893e3e2810187828d48b91  src/generated.rs
+53feab6b226dd39430479edc0721d32cabb5bb1a921855d226511ac76b520629  src/app.rs
+5772250673f9b1aaaca1bb1e1fd1c771f2e62c7ecc7df457f4e2f04c068bfdeb  src/element.rs
