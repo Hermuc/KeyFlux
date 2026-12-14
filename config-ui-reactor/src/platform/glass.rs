@@ -27,6 +27,15 @@
 //! `DesktopAcrylicController`，经 `backdrop_shim.rs`），因黑字在暗背景上可读性
 //! 代价过大，按用户裁定**整体回退**到本 Mica Alt 版（vendor 补丁已撤销；该路线
 //! 的技术结论见 memory-export 五.9，需要时可在 glass.rs 单点恢复）。
+//!
+//! 沿革补记（2026-12-14）：alpha 从 31/97/77/36（12%/38%/30%/14%）上调到
+//! 128/178/150/128（50%/70%/59%/50%），对齐微软官方 Fluent 2 的材质分层配比。
+//! 病根：页面仅 12% 不透明 ⇒ 88% 的颜色由壁纸材质决定，令牌色几乎不起作用，
+//! 观感随壁纸漂移（用户两轮反馈「颜色发黄/发脏」「失焦变色明显」）。官方规范
+//! （MS Learn《Mica》App layering 节）规定 Mica 只做**基底**，内容层用
+//! `LayerFillColorDefault`（浅色 #80FFFFFF = 白 50%）、卡片用
+//! `CardBackgroundFillColorDefault`（#B3FFFFFF = 白 70%）—— 按此取值后配色
+//! 由令牌主导、壁纸只做微弱渗透。
 
 use windows_reactor::{Color, ResourceOverrides};
 
@@ -69,10 +78,17 @@ const OPAQUE: GlassPolicy = GlassPolicy {
 /// 开：Mica Alt 背板 + 表面按 alpha 稀释（色相不变）。
 const GLASS: GlassPolicy = GlassPolicy {
     backdrop: GlassBackdrop::MicaAlt,
-    page: 31,      // ~12%：材质透出最明显
-    card: 97,      // ~38%：正文可读性兜底
-    secondary: 77, // ~30%
-    pane: 36,      // ~14% 白：保留层次又高度透光
+    // 2026-12-14 第三轮：对齐微软官方 Fluent 2 材质分层配比。
+    // 旧值 31/97/77/36（12%/38%/30%/14%）是 2026-09-30 为「更透」调的，代价是
+    // 页面仅 12% 不透明 ⇒ 88% 的颜色由壁纸材质决定，令牌色几乎不起作用，观感
+    // 随壁纸漂移（用户反馈「脏脏的」）。官方两层结构规定 Mica 只做基底，内容层
+    // 用 `LayerFillColorDefault`（浅色 #80FFFFFF = 白 50%）、卡片用
+    // `CardBackgroundFillColorDefault`（#B3FFFFFF = 白 70%）—— 见
+    // https://learn.microsoft.com/windows/apps/design/style/mica 的 App layering 节。
+    page: 128,      // 50%：对齐 LayerFillColorDefault
+    card: 178,      // 70%：对齐 CardBackgroundFillColorDefault（承载正文）
+    secondary: 150, // 59%：介于页面与卡片之间，保层次
+    pane: 128,      // 50%：侧栏与内容层同档
 };
 
 // 进程级开关（渲染路径每帧读，故用无锁原子而非 Mutex）。
@@ -136,7 +152,20 @@ mod tests {
         assert!(OPAQUE.secondary == 255 && OPAQUE.pane == 255);
         assert!(matches!(GLASS.backdrop, GlassBackdrop::MicaAlt));
         assert!(GLASS.card > GLASS.secondary && GLASS.secondary > GLASS.page);
-        assert!(GLASS.card < 128 && GLASS.page < 64);
+        // 2026-12-14：alpha 对齐官方 Fluent 2 配比（页面 50% / 卡片 70%）。
+        // 锚定具体档位，防止有人凭手感把「更透」调回来 —— 那正是本轮修掉的病根。
+        assert!(
+            GLASS.page == 128,
+            "page 必须对齐 LayerFillColorDefault 的 50%"
+        );
+        assert!(
+            GLASS.card == 178,
+            "card 必须对齐 CardBackgroundFillColorDefault 的 70%"
+        );
+        assert!(
+            GLASS.card >= 128,
+            "卡片不透明度不得低于页面层，否则正文可读性无兜底"
+        );
     };
 
     /// 开关改变表面 alpha；该用例触碰进程级开关 ⇒ 全仓唯一触碰点
