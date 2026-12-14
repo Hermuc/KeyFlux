@@ -198,7 +198,17 @@ fn toggle_block<T: IntoPayloadCallback<bool>, D: IntoUnitCallback>(
 }
 
 /// 插件卡（由 `title_row` / `info_block` / `toggle_block` 三块组装）。
-fn assemble_card(card: &PluginCard, english: bool, icon: View, info: View, toggles: View) -> View {
+///
+/// `expanded` = 展开区（`None` = 不展开）：传了就渲染在卡片内部下方，与 Flow
+/// Launcher 的 `Expander.Content` 同位。
+fn assemble_card(
+    card: &PluginCard,
+    english: bool,
+    icon: View,
+    info: View,
+    toggles: View,
+    expanded: Option<View>,
+) -> View {
     let title = title_row(card, english);
     let header: View = Grid::new()
         .columns([GridLength::STAR, GridLength::Auto])
@@ -224,6 +234,35 @@ fn assemble_card(card: &PluginCard, english: bool, icon: View, info: View, toggl
             Border::new().grid_column(1).grid_row(1).content(info),
         ));
 
+    // 展开区：在卡片内部、body 之下，用一条分隔线隔开（Flow Launcher 也是
+    // `BorderThickness="0 1 0 0"` 的顶部分隔线 + 独立底色）。
+    // 展开区：在卡片内部、body 之下，用一条分隔线隔开（Flow Launcher 也是
+    // `BorderThickness="0 1 0 0"` 的顶部分隔线 + 独立底色）。
+    //
+    // 🔴 结构必须**恒定**（2026-12-14，用户报「展开/收起时图标和开关闪一下」）：
+    //    早先写成 `None => body` / `Some => StackPanel[body, 展开区]` —— 两种状态
+    //    下 `inner` 的控件类型不同，reactor 会判定整棵子树换了，于是重建卡片：
+    //    图标重新解码、开关重新初始化，视觉上就是闪一下。
+    //    现在恒定是 `StackPanel[body, 分隔线[内容]]`，展开/收起只改**最内层内容**
+    //    （空 View ↔ 表单），图标与开关所在的子树完全不动。
+    let is_expanded = expanded.is_some();
+    let expanded_spacing = if is_expanded { 14.0 } else { 0.0 };
+    let divider = if is_expanded { 1.0 } else { 0.0 };
+    let panel: View = match expanded {
+        Some(content) => content,
+        None => View::empty(),
+    };
+    let inner: View = StackPanel::new().spacing(0.0).children((
+        body,
+        Border::new()
+            .margin(Thickness::new(0.0, expanded_spacing, 0.0, 0.0))
+            .padding(Thickness::new(0.0, expanded_spacing, 0.0, 0.0))
+            .border_brush(theme::border_faint())
+            // 只留顶边：`Thickness` 是 (left, top, right, bottom)。
+            .border_thickness(Thickness::new(0.0, divider, 0.0, 0.0))
+            .content(panel),
+    ));
+
     // 旧 `Border.pluginCard`：Ivory 面 + 淡冷边 2px + 圆角 14 + Padding 20,16 + 底距 10
     Border::new()
         .padding(Thickness::new(20.0, 16.0, 20.0, 16.0))
@@ -232,7 +271,7 @@ fn assemble_card(card: &PluginCard, english: bool, icon: View, info: View, toggl
         .border_brush(theme::border_faint())
         .border_thickness(theme::card_border())
         .corner_radius(theme::radius_card())
-        .content(body)
+        .content(inner)
 }
 
 /// 插件卡。
@@ -242,6 +281,9 @@ fn assemble_card(card: &PluginCard, english: bool, icon: View, info: View, toggl
 /// 布局：`[图标 32×32] [标题行 / 说明区 / 开关块]` 两列网格。图标**跨两行**并垂直居中
 /// —— 对齐 Windows 11 设置页应用列表（图标居中于整张卡，而不是只贴着标题行）。
 /// 三块分别在 `title_row` / `info_block` / `toggle_block` 构建，本函数只做组装。
+///
+/// `expanded` = 内联展开区（2026-12-14）：`Some` 时把设置表单渲染在卡片内部下方，
+/// 取代此前的 ContentDialog（对齐 Flow Launcher 的 Expander 形态）。
 pub fn plugin_card<T, D, P>(
     card: &PluginCard,
     english: bool,
@@ -249,6 +291,7 @@ pub fn plugin_card<T, D, P>(
     on_delete: D,
     on_configure: P,
     icon: View,
+    expanded: Option<View>,
 ) -> View
 where
     T: IntoPayloadCallback<bool>,
@@ -261,6 +304,7 @@ where
         icon,
         info_block(card, on_configure),
         toggle_block(card, on_toggle, on_delete),
+        expanded,
     )
 }
 

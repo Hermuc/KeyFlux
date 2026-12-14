@@ -6,6 +6,76 @@
 use super::super::*;
 
 impl Shell {
+    /// 插件设置的内联展开区（2026-12-14）。
+    ///
+    /// 只有「`ps_open` 且 `ps_id` 等于本卡 id」时才返回内容，否则 `None`（卡片不展开）。
+    /// 形态对齐 Flow Launcher 的 `Expander.Content`：设置行直接排在卡片内部下方，
+    /// 不再弹 ContentDialog。
+    ///
+    /// 保存语义不变：编辑只改 `ps_rows`（内存），点「保存配置」时才经
+    /// `PendingChange::PluginSettings` 统一提交。
+    fn plugin_settings_panel(
+        &self,
+        context: &mut ViewContext<Self>,
+        card_id: &str,
+    ) -> Option<View> {
+        if !self.ps_open || self.ps_id.as_deref() != Some(card_id) {
+            return None;
+        }
+        let english = matches!(i18n::language(), i18n::Lang::En);
+        let mut rows: Vec<(usize, View)> = Vec::new();
+        if let Some(error) = &self.ps_error {
+            rows.push((
+                rows.len(),
+                TextBlock::new()
+                    .text(error.clone())
+                    .font_size(theme::FONT_CAPTION)
+                    .foreground(theme::solid(theme::ERROR_CRIMSON))
+                    .text_wrapping(TextWrapping::Wrap)
+                    .margin(Thickness::new(0.0, 0.0, 0.0, 10.0))
+                    .into(),
+            ));
+        }
+        if self.ps_loading {
+            rows.push((rows.len(), plugins_view::loading()));
+        } else if self.ps_rows.is_empty() {
+            rows.push((
+                rows.len(),
+                TextBlock::new()
+                    .text(i18n::t("2586"))
+                    .foreground(theme::stone_gray())
+                    .into(),
+            ));
+        }
+        for (index, (setting, value)) in self.ps_rows.iter().enumerate() {
+            rows.push((
+                rows.len(),
+                plugins_view::setting_row(
+                    setting,
+                    value,
+                    english,
+                    context.callback(move |value: String| Message::PsValue(index, value)),
+                    context.callback(move |on: bool| {
+                        Message::PsValue(index, if on { "true" } else { "false" }.to_string())
+                    }),
+                ),
+            ));
+        }
+        // 收尾按钮：内联形态没有对话框按钮，用一个「完成」把展开区收起。
+        // 编辑本身已经即时写进 `ps_rows`，收起不需要额外提交动作。
+        rows.push((
+            rows.len(),
+            StackPanel::new()
+                .orientation(Orientation::Horizontal)
+                .spacing(8.0)
+                .margin(Thickness::new(0.0, 12.0, 0.0, 0.0))
+                .children((Button::new()
+                    .on_click(context.message(Message::PsClosed(ContentDialogResult::Primary)))
+                    .content(TextBlock::new().text(i18n::t("610"))),)),
+        ));
+        Some(StackPanel::new().spacing(0.0).keyed_children(rows))
+    }
+
     /// 插件页：页头入口 + 分区说明 + 统一卡片列表 + 三态。
     ///
     /// 卡片由「当前配置 + 目录快照」**每次渲染即时派生** ⇒ 开关状态天然与配置同步
@@ -76,6 +146,9 @@ impl Shell {
                         Message::PluginConfigure(configure_id.clone())
                     }),
                     icon,
+                    // 内联展开区：只有「当前展开的就是这个插件」才给内容。
+                    // 同一时刻只允许一个（`ps_id` 单值），点另一个会切换。
+                    self.plugin_settings_panel(context, &card.id),
                 ),
             ));
         }

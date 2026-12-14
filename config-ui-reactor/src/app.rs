@@ -99,15 +99,17 @@ pub struct Shell {
     market_status: Option<String>,
     /// 插件设置对话框：当前插件 id。
     ps_id: Option<String>,
-    /// 插件设置对话框：标题（插件显示名）。
-    ps_title: String,
     /// 插件设置对话框：设置行（声明序）。
     ps_rows: Vec<(PluginSetting, String)>,
     /// 插件设置对话框：加载中。
     ps_loading: bool,
     /// 插件设置对话框：加载/校验失败原因（非空时以红字呈现）。
     ps_error: Option<String>,
-    /// 插件设置对话框是否打开（校验失败重开时用）。
+    /// 插件设置是否展开。
+    ///
+    /// 2026-12-14 起**不再是 ContentDialog**：设置直接在插件卡下方内联展开
+    /// （对齐 Flow Launcher 的 Expander 形态）。`ps_id` 仍是「当前展开哪个插件」，
+    /// 同一时刻只允许一个（点另一个会切换）。
     ps_open: bool,
     /// 「删除映射」确认框是否打开（1109 文案）。
     sa_delete_confirm: bool,
@@ -262,7 +264,6 @@ impl Component for Shell {
             market_error: None,
             market_status: None,
             ps_id: None,
-            ps_title: String::new(),
             ps_rows: Vec::new(),
             ps_loading: false,
             ps_error: None,
@@ -511,7 +512,6 @@ impl Component for Shell {
                 title_bar,
                 nav,
                 self.market_dialog(context),
-                self.plugin_settings_dialog(context),
                 self.sa_delete_dialog(context),
                 self.sa_group_delete_dialog(context),
                 self.sa_add_dialog(context),

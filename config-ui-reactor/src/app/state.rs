@@ -981,4 +981,43 @@ mod tests {
             "改热键后侧栏标签必须同步（否则用户看不到反馈）"
         );
     }
+
+    /// 2026-12-14 自查修复：切到另一个插件时，当前展开区里未点「保存」的编辑
+    /// 必须入队，而不是被静默丢弃。
+    ///
+    /// 内联展开没有弹窗的「保存/取消」按钮，切走就等于取消 —— 用户很容易白填
+    /// 一遍。这里断言 `commit_plugin_settings` 会把当前 `ps_rows` 整表压进队列。
+    #[test]
+    fn switching_plugin_commits_pending_edits() {
+        use crate::models::PluginSetting;
+
+        let mut shell = Shell {
+            ps_id: Some("plugin_a".to_string()),
+            ps_open: true,
+            ps_rows: vec![(
+                PluginSetting {
+                    key: "prefix".to_string(),
+                    ..Default::default()
+                },
+                "edited".to_string(),
+            )],
+            ..Shell::default()
+        };
+        assert!(shell.pending.is_empty(), "初始队列应为空");
+
+        shell.commit_plugin_settings();
+
+        // 队列里应有一条属于 plugin_a 的设置项，且带着用户填的值。
+        let mut found = false;
+        for change in shell.pending.take() {
+            if let crate::services::save_pipeline::PendingChange::PluginSettings { id, values } =
+                change
+            {
+                assert_eq!(id, "plugin_a");
+                assert_eq!(values.get("prefix").map(String::as_str), Some("edited"));
+                found = true;
+            }
+        }
+        assert!(found, "切换插件前应把编辑入队（否则静默丢弃）");
+    }
 }
