@@ -6,6 +6,24 @@
 use super::super::*;
 
 impl Shell {
+    /// 插件是否匹配当前搜索词（2026-12-14，对齐 Flow 的插件过滤）。
+    ///
+    /// 匹配显示名与描述，**大小写不敏感的子串**。Flow 用 FuzzySearch
+    /// （`SettingsPanePluginsViewModel.cs:153`），但 KeyFlux 面板没有模糊匹配
+    /// 服务；对「按名字找插件」这个场景，子串匹配行为可预测且够用。
+    ///
+    /// 空搜索词一律返回 `true`（不过滤）。
+    fn plugin_matches_filter(card: &plugins::PluginCard, english: bool, needle: &str) -> bool {
+        let needle = needle.trim();
+        if needle.is_empty() {
+            return true;
+        }
+        let needle = needle.to_lowercase();
+        let name = card.display_name(english).to_lowercase();
+        let desc = card.description.to_lowercase();
+        name.contains(&needle) || desc.contains(&needle)
+    }
+
     /// 设置项 → 分组标题（`None` = 不单独成节）。
     /// 设置项 → 分组标题（`None` = 不单独成节）。
     ///
@@ -141,6 +159,17 @@ impl Shell {
                 context.message(Message::PluginImport),
             ),
         ));
+        // 搜索框（2026-12-14，对齐 Flow 的插件过滤）：插件多起来后逐张翻找太慢。
+        // Flow 的搜索框常驻在页头（`SettingsPanePlugins.xaml` 的 PluginFilterTextbox），
+        // 这里放在页头下方一行，宽度与卡片列表对齐。
+        rows.push((
+            rows.len(),
+            TextBox::new()
+                .text(self.plugins_filter.clone())
+                .placeholder_text(i18n::t("2634"))
+                .on_text_changed(context.callback(|text: String| Message::PluginsFilter(text)))
+                .into(),
+        ));
 
         if let Some(status) = &self.plugin_status {
             rows.push((rows.len(), plugins_view::status_banner(status)));
@@ -148,6 +177,12 @@ impl Shell {
 
         // 统一插件列表（旧版顺序：卡列表在前，加载/告警/空态随后）
         for card in &cards {
+            // 搜索过滤：不匹配的卡整张跳过（含它的展开区）。
+            // 已展开但被过滤掉的插件保持展开态 —— 用户清空搜索就回来，
+            // 不悄悄替他收起（收起会连带丢掉未保存的编辑语义）。
+            if !Self::plugin_matches_filter(card, english, &self.plugins_filter) {
+                continue;
+            }
             let toggle_id = card.id.clone();
             let is_builtin = card.is_builtin;
             let delete_id = card.id.clone();
@@ -222,6 +257,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::Shell;
+    use crate::services::plugins;
 
     /// 2026-12-14：设置项按前缀分节，划词翻译的 12 项要落到五节里。
     ///
@@ -267,5 +303,38 @@ mod tests {
                 "「{key}」不该有分组标题"
             );
         }
+    }
+
+    /// 2026-12-14：插件搜索过滤（对齐 Flow 的插件页搜索框）。
+    ///
+    /// 空搜索词一律通过；匹配显示名与描述，大小写不敏感。
+    #[test]
+    fn plugin_filter_matches_name_and_description() {
+        let card = |name: &str, description: &str| plugins::PluginCard {
+            id: "x".to_string(),
+            name: name.to_string(),
+            name_en: None,
+            version: None,
+            description: description.to_string(),
+            author: "KeyFlux".to_string(),
+            is_builtin: true,
+            can_delete: false,
+            can_configure: true,
+            enabled: true,
+            icon: None,
+            icon_dark: None,
+        };
+        let translate = card("划词翻译", "选中文本用 AI 翻译成中文");
+
+        // 空词 / 纯空白 ⇒ 不过滤
+        assert!(Shell::plugin_matches_filter(&translate, false, ""));
+        assert!(Shell::plugin_matches_filter(&translate, false, "   "));
+        // 命中名称
+        assert!(Shell::plugin_matches_filter(&translate, false, "划词"));
+        // 命中描述（大小写不敏感：AI vs ai）
+        assert!(Shell::plugin_matches_filter(&translate, false, "ai"));
+        assert!(Shell::plugin_matches_filter(&translate, false, "AI"));
+        // 不匹配
+        assert!(!Shell::plugin_matches_filter(&translate, false, "计算器"));
     }
 }

@@ -22,6 +22,7 @@ impl Shell {
             Message::PsLoaded { id, result } => self.ps_loaded(id, result),
             Message::PsClosed(result) => self.ps_closed(result, context),
             Message::PluginConfigure(id) => self.plugin_configure(id, context),
+            Message::PluginsFilter(text) => self.plugins_filter = text,
             // ---------------------------------------------------------- 选项页
             _ => {}
         }

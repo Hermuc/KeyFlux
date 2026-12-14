@@ -81,6 +81,12 @@ pub struct Shell {
     plugin_catalog: Option<PluginListResponse>,
     /// 插件目录加载中。
     plugins_loading: bool,
+    /// 插件页搜索框内容（2026-12-14，对齐 Flow Launcher 的插件过滤）。
+    ///
+    /// 空 = 不过滤。匹配插件显示名与描述（大小写不敏感的子串匹配 ——
+    /// Flow 用的是 FuzzySearch，但 KeyFlux 面板没有模糊匹配服务，
+    /// 子串匹配对「按名字找插件」这个场景足够，且行为可预测）。
+    plugins_filter: String,
     /// 插件目录加载告警（逐包错误汇总；**带重试按钮**，语义 = 重新拉目录）。
     plugins_error: Option<String>,
     /// 插件页一次性操作失败（导入/删除；纯文字横幅，**无重试**——复刻旧版分流）。
@@ -255,6 +261,7 @@ impl Component for Shell {
             cmd_text: String::new(),
             plugin_catalog: None,
             plugins_loading: false,
+            plugins_filter: String::new(),
             plugins_error: None,
             plugins_action_error: None,
             plugin_status: None,
@@ -427,6 +434,7 @@ impl Component for Shell {
             // 插件域
             PluginsReload
             | PluginsLoaded(..)
+            | PluginsFilter(..)
             | PluginToggle { .. }
             | PluginDelete(..)
             | PluginImport

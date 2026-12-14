@@ -445,6 +445,8 @@ pub enum Message {
     // ------------------------------------------------------------- 插件页
     /// 重新拉取插件目录（进入页面 / 导入 / 删除后）。
     PluginsReload,
+    /// 插件页搜索框内容变更（空串 = 清除过滤）。
+    PluginsFilter(String),
     /// 插件目录到达。
     PluginsLoaded(Result<Box<PluginListResponse>, String>),
     /// 启停开关（内置卡直通 collectEnabled；用户卡直通注册表）。

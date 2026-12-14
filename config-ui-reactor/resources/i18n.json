@@ -1658,5 +1658,9 @@
   "2633": {
     "zh": "删除模式",
     "en": "Delete mode"
+  },
+  "2634": {
+    "zh": "搜索插件（名称或描述）",
+    "en": "Search plugins (name or description)"
   }
 }
