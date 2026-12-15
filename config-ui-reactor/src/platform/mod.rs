@@ -68,7 +68,7 @@ impl Default for WindowSpec {
 
 impl WindowSpec {
     /// 按「毛玻璃开关」派生窗口背板材质：开 = [`glass`] 策略背板（当前
-    /// Mica Alt），关 = 保持默认 Mica。策略详情与选型依据见 [`glass`] 模块文档。
+    /// Acrylic），关 = 保持默认 Mica。策略详情与选型依据见 [`glass`] 模块文档。
     ///
     /// `GlassBackdrop` → reactor `WindowBackdrop` 枚举的映射只允许在本层出现
     /// （平台互操作边界），上层只传布尔语义。
