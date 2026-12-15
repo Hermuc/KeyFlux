@@ -197,17 +197,25 @@ impl kf_core::enginehost::EngineHost for RealEngineHost {
         // 图标与提示文字跟着走，让状态看得见。
         crate::tray::set_paused(now);
         if !crate::tray::set_icon_by_file(if now { "logo2.ico" } else { "logo.ico" }) {
-            crate::hooklog::push("  ! 托盘图标切换失败（图标文件缺失？）".to_string());
+            kf_log::try_log_owned(
+                kf_log::Level::Warn,
+                module_path!(),
+                "  ! 托盘图标切换失败（图标文件缺失？）".to_string(),
+            );
         }
 
-        crate::hooklog::push(format!(
-            "  {} KeyFlux",
-            if now {
-                "⏸ 已挂起"
-            } else {
-                "▶ 已恢复"
-            }
-        ));
+        kf_log::try_log_owned(
+            kf_log::Level::Info,
+            module_path!(),
+            format!(
+                "  {} KeyFlux",
+                if now {
+                    "⏸ 已挂起"
+                } else {
+                    "▶ 已恢复"
+                }
+            ),
+        );
         now
     }
 

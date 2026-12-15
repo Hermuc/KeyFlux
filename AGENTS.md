@@ -39,7 +39,7 @@
 - ✅ `bin\font\font.ttf` 自 2026-12-13 起**不再需要手工补拷**：白名单 robocopy 已加 `/S`
   （此前不递归子目录，子目录里的文件从来不同步）+ 把 `*.ttf` 纳入白名单，
   且在 sync-out 前置用 `test -f bin/font/font.ttf` 挡住「仓库侧就没有」的情况。
-- 收尾：`Start-ScheduledTask -Name KeyFlux` → md5 两树一致 + `logs\kf-engine.log` 无新增错误。
+- 收尾：`Start-ScheduledTask -Name KeyFlux` → md5 两树一致 + `logs\kf-engine.log` 格式正常、`logs\engine_error.log` 无新增错误。
 
 ## 3. 命令框协议（0x4xx）
 
@@ -65,10 +65,28 @@
 - **配置**：`commandFont.sourcePath` 为空 = 用仓库基线字体，保存设置不会覆盖 `font/font.ttf`。
 - **别 `Remove-Item -Recurse`** 大目录：可重建的派生物用 robocopy `/MIR` 或 `[System.IO.Directory]::Delete($p,$true)`；需保留的用户数据一律走回收站（见全局红线 2）。
 
-## 6. 索引
+## 6. 日志系统（2026-12-15 起）
+
+- 底座 `kf-log/`（std-only、无第三方依赖；各 crate path dep）：级别、UTC 毫秒时间戳、主日志+错误镜像、
+  按大小轮转、panic/fatal、热路径有界队列、运行期级别文件。完整用法见 `docs\LOGGING.md`。
+- 日志文件都在部署树 `logs\`：`kf-engine.log`、`engine_error.log`（全部 Error+ 镜像，启动即建空文件，
+  设置面板按钮可打开）、`command-input.log`、`launcher.log`、`panel.log`、`settings.log`；
+  `%TEMP%\kf_plugin_warn.log` 保留兼容并镜像主日志；外部插件 stderr 进引擎主日志（target `plugin/stderr`）。
+- 级别：release 默认 `Info`、debug 默认 `Debug`；优先级 `--log-level`（引擎）> `KF_LOG_LEVEL` >
+  `<日志目录>\log-level.txt` > 默认；引擎主循环每秒轮询该文件（写 `trace` 看按键行，写 `info` 降噪）。
+- 轮转：主日志 8 MiB × 4 份、错误镜像 2 MiB × 4 份；归档 `<stem>.<YYYYMMDD-HHMMSS-mmm>.log`；
+  单行 2000 字符截断。
+- 约束：守护主路径禁止新增 `println!` 日志（GUI 丢输出且断管道会 panic）；钩子回调/热路径用
+  `kf_log::try_log_*!` / `try_log_lazy!`（级别禁用时不格式化；`try_log_owned(format!(...))` 仍会先分配）
+  + 有界队列 + 主循环 `drain()`；保留 `--log`/文件名/`[panic]`/`[fatal]`/`--panic-test` 契约；
+  命令框 R19 已扩展为允许本地 `logs/command-input.log`（仍无网络/注册表/钩子/CLI 参数）。
+- 门禁：`kf-log` 已纳入 `make check`（`check-kf-log`）、`make analyzers` 与 analyzers.yml。
+- 历史行：`kf-engine.log` 追加写，2026-12-15 前的旧格式行保留；新格式按 `^\d{4}-` 过滤。
+
+## 7. 索引
 
 | 想找什么 | 去哪 |
 |---|---|
-| 仓内文档 | `docs\`（README / CONTRACTS / CHANGELOG / pitfalls / TECH-DEBT） |
+| 仓内文档 | `docs\`（README / CONTRACTS / CHANGELOG / LOGGING / pitfalls / TECH-DEBT） |
 | 构建与对账工具 | `tools\cargo-gates.ps1`、`tools\parity\run_parity.ps1`、`tools\api-parity\` |
 | 字体工具 | `tools\font_{subset,weight_meta,weight_prebake,ttc_extract,otf2ttf,embolden}.py` |

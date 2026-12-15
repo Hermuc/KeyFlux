@@ -228,6 +228,7 @@ dependencies = [
 name = "kf-core"
 version = "0.1.0"
 dependencies = [
+ "kf-log",
  "md-5",
  "serde",
  "serde_json",
@@ -240,12 +241,17 @@ name = "kf-engine"
 version = "0.1.0"
 dependencies = [
  "kf-core",
+ "kf-log",
  "kf-plugin-host",
  "kf-plugin-protocol",
  "serde_json",
  "ureq",
  "windows",
 ]
+
+[[package]]
+name = "kf-log"
+version = "0.1.0"
 
 [[package]]
 name = "kf-plugin-host"

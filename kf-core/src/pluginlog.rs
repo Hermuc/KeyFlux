@@ -26,6 +26,11 @@
 //! 这条分工不只是洁癖：删掉插件目录后，引擎日志里不该留下指向不存在代码的行，
 //! 否则排查时会追到一个已经不在的东西。
 //!
+//! # 2026-12-15：统一日志镜像
+//!
+//! `warn` 仍写 `%TEMP%\kf_plugin_warn.log` 兼容既有行为，同时镜像到 kf-log（target=`plugin`），
+//! 让引擎主日志也能看到插件告警；独立文件与 API 保持不变。
+//!
 //! # 写失败不能变成新故障
 //!
 //! AHK 用 `try` 包住整个函数体，注释写「记录失败绝不能变成新的故障源」。
@@ -41,6 +46,13 @@ pub const LOG_FILE: &str = "kf_plugin_warn.log";
 /// 返回 `true` 表示写成功。**调用方通常可以忽略返回值** ——
 /// 记日志失败不该影响主流程，返回 bool 只是为了测试与诊断。
 pub fn warn(plugin_id: &str, context: &str, detail: &str) -> bool {
+    // 2026-12-15 起：同时镜像到统一日志（target=plugin），保留旧 %TEMP% 文件兼容。
+    let mut unified = format!("[{plugin_id}] {context}");
+    if !detail.is_empty() {
+        unified.push_str(" | ");
+        unified.push_str(detail);
+    }
+    kf_log::log_owned(kf_log::Level::Warn, "plugin", unified);
     let Some(dir) = temp_dir() else {
         return false;
     };

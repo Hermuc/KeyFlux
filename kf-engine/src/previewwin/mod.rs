@@ -54,18 +54,30 @@ pub mod window;
 /// 「系统未注册处理器」—— 那正是要避免的无意义干扰。
 pub fn preview(path: &str, is_folder: bool) -> bool {
     if !kf_core::preview::looks_like_fs_path(path) {
-        crate::hooklog::push(format!("  · [preview skip] 非文件系统路径: {path}"));
+        kf_log::try_log_owned(
+            kf_log::Level::Debug,
+            module_path!(),
+            format!("  · [preview skip] 非文件系统路径: {path}"),
+        );
         return false;
     }
     let p = std::path::Path::new(path);
     if !p.exists() {
-        crate::hooklog::push(format!("  · [preview skip] 路径不存在: {path}"));
+        kf_log::try_log_owned(
+            kf_log::Level::Debug,
+            module_path!(),
+            format!("  · [preview skip] 路径不存在: {path}"),
+        );
         return false;
     }
     // 罕见/未知扩展名不预览（classify 返回 None）
     let kind = kf_core::preview::classify(path, is_folder);
     if kind == kf_core::preview::PreviewKind::None {
-        crate::hooklog::push(format!("  · [preview skip] 非常见格式，不预览: {path}"));
+        kf_log::try_log_owned(
+            kf_log::Level::Debug,
+            module_path!(),
+            format!("  · [preview skip] 非常见格式，不预览: {path}"),
+        );
         return false;
     }
 

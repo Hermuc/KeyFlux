@@ -5,3 +5,10 @@ version = 4
 [[package]]
 name = "keyflux-launcher"
 version = "0.1.0"
+dependencies = [
+ "kf-log",
+]
+
+[[package]]
+name = "kf-log"
+version = "0.1.0"

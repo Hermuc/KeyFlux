@@ -57,12 +57,20 @@ jobs:
             ~/.cargo/git
             config-ui-reactor/target
             command-input/target
+            kf-log/target
             devtools/target
             kf-core/target
             kf-engine/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('config-ui-reactor/Cargo.lock', 'command-input/Cargo.lock', 'devtools/Cargo.lock', 'kf-core/Cargo.lock', 'kf-engine/Cargo.lock', 'launcher/Cargo.lock') }}
+          key: cargo-${{ runner.os }}-${{ hashFiles('config-ui-reactor/Cargo.lock', 'command-input/Cargo.lock', 'devtools/Cargo.lock', 'kf-core/Cargo.lock', 'kf-engine/Cargo.lock', 'launcher/Cargo.lock', 'kf-log/Cargo.lock') }}
 
       - uses: ./.github/actions/fetch-fonts
+      # kf-log = 零依赖日志底座，是 kf-engine/command-input/launcher/config-ui-reactor 的
+      # path 依赖。它此前没有任何门禁（2026-12-15 补）：底座坏掉时下游四个 crate 全红，
+      # 但报错位置在调用方，定位成本高。同一脚本、同一序列，仅换 -Project。
+      - name: 'Cargo gates (fmt + clippy + test) -- kf-log (same single source)'
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project kf-log
+
       - name: 'Cargo gates (fmt + clippy + test) -- config-ui-reactor (single source: tools/cargo-gates.ps1)'
         shell: pwsh
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1

@@ -84,7 +84,7 @@ fn wide(s: &str) -> Vec<u16> {
 /// 诊断输出到临时文件。
 ///
 /// 不能用 println：release 版是 GUI 子系统，stdout 被丢弃。
-/// 不能用 hooklog：独立进程（--preview-demo）不初始化日志文件。
+/// 不能用 kf-log：独立进程（--preview-demo）不初始化日志文件。
 fn pv_dbg(msg: &str) {
     use std::io::Write as _;
     if std::env::var("KF_PV_DEBUG").is_err() {

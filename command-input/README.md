@@ -9,6 +9,8 @@ exe 名 + 消息语义 + 标题 `" "`,spec.md:19)。
   `D:\PortableApps\cmdinput-re\design-C.md`
 - 皮肤数学移植源:`doc/reference/EverythingQueryEdit.ahk`(2026-10-04 自插件树收编的只读快照,
   逐字节 = git `840ffe6^` 删除版; 行号引用仍有效, 详见 `doc/reference/README.md`)
+- 日志(2026-12-15 起):部署态写 exe 上级目录的 `logs/command-input.log`(可用 `KF_LOG_DIR` 覆盖目录;
+  级别走 `KF_LOG_LEVEL` 或 `<日志目录>/log-level.txt`; 轮转由 kf-log 管理)
 
 ## 构建(本机必须经 env.ps1)
 

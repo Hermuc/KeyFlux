@@ -140,7 +140,11 @@ impl ListHook {
         match hook {
             Ok(h) => Some(Self { hook: h }),
             Err(e) => {
-                crate::hooklog::push(format!("    · [uilist] 安装键盘钩子失败: {e}"));
+                kf_log::try_log_owned(
+                    kf_log::Level::Warn,
+                    module_path!(),
+                    format!("    · [uilist] 安装键盘钩子失败: {e}"),
+                );
                 None
             }
         }

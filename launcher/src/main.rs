@@ -23,13 +23,32 @@
 //! 所以本启动器**不需要**自己提权。
 
 // release 版是窗口子系统：双击时不闪控制台窗口。
-// 代价是 eprintln 无处可去 —— 失败信息必须靠 MessageBox 展示给用户。
+// 控制台输出仅调试构建保留；失败信息仍用 MessageBox 展示，同时写入 logs/launcher.log。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use std::process::{Command, ExitCode};
 
 /// 计划任务名。与 `schtasks` 里的 `/tn` 值一致。
 const TASK_NAME: &str = "KeyFlux";
+
+/// 初始化本地日志：`<exe 所在目录>/logs/launcher.log`（kf-log；级别/轮转由其管理）。
+fn init_logging() {
+    let main = std::env::current_exe().ok().and_then(|exe| {
+        exe.parent()
+            .map(|dir| dir.join("logs").join("launcher.log"))
+    });
+    let mut cfg = match main {
+        Some(path) => {
+            let mut cfg = kf_log::LogConfig::new("launcher", path);
+            cfg.mirror_console = cfg!(debug_assertions);
+            cfg
+        }
+        None => kf_log::LogConfig::console_only("launcher"),
+    };
+    cfg.auto_flush = true;
+    let _ = kf_log::init(cfg);
+    kf_log::install_panic_hook();
+}
 
 /// 用原始 FFI 弹一个错误框。
 ///
@@ -78,6 +97,9 @@ fn show_error(text: &str) {
 }
 
 fn main() -> ExitCode {
+    init_logging();
+    kf_log::log_info!(target: "launcher", "启动计划任务: schtasks /run /tn {TASK_NAME}");
+
     // `schtasks` 是系统自带，不依赖任何第三方。
     //
     // 🔴 用 `creation_flags(CREATE_NO_WINDOW)` 而不是 `Command::new("cmd")`：
@@ -93,22 +115,29 @@ fn main() -> ExitCode {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    match cmd.status() {
-        Ok(s) if s.success() => ExitCode::SUCCESS,
+    let code = match cmd.status() {
+        Ok(s) if s.success() => {
+            kf_log::log_info!(target: "launcher", "schtasks 启动成功");
+            ExitCode::SUCCESS
+        }
         Ok(s) => {
             let msg = format!(
                 "启动失败：schtasks 退出码 {:?}\n\n请检查计划任务「{TASK_NAME}」是否存在、是否被禁用。\n\n可在终端执行：\n    schtasks /query /tn {TASK_NAME}\n\n若任务缺失，请重新运行安装脚本。",
                 s.code()
             );
             eprintln!("{msg}");
+            kf_log::log_error!(target: "launcher", "schtasks 退出码 {:?}", s.code());
             show_error(&msg);
             ExitCode::FAILURE
         }
         Err(e) => {
             let msg = format!("启动失败：无法执行 schtasks（{e}）");
             eprintln!("{msg}");
+            kf_log::log_error!(target: "launcher", "无法执行 schtasks: {e}");
             show_error(&msg);
             ExitCode::FAILURE
         }
-    }
+    };
+    kf_log::flush();
+    code
 }

@@ -299,7 +299,11 @@ fn everything_search_main(
     };
     let summary = ch.summary();
     let _ = ESEARCH.set(ch);
-    crate::hooklog::push(format!("    · {summary}"));
+    kf_log::try_log_owned(
+        kf_log::Level::Info,
+        module_path!(),
+        format!("    · {summary}"),
+    );
 
     // 该插件**不提供动作**：它的功能是命令框内的搜索触发器，
     // 不是可从动作列表调用的条目（`plugin.json` 里也没有 `provides`）。
@@ -379,10 +383,14 @@ pub fn ensure_esearch_channel(settings_path: &std::path::Path) {
         es_exe: es,
         everything_exe: everything,
     };
-    // 🔴 走 hooklog 而不是 println!：计划任务没有重定向 stdout，
-    //    println! 的内容在线上彻底丢失（实测：部署后日志里看不到这行，
+    // 🔴 走 kf-log 而不是 println!：计划任务没有重定向 stdout，
+    //    println! 的内容在线上彻底丢掉（实测：部署后日志里看不到这行，
     //    无法判断通道到底设成功没有）。
-    crate::hooklog::push(format!("    · [engine] {}", ch.summary()));
+    kf_log::try_log_owned(
+        kf_log::Level::Info,
+        module_path!(),
+        format!("    · [engine] {}", ch.summary()),
+    );
     let _ = ESEARCH.set(ch);
 }
 
@@ -586,10 +594,11 @@ fn quick_switch_goto(hist: &std::path::Path, settings: &std::path::Path) -> Resu
     //    反过来（先查对话框）会让「没历史」这条路径在测试里永远走不到。
     let (store, diag) = history::load(hist);
     if diag.bad_lines > 0 {
-        crate::hooklog::push(format!(
-            "    · 历史文件有 {} 行损坏，已跳过",
-            diag.bad_lines
-        ));
+        kf_log::try_log_owned(
+            kf_log::Level::Warn,
+            module_path!(),
+            format!("    · 历史文件有 {} 行损坏，已跳过", diag.bad_lines),
+        );
     }
     if store.is_empty() {
         return Err("还没有切换历史：先用过一次才会有记录".to_string());
@@ -606,10 +615,14 @@ fn quick_switch_goto(hist: &std::path::Path, settings: &std::path::Path) -> Resu
     let ranked = rank::rank_recent(&store, None, now, &rank::ZhText, month_day);
     let top = ranked.first().ok_or_else(|| "没有可用候选".to_string())?;
 
-    crate::hooklog::push(format!(
-        "    · 目标 [{}]（{}，访问 {} 次）",
-        top.path, top.relative_time, top.count
-    ));
+    kf_log::try_log_owned(
+        kf_log::Level::Info,
+        module_path!(),
+        format!(
+            "    · 目标 [{}]（{}，访问 {} 次）",
+            top.path, top.relative_time, top.count
+        ),
+    );
     let opened = jump_in_dialog(hwnd, &top.path);
 
     // 🔴 记录这次访问 —— 这是**唯一**写入历史的地方。
@@ -625,7 +638,11 @@ fn quick_switch_goto(hist: &std::path::Path, settings: &std::path::Path) -> Resu
         // AHK 也是这么处理的（`QuickSwitch.ahk:450-453`）。
         let limit = max_history(settings, "quick_switch");
         if let Err(e) = history::save(hist, &store2, limit) {
-            crate::hooklog::push(format!("    · 写入历史失败（跳转已发生）: {e}"));
+            kf_log::try_log_owned(
+                kf_log::Level::Warn,
+                module_path!(),
+                format!("    · 写入历史失败（跳转已发生）: {e}"),
+            );
         }
     }
     opened
@@ -659,9 +676,11 @@ fn max_history(settings: &std::path::Path, scope_id: &str) -> usize {
         Ok(Some(v)) => match v.trim().parse::<usize>() {
             Ok(n) if n > 0 => n,
             _ => {
-                crate::hooklog::push(format!(
-                    "    · maxHistory=\"{v}\" 不是正整数，用默认 {DEFAULT_MAX_HISTORY}"
-                ));
+                kf_log::try_log_owned(
+                    kf_log::Level::Warn,
+                    module_path!(),
+                    format!("    · maxHistory=\"{v}\" 不是正整数，用默认 {DEFAULT_MAX_HISTORY}"),
+                );
                 DEFAULT_MAX_HISTORY
             }
         },
@@ -802,8 +821,13 @@ fn quick_switch_main(
         PendingAction {
             id: "clear_history".to_string(),
             run: Box::new(move || {
-                kf_core::quickswitch::history::clear(&for_clear)
-                    .map(|()| crate::hooklog::push("    · 切换历史已清空".to_string()))
+                kf_core::quickswitch::history::clear(&for_clear).map(|()| {
+                    kf_log::try_log_owned(
+                        kf_log::Level::Info,
+                        module_path!(),
+                        "    · 切换历史已清空".to_string(),
+                    )
+                })
             }),
         },
     ])
@@ -906,13 +930,17 @@ pub fn load_all(
     // 🔴 扫描结果必须留痕：计划任务没有控制台，失败信息默认全部丢失。
     //    没有这行，新增插件不生效时日志里**一条相关记录都没有**，
     //    用户与开发者都无法判断「是没扫到、还是扫到了但解析失败」。
-    crate::hooklog::push(format!(
-        "    · [plugin] 扫描 {} 个目录: {:?}",
-        dirs.len(),
-        dirs.iter()
-            .filter_map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
-            .collect::<Vec<_>>()
-    ));
+    kf_log::try_log_owned(
+        kf_log::Level::Info,
+        module_path!(),
+        format!(
+            "    · [plugin] 扫描 {} 个目录: {:?}",
+            dirs.len(),
+            dirs.iter()
+                .filter_map(|d| d.file_name().map(|n| n.to_string_lossy().into_owned()))
+                .collect::<Vec<_>>()
+        ),
+    );
 
     for dir in dirs {
         if !dir.is_dir() {

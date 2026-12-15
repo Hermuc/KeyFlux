@@ -209,11 +209,19 @@ unsafe fn create_src_edit(hwnd: HWND, ui: &mut model::Ui) {
         None,
     );
     let Ok(edit) = edit else {
-        crate::hooklog::push("    · [translate] 原文编辑框创建失败".to_string());
+        kf_log::try_log_owned(
+            kf_log::Level::Warn,
+            module_path!(),
+            "    · [translate] 原文编辑框创建失败".to_string(),
+        );
         return;
     };
     if edit.0.is_null() {
-        crate::hooklog::push("    · [translate] 原文编辑框创建失败（空句柄）".to_string());
+        kf_log::try_log_owned(
+            kf_log::Level::Warn,
+            module_path!(),
+            "    · [translate] 原文编辑框创建失败（空句柄）".to_string(),
+        );
         return;
     }
     // 字体与原正文一致（16 号 Microsoft YaHei UI），按当前 DPI 缩放。
@@ -301,7 +309,11 @@ unsafe fn submit_from_edit(hwnd: HWND, ui: &mut model::Ui) {
     let raw = read_edit_text(ui);
     let Some(text) = model::normalize_submit(&raw) else {
         // 空文本：不发请求、不清空原文（否则用户连「改回去」的机会都没有）
-        crate::hooklog::push("    · [translate] 提交被忽略：原文为空".to_string());
+        kf_log::try_log_owned(
+            kf_log::Level::Info,
+            module_path!(),
+            "    · [translate] 提交被忽略：原文为空".to_string(),
+        );
         return;
     };
     // 🔴 先更新 original 再写回编辑框：SetWindowTextW 会同步触发 EN_CHANGE，
@@ -552,9 +564,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         ui.lang_picker_open = false;
                         ui.lang_picker_hover = None;
                         if !saved {
-                            crate::hooklog::push(format!(
-                                "    · [translate] 目标语言 {lang} 未能写入设置（仅本次生效）"
-                            ));
+                            kf_log::try_log_owned(
+                                kf_log::Level::Warn,
+                                module_path!(),
+                                format!(
+                                    "    · [translate] 目标语言 {lang} 未能写入设置（仅本次生效）"
+                                ),
+                            );
                         }
                         let _ = InvalidateRect(Some(hwnd), None, false);
                     }
@@ -598,7 +614,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     ui.retry_queued = None;
                     ui.translated = "翻译超时：30 秒内没有收到结果".to_string();
                     ui.scroll = 0;
-                    crate::hooklog::push("    · [translate] 重译超时".to_string());
+                    kf_log::try_log_owned(
+                        kf_log::Level::Warn,
+                        module_path!(),
+                        "    · [translate] 重译超时".to_string(),
+                    );
                 }
                 if ui.retry_deadline.is_none() {
                     let _ = KillTimer(Some(hwnd), TIMER_RETRY);
@@ -963,10 +983,14 @@ fn spawn_window(ui: Box<model::Ui>) {
         crate::translatewin::theme::set_dpi(dpi);
         let win_w = crate::translatewin::theme::sc(WIN_W);
         let win_h = crate::translatewin::theme::sc(WIN_H);
-        crate::hooklog::push(format!(
-            "    · [translate] dpi={dpi} win={win_w}x{win_h} awareness={:?}",
-            windows::Win32::UI::HiDpi::GetThreadDpiAwarenessContext()
-        ));
+        kf_log::try_log_owned(
+            kf_log::Level::Info,
+            module_path!(),
+            format!(
+                "    · [translate] dpi={dpi} win={win_w}x{win_h} awareness={:?}",
+                windows::Win32::UI::HiDpi::GetThreadDpiAwarenessContext()
+            ),
+        );
 
         register_class();
         let name: Vec<u16> = CLASS_NAME

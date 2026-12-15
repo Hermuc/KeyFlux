@@ -89,6 +89,7 @@ dependencies = [
 name = "config-ui-reactor"
 version = "1.0.0"
 dependencies = [
+ "kf-log",
  "regex",
  "serde",
  "serde_json",
@@ -251,6 +252,10 @@ dependencies = [
  "quote",
  "syn 2.0.119",
 ]
+
+[[package]]
+name = "kf-log"
+version = "0.1.0"
 
 [[package]]
 name = "libc"

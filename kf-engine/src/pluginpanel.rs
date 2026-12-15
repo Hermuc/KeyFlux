@@ -598,16 +598,28 @@ pub fn show(panel: Panel) {
             None,
         );
         let Ok(hwnd) = hwnd else {
-            crate::hooklog::push(format!("    · [panel] CreateWindowExW 失败: {hwnd:?}"));
+            kf_log::try_log_owned(
+                kf_log::Level::Warn,
+                module_path!(),
+                format!("    · [panel] CreateWindowExW 失败: {hwnd:?}"),
+            );
             drop(Box::from_raw(raw));
             return;
         };
         if hwnd.0.is_null() {
-            crate::hooklog::push("    · [panel] CreateWindowExW 返回空句柄".to_string());
+            kf_log::try_log_owned(
+                kf_log::Level::Warn,
+                module_path!(),
+                "    · [panel] CreateWindowExW 返回空句柄".to_string(),
+            );
             drop(Box::from_raw(raw));
             return;
         }
-        crate::hooklog::push(format!("    · [panel] 窗口已创建 hwnd={:?}", hwnd.0));
+        kf_log::try_log_owned(
+            kf_log::Level::Info,
+            module_path!(),
+            format!("    · [panel] 窗口已创建 hwnd={:?}", hwnd.0),
+        );
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
         // 圆角交给 DWM（见 dwmround.rs 的说明：区域裁剪与分层窗口
         // 都在微软「永远不给圆角」的名单里）。
@@ -623,12 +635,20 @@ pub fn show(panel: Panel) {
             SWP_NOMOVE | SWP_NOSIZE,
         );
 
-        crate::hooklog::push("    · [panel] 进入消息循环".to_string());
+        kf_log::try_log_owned(
+            kf_log::Level::Info,
+            module_path!(),
+            "    · [panel] 进入消息循环".to_string(),
+        );
         let mut msg = MSG::default();
         loop {
             let r = GetMessageW(&mut msg, None, 0, 0);
             if !r.as_bool() {
-                crate::hooklog::push(format!("    · [panel] 消息循环退出 ret={}", r.0));
+                kf_log::try_log_owned(
+                    kf_log::Level::Info,
+                    module_path!(),
+                    format!("    · [panel] 消息循环退出 ret={}", r.0),
+                );
                 break;
             }
             let _ = TranslateMessage(&msg);

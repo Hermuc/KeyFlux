@@ -198,7 +198,11 @@ impl RunEnv for RealRunEnv {
     /// 主循环每轮取走并显示，5 秒后自动隐藏。
     fn tip(&mut self, msg: &str) {
         // 同时留一行日志：提示窗是给用户看的，日志是给排查用的。
-        crate::hooklog::push(format!("    · [tip] {msg}"));
+        kf_log::try_log_owned(
+            kf_log::Level::Info,
+            module_path!(),
+            format!("    · [tip] {msg}"),
+        );
         crate::tiptqueue::push(msg.to_string());
     }
 }

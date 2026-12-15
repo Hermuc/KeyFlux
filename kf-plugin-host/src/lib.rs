@@ -149,6 +149,15 @@ fn create_job() -> Result<HANDLE, HostError> {
     Ok(job)
 }
 
+/// 插件 stderr 行处理器（宿主引擎可注入以接入统一日志）；未设置时退回 eprintln!。
+static STDERR_HANDLER: std::sync::OnceLock<Box<dyn Fn(String) + Send + Sync>> =
+    std::sync::OnceLock::new();
+
+/// 设置插件 stderr 行处理器（只能设置一次；重复设置静默忽略）。
+pub fn set_stderr_handler(handler: impl Fn(String) + Send + Sync + 'static) {
+    let _ = STDERR_HANDLER.set(Box::new(handler));
+}
+
 impl PluginProcess {
     fn spawn(spec: &PluginSpec, host_api: Arc<dyn HostApi>) -> Result<Self, HostError> {
         #[cfg(windows)]
@@ -203,6 +212,7 @@ impl PluginProcess {
             .ok_or_else(|| HostError::Spawn("stderr unavailable".to_string()))?;
 
         let (tx, rx): (Sender<String>, Receiver<String>) = mpsc::channel();
+        let stderr_plugin_id = spec.id.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
                 if tx.send(line).is_err() {
@@ -212,7 +222,11 @@ impl PluginProcess {
         });
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                eprintln!("[plugin] {line}");
+                let text = format!("[plugin {stderr_plugin_id}] {line}");
+                match STDERR_HANDLER.get() {
+                    Some(handler) => handler(text),
+                    None => eprintln!("{text}"),
+                }
             }
         });
 

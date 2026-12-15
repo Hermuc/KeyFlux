@@ -6,8 +6,13 @@ version = 4
 name = "cmdinput"
 version = "1.0.0"
 dependencies = [
+ "kf-log",
  "windows",
 ]
+
+[[package]]
+name = "kf-log"
+version = "0.1.0"
 
 [[package]]
 name = "proc-macro2"

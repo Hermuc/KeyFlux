@@ -304,7 +304,7 @@ deploy-panel:
 #         /Validate 校验这一份; 再复制一份回仓库 bin/ 供 oracle.ps1 用 (它硬编码读 $repo\bin\KeyFlux.ahk)。
 #   注: 生成幂等 (同一 config ⇒ 同一字节, 已用 SHA256 验证), 不改变运行时行为;
 #       唯一新增约束是校验期间实例不应正持锁写入同一文件 (deploy 流程本就要求先关窗)。
-check: sync-templates check-freshness check-texttypes check-plugins-mirror check-vendor check-vendor-patch check-command-input check-engine check-plugins-rust sync-plugins | check-deploy-tree $(OUT_DIR)
+check: sync-templates check-freshness check-texttypes check-plugins-mirror check-vendor check-vendor-patch check-kf-log check-command-input check-engine check-plugins-rust sync-plugins | check-deploy-tree $(OUT_DIR)
 	@mkdir -p "$(DEPLOY_DIR)/bin"
 	# 缩写注册表对账（替代 tools/oracle.ps1 的核心验证）。
 	#
@@ -351,6 +351,7 @@ api-parity:
 #   devtools 是 2026-10-08 新增的第三个 crate (原 tools/*.py 的 Rust 移植), CI 的 reactor-gates
 #   已含它, 本目标此前漏配 ⇒ 本地 analyzers 与 CI 口径不一致 (同一个 cargo-gates.ps1, 只是少一项目)。
 analyzers:
+	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -NoTest -Project kf-log -EnvScript config-ui-reactor/env.ps1
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -NoTest -Project config-ui-reactor -EnvScript config-ui-reactor/env.ps1
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -NoTest -Project command-input -EnvScript config-ui-reactor/env.ps1
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -NoTest -Project devtools -EnvScript config-ui-reactor/env.ps1
@@ -365,6 +366,12 @@ unsafe-audit:
 #   由来 (2026-10-09): 该 crate 装着全部 Win32 unsafe 并产出正式发布的
 #   bin/KeyFlux-CommandInput.exe, 但 CI 与本地**都没有任何闸门** (cargo-gates 此前硬编码
 #   config-ui-reactor) —— 闸门覆盖漏洞。现纳入 `check` 与 `command-input` 构建前置。
+# check-kf-log: 日志底座三闸门 (2026-12-15 补)。
+#   由来：kf-log 是 kf-engine/command-input/launcher/config-ui-reactor 的 path 依赖，
+#   却一度没有任何门禁 —— 它坏掉时四个下游全部编译失败，而 CI 只会在下游报红。
+check-kf-log:
+	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project kf-log -EnvScript config-ui-reactor/env.ps1
+
 check-command-input:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project command-input -EnvScript config-ui-reactor/env.ps1
 
@@ -563,4 +570,4 @@ deploy: buildClientReactor kf-engine launcher command-input check sync-out
 verify-deploy:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- verify-deploy'
 
-.PHONY: sync-templates buildClientReactor copyFiles upload build check check-texttypes check-plugins-mirror check-vendor check-vendor-patch check-command-input check-engine sync-plugin-mirror analyzers unsafe-audit lint sync-out sync-plugins patch-commandinput check-commandinput-patch command-input kf-engine launcher out deploy verify-deploy check-freshness check-upstream check-deps parity api-parity check-deploy-tree
+.PHONY: sync-templates buildClientReactor copyFiles upload build check check-texttypes check-plugins-mirror check-vendor check-vendor-patch check-kf-log check-command-input check-engine sync-plugin-mirror analyzers unsafe-audit lint sync-out sync-plugins patch-commandinput check-commandinput-patch command-input kf-engine launcher out deploy verify-deploy check-freshness check-upstream check-deps parity api-parity check-deploy-tree

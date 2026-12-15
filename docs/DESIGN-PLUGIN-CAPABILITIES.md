@@ -507,7 +507,7 @@ EnumWindows 确认 `KeyFlux_PluginPanel` 窗口存在；截图确认渲染正确
 
 `run_selected_action_with` 里「没有选中内容」等提示用的是 `println!`，
 而 release 是 windows 子系统（无控制台），**这些提示不会落盘**。
-排查「按了 RShift 没反应」时完全看不见 —— 已全部改成 `hooklog::push`。
+排查「按了 RShift 没反应」时完全看不见 —— 已全部改成统一日志（当时为 `hooklog::push`，2026-12-15 起为 kf-log）。
 
 #### 仍未做
 

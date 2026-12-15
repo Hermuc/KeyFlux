@@ -16,7 +16,7 @@
 //! # 用法
 //!
 //! ```text
-//! kf-engine.exe --config <path-to-config.json> [--log <path>]
+//! kf-engine.exe --config <path-to-config.json> [--log <path>] [--log-level <error|warn|info|debug|trace>]
 //! ```
 //!
 //! 默认 config = 当前目录的 `../data/config.json`。
@@ -35,32 +35,21 @@
 // 且 `cargo test` 的 harness 需要 stdout。与 `command-input`、
 // `config-ui-reactor` 的做法一致。
 //
-// # 与 `println!` 的关系
+// # 与 `println!` / 日志的关系
 //
 // 无控制台时 stdout 句柄**无效**，`println!` 的写入失败会被宏内部忽略（不 panic），
-// 所以这些 `println!` 不会因此崩溃 —— 它们只是不再有地方可去。
-// 真正的日志走 `--log` 的文件 sink（`LogSink`），不依赖控制台。
+// 残留的 CLI 输出不会因此崩溃 —— 它们只是不再有地方可去。
+// 守护主路径日志统一走 kf-log（本地零依赖底座）：级别过滤、UTC 毫秒时间戳、
+// 主日志 + `engine_error.log` 镜像、按大小轮转、panic/fatal、热路径有界非阻塞队列。
+// 级别可用 `--log-level`、环境变量 `KF_LOG_LEVEL` 或 `<日志目录>/log-level.txt` 切换。
 //
-// # 🔴 但「句柄有效、管道已关闭」时会 panic
+// # 🔴 CLI 输出在「句柄有效、管道已关闭」时仍可能 panic
 //
-// 上面那句只说对了一半。Rust 的 `_print` 对两类失败处理不同：
-//   * 句柄无效（无控制台）→ 忽略
-//   * 句柄有效但 write 返回 ERROR_BROKEN_PIPE → **panic**
-//
+// Rust 的 `_print` 对两类失败处理不同：句柄无效（无控制台）→ 忽略；
+// 句柄有效但 write 返回 ERROR_BROKEN_PIPE → **panic**。
 // 实测证据（`logs/engine_error.log`，2026-11-30 12:44:49）：
-// ```text
-// [panic] thread=main at .../std/src/io/stdio.rs:1166:9
-//     failed printing to stdout: 管道正在被关闭。 (os error 232)
-// ```
-// 那次是从**终端**启动的（不是计划任务），终端关闭后管道断开，
-// 引擎下一次 `println!` 直接 panic 退出。
-//
-// 生产不受影响：计划任务的 Action 无 stdout 重定向，且 release 用
-// `windows_subsystem = "windows"` ⇒ 句柄无效 ⇒ 走「忽略」分支。
-//
-// 若将来要让「终端手动启动」也稳定，得在 `main` 开头把 stdout 重定向到
-// `Stdio::null()`，或全局替换 `println!` 为不 panic 的写法。当前不做 ——
-// 那属于「开发期调试便利」与「生产稳定性」的取舍，生产已无风险。
+// `failed printing to stdout: 管道正在被关闭。 (os error 232)`。
+// 守护主路径里会持续输出的行已全部改走 kf-log；CLI 子命令独立运行，不受计划任务影响。
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
@@ -74,7 +63,6 @@ mod brightness;
 mod brightnesspanel;
 mod builtinquery;
 mod calculator;
-mod clockutil;
 mod uilist;
 
 mod collecttext;
@@ -85,7 +73,6 @@ mod esearchcmd;
 mod esearchopen;
 mod folderdirs;
 mod gdi;
-mod hooklog;
 mod hosts;
 mod httphost;
 mod keychar;
@@ -94,7 +81,6 @@ mod menusurface;
 mod mousetip;
 mod msgwin;
 mod openenv;
-mod paniclog;
 mod pathresolve;
 mod pluginai;
 mod pluginchan;
@@ -501,22 +487,28 @@ mod win_impl {
                                     Some(hwnd) => {
                                         if commandbox::bring_to_foreground(hwnd) {
                                             abbrbox::ABBR.clear_focus();
-                                            crate::hooklog::push(format!(
+                                            kf_log::try_log_lazy!(
+                                                kf_log::Level::Info,
+                                                module_path!(),
                                                 "    [focus] 钩子内第 {n} 次成功"
-                                            ));
+                                            );
                                         } else if n >= MAX_FOCUS_TRIES {
                                             abbrbox::ABBR.clear_focus();
-                                            crate::hooklog::push(format!(
+                                            kf_log::try_log_lazy!(
+                                                kf_log::Level::Info,
+                                                module_path!(),
                                                 "    [focus] 钩子内第 {n} 次失败，放弃"
-                                            ));
+                                            );
                                         }
                                     }
                                     None => {
                                         if n >= MAX_FOCUS_TRIES {
                                             abbrbox::ABBR.clear_focus();
-                                            crate::hooklog::push(format!(
+                                            kf_log::try_log_lazy!(
+                                                kf_log::Level::Info,
+                                                module_path!(),
                                                 "    [focus] 钩子内 {n} 次找不到窗口"
-                                            ));
+                                            );
                                         }
                                     }
                                 }
@@ -552,24 +544,30 @@ mod win_impl {
                                     //    顺序：先让命令框进搜索模式（摘 NOACTIVATE），
                                     //    再由引擎抢前台 + 回读确认。
                                     let r1 = crate::commandbox::activate_search_sync();
-                                    crate::hooklog::push(format!(
+                                    kf_log::try_log_lazy!(
+                                        kf_log::Level::Info,
+                                        module_path!(),
                                         "    [focus] 0x404 同步 -> {r1:?}"
-                                    ));
+                                    );
                                     match crate::commandbox::find_command_box() {
                                         Some(box_hwnd) => {
                                             let ok =
                                                 crate::commandbox::bring_to_foreground(box_hwnd);
-                                            crate::hooklog::push(format!(
+                                            kf_log::try_log_lazy!(
+                                                kf_log::Level::Info,
+                                                module_path!(),
                                                 "    [focus] bring_to_foreground -> {ok}"
-                                            ));
+                                            );
                                             if !ok {
                                                 // 诊断：谁还在前台 —— 据此判断是前台锁、窗口站隔离，还是别的。
                                                 if let Some(fg) =
                                                     crate::commandbox::foreground_hwnd()
                                                 {
-                                                    crate::hooklog::push(format!(
+                                                    kf_log::try_log_lazy!(
+                                                        kf_log::Level::Info,
+                                                        module_path!(),
                                                         "    [focus] 前台仍是 hwnd={fg:#x}"
-                                                    ));
+                                                    );
                                                 }
                                                 // 🔴 失败要**重新置位**，下一次按键再试（2026-12-12 修）。
                                                 //
@@ -588,8 +586,10 @@ mod win_impl {
                                                 );
                                             }
                                         }
-                                        None => crate::hooklog::push(
-                                            "    [focus] find_command_box -> None".to_string(),
+                                        None => kf_log::try_log_lazy!(
+                                            kf_log::Level::Info,
+                                            module_path!(),
+                                            "    [focus] find_command_box -> None"
                                         ),
                                     }
                                 }
@@ -1401,9 +1401,11 @@ fn build_mode_tables(
                 }
             }
         }
-        crate::hooklog::push(format!(
+        kf_log::try_log_lazy!(
+            kf_log::Level::Info,
+            module_path!(),
             "    · [hotkey] 共 {total} 个绑定；customHotkeys = {custom_keys:?}"
-        ));
+        );
     }
 
     (registry, leader, mode_names)
@@ -1549,95 +1551,6 @@ fn acquire_single_instance() -> SingleInstance {
     }
 }
 
-/// 日志缓冲：攒够一秒再落盘。
-///
-/// # 为什么需要它
-///
-/// 主循环每 5ms 一轮，按键事件密集时每轮都可能产生日志行。每行一次
-/// `write` + `flush` 是系统调用，会拖慢消费速度、进而拖慢钩子回调。
-///
-/// # 为什么单独成类型
-///
-/// 这套「入队 → 每秒落盘 → 退出前兜底刷完」的逻辑原先散在 `main()` 里：
-/// 初始化 24 行、托盘退出时手刷一遍、循环末尾每秒刷一次、退出前再刷一次 ——
-/// 同一段三写。封装后只有 `flush_all` 与 `flush_if_due` 两个出口，
-/// 不可能漏掉某处。
-struct LogSink {
-    file: Option<std::fs::File>,
-    pending: Vec<String>,
-    last_flush: std::time::Instant,
-}
-
-impl LogSink {
-    /// 打开日志文件。
-    ///
-    /// 🔴 追加而不是覆盖：崩溃后重启时，上次的记录正是排查依据。
-    ///    `File::create` 会把它清掉 —— 那等于每次重启都销毁现场。
-    ///    父目录不存在时先建，否则 `--log logs\x.log` 会静默失败。
-    fn open(log_path: Option<&str>) -> Self {
-        let file = log_path.and_then(|p| {
-            if let Some(dir) = std::path::Path::new(p).parent() {
-                if !dir.as_os_str().is_empty() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-            }
-            use std::io::Write;
-            match std::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(p)
-            {
-                Ok(mut f) => {
-                    let _ = writeln!(f, "\n=== kf-engine 启动 {} ===", clockutil::now_stamp());
-                    Some(f)
-                }
-                Err(e) => {
-                    let msg = format!(
-                        "无法打开日志文件，本次运行不会记录日志。\n\n路径：{p}\n错误：{e}\n\n不影响使用，但出问题时将难以排查。"
-                    );
-                    eprintln!("警告: {msg}");
-                    crate::usermsg::show_error("KeyFlux 警告", &msg);
-                    None
-                }
-            }
-        });
-        Self {
-            file,
-            pending: Vec::new(),
-            last_flush: std::time::Instant::now(),
-        }
-    }
-
-    /// 入队一行。只入队，不落盘。
-    fn push(&mut self, line: impl Into<String>) {
-        self.pending.push(line.into());
-    }
-
-    /// 到点才落盘；没到点什么都不做。
-    fn flush_if_due(&mut self) {
-        if self.last_flush.elapsed() < std::time::Duration::from_secs(1) {
-            return;
-        }
-        self.flush_all();
-    }
-
-    /// 无条件写完并清空（退出路径用）。
-    fn flush_all(&mut self) {
-        use std::io::Write;
-        match self.file.as_mut() {
-            Some(f) => {
-                for l in self.pending.drain(..) {
-                    let _ = writeln!(f, "{l}");
-                }
-                let _ = f.flush();
-            }
-            // 没有日志文件时也要清空，否则 `pending` 会无限增长。
-            None => self.pending.clear(),
-        }
-        self.last_flush = std::time::Instant::now();
-    }
-}
-
 /// 读并解析配置；任一失败直接退出进程。
 ///
 /// # 为什么错误分两步报
@@ -1751,6 +1664,35 @@ fn apply_global_settings() {
     }
 }
 
+/// 初始化引擎日志（kf-log）：文件/控制台、级别解析与 panic hook。
+///
+/// 失败返回可读说明，但 kf-log 仍以可用部分继续工作；调用方负责向用户提示。
+fn init_engine_logger(
+    log_path: Option<&str>,
+    explicit_level: Option<kf_log::Level>,
+) -> Result<(), String> {
+    let mut cfg = match log_path {
+        Some(path) => {
+            let main = std::path::PathBuf::from(path);
+            let mut c = kf_log::LogConfig::new("engine", main.clone());
+            if let Some(dir) = main.parent() {
+                c.error_file = Some(dir.join("engine_error.log"));
+            }
+            c.mirror_console = cfg!(debug_assertions);
+            c
+        }
+        None => {
+            let mut c = kf_log::LogConfig::console_only("engine");
+            c.mirror_console = cfg!(debug_assertions);
+            c
+        }
+    };
+    cfg.level = explicit_level;
+    let result = kf_log::init(cfg);
+    kf_log::install_panic_hook();
+    result
+}
+
 fn main() {
     // 🔴 对齐 AHK `KeyFlux.ahk:35-41` 的全局设置。
     //
@@ -1777,7 +1719,7 @@ fn main() {
     let early_args: Vec<String> = std::env::args().collect();
     if early_args.iter().any(|a| a == "--panic-test") {
         let early_log = arg_value(&early_args, "--log");
-        paniclog::install(early_log.map(std::path::PathBuf::from));
+        let _ = init_engine_logger(early_log.as_deref(), None);
         panic!("--panic-test：这是一次故意的 panic，用于验证兜底日志");
     }
 
@@ -1926,6 +1868,23 @@ fn main() {
         p.to_string_lossy().into_owned()
     });
     let log_path = arg_value(&args, "--log");
+    let log_level_arg = match arg_value(&args, "--log-level") {
+        Some(value) => match kf_log::Level::parse(&value) {
+            Some(level) => Some(level),
+            None => {
+                eprintln!("警告: 未知日志级别 `{value}`，改为自动级别");
+                None
+            }
+        },
+        None => None,
+    };
+    if let Err(message) = init_engine_logger(log_path.as_deref(), log_level_arg) {
+        eprintln!("警告: {message}");
+        crate::usermsg::show_error("KeyFlux 警告", &message);
+    }
+    kf_plugin_host::set_stderr_handler(|line| {
+        kf_log::try_log_owned(kf_log::Level::Info, "plugin/stderr", line);
+    });
 
     // 连续复制收集器（独立子命令：不需要配置，不需要钩子）。
     //
@@ -2134,10 +2093,10 @@ fn main() {
         gate.mode_names = mode_names.clone();
         win_impl::set_gate(gate);
         win_impl::INTERCEPT.store(true, std::sync::atomic::Ordering::SeqCst);
-        println!("  ⚠ 拦截模式已启用：命中的键会被吞掉。按住 Esc 2 秒可强制退出。");
+        kf_log::log_info!(target: "engine", "  ⚠ 拦截模式已启用：命中的键会被吞掉。按住 Esc 2 秒可强制退出。");
     } else {
         shadow = Some((registry, leader));
-        println!("  拦截模式未启用（只记录不拦截）。加 --intercept 打开。");
+        kf_log::log_info!(target: "engine", "  拦截模式未启用（只记录不拦截）。加 --intercept 打开。");
     }
 
     // 🔴 提高系统定时器精度到 1ms（2026-11-30 实测：sleep(1) 实际睡 15.6ms）
@@ -2214,12 +2173,12 @@ fn main() {
         let _mouse_hook = if intercept {
             match win_impl::install_mouse() {
                 Ok(h) => {
-                    println!("  鼠标钩子已安装。");
+                    kf_log::try_log_info!(target: "engine/hook", "  鼠标钩子已安装。");
                     Some(h)
                 }
                 Err(e) => {
                     let msg = format!("安装鼠标钩子失败: {e}（鼠标动作将不可用）");
-                    crate::hooklog::push(format!("  ✗ {msg}"));
+                    kf_log::try_log_lazy!(kf_log::Level::Warn, module_path!(), "  ✗ {msg}");
                     crate::tiptqueue::push(msg);
                     None
                 }
@@ -2228,10 +2187,10 @@ fn main() {
             None
         };
         if intercept {
-            println!("钩子已安装（**拦截模式**）。命中的键会被吞掉；未命中的键正常放行。");
-            println!("按 Ctrl+C 退出，或按住 Esc 2 秒强制退出。");
+            kf_log::try_log_info!(target: "engine/hook", "钩子已安装（**拦截模式**）。命中的键会被吞掉；未命中的键正常放行。");
+            kf_log::try_log_info!(target: "engine/hook", "按 Ctrl+C 退出，或按住 Esc 2 秒强制退出。");
         } else {
-            println!("钩子已安装。按 Ctrl+C 退出。所有按键都会被记录但**不会**被拦截。");
+            kf_log::try_log_info!(target: "engine/hook", "钩子已安装。按 Ctrl+C 退出。所有按键都会被记录但**不会**被拦截。");
         }
         // 🔴 这条线程必须自己跑消息泵：`WH_KEYBOARD_LL` 的回调由
         //    **安装它的那条线程**派发，没有消息泵回调就永远不触发。
@@ -2283,8 +2242,10 @@ fn main() {
     // 这样「退出」「重载」这些动作和按键触发的走同一条路径。
     let (tray_tx, tray_rx) = mpsc::channel::<tray::TrayCommand>();
     match tray::spawn(tray_tx) {
-        Ok(()) => println!("  托盘图标已添加。"),
-        Err(e) => eprintln!("  ✗ 托盘图标创建失败: {e}（不影响热键）"),
+        Ok(()) => kf_log::log_info!(target: "engine/tray", "  托盘图标已添加。"),
+        Err(e) => {
+            kf_log::log_warn!(target: "engine/tray", "  ✗ 托盘图标创建失败: {e}（不影响热键）")
+        }
     }
 
     // 🔴 ESE-12（2026-11-29 审计）：消息窗口，接收命令框的 0x409 回推。
@@ -2295,22 +2256,21 @@ fn main() {
     // 窗口晚几毫秒就绪没关系：那时还没有搜索结果可点。
     msgwin::spawn();
 
-    // 4. 日志文件（缓冲写：每秒 flush 一次，避免每键一次系统调用拖慢消费）
-    //
-    // 🔴 追加而不是覆盖：崩溃后重启时，上次的记录正是排查依据。
-    //    `File::create` 会把它清掉 —— 那等于每次重启都销毁现场。
-    //    父目录不存在时先建，否则 `--log logs\x.log` 会静默失败。
-    let mut log = LogSink::open(log_path.as_deref());
-
-    // 4b. 未捕获 panic 的终极兜底（HK-26，2026-11-29 审计）。
-    //
-    // 对应 AHK `OnError(EngineOnError)`（`Functions.ahk:59-69`）。
-    // 没有它时，任一动作线程 panic 后**静默死掉** —— 用户看到「某热键突然永久失效」，
-    // 而日志零线索。写进同一个 `--log` 文件，排查时能一起看。
-    //
-    // 为什么放在 LogSink 之后：路径已经解析好（含父目录创建逻辑的一致性），
-    // 这里只是复用同一个 `log_path`。
-    paniclog::install(log_path.clone().map(std::path::PathBuf::from));
+    // 4. 会话启动头（日志器已在参数解析后初始化；这里写会话头并立即落盘）
+    kf_log::log_owned(
+        kf_log::Level::Info,
+        "engine",
+        format!(
+            "=== kf-engine 启动 === pid={} version={} level={} log={}",
+            std::process::id(),
+            env!("CARGO_PKG_VERSION"),
+            kf_log::current_level()
+                .map(|level| level.as_str())
+                .unwrap_or("off"),
+            log_path.as_deref().unwrap_or("<console>"),
+        ),
+    );
+    kf_log::flush();
 
     let started = Instant::now();
 
@@ -2372,7 +2332,7 @@ fn main() {
     // 选中动作分发（`decide_with_custom`）也要它来解析 `type:` 引用。
     let custom_table = kf_core::custommatch::table_from_config(&cfg.options.custom_match_types);
     if !custom_table.is_empty() {
-        println!("  自定义匹配类型: {} 个", custom_table.len());
+        kf_log::log_info!(target: "engine", "  自定义匹配类型: {} 个", custom_table.len());
     }
     // 🔴 SA-08：示例播放要按条件值在规则里找组，所以提前展开一次。
     //
@@ -2385,7 +2345,8 @@ fn main() {
     //    判定发生在**钩子回调**（另一个线程），局部变量它拿不到。
     let exclude_group =
         kf_core::excludegroup::ExcludeGroup::from_window_groups(&cfg.options.window_groups);
-    println!(
+    kf_log::log_info!(
+        target: "engine",
         "  排除组: {} 条规则（焦点在其中时热键全部失效）",
         exclude_group.len()
     );
@@ -2439,7 +2400,11 @@ fn main() {
                     parts.push(format!("{key}={v}"));
                 }
             }
-            println!("  · 事件 {} {}", et.as_str(), parts.join(" "));
+            kf_log::log_owned(
+                kf_log::Level::Info,
+                "engine/event",
+                format!("  · 事件 {} {}", et.as_str(), parts.join(" ")),
+            );
         });
     }
     // 跟随鼠标的提示小窗（多候选提示 / 选中动作菜单复用）。
@@ -2456,7 +2421,7 @@ fn main() {
     let mut mouse_tip = mousetip::MouseTip::new();
     let mut mouse_tip_renderer = tipwin::WinTipRenderer::with_defaults();
     let (abbr_table, abbr_registry, abbr_actions) = build_abbr_tables(&cfg);
-    println!("  缩写命令: {} 条", abbr_table.len());
+    kf_log::log_info!(target: "engine", "  缩写命令: {} 条", abbr_table.len());
 
     // ── 插件加载（方案 A：编译进主程序）
     //
@@ -2543,47 +2508,39 @@ fn main() {
     {
         let report =
             pluginhost::load_all(&plugins_dir, &mut plugin_mgr, &mut plugin_host, &mut events);
-        println!("  {}", report.summary());
-        // 有插件加载失败时，除日志外给用户一条屏幕提示：
-        // 插件不加载时对应的动作会「静默消失」，用户无从判断。
-        if !report.failed.is_empty() {
-            crate::hooklog::push(format!("  ✗ {}", report.summary()));
+        if report.failed.is_empty() {
+            kf_log::log_info!(target: "engine/plugin", "  {}", report.summary());
+        } else {
+            kf_log::log_warn!(target: "engine/plugin", "  ✗ {}", report.summary());
+            // 有插件加载失败时，除日志外给用户一条屏幕提示：
+            // 插件不加载时对应的动作会「静默消失」，用户无从判断。
             crate::tiptqueue::push(format!("{} 个插件加载失败，详见日志", report.failed.len()));
         }
         for id in &report.loaded {
             let n = report.actions.iter().filter(|(p, _)| p == id).count();
             if n == 0 {
-                println!("    ✓ 插件 [{id}]（无动作）");
+                kf_log::log_info!(target: "engine/plugin", "    ✓ 插件 [{id}]（无动作）");
             } else {
-                println!("    ✓ 插件 [{id}]（{n} 个动作）");
+                kf_log::log_info!(target: "engine/plugin", "    ✓ 插件 [{id}]（{n} 个动作）");
                 for (p, a) in &report.actions {
                     if p == id {
-                        println!("        · {a}");
+                        kf_log::log_info!(target: "engine/plugin", "        · {a}");
                     }
                 }
             }
         }
-        // 失败必须逐条打印 —— 静默失败的插件用户查不到原因
-        //
-        // 🔴 同时写进 hooklog：计划任务启动时**没有控制台**，
-        //    `println!` 全部丢失，用户只看到「插件没生效」却查不到原因。
-        //    实测：新增插件后日志里只有其它插件的加载行，失败原因完全不可见。
+        // 失败必须逐条记录：静默失败的插件用户查不到原因。
         for (id, why) in &report.failed {
             if id.is_empty() {
-                println!("    ✗ {why}");
-                crate::hooklog::push(format!("    · [plugin] 扫描失败: {why}"));
+                kf_log::log_warn!(target: "engine/plugin", "    ✗ [plugin] 扫描失败: {why}");
             } else {
-                println!("    ✗ 插件 [{id}]: {why}");
-                crate::hooklog::push(format!("    · [plugin] 加载失败 [{id}]: {why}"));
+                kf_log::log_warn!(target: "engine/plugin", "    ✗ 插件 [{id}]: {why}");
             }
         }
-        // 🔴 警告同样要进日志：`log_warn` 只把消息推进内存数组，
-        //    `take_warnings` 的结果若只 println，计划任务下**全部丢失**。
-        //    插件注册被拒 / 入口执行失败 / 权限词表外的权限名 都走这条路径，
-        //    结果就是「插件不生效但日志里一个字都没有」（实测确认）。
+        // 插件注册被拒 / 入口执行失败 / 权限词表外的权限名 都走这条路径；
+        // 必须落盘，不能只留在内存数组。
         for w in plugin_host.take_warnings() {
-            println!("    · {w}");
-            crate::hooklog::push(format!("    · [plugin] {w}"));
+            kf_log::log_warn!(target: "engine/plugin", "    · [plugin] {w}");
         }
     }
     // ── 拉起命令框进程
@@ -2597,10 +2554,18 @@ fn main() {
     // 失败不阻止引擎启动：没有命令框时热键动作仍然可用，
     // 只是缩写会话不可用。降级而不是崩溃。
     match commandbox::ensure_running() {
-        Ok(commandbox::EnsureOutcome::AlreadyRunning) => println!("  命令框已就绪"),
-        Ok(commandbox::EnsureOutcome::Started) => println!("  命令框已启动"),
-        Ok(commandbox::EnsureOutcome::CoolingDown) => println!("  命令框正在启动中"),
-        Err(e) => println!("  ! {e}（缩写会话将不可用）"),
+        Ok(commandbox::EnsureOutcome::AlreadyRunning) => {
+            kf_log::log_info!(target: "engine/commandbox", "  命令框已就绪");
+        }
+        Ok(commandbox::EnsureOutcome::Started) => {
+            kf_log::log_info!(target: "engine/commandbox", "  命令框已启动");
+        }
+        Ok(commandbox::EnsureOutcome::CoolingDown) => {
+            kf_log::log_info!(target: "engine/commandbox", "  命令框正在启动中");
+        }
+        Err(e) => {
+            kf_log::log_warn!(target: "engine/commandbox", "  ! {e}（缩写会话将不可用）");
+        }
     }
 
     // 🔴 命令框生命周期的**唯一状态机**。
@@ -2612,6 +2577,8 @@ fn main() {
     // 插件热重载：每 2 秒扫描一次插件目录的 .lua / plugin.json 指纹。
     // 用户在面板/资源管理器里改完插件，不必重启整个引擎。
     let mut plugin_watch = pluginwatch::PluginWatch::new(plugins_dir.clone());
+    // 运行期日志级别文件轮询节流：每秒最多读一次 `<日志目录>/log-level.txt`。
+    let mut log_level_poll = Instant::now();
     // 动作线程请求开启缩写会话时置位（钩子回调不能直接动命令框）
     // 会话由 EnterCapslockAbbr 触发，见下方主循环。
     while win_impl::running() {
@@ -2625,26 +2592,29 @@ fn main() {
             plugin_mgr = kf_core::pluginmgr::PluginManager::new();
             let report =
                 pluginhost::load_all(&plugins_dir, &mut plugin_mgr, &mut plugin_host, &mut events);
-            println!("  [plugin] 检测到插件变更，已重载: {}", report.summary());
-            crate::hooklog::push(format!("    · [plugin] 热重载: {}", report.summary()));
+            kf_log::log_info!(
+                target: "engine/plugin",
+                "  [plugin] 检测到插件变更，已重载: {}",
+                report.summary()
+            );
             for (id, why) in &report.failed {
-                crate::hooklog::push(format!("    · [plugin] 热重载失败 [{id}]: {why}"));
+                kf_log::log_warn!(
+                    target: "engine/plugin",
+                    "    · [plugin] 热重载失败 [{id}]: {why}"
+                );
             }
         }
 
-        // ── 钩子回调攒下的诊断行
+        // ── 钩子回调/热路径攒下的日志队列
         //
-        // 🔴 回调里不能 println!（会超 LowLevelHooksTimeout，按键延迟数秒），
-        //    所以那些行先缓冲，这里统一输出。每轮最多取一次，成本可忽略。
-        for line in hooklog::take() {
-            println!("{line}");
-            log.push(line);
-        }
+        // 🔴 回调里不能做 IO（会超 LowLevelHooksTimeout，按键延迟数秒），
+        //    所以那些行先入有界队列，这里统一交给 kf-log 写入 sink。
+        kf_log::drain();
 
         // 动作线程可能请求退出（KeyFluxExit）—— 必须在主循环收尾，
         // 不能在动作线程里直接 exit：那会跳过钩子卸载与日志刷新。
         if hosts::REQUEST_EXIT.load(std::sync::atomic::Ordering::SeqCst) {
-            println!("  收到退出请求，正在收尾");
+            kf_log::log_info!(target: "engine", "  收到退出请求，正在收尾");
             // 🔴 HK-21（2026-11-29 审计）：退出要收尾两件事，不能只置标志。
             //
             // AHK `KeyFluxExit` 是 `ExitApp()` —— AHK 进程退出时其子进程/全局
@@ -2667,7 +2637,9 @@ fn main() {
             // 返回 `bool`（true = 已关闭或本来就不在）。false 说明超时仍活着，
             // 这时记一条日志 —— 进程会变成孤儿窗口，是用户能看见的现象。
             if !winexec::close_process_and_wait("KeyFlux-CommandInput.exe", 2000) {
-                crate::hooklog::push(
+                kf_log::try_log_owned(
+                    kf_log::Level::Warn,
+                    module_path!(),
                     "  ! 退出时命令框未能在 2s 内关闭（可能残留孤儿窗口）".to_string(),
                 );
             }
@@ -2693,8 +2665,10 @@ fn main() {
             if let Ok(exe) = std::env::current_exe() {
                 let args: Vec<String> = std::env::args().skip(1).collect();
                 match std::process::Command::new(&exe).args(&args).spawn() {
-                    Ok(_) => println!("  ⟳ 已启动新实例，本进程退出"),
-                    Err(e) => println!("  ✗ 启动新实例失败: {e}（将退出）"),
+                    Ok(_) => kf_log::log_info!(target: "engine", "  ⟳ 已启动新实例，本进程退出"),
+                    Err(e) => {
+                        kf_log::log_error!(target: "engine", "  ✗ 启动新实例失败: {e}（将退出）");
+                    }
                 }
             }
             win_impl::RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -2734,18 +2708,20 @@ fn main() {
                 } else {
                     run_action_by_id(&action_id, &cfg)
                 };
-                // 🔴 必须走 hooklog::push，不能用 println!（2026-12-03）
-                //
-                // release 构建是 windows 子系统（无控制台），`println!` 无处可去，
-                // **不会进日志文件**。用户排查「热键没反应」时日志里只有按键记录，
-                // 看不到「到底执行了没有」—— 我这次就因此误判成「动作从未执行」，
-                // 白白多排查了几轮。
-                //
-                // `hooklog::push` 由主循环取出后同时 `println!` 与 `log.push`，
-                // 两处都有，release 下也能落盘。
+                //    `println!` 不会进日志文件。用户排查「热键没反应」时日志里只有按键记录，
+                //    `println!` 不会进日志文件。用户排查「热键没反应」时日志里只有按键记录，
+                //    看不到「到底执行了没有」。
                 match outcome {
-                    Ok(()) => crate::hooklog::push(format!("  ▶ 执行 [{action_id}] 完成")),
-                    Err(e) => crate::hooklog::push(format!("  ✗ 执行 [{action_id}] 失败: {e}")),
+                    Ok(()) => kf_log::try_log_lazy!(
+                        kf_log::Level::Info,
+                        module_path!(),
+                        "  ▶ 执行 [{action_id}] 完成"
+                    ),
+                    Err(e) => kf_log::try_log_lazy!(
+                        kf_log::Level::Error,
+                        module_path!(),
+                        "  ✗ 执行 [{action_id}] 失败: {e}"
+                    ),
                 }
                 // 🔴 T4-07：执行器在鼠标移动后置了「要显示提示窗」的标志，
                 // 在这里真正显示 —— 渲染器只有主循环持有。
@@ -2780,14 +2756,15 @@ fn main() {
                 // `invoke_action` 内部已处理失败：记错误 + 发 plugin_error 事件。
                 // 这里只补一行可读日志，不重复报错。
                 //
-                // 🔴 必须用 hooklog::push 而不是 println!：release 是 windows 子系统，
-                //    println! 无处可去、**不进日志文件**（理由同 run_action_by_id 处）。
                 let ok = plugin_mgr.invoke_action(&pid, &aid, &mut plugin_host, &mut events);
-                crate::hooklog::push(if ok {
-                    format!("  ▶ 插件动作 [{pid}:{aid}] 完成")
+                if ok {
+                    kf_log::log_info!(target: "engine/action", "  ▶ 插件动作 [{pid}:{aid}] 完成");
                 } else {
-                    format!("  ✗ 插件动作 [{pid}:{aid}] 失败（详见 plugin_error）")
-                });
+                    kf_log::log_error!(
+                        target: "engine/action",
+                        "  ✗ 插件动作 [{pid}:{aid}] 失败（详见 plugin_error）"
+                    );
+                }
             }
         }
 
@@ -2813,7 +2790,9 @@ fn main() {
                     // 对应 AHK `AbbrInput.ahk:34-37` 的 `if GetKeyState("LCtrl") Send("{LCtrl Up}")`，
                     // 位置也在 `ih.Start()` **之前** —— 必须在开始接收输入前复位。
                     if winexec::release_lctrl_if_down() {
-                        crate::hooklog::push(
+                        kf_log::try_log_owned(
+                            kf_log::Level::Info,
+                            module_path!(),
                             "  · 会话开始前补发 LCtrl 抬起（RAlt→LCtrl 映射的兜底）".to_string(),
                         );
                     }
@@ -2838,10 +2817,10 @@ fn main() {
                         kf_core::echo::EchoMode::from_suppress_keycap(guard_effect.suppress_keycap);
                     // 🔴 把形态同步给钩子：`Deliver` 时钩子要吞字符键（见 ABBR_ECHO_DELIVER 的说明）。
                     abbrbox::ABBR.set_echo_deliver(echo_mode == kf_core::echo::EchoMode::Deliver);
-                    println!("  · IME: 会话开始，EchoMode={:?}", echo_mode);
+                    kf_log::log_info!(target: "engine/ime", "  · IME: 会话开始，EchoMode={:?}", echo_mode);
                     if let Err(e) = commandbox::show() {
                         let msg = format!("打开命令框失败：{e}");
-                        crate::hooklog::push(format!("  ✗ {msg}"));
+                        kf_log::try_log_lazy!(kf_log::Level::Error, module_path!(), "  ✗ {msg}");
                         crate::tiptqueue::push(msg);
                         // 已 begin 的会话 / IME 守卫必须回滚，否则留下半开状态。
                         end_abbr_box_session(
@@ -2860,21 +2839,29 @@ fn main() {
                     // AHK `AbbrInput.ahk:64-68` 只在找不到命令框时 Tip；这里额外自动拉起。
                     // 这一轮不开始会话，让用户再按一次 CapsLock —— 比在这里忙等更稳
                     // （忙等会卡主循环，而主循环是键盘钩子的宿主）。
-                    crate::hooklog::push("  ! 命令框未运行，已重新启动（等待建窗）".to_string());
+                    kf_log::try_log_owned(
+                        kf_log::Level::Warn,
+                        module_path!(),
+                        "  ! 命令框未运行，已重新启动（等待建窗）".to_string(),
+                    );
                     let msg = "命令框已重新启动，请再按一次热键".to_string();
-                    crate::hooklog::push(format!("  ✓ {msg}"));
+                    kf_log::try_log_lazy!(kf_log::Level::Info, module_path!(), "  ✓ {msg}");
                     crate::tiptqueue::push(msg);
                 }
                 Ok(commandbox::EnsureOutcome::CoolingDown) => {
                     // 8 秒冷却期内不重复拉起（防双实例）；明确告知，不误报为已启动或失败。
-                    crate::hooklog::push("  · 命令框正在启动中（冷却期内不重复拉起）".to_string());
+                    kf_log::try_log_owned(
+                        kf_log::Level::Info,
+                        module_path!(),
+                        "  · 命令框正在启动中（冷却期内不重复拉起）".to_string(),
+                    );
                     crate::tiptqueue::push("命令框正在启动，请稍后再按一次热键".to_string());
                 }
                 Err(e) => {
                     // 路径缺失 / ShellExecute 失败（失败不消耗冷却，下次可立即重试）。
-                    // 走 `hooklog` 而不是 `println!` —— 前者落文件。
+                    // 统一走 kf-log，主日志与错误镜像均可留痕。
                     let msg = format!("命令框未运行且重启失败: {e}（可能需要重启 KeyFlux）");
-                    crate::hooklog::push(format!("  ✗ {msg}"));
+                    kf_log::try_log_lazy!(kf_log::Level::Error, module_path!(), "  ✗ {msg}");
                     crate::tiptqueue::push(msg);
                 }
             }
@@ -2895,11 +2882,15 @@ fn main() {
                 // 只在状态翻转时记日志：250ms 一次全量打印会淹没日志。
                 let was = hosts::is_excluded();
                 if excluded != was {
-                    crate::hooklog::push(if excluded {
-                        format!("  · 进入排除组窗口 [{}{}]", info.exe, info.title)
-                    } else {
-                        "  · 离开排除组窗口".to_string()
-                    });
+                    kf_log::try_log_owned(
+                        kf_log::Level::Info,
+                        module_path!(),
+                        if excluded {
+                            format!("  · 进入排除组窗口 [{}{}]", info.exe, info.title)
+                        } else {
+                            "  · 离开排除组窗口".to_string()
+                        },
+                    );
                 }
                 hosts::EXCLUDED.store(excluded, Ordering::SeqCst);
             } else {
@@ -2941,7 +2932,11 @@ fn main() {
                 kf_core::taskswitch::TaskSwitchTiming::default(),
             ));
             taskswitch_last_poll = Instant::now();
-            crate::hooklog::push("  · TaskSwitch: 开始跟踪任务视图".to_string());
+            kf_log::try_log_owned(
+                kf_log::Level::Info,
+                module_path!(),
+                "  · TaskSwitch: 开始跟踪任务视图".to_string(),
+            );
         }
         if let Some(tracker) = taskswitch_tracker.as_mut() {
             let interval = std::time::Duration::from_millis(
@@ -2950,7 +2945,11 @@ fn main() {
             if taskswitch_last_poll.elapsed() >= interval {
                 taskswitch_last_poll = Instant::now();
                 if let Some(outcome) = tracker.step(&winexec::TaskViewWindowProbe) {
-                    crate::hooklog::push(format!("  · TaskSwitch: 跟踪结束 {outcome:?}"));
+                    kf_log::try_log_lazy!(
+                        kf_log::Level::Info,
+                        module_path!(),
+                        "  · TaskSwitch: 跟踪结束 {outcome:?}"
+                    );
                     if outcome.should_unlock() {
                         // 解锁：把模式栈退到只剩全局表（深度 1）。
                         //
@@ -2966,9 +2965,11 @@ fn main() {
                         //    `ModeRegistry::new()` 的 stack 初始就是 `[0]`。
                         while win_impl::gate_depth() > 1 {
                             let d = win_impl::gate_exit_mode();
-                            crate::hooklog::push(format!(
+                            kf_log::try_log_lazy!(
+                                kf_log::Level::Info,
+                                module_path!(),
                                 "  -> TaskSwitch 解锁，退出模式 (深度 {d})"
-                            ));
+                            );
                         }
                         hosts::LOCKED.store(false, Ordering::SeqCst);
                     }
@@ -2998,7 +2999,11 @@ fn main() {
             //    Rust 用低级钩子，放行由 `ESEARCH_ACTIVE` 在钩子里
             //    `return CallNextHookEx` 完成，见 main.rs:501-506）。
             let unlock = ime_guard.unlock_for_search(None);
-            crate::hooklog::push(format!("  · IME 搜索解锁: {unlock:?}"));
+            kf_log::try_log_lazy!(
+                kf_log::Level::Info,
+                module_path!(),
+                "  · IME 搜索解锁: {unlock:?}"
+            );
 
             // ② 物理事实：必须切到 `PassThrough`，否则**字符双显**。
             //
@@ -3016,7 +3021,11 @@ fn main() {
             //    钩子走「吞键 + 投递」分支，而搜索模式要求的是「放行 + 不投递」。
             echo_mode = kf_core::echo::EchoMode::PassThrough;
             abbrbox::ABBR.set_echo_deliver(false);
-            crate::hooklog::push("  · IME 已切 PassThrough（停投递，物理键透传）".to_string());
+            kf_log::try_log_owned(
+                kf_log::Level::Info,
+                module_path!(),
+                "  · IME 已切 PassThrough（停投递，物理键透传）".to_string(),
+            );
         }
 
         // 收尾请求先**只取标志**，不在这里执行 ——
@@ -3091,7 +3100,7 @@ fn main() {
         if !abbr_session.is_active() && win_impl::take_pending_exit() {
             just_exited_mode = true;
             let depth = win_impl::gate_exit_mode();
-            println!("  -> 退出模式 (深度 {depth})");
+            kf_log::log_info!(target: "engine/mode", "  -> 退出模式 (深度 {depth})");
             // 🔴 T4-07：退出模式时收起鼠标提示窗。
             //
             // 对应 AHK `clearOrUnlock` 里的三处 `this.mouseTip.Hide()`
@@ -3137,21 +3146,23 @@ fn main() {
                     use kf_core::enginehost::EngineHost as _;
                     let now_paused = hosts::RealEngineHost.toggle_suspend();
                     win_impl::INTERCEPT.store(!now_paused, Ordering::SeqCst);
-                    crate::hooklog::push(format!(
+                    kf_log::try_log_lazy!(
+                        kf_log::Level::Info,
+                        module_path!(),
                         "  -> {}",
                         if now_paused {
                             "已暂停（热键失效，打字正常）"
                         } else {
                             "已恢复"
                         }
-                    ));
+                    );
                 }
                 tray::TrayCommand::Reload => {
-                    println!("  -> 托盘请求重新加载");
+                    kf_log::log_info!(target: "engine/tray", "  -> 托盘请求重新加载");
                     hosts::RELOAD_REQUESTED.store(true, Ordering::SeqCst);
                 }
                 tray::TrayCommand::Settings => {
-                    println!("  -> 托盘请求打开设置");
+                    kf_log::log_info!(target: "engine/tray", "  -> 托盘请求打开设置");
                     // 🔴 GUI 是 `bin\ui\KeyFlux.Settings.exe`，**不是** `bin\settings.exe`。
                     //
                     // `settings.exe` 是命令行工具（`GenerateScripts` / `DumpPlan` 那些），
@@ -3193,18 +3204,30 @@ fn main() {
                                     Some(&dir.to_string_lossy()),
                                 ) {
                                     let msg = format!("打开设置面板失败：{e}");
-                                    crate::hooklog::push(format!("  ✗ {msg}"));
+                                    kf_log::try_log_lazy!(
+                                        kf_log::Level::Error,
+                                        module_path!(),
+                                        "  ✗ {msg}"
+                                    );
                                     crate::tiptqueue::push(msg);
                                 }
                             } else {
                                 let msg =
                                     format!("找不到设置面板：{}（请确认部署完整）", gui.display());
-                                crate::hooklog::push(format!("  ✗ {msg}"));
+                                kf_log::try_log_lazy!(
+                                    kf_log::Level::Error,
+                                    module_path!(),
+                                    "  ✗ {msg}"
+                                );
                                 crate::tiptqueue::push(msg);
                             }
                         }
                         None => {
-                            crate::hooklog::push("  ✗ 无法从配置路径推出 bin 目录".to_string());
+                            kf_log::try_log_owned(
+                                kf_log::Level::Error,
+                                module_path!(),
+                                "  ✗ 无法从配置路径推出 bin 目录".to_string(),
+                            );
                             crate::tiptqueue::push("打开设置失败：无法定位程序目录".to_string());
                         }
                     }
@@ -3218,17 +3241,17 @@ fn main() {
                     // 也就是说 AHK 版点这一项**必然失败**。
                     //
                     // 这里改成 Rust 原生实现，不依赖任何外部脚本。
-                    println!("  -> 托盘请求查看窗口标识符");
+                    kf_log::log_info!(target: "engine/tray", "  -> 托盘请求查看窗口标识符");
                     winexec::show_window_spy();
                 }
                 tray::TrayCommand::Exit => {
-                    println!("  -> 托盘请求退出");
+                    kf_log::log_info!(target: "engine/tray", "  -> 托盘请求退出");
                     // 🔴 直接退出进程而不是 break 主循环：
                     //    钩子 handle 与托盘窗口都靠进程结束时由系统回收，
                     //    手动 unwind 容易漏掉某个 Drop（托盘图标会残留在托盘区
                     //    直到用户把鼠标移过去）。
                     //    日志的尾部 flush 在循环外，这里先手动刷一次。
-                    log.flush_all();
+                    kf_log::flush();
                     std::process::exit(0);
                 }
             }
@@ -3277,7 +3300,7 @@ fn main() {
             //    只做 1 = 显示删了但候选还是旧的；只做 2 = 候选更新了但框里文字没删。
             if abbrbox::ABBR.take_backspace() && abbr_session.is_active() {
                 if let Err(e) = commandbox::echo(kf_core::echo::echo_backspace()) {
-                    println!("  ✗ 退格投递失败: {e}");
+                    kf_log::log_warn!(target: "engine/session", "  ✗ 退格投递失败: {e}");
                 }
                 if let kf_core::session::CharEffect::ShowCandidates(cands) =
                     abbr_session.backspace(&abbr_table, &abbr_registry)
@@ -3290,7 +3313,11 @@ fn main() {
                     // 判据（2026-12-13 实测日志）：「命令框未运行」0 次、
                     // 「命令框忙（推送超时）」21 次 —— 兜底从未救急，只被超时误触发。
                     if let Err(e) = commandbox::post_results(&payload) {
-                        crate::hooklog::push(format!("  ✗ 显示候选失败: {e}"));
+                        kf_log::try_log_lazy!(
+                            kf_log::Level::Warn,
+                            module_path!(),
+                            "  ✗ 显示候选失败: {e}"
+                        );
                     }
                 }
             }
@@ -3317,7 +3344,11 @@ fn main() {
                 if let Some(e) = kf_core::echo::echo_char(echo_mode, ch) {
                     if let Err(err) = commandbox::echo(e) {
                         // 🔴 投递失败必须留痕：GUI 子系统下 println! 不落文件。
-                        crate::hooklog::push(format!("  ✗ 字符回显失败 '{ch}': {err}"));
+                        kf_log::try_log_lazy!(
+                            kf_log::Level::Warn,
+                            module_path!(),
+                            "  ✗ 字符回显失败 '{ch}': {err}"
+                        );
                     }
                 }
                 match abbr_session.push_char(ch, &abbr_table, &abbr_registry) {
@@ -3331,7 +3362,7 @@ fn main() {
                         abbrbox::ABBR.set_candidates(cands.clone());
                         let payload = kf_core::resultpayload::candidates_to_payload(&cands, -1);
                         if let Err(e) = commandbox::post_results(&payload) {
-                            println!("  ✗ 显示候选失败: {e}");
+                            kf_log::log_warn!(target: "engine/session", "  ✗ 显示候选失败: {e}");
                         }
                         // 跟随鼠标的多行候选提示（FuzzyStrategy.ahk:305-327 同款）。
                         // 与命令框的结果表是**两个不同的显示面**：命令框显示匹配到的
@@ -3365,7 +3396,11 @@ fn main() {
             //
             // scope 取当前会话的：候选本来就是在这个作用域里查出来的。
             if let Some(cmd) = abbrbox::ABBR.take_submit() {
-                crate::hooklog::push(format!("  ▶ 回车提交候选 [{abbr_scope}:{cmd}]"));
+                kf_log::try_log_lazy!(
+                    kf_log::Level::Info,
+                    module_path!(),
+                    "  ▶ 回车提交候选 [{abbr_scope}:{cmd}]"
+                );
                 // 立即执行，不等 FINISH_DELAY_MS —— 用户已经用回车确认过了。
                 box_life.execute_now(abbr_scope.to_string(), cmd);
             }
@@ -3388,7 +3423,11 @@ fn main() {
                 match box_life.decide(&input, now_ms) {
                     boxlifecycle::BoxAction::None => {}
                     boxlifecycle::BoxAction::Close(reason) => {
-                        crate::hooklog::push(format!("  [close] {reason:?}"));
+                        kf_log::try_log_lazy!(
+                            kf_log::Level::Info,
+                            module_path!(),
+                            "  [close] {reason:?}"
+                        );
                         if reason.plays_cancel_sound() {
                             let _ = commandbox::cancel();
                         } else {
@@ -3433,16 +3472,26 @@ fn main() {
                             &scope,
                             &command,
                         );
-                        crate::hooklog::push(format!(
+                        kf_log::try_log_lazy!(
+                            kf_log::Level::Info,
+                            module_path!(),
                             "  ▶ 执行缩写 [{scope}:{command}]（{} 个动作）",
                             ids.len()
-                        ));
+                        );
                         if ids.is_empty() {
-                            crate::hooklog::push(format!("  ✗ 找不到缩写动作: {scope}:{command}"));
+                            kf_log::try_log_lazy!(
+                                kf_log::Level::Error,
+                                module_path!(),
+                                "  ✗ 找不到缩写动作: {scope}:{command}"
+                            );
                         } else {
                             for id in &ids {
                                 if let Err(e) = run_action_by_id(id, &cfg) {
-                                    crate::hooklog::push(format!("  ✗ 缩写执行失败 [{id}]: {e}"));
+                                    kf_log::try_log_lazy!(
+                                        kf_log::Level::Error,
+                                        module_path!(),
+                                        "  ✗ 缩写执行失败 [{id}]: {e}"
+                                    );
                                     crate::tiptqueue::push(format!("执行失败：{e}"));
                                 }
                             }
@@ -3585,19 +3634,23 @@ fn main() {
                                 let delta: i32 = if raw.vk == 0x26 { -1 } else { 1 };
                                 let sel = abbrbox::ABBR.move_selection(delta);
                                 let _ = commandbox::post(commandbox::APP_RESULTS_SELECT, sel, 0);
-                                crate::hooklog::push(format!(
+                                kf_log::try_log_lazy!(
+                                    kf_log::Level::Info,
+                                    module_path!(),
                                     "    [abbr] 候选高亮 -> {sel}/{}",
                                     abbrbox::ABBR.candidate_count()
-                                ));
+                                );
                                 continue;
                             }
                             // 回车：执行当前高亮的候选
                             0x0D => {
                                 if let Some(cand) = abbrbox::ABBR.selected_candidate() {
-                                    crate::hooklog::push(format!(
+                                    kf_log::try_log_lazy!(
+                                        kf_log::Level::Info,
+                                        module_path!(),
                                         "    [abbr] 回车选中 {}",
                                         cand.command
-                                    ));
+                                    );
                                     // 交给既有的缩写执行路径：与「打完整缩写」同一条链路，
                                     // 避免两套执行逻辑漂移。
                                     abbrbox::ABBR.request_submit(cand.command.clone());
@@ -3652,7 +3705,8 @@ fn main() {
                 // 而**拦截模式是产品实际运行的唯一模式** ——
                 // 结果就是 `--log` 指定的文件里除了启动行永远为空，
                 // 用户报「按键没反应」时没有任何证据可查。
-                let line = format!(
+                kf_log::log_trace!(
+                    target: "engine/key",
                     "[{:>8}ms] {} vk=0x{:02X} mods={}{}{}{}",
                     at_ms,
                     if raw.down { "DOWN" } else { "UP  " },
@@ -3662,8 +3716,6 @@ fn main() {
                     if mods.shift { "S" } else { "-" },
                     if mods.win { "W" } else { "-" },
                 );
-                println!("{line}");
-                log.push(line);
 
                 let depth = win_impl::gate_depth();
                 if depth != last_depth {
@@ -3676,13 +3728,12 @@ fn main() {
                             .unwrap_or_else(|| "?".to_string());
                     }
                     let name = last_mode_name.clone();
-                    let msg = format!(
+                    kf_log::log_info!(
+                        target: "engine/mode",
                         "  -> {}模式 {} (深度 {depth})",
                         if entering { "进入" } else { "退出" },
                         name
                     );
-                    println!("{msg}");
-                    log.push(msg);
                     events.publish(
                         if entering {
                             EventType::ModeEnter
@@ -3707,10 +3758,12 @@ fn main() {
                 // 实测卡 844ms，见 kb_proc 上方注释）。主循环注入是既有约定。
                 if !raw.down {
                     if let Err(e) = exec.release_modifier(raw.vk) {
-                        crate::hooklog::push(format!(
+                        kf_log::try_log_lazy!(
+                            kf_log::Level::Warn,
+                            module_path!(),
                             "[mod] 释放修饰键失败 vk=0x{:02X}: {e}",
                             raw.vk
-                        ));
+                        );
                     }
                 }
                 continue;
@@ -3725,7 +3778,8 @@ fn main() {
                 None => 0, // 首个事件没有「上一个」，显示 0 而不是开机时长
             };
             last_tick = Some(raw.time_ms);
-            let line = format!(
+            kf_log::log_trace!(
+                target: "engine/key",
                 "[{:>8}ms +{:>4}ms] {} vk=0x{:02X} mods={}{}{}{} hit={:?} outcome={:?}",
                 started.elapsed().as_millis(),
                 gap,
@@ -3738,22 +3792,24 @@ fn main() {
                 hit.map(|b| b.action_id.as_str()),
                 outcome
             );
-            println!("{line}");
-            log.push(line);
 
             // 应用模式切换，并检测状态机与栈是否失步
             let change = reg.apply(outcome);
             if change.is_desync() {
-                let warn = format!("  !! 失步（状态机与模式栈不一致）: {change:?}");
-                println!("{warn}");
-                log.push(warn);
+                kf_log::log_warn!(
+                    target: "engine/mode",
+                    "  !! 失步（状态机与模式栈不一致）: {change:?}"
+                );
             } else {
                 match change {
                     StackChange::Entered(m) => {
                         let name = mode_names.get(&m).cloned().unwrap_or_else(|| "?".into());
-                        let msg = format!("  -> 进入模式 {} (深度 {})", name, reg.depth());
-                        println!("{msg}");
-                        log.push(msg);
+                        kf_log::log_info!(
+                            target: "engine/mode",
+                            "  -> 进入模式 {} (深度 {})",
+                            name,
+                            reg.depth()
+                        );
                         // 🔴 慢事件点发布（KeymapManager.ahk:13）：这里在主循环，
                         //    不在钩子回调里，符合「EventBus 不进快路径」的红线。
                         events.publish(EventType::ModeEnter, &EventData::new().with("name", name));
@@ -3767,14 +3823,13 @@ fn main() {
                             .get(&expected)
                             .cloned()
                             .unwrap_or_else(|| "?".into());
-                        let msg = format!(
+                        kf_log::log_info!(
+                            target: "engine/mode",
                             "  -> 退出模式 {} (single_press={}) 深度 {}",
                             name,
                             single_press,
                             reg.depth()
                         );
-                        println!("{msg}");
-                        log.push(msg);
                         events.publish(EventType::ModeExit, &EventData::new().with("name", name));
                     }
                     StackChange::None => {}
@@ -3797,11 +3852,20 @@ fn main() {
                 state: &mut tip,
                 renderer: &mut tip_renderer,
             },
-            &mut log,
         );
 
-        // 每秒最多 flush 一次，避免每键一次 write+flush 系统调用
-        log.flush_if_due();
+        // 每秒轮询级别文件 + 刷盘（避免每键一次 write+flush 系统调用）
+        if log_level_poll.elapsed() >= Duration::from_secs(1) {
+            log_level_poll = Instant::now();
+            if let Some(level) = kf_log::poll_level_file() {
+                kf_log::log_owned(
+                    kf_log::Level::Info,
+                    "kf-log",
+                    format!("日志级别已切换为 {}", level.as_str()),
+                );
+            }
+        }
+        kf_log::flush_if_due();
 
         // 🔴 Lua 插件的 `kf.ui.tip` 出口。
         //
@@ -3899,12 +3963,13 @@ fn main() {
         std::thread::sleep(Duration::from_millis(5));
     }
 
-    // 退出前把剩余日志刷完
-    log.flush_all();
+    // 退出前把剩余日志与队列全部刷完
+    kf_log::flush();
 
     // 🔴 钩子由钩子线程持有（`_hook` 在该线程内），这里拿不到它的 handle。
     //    进程退出时系统自动卸载钩子，无需显式 Unhook —— 与原先的注释一致。
-    println!("钩子已卸载，退出。");
+    kf_log::log_info!(target: "engine", "钩子已卸载，退出。");
+    kf_log::flush();
 }
 
 /// 把一个 `MoveStep` 落到实际注入。移动和滚动共用这条出口。
@@ -4028,21 +4093,31 @@ fn run_selected_action_with(cfg: &LegacyConfig, events: &mut EventBus) -> Result
         //
         // 正确做法：返回一个**可区分的中性结果**，日志如实说「没有选中内容」。
         Err(e) => {
-            // 🔴 用 hooklog 而不是 println：release 是 windows 子系统，无控制台，
+            // 🔴 用 kf-log 而不是 println：release 是 windows 子系统，无控制台，
             //    println 不落盘 —— 排查「按了没反应」时完全看不见这一行。
-            crate::hooklog::push(format!("  · 选中动作：取词失败，跳过（{e:?}）"));
+            kf_log::try_log_lazy!(
+                kf_log::Level::Info,
+                module_path!(),
+                "  · 选中动作：取词失败，跳过（{e:?}）"
+            );
             return Ok(());
         }
     };
     if selection.content.trim().is_empty() {
-        crate::hooklog::push("  · 选中动作：选中内容为空，跳过".to_string());
+        kf_log::try_log_owned(
+            kf_log::Level::Info,
+            module_path!(),
+            "  · 选中动作：选中内容为空，跳过".to_string(),
+        );
         return Ok(());
     }
-    crate::hooklog::push(format!(
+    kf_log::try_log_lazy!(
+        kf_log::Level::Info,
+        module_path!(),
         "  · 选中动作：拿到 {} 字符，类型 {:?}",
         selection.content.chars().count(),
         selection.kind
-    ));
+    );
 
     let decision = kf_core::selectedaction::decide(&rules, selection.kind, &selection.content);
     // 划词翻译的配置放在 selectedAction.translate 节点；未配置时 translate 动作会明确报错。
@@ -4292,28 +4367,27 @@ fn show_qs_overlay(
     overlay: &mut quickswitchoverlay::OverlayWindow,
     state: &quickswitchui::PollState,
     candidates: &[kf_core::quickswitch::rank::Candidate],
-    log: &mut LogSink,
 ) {
     use windows::Win32::Foundation::HWND;
 
     // 需要对话框句柄来算锚点与工作区。
     let hwnd = HWND(state.dialog_hwnd() as *mut std::ffi::c_void);
     if hwnd.0.is_null() {
-        log.push("  [qs] 浮层跳过：没有对话框句柄".to_string());
+        kf_log::log_debug!(target: "engine/qs", "  [qs] 浮层跳过：没有对话框句柄");
         return;
     }
 
     let Some(dlg) = quickswitchoverlay::window_rect(hwnd) else {
-        log.push("  [qs] 浮层跳过：读不到对话框矩形".to_string());
+        kf_log::log_debug!(target: "engine/qs", "  [qs] 浮层跳过：读不到对话框矩形");
         return;
     };
     let Some(work) = quickswitchoverlay::work_area(hwnd) else {
-        log.push("  [qs] 浮层跳过：读不到工作区".to_string());
+        kf_log::log_debug!(target: "engine/qs", "  [qs] 浮层跳过：读不到工作区");
         return;
     };
 
     if candidates.is_empty() {
-        log.push("  [qs] 浮层跳过：没有候选".to_string());
+        kf_log::log_debug!(target: "engine/qs", "  [qs] 浮层跳过：没有候选");
         return;
     }
 
@@ -4325,7 +4399,8 @@ fn show_qs_overlay(
         .collect();
 
     match overlay.show(dlg, work, &rows) {
-        Some(p) => log.push(format!(
+        Some(p) => kf_log::log_info!(
+            target: "engine/qs",
             "  [qs] 浮层显示于 ({},{}) {}x{} 行={} 放置={}",
             p.x,
             p.y,
@@ -4333,8 +4408,8 @@ fn show_qs_overlay(
             p.h,
             p.rows,
             p.placement.name()
-        )),
-        None => log.push("  [qs] 浮层创建失败".to_string()),
+        ),
+        None => kf_log::log_warn!(target: "engine/qs", "  [qs] 浮层创建失败"),
     }
 }
 
@@ -4417,7 +4492,6 @@ fn pump_quickswitch(
     qs_history: &std::path::Path,
     qs_cfg: &QuickSwitchCfg<'_>,
     tip: &mut TipPair<'_>,
-    log: &mut LogSink,
 ) {
     // ── QuickSwitch 浮层点击处理
     //
@@ -4437,16 +4511,24 @@ fn pump_quickswitch(
                         Some((a, b)) => (a.trim_end().to_string(), Some(b.to_string())),
                         None => (msg.clone(), None),
                     };
+                    let is_failure = tip_part.is_some();
                     if let Some(t) = tip_part {
                         tip.show(&t);
                     }
-                    println!("{log_part}");
-                    log.push(log_part);
+                    kf_log::log_owned(
+                        if is_failure {
+                            kf_log::Level::Warn
+                        } else {
+                            kf_log::Level::Info
+                        },
+                        "engine/qs",
+                        log_part,
+                    );
                 }
             }
             None => {
                 // 点了标题区或空白行：不跳转，但要留痕便于排查。
-                log.push("  [qs] 点击未命中有效行".to_string());
+                kf_log::log_debug!(target: "engine/qs", "  [qs] 点击未命中有效行");
             }
         }
     }
@@ -4490,19 +4572,21 @@ fn pump_quickswitch(
         //    不碰窗口 —— 那样它才能脱离 GUI 测试。
         match outcome.action {
             quickswitchui::PollAction::ShowOverlay => {
-                show_qs_overlay(qs_overlay, qs_state, &outcome.candidates, log);
+                show_qs_overlay(qs_overlay, qs_state, &outcome.candidates);
             }
             quickswitchui::PollAction::HideOverlay if qs_overlay.is_created() => {
                 qs_overlay.hide();
-                log.push("  [qs] 浮层已隐藏".to_string());
+                kf_log::log_info!(target: "engine/qs", "  [qs] 浮层已隐藏");
             }
             _ => {}
         }
 
         if outcome.is_notable() {
-            let msg = format!("  [qs] {}", outcome.summary());
-            println!("{msg}");
-            log.push(msg);
+            kf_log::log_owned(
+                kf_log::Level::Info,
+                "engine/qs",
+                format!("  [qs] {}", outcome.summary()),
+            );
         }
     }
 }
@@ -5285,6 +5369,14 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
 
+        assert!(
+            !code_only.contains("try_log_owned("),
+            "钩子回调里出现 try_log_owned(...)：参数在禁用级别上仍会先求值分配，应改用 try_log_lazy! / try_log_*!。"
+        );
+        assert!(
+            !code_only.contains("log_owned("),
+            "钩子回调里出现 log_owned(...)：会直接加锁/格式化，应改用 try_log_lazy!。"
+        );
         assert!(
             !code_only.contains("println!"),
             "钩子回调里出现 println!：同步写控制台会拖慢回调，超过 LowLevelHooksTimeout 后系统跳过钩子，表现为按键延迟数秒。诊断输出应改为「置标志 + 主循环打印」。"

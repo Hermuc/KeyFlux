@@ -29,6 +29,10 @@ pub fn acquire_and_notify() {
         // HANDLE 非 RAII (无 Drop): 不关闭即进程生命周期持有, 无需 forget
         drop(mutex);
         if already_exists {
+            kf_log::log_info!(
+                target: "command-input/single-instance",
+                "检测到旧实例互斥体，发送 WM_CLOSE 后接管"
+            );
             let class = wide(config::CLASS_NAME);
             // FindWindowW 命中隐藏窗口 (注册即存在, R5); 未命中 (旧实例刚退出) 静默跳过
             if let Ok(old) = FindWindowW(PCWSTR::from_raw(class.as_ptr()), PCWSTR::null()) {

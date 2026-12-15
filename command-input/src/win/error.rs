@@ -16,6 +16,12 @@ pub fn fatal(file: &str, line: u32, message: &str, hresult: u32) -> ! {
         "Error: {message}\n\nHRESULT: {hresult:#X}\n\nCode: {}\n\nFile: {file}\n\nLine: {line}",
         hresult as i32
     );
+    kf_log::log_error!(
+        target: "command-input/fatal",
+        "Error: {message}\nHRESULT: {hresult:#X}\nCode: {}\nFile: {file}\nLine: {line}",
+        hresult as i32
+    );
+    kf_log::flush();
     let text_w = wide(&text);
     let caption_w = wide("KeyFlux-CommandInput");
     // SAFETY: 两个文本入参都是 `wide()` 产出的 NUL 结尾 UTF-16 缓冲，且在本调用期间

@@ -125,7 +125,11 @@ fn translate_async(text: String) {
             }
             Err(error) => {
                 let message = error.to_string();
-                crate::hooklog::push(format!("    · [tr] 翻译失败：{message}"));
+                kf_log::try_log_owned(
+                    kf_log::Level::Warn,
+                    module_path!(),
+                    format!("    · [tr] 翻译失败：{message}"),
+                );
                 crate::tiptqueue::push(format!("翻译失败：{message}"));
             }
         }
@@ -142,7 +146,11 @@ pub fn run_action() -> Result<(), String> {
         return Err("没有选中文本".to_string());
     }
     if !kf_core::langdetect::needs_translation_to_zh(&text) {
-        crate::hooklog::push("    · [tr] 跳过：已是中文或无可译内容".to_string());
+        kf_log::try_log_owned(
+            kf_log::Level::Info,
+            module_path!(),
+            "    · [tr] 跳过：已是中文或无可译内容".to_string(),
+        );
         return Ok(());
     }
     let cfg = config();

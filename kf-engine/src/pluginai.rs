@@ -105,7 +105,11 @@ impl HostApi for EngineHostApi {
                 let message = params.get("message").and_then(|v| v.as_str()).unwrap_or("");
                 // 截断超长日志：插件写坏一个循环就能把日志文件打满。
                 let message: String = message.chars().take(MAX_LOG_CHARS).collect();
-                crate::hooklog::push(format!("    · [plugin {plugin_id}] {message}"));
+                kf_log::try_log_owned(
+                    kf_log::Level::Info,
+                    module_path!(),
+                    format!("    · [plugin {plugin_id}] {message}"),
+                );
                 Ok(Value::Null)
             }
             "host.now" => Ok(json!(crate::pluginhost::now_unix())),

@@ -276,9 +276,11 @@ pub(crate) fn esearch_handle_notify(row: usize, kind: i32) {
     };
     // 会话不活跃时丢弃：回推可能晚于会话结束（命令框异步发）。
     if !ESEARCH_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
-        crate::hooklog::push(format!(
-            "  · [preview] 悬浮回推被丢弃（ESEARCH_ACTIVE=false）row={row} kind={kind}"
-        ));
+        kf_log::try_log_owned(
+            kf_log::Level::Debug,
+            module_path!(),
+            format!("  · [preview] 悬浮回推被丢弃（ESEARCH_ACTIVE=false）row={row} kind={kind}"),
+        );
         return;
     }
 
@@ -324,7 +326,7 @@ pub(crate) fn esearch_handle_notify(row: usize, kind: i32) {
         2 => {
             // 🔴 必须先 drop(g) 再派发：回调进 Lua 会去拿同一把锁。
             drop(g);
-            crate::hooklog::push(format!(
+            kf_log::try_log_owned(kf_log::Level::Debug, module_path!(), format!(
                 "  · [preview] 悬浮回推到达 row={row} idx={idx} moved={moved} sel={now_sel} hits={} rc={}",
                 ESEARCH_HITS.lock().map(|h| h.len()).unwrap_or(0),
                 debug_result_count(),
@@ -716,7 +718,11 @@ pub(crate) fn esearch_spawn_query(box_hwnd: HWND, query: String) {
     });
     if let Err(e) = spawned {
         ESEARCH_BUSY.store(false, Ordering::SeqCst);
-        crate::hooklog::push(format!("  ✗ 起查询线程失败（BUSY 已复位）: {e}"));
+        kf_log::try_log_owned(
+            kf_log::Level::Error,
+            module_path!(),
+            format!("  ✗ 起查询线程失败（BUSY 已复位）: {e}"),
+        );
     }
 }
 
@@ -820,11 +826,15 @@ fn ensure_everything_running() {
         return;
     };
     let started = kf_core::esearch::launch_everything(&exe.to_string_lossy());
-    crate::hooklog::push(format!(
-        "  · Everything 未运行，{}（{}）",
-        if started { "已拉起" } else { "拉起失败" },
-        exe.display()
-    ));
+    kf_log::try_log_owned(
+        kf_log::Level::Info,
+        module_path!(),
+        format!(
+            "  · Everything 未运行，{}（{}）",
+            if started { "已拉起" } else { "拉起失败" },
+            exe.display()
+        ),
+    );
 }
 
 /// 执行一次查询：先试 0x40C 桥，失败回落 `es.exe`。
@@ -999,7 +1009,11 @@ pub(crate) fn esearch_push_results() -> bool {
         .unwrap_or_default();
     let payload = crate::searchbridge::hits_to_payload(&hits, sel);
     if let Err(e) = crate::commandbox::post_results(&payload) {
-        crate::hooklog::push(format!("  ✗ 推送搜索结果失败: {e}"));
+        kf_log::try_log_owned(
+            kf_log::Level::Error,
+            module_path!(),
+            format!("  ✗ 推送搜索结果失败: {e}"),
+        );
         return false;
     }
     true
@@ -1032,7 +1046,11 @@ pub(crate) fn esearch_push_hint(text: &str) {
     if let Err(e) = crate::commandbox::post_results(&payload) {
         // 🔴 不能用 println!：引擎是 GUI 子系统，没有控制台，输出不落任何文件。
         //   Everything 未运行时每次查询都走这条路径 —— 静默等于没日志。
-        crate::hooklog::push(format!("  ✗ 推送提示失败: {e}"));
+        kf_log::try_log_owned(
+            kf_log::Level::Error,
+            module_path!(),
+            format!("  ✗ 推送提示失败: {e}"),
+        );
     }
 }
 
@@ -1089,7 +1107,11 @@ pub(crate) fn handle_esearch_key(vk: u16) -> bool {
             // 也不能因为一次查询失败就让回车彻底失效。
             match crate::commandbox::is_ime_composing() {
                 Ok(true) => {
-                    crate::hooklog::push("  · ESE-14: IME 组合中，回车交给输入法上屏".to_string());
+                    kf_log::try_log_owned(
+                        kf_log::Level::Info,
+                        module_path!(),
+                        "  · ESE-14: IME 组合中，回车交给输入法上屏".to_string(),
+                    );
                     // 吞掉：不打开、也不结束会话 —— 用户还在打字。
                     true
                 }
@@ -1151,11 +1173,15 @@ pub(crate) fn esearch_open_selected_as(mode: crate::esearchopen::OpenMode) {
         let ok = match action {
             SuggestAction::Copy(text) => {
                 let r = crate::winexec::write_clipboard_text(&text);
-                crate::hooklog::push(if r {
-                    format!("  · 插件动作：已复制 [{text}]")
-                } else {
-                    format!("  ! 插件动作：复制失败（剪贴板被占用？）[{text}]")
-                });
+                kf_log::try_log_owned(
+                    kf_log::Level::Info,
+                    module_path!(),
+                    if r {
+                        format!("  · 插件动作：已复制 [{text}]")
+                    } else {
+                        format!("  ! 插件动作：复制失败（剪贴板被占用？）[{text}]")
+                    },
+                );
                 r
             }
             SuggestAction::Open { target, args } => {
@@ -1175,15 +1201,25 @@ pub(crate) fn esearch_open_selected_as(mode: crate::esearchopen::OpenMode) {
                     kf_core::openpolicy::open_or_activate(&mut env, &target, args.as_deref(), None);
                 match &decision {
                     Ok(d) if !d.launched() => {
-                        crate::hooklog::push(format!(
-                            "  · 插件动作：已激活已有窗口 [{target}]（{d:?}）"
-                        ));
+                        kf_log::try_log_owned(
+                            kf_log::Level::Info,
+                            module_path!(),
+                            format!("  · 插件动作：已激活已有窗口 [{target}]（{d:?}）"),
+                        );
                     }
                     Ok(d) => {
-                        crate::hooklog::push(format!("  · 插件动作：已打开 [{target}]（{d:?}）"));
+                        kf_log::try_log_owned(
+                            kf_log::Level::Info,
+                            module_path!(),
+                            format!("  · 插件动作：已打开 [{target}]（{d:?}）"),
+                        );
                     }
                     Err(e) => {
-                        crate::hooklog::push(format!("    · 打开失败: {e}"));
+                        kf_log::try_log_owned(
+                            kf_log::Level::Warn,
+                            module_path!(),
+                            format!("    · 打开失败: {e}"),
+                        );
                     }
                 }
                 decision.is_ok()
@@ -1254,7 +1290,11 @@ pub(crate) fn esearch_open_selected_as(mode: crate::esearchopen::OpenMode) {
     // 失败时**不结束会话**：让用户看到提示后还能改检索词或选别的项。
     let p = std::path::Path::new(&path);
     if path.trim().is_empty() || !p.exists() {
-        crate::hooklog::push(format!("  ! 打开被拒：路径不存在 [{path}]"));
+        kf_log::try_log_owned(
+            kf_log::Level::Warn,
+            module_path!(),
+            format!("  ! 打开被拒：路径不存在 [{path}]"),
+        );
         return;
     }
 
@@ -1280,7 +1320,11 @@ pub(crate) fn esearch_open_selected_as(mode: crate::esearchopen::OpenMode) {
     let r = mode.exec(&path, is_folder);
     if let Err(e) = r {
         println!("  ✗ 打开失败: {e}");
-        crate::hooklog::push(format!("  ✗ 打开失败 [{path}]: {e}"));
+        kf_log::try_log_owned(
+            kf_log::Level::Error,
+            module_path!(),
+            format!("  ✗ 打开失败 [{path}]: {e}"),
+        );
         return;
     }
     esearch_end();

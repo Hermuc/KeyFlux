@@ -4,7 +4,9 @@
 //! - `#![windows_subsystem = "windows"]` (release): 独立 GUI 子进程, 无控制台交互 (R1);
 //! - 后端选择: 环境变量 `CMDINPUT_BACKEND=gdi|dcomp`, 默认 gdi; dcomp 未编译进本二进制
 //!   (v2 渐进补齐) 时回退 gdi —— 选择点已存在, 接入新后端不动装配流程;
-//! - 进程级阴性 (R19): 无网络 / 无注册表 / 无钩子 / 无文件日志 / 不读命令行参数 (R6)。
+//! - 进程级阴性 (R19): 无网络 / 无注册表 / 无钩子 / 不读命令行参数 (R6)；
+//!   2026-12-15 起有意扩展：新增本地文件日志（`logs/command-input.log`，目录可用
+//!   `KF_LOG_DIR` 覆盖，轮转与级别由 kf-log 管理）。
 
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HMODULE, HWND};
@@ -34,7 +36,34 @@ use crate::win::wndproc::{wndproc, Shell};
 /// 库形态入口: 阻塞消息循环直至 WM_QUIT, 返回进程退出码。
 /// 嵌入方 (未来 Rust 化的宿主) 可在任意线程调用 —— 注意: 类名 / 互斥名为全局单例
 /// 资源, 一进程只能内嵌一个实例 (design C §8 可嵌入性限制, 如实声明)。
+/// 初始化本地日志（kf-log）：`<exe 上级目录>/logs/command-input.log`（可用 `KF_LOG_DIR` 覆盖目录）。
+fn init_logging(exe_dir: &std::path::Path) {
+    let log_dir = std::env::var_os("KF_LOG_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| {
+            exe_dir
+                .parent()
+                .map(|dir| dir.join("logs"))
+                .unwrap_or_else(|| exe_dir.join("logs"))
+        });
+    let mut cfg = kf_log::LogConfig::new("command-input", log_dir.join("command-input.log"));
+    cfg.mirror_console = cfg!(debug_assertions);
+    cfg.auto_flush = true;
+    let _ = kf_log::init(cfg);
+    kf_log::install_panic_hook();
+    kf_log::log_info!(
+        target: "command-input",
+        "=== KeyFlux 命令框启动 === pid={} version={}",
+        std::process::id(),
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
 pub fn run() -> i32 {
+    // ⓪ 日志尽早初始化：后续初始化失败（COM/渲染/皮肤等）才能落盘。
+    let exe_dir = resources::exe_dir();
+    init_logging(&exe_dir);
+
     // ① DPI awareness —— 实测必要前提 (design C §1 #8), 先于一切窗口 / DPI 查询
     dpi::make_process_dpi_aware();
 
@@ -49,7 +78,6 @@ pub fn run() -> i32 {
     }
 
     // ③ R25/R27: 皮肤构造期读一次; 缺失 / 损坏 → "" → DEFAULT (fail-safe, 不阻断)
-    let exe_dir = resources::exe_dir();
     let skin_text = std::fs::read_to_string(resources::skin_file(&exe_dir)).unwrap_or_default();
     let skin = skin::parse(&skin_text);
 

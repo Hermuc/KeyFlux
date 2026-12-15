@@ -12,26 +12,51 @@
 
 use config_ui_reactor::{app, platform, services};
 
+/// 初始化本地日志：`<root>/logs/panel.log`（面板 exe 位于 `<root>/bin/ui`）。
+fn init_logging() {
+    let main = std::env::current_exe().ok().and_then(|exe| {
+        let dir = exe.parent()?;
+        Some(dir.parent()?.parent()?.join("logs").join("panel.log"))
+    });
+    let mut cfg = match main {
+        Some(path) => {
+            let mut cfg = kf_log::LogConfig::new("panel", path);
+            cfg.mirror_console = cfg!(debug_assertions);
+            cfg
+        }
+        None => kf_log::LogConfig::console_only("panel"),
+    };
+    cfg.auto_flush = true;
+    let _ = kf_log::init(cfg);
+    kf_log::install_panic_hook();
+    kf_log::log_info!(
+        target: "panel",
+        "=== KeyFlux 设置面板启动 === pid={} version={}",
+        std::process::id(),
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
 fn main() {
+    init_logging();
+
     // 随包 MiSans 进程内加载（须在首个 DirectWrite 字体解析前完成）；
     // 加载后由 fork 的 install_global_ui_font 覆盖全局字体键生效。
     // 标志位可经 `KEYFLUX_FONT_FLAGS` 覆盖，见 platform::fonts 模块注释。
     let font_flags = platform::fonts::active_flags();
     let loaded = platform::fonts::load_private_fonts();
     // GUI 子系统无控制台 ⇒ 无法用 println! 取证字体加载结果。
-    // **仅**在调试模式（显式设了 KEYFLUX_FONT_FLAGS）时落盘，默认零副作用、不留文件。
+    // **仅**在显式设了 KEYFLUX_FONT_FLAGS 时写日志，默认零额外输出。
     if std::env::var_os("KEYFLUX_FONT_FLAGS").is_some() {
-        let _ = std::fs::write(
-            std::env::temp_dir().join("keyflux-font.log"),
-            format!(
-                "flags=0x{font_flags:x} loaded={} files={}\n",
-                loaded.len(),
-                loaded
-                    .iter()
-                    .filter_map(|path| path.file_name().and_then(|name| name.to_str()))
-                    .collect::<Vec<_>>()
-                    .join(",")
-            ),
+        kf_log::log_info!(
+            target: "panel/fonts",
+            "flags=0x{font_flags:x} loaded={} files={}",
+            loaded.len(),
+            loaded
+                .iter()
+                .filter_map(|path| path.file_name().and_then(|name| name.to_str()))
+                .collect::<Vec<_>>()
+                .join(",")
         );
     }
 
@@ -45,8 +70,8 @@ fn main() {
     // 无标志加载的字体**不会**随进程退出消失（进的是 GDI 公共字体表），须对称清理。
     platform::fonts::unload_fonts(&loaded, font_flags);
     if let Err(error) = outcome {
-        let path = std::env::temp_dir().join("keyflux-panel-error.log");
-        let _ = std::fs::write(&path, format!("{error:?}\n"));
+        kf_log::log_error!(target: "panel", "面板退出: {error:?}");
+        kf_log::flush();
         panic!("panel exited: {error:?}");
     }
 }

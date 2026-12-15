@@ -16,10 +16,32 @@ use std::process::ExitCode;
 
 use config_ui_reactor::generator::{behaviors, config as config_parse, plan, scripts, template};
 
+/// 初始化本地日志：`<root>/logs/settings.log`（settings.exe 位于 `<root>/bin`）。
+fn init_logging() {
+    let main = std::env::current_exe().ok().and_then(|exe| {
+        let dir = exe.parent()?; // bin
+        let root = dir.parent()?; // 部署树根
+        Some(root.join("logs").join("settings.log"))
+    });
+    let mut cfg = match main {
+        Some(path) => {
+            let mut cfg = kf_log::LogConfig::new("settings", path);
+            cfg.mirror_console = cfg!(debug_assertions);
+            cfg
+        }
+        None => kf_log::LogConfig::console_only("settings"),
+    };
+    cfg.auto_flush = true;
+    let _ = kf_log::init(cfg);
+    kf_log::install_panic_hook();
+}
+
 fn main() -> ExitCode {
+    init_logging();
     let args: Vec<String> = std::env::args().collect();
     let Some(command) = args.get(1).map(String::as_str) else {
         eprintln!("usage: settings.exe <Command> [args...]");
+        kf_log::log_error!(target: "settings", "usage: settings.exe <Command> [args...]");
         return ExitCode::from(2);
     };
 
@@ -36,6 +58,7 @@ fn main() -> ExitCode {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("{error}");
+                    kf_log::log_error!(target: "settings", "GenerateScripts 失败: {error}");
                     ExitCode::from(1)
                 }
             }
@@ -44,12 +67,14 @@ fn main() -> ExitCode {
             // Go: `ChangeVersion <version>` ⇒ args[0] = os.Args[2]
             if args.len() < 3 {
                 eprintln!("ChangeVersion requires 1 argument, for example: ChangeVersion 1.0.0");
+                kf_log::log_error!(target: "settings", "ChangeVersion 缺参数");
                 return ExitCode::from(2);
             }
             match scripts::change_version(&args[2], &exe_dir()) {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(error) => {
                     eprintln!("{error}");
+                    kf_log::log_error!(target: "settings", "ChangeVersion 失败: {error}");
                     ExitCode::from(1)
                 }
             }
@@ -60,6 +85,7 @@ fn main() -> ExitCode {
         "--headless" if args.len() == 2 => config_ui_reactor::server::run_headless(),
         other => {
             eprintln!("unsupported command: {other}");
+            kf_log::log_error!(target: "settings", "unsupported command: {other}");
             ExitCode::from(2)
         }
     }
@@ -76,6 +102,7 @@ fn exe_dir() -> PathBuf {
 fn dump_plan(args: &[String]) -> ExitCode {
     if args.len() < 4 {
         eprintln!("DumpPlan requires 2 arguments, for example: DumpPlan ./config.json ./plan.json");
+        kf_log::log_error!(target: "settings", "DumpPlan 缺参数");
         return ExitCode::from(2);
     }
     let config_file = Path::new(&args[2]);
@@ -89,6 +116,7 @@ fn dump_plan(args: &[String]) -> ExitCode {
         Ok(config) => config,
         Err(error) => {
             eprintln!("{error}");
+            kf_log::log_error!(target: "settings", "DumpPlan 解析配置失败: {error}");
             return ExitCode::from(1);
         }
     };
@@ -99,6 +127,7 @@ fn dump_plan(args: &[String]) -> ExitCode {
 
     if let Err(error) = plan::write_plan(&mut config, Some(&catalog), output_file) {
         eprintln!("{error}");
+        kf_log::log_error!(target: "settings", "DumpPlan 写 plan 失败: {error}");
         return ExitCode::from(1);
     }
     ExitCode::SUCCESS
@@ -118,6 +147,7 @@ fn generate_ahk(args: &[String]) -> ExitCode {
         eprintln!(
             "GenerateAHK requires 3 arguments, for example: GenerateAHK ./config.json ./templates/script.ahk ./output.ahk"
         );
+        kf_log::log_error!(target: "settings", "GenerateAHK 缺参数");
         return ExitCode::from(2);
     }
     let config_file = Path::new(&args[2]);
@@ -129,6 +159,7 @@ fn generate_ahk(args: &[String]) -> ExitCode {
         Ok(config) => config,
         Err(error) => {
             eprintln!("{error}");
+            kf_log::log_error!(target: "settings", "GenerateAHK 解析配置失败: {error}");
             return ExitCode::from(1);
         }
     };
@@ -157,12 +188,14 @@ fn generate_ahk(args: &[String]) -> ExitCode {
             eprintln!(
                 "GenerateAHK: unsupported template {other:?} (expected CommandInputSkin.tmpl)"
             );
+            kf_log::log_error!(target: "settings", "GenerateAHK 模板不支持: {other:?}");
             return ExitCode::from(2);
         }
     };
 
     if let Err(error) = std::fs::write(output_file, rendered.as_bytes()) {
         eprintln!("{error}");
+        kf_log::log_error!(target: "settings", "GenerateAHK 写文件失败: {error}");
         return ExitCode::from(1);
     }
 

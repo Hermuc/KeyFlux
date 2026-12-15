@@ -1,0 +1,12 @@
+# kf-log —— KeyFlux 零依赖日志底座（std-only，无任何第三方依赖）。
+
+[package]
+name = "kf-log"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.98"
+description = "KeyFlux zero-dependency logging core: levels, formatting, rotation, panic/fatal, non-blocking queue"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
