@@ -97,7 +97,6 @@ copyFiles:
 	#    那个壳在新包里根本跑不起来；而真正的 Rust 启动器是 launcher/ 的产物（322 KB）。
 	#    改为从构建产物取，与 sync-out 的口径一致（那边一直是 launcher/target/release）。
 	cp launcher/target/release/KeyFlux.exe $(folder)/
-	cp 误报病毒时执行这个.bat $(folder)/
 
 
 rust-plugins:

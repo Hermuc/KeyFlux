@@ -1,8 +1,8 @@
 //! `settings.exe` 的 Rust 版（**drop-in 替代**，P3）—— 已实现全部子命令：DumpPlan / GenerateAHK / GenerateScripts / ChangeVersion。
 //!
 //! 契约（**逐字不变**，见 `docs/plan-rust-migration.md` §2）：
-//! * 二进制名最终必须叫 `settings.exe`（`bin/Launcher.ahk` / `tools/oracle.ps1` /
-//!   `误报病毒时执行这个.bat` / 面板均按名调用）；
+//! * 二进制名最终必须叫 `settings.exe`（`tools/oracle.ps1` /
+//!   面板均按名调用）；
 //! * 子命令与参数序号与 Go 的 `os.Args` 一致：`settings.exe <Command> <a> <b> …`
 //!   （Go 用 `os.Args[2]`、`os.Args[3]`… 取参数，故 `args[1]` 是子命令）；
 //! * 相对路径口径同 Go：`builtin behaviors` 取**可执行文件目录**下的 `behaviors/`，

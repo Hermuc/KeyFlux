@@ -28,7 +28,7 @@ AHK 引擎 ──(Run)──> KeyFlux.Settings.exe（Rust/WinUI 面板）
                     data/config.json
 ```
 
-- `settings.exe` **已是双形态**：① HTTP server（**仅服务面板**，`site/` web UI 已退役）；② **CLI**（`GenerateScripts`/`GenerateAHK`/`DumpPlan`/`ChangeVersion`/`UseOriginalAHK`），**引擎 `bin/Launcher.ahk:40`、`tools/oracle.ps1`、`误报病毒时执行这个.bat` 都在用**。
+- `settings.exe` **已是双形态**：① HTTP server（**仅服务面板**，`site/` web UI 已退役）；② **CLI**（`GenerateScripts`/`GenerateAHK`/`DumpPlan`/`ChangeVersion`），**引擎 `bin/Launcher.ahk:40`、`tools/oracle.ps1` 都在用**。
 - 因此「去掉 localhost」与「把逻辑迁到 Rust」是**两件可分开做的事**。
 
 ## 1. 不变式（贯穿全程，违反即停）
@@ -42,8 +42,8 @@ AHK 引擎 ──(Run)──> KeyFlux.Settings.exe（Rust/WinUI 面板）
 
 | 项 | 内容 |
 |---|---|
-| 二进制名 | `settings.exe`（Launcher / oracle / bat / 面板全按名调用） |
-| 子命令 | `--headless`、`GenerateScripts`、`GenerateAHK <cfg> <tmpl> <out>`、`DumpPlan <cfg> <plan>`、`ChangeVersion`、`UseOriginalAHK` |
+| 二进制名 | `settings.exe`（oracle / 面板全按名调用） |
+| 子命令 | `--headless`、`GenerateScripts`、`GenerateAHK <cfg> <tmpl> <out>`、`DumpPlan <cfg> <plan>`、`ChangeVersion` |
 | stdout 串 | `KEYFLUX_PORT=<n>`（headless 首行）、`KEYFLUX_GUI_READY`、`KEYFLUX_BACKEND_EXITED`；**新增** `KEYFLUX_SAVE ok\|restartFailed` |
 | 运行语义 | `cwd = bin/`（Go 依赖相对 `../data`、`./templates`）；产物 `bin/KeyFlux.ahk`（**必须带 BOM**） |
 | HTTP 端点（P1 前） | `/health`、`/config`(GET/PUT)、`/shortcuts`、`/server/command/:id`、`/api/selected-action/{test,play}`、`/api/behaviors…`、`/api/plugins…` |
@@ -138,12 +138,12 @@ config-ui-reactor/            ← crate = lib + 2 bin（cargo 原生布局，不
 
 ## 9. 附：P4 切换 runbook（2026-09-29 更新，代码侧已全部就绪）
 
-**当前态**：Rust `settings.exe` 五个子命令（DumpPlan / GenerateAHK / GenerateScripts /
-ChangeVersion / UseOriginalAHK）+ `InstallCommandFont` 均已实现；对 4 条语料的
+**当前态**：Rust `settings.exe` 四个子命令（DumpPlan / GenerateAHK / GenerateScripts /
+ChangeVersion）+ `InstallCommandFont` 均已实现；对 4 条语料的
 plan/ahk/skin 共 12 份产物与 Go **逐字节一致**（双向 `PARITY: 4/4 PASS`）；
 `GenerateScripts` 已在沙箱部署树做 Go vs Rust 差分冒烟（两产物 SHA256 相同）。
 
-**消费方无需改动**：`bin/Launcher.ahk:40`、`tools/oracle.ps1`、`误报病毒时执行这个.bat`
+**消费方无需改动**：`bin/Launcher.ahk:40`、`tools/oracle.ps1`
 全部按**文件名**调用 `bin/settings.exe` —— 覆盖该文件即完成切换。
 
 **切换步骤**（需要真机验收，建议用户在场）：

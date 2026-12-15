@@ -196,20 +196,7 @@ CollectText 的实现要点（`kf-engine/src/collecttext.rs`）：
 |---|---|---|
 | 1 | 运行时不再生成 `KeyFlux.ahk` / `abbr-hints.gen.txt`；后者于 2026-12-13 **连读取一并删除**（备注改由动作 `comment` 提供） | 两者已无运行时消费者 |
 | 2 | `CommandInputSkin.txt` 仍照常生成 | 命令框 `resources.rs:23` 运行时读 |
-| 3 | `bin\AutoHotkey64.exe` 保留 | 见下方「为什么不能删」 |
-
-### 为什么不能删 `bin\AutoHotkey64.exe`
-
-部署树根有 `误报病毒时执行这个.bat`，内容是 `settings.exe UseOriginalAHK`。
-该命令把 `bin\AutoHotkey64.exe` 复制成 `KeyFlux.exe`、`bin\Launcher.ahk` 复制成
-`KeyFlux.ahk`，用途是**杀软误报时的应急恢复**。
-
-它是发行版的一个自救入口，与「引擎是否调用 AHK」无关。删掉 `AutoHotkey64.exe`
-会让这个 `.bat` 报 `file does not exist`，用户遇到误报时无路可走。
-
-**结论：`AutoHotkey64.exe` 作为引擎依赖可以删，作为自救资源必须留。**
-两者是同名文件，所以只能保留。这条是我第一次删它时没查全依赖造成的教训 ——
-删之前先问「还有谁会读它」，而不是只问「引擎还调不调它」。
+| 3 | `bin\AutoHotkey64.exe` 已移除 | 引擎与旧自救入口均不再需要 |
 
 ### 为什么保留 `render_keyflux_ahk` 那 900 行
 
@@ -273,9 +260,6 @@ config 声明的缩写集合」。
 2. 用它在 `make check` 里替换 `oracle.ps1`，确认能红能绿；
 3. 再删 `bin\lib\**\*.ahk`、`bin\AutoHotkey64.exe` 的 oracle 用途、
    `tmp_oracle_harness.ahk` 相关代码。
-
-**注意 `bin\AutoHotkey64.exe` 即便走完这三步也不能删** ——
-`误报病毒时执行这个.bat` 的自救用途与门禁无关，见上一节。
 
 ### 第 1 步已落地：`kf-core/src/abbrreconcile.rs`
 

@@ -191,8 +191,6 @@ function Invoke-KfReactorStaging {
 #    **不是** KeyFlux.exe —— 而本名单此前只有 KeyFlux / KeyFlux-CommandInput。
 #    后果：引擎运行时 make sync-out 会 robocopy 无限重试 bin\kf-engine.exe（自锁），
 #    表现为 make 挂死而非失败，正是本函数要防的那种「静默卡死」。
-#    KeyFlux 保留：'误报病毒时执行这个.bat' 会把 AutoHotkey64.exe 复制成 KeyFlux.exe，
-#    那条自救路径下进程名就是 KeyFlux。
 function Assert-KfEngineStopped {
   [CmdletBinding()]
   param([string[]]$Name = @('KeyFlux', 'kf-engine', 'KeyFlux-CommandInput'))
