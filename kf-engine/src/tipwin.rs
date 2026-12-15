@@ -5,6 +5,12 @@
 //! `bin/lib/core/InputTipWindow.ahk`（75 行）—— 一个无边框置顶工具窗，
 //! 跟随鼠标显示键入内容或多行候选。
 //!
+//! # 外观
+//!
+//! 卡片样式与翻译窗共用 `crate::theme`（共享单一真源）：底色 `Theme::card`、
+//! 文字 `Theme::text`、边框 `Theme::border`、圆角 `CARD_RADIUS`、字体
+//! `FONT_FAMILY`，并跟随系统深浅色（卡片改版只改 `crate::theme`，这里自动复用）。
+//!
 //! # 为什么逻辑与渲染分离
 //!
 //! `kf_core::inputtip` 已经有完整的状态机（`TipState`）与几何计算（`place_near`），
@@ -31,36 +37,24 @@
 
 use kf_core::inputtip::{TipPosition, TipRenderer};
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, SelectObject, SetBkMode, SetTextColor,
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_NOPREFIX,
-    DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, FW_NORMAL, HBRUSH, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    CreateFontW, DeleteObject, DrawTextW, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_NOPREFIX, DT_VCENTER,
+    DT_WORDBREAK, FF_DONTCARE, FW_NORMAL, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, RegisterClassW, SetWindowPos,
-    ShowWindow, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
-    WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics,
+    RegisterClassW, SetWindowPos, ShowWindow, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, SM_CXSCREEN,
+    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_PAINT, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 /// 窗口类名。**必须唯一** —— 与其他窗口类撞名会让 `RegisterClassW` 失败。
 const CLASS_NAME: &str = "KeyFluxTipWindow";
-
-/// 提示窗背景色（COLORREF，0x00BBGGRR）。
-///
-/// # 🔴 为什么要有这个常量（HK-16，2026-11-29 审计）
-///
-/// 本文件曾把 `0x00FF_FFE0` 直接写在两处 `CreateSolidBrush` 里，注释写「浅黄」。
-/// 但 COLORREF 是 **0x00BBGGRR**，`0x00FF_FFE0` 解出 B=FF / G=FF / R=E0 = **浅青**，
-/// 用户看到的就是那个「天蓝色列表」。
-///
-/// 真源在 `kf_core::inputtip::BACK_COLOR`（`0x00E0_FFFF` ⇒ R=FF/G=FF/B=E0 = #FFFFE0），
-/// 与 AHK `InputTipWindow.ahk:12` 的 `ffffe0` 一致。硬编码绕过了那个常量，
-/// 所以 `inputtip.rs` 里 `back_color_is_pale_yellow_not_cyan` 那条单测**测不出来**。
-///
-/// 现在两处绘制都走这里，值取自 kf-core 的单一真源 —— 不再有第二份字节序解释。
-const TIP_BACK_COLOR: u32 = kf_core::inputtip::BACK_COLOR;
 
 /// 待绘制的文本。
 ///
@@ -71,8 +65,9 @@ const TIP_BACK_COLOR: u32 = kf_core::inputtip::BACK_COLOR;
 /// 于是**窗口生命周期必须严格短于渲染器**，且 `Drop` 里要先清指针 ——
 /// 顺序错了就是 use-after-free。
 ///
-/// 提示窗是**进程内单例**（`FuzzyStrategy` 与 `SelectedAction.Menu` 各自持一个，
-/// 但从不同时显示）。用一把 `Mutex<String>` 换掉整个指针生命周期问题，
+/// 提示窗是**进程内单例**（主循环的 `tip_renderer`、`mouse_tip_renderer` 与
+/// `--tip-test` 各自持一个，但从不同时显示）。用一把 `Mutex<String>` 换掉整个
+/// 指针生命周期问题，
 /// 代价是一次加锁 —— 这在 `WM_PAINT` 里可以忽略（绘制本就比加锁慢几个数量级）。
 ///
 /// 🔴 这个设计**只对单例成立**。若将来出现两个提示窗同时可见，必须改回 USERDATA。
@@ -85,16 +80,24 @@ static CURRENT_TEXT: std::sync::Mutex<String> = std::sync::Mutex::new(String::ne
 ///    表现为最后一行被裁（Round 68 实测：12pt 被当 12px 用，3 行裁掉 1 行）。
 static CURRENT_FONT_PX: std::sync::Mutex<u32> = std::sync::Mutex::new(16);
 
+/// 当前主题是否为深色（每次 `show` 读取系统主题，下一次显示生效）。
+///
+/// 与 [`CURRENT_TEXT`] 同款单例前提；由 `show` 写入、`WM_PAINT` 读取。
+static CURRENT_DARK: AtomicBool = AtomicBool::new(false);
+
 /// 提示窗渲染器。
 ///
 /// 持有窗口句柄；`Drop` 时销毁。
 pub struct WinTipRenderer {
     hwnd: Option<HWND>,
-    // 背景画刷要跨 WM_PAINT 存活，否则每帧新建会泄漏 GDI 对象。
-    brush: Option<HBRUSH>,
     registered: bool,
     // 字号（像素）。来自 TipConfig::font_size，由调用方在 new() 时传入。
     font_px: u32,
+    // 强制主题：`Some(true)` 深色 / `Some(false)` 浅色；`None` 跟随系统。
+    //
+    // 只给 `--tip-test --light/--dark` 验收用：系统主题只有一个，
+    // 要在同一台机器上看两套配色只能强制。生产路径恒为 `None`。
+    force_dark: Option<bool>,
 }
 
 impl WinTipRenderer {
@@ -102,10 +105,16 @@ impl WinTipRenderer {
     pub fn new(font_px: u32) -> Self {
         Self {
             hwnd: None,
-            brush: None,
             registered: false,
             font_px,
+            force_dark: None,
         }
+    }
+
+    /// 强制深浅色（仅 `--tip-test` 验收用）。
+    pub fn with_theme(mut self, dark: Option<bool>) -> Self {
+        self.force_dark = dark;
+        self
     }
 
     /// 用 AHK 默认字号新建。
@@ -123,6 +132,7 @@ impl WinTipRenderer {
             .chain(std::iter::once(0))
             .collect();
         let wc = WNDCLASSW {
+            style: CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW,
             lpfnWndProc: Some(wndproc),
             lpszClassName: PCWSTR(name.as_ptr()),
             ..Default::default()
@@ -146,15 +156,6 @@ impl WinTipRenderer {
             .encode_utf16()
             .chain(std::iter::once(0))
             .collect();
-        // 🔴 HK-16（2026-11-29 审计）：这里曾硬编码 `0x00FF_FFE0`，注释写「浅黄」
-        //    但 COLORREF 是 0x00BBGGRR —— 该值解出 B=FF, G=FF, R=E0 = **浅青**。
-        //    用户看到的就是那个「天蓝色列表」。
-        //
-        //    真源是 `kf_core::inputtip::BACK_COLOR = 0x00E0_FFFF`（解出 R=FF,G=FF,B=E0
-        //    = #FFFFE0 浅黄，与 AHK `InputTipWindow.ahk:12` 的 `ffffe0` 一致）。
-        //    硬编码绕过了常量，所以 `inputtip.rs:921` 那条单测测不出这个错。
-        let brush = unsafe { CreateSolidBrush(COLORREF(TIP_BACK_COLOR)) };
-
         // 🔴 WS_EX_NOACTIVATE：点击不抢焦点。缺了它用户的下一个按键会打到提示窗。
         //    WS_EX_TOOLWINDOW：不出现在 Alt+Tab 与任务栏。
         //    WS_EX_TOPMOST：置顶。
@@ -179,14 +180,12 @@ impl WinTipRenderer {
 
         match hwnd {
             Ok(h) if !h.is_invalid() => {
+                // 外框圆角交给 DWM（与翻译窗一致；区域裁剪/分层窗口拿不到抗锯齿圆角）。
+                let _ = crate::dwmround::apply_round_corners(h);
                 self.hwnd = Some(h);
-                self.brush = Some(brush);
                 Some(h)
             }
-            _ => {
-                let _ = unsafe { DeleteObject(brush.into()) };
-                None
-            }
+            _ => None,
         }
     }
 }
@@ -226,6 +225,12 @@ impl TipRenderer for WinTipRenderer {
         if let Ok(mut f) = CURRENT_FONT_PX.lock() {
             *f = self.font_px;
         }
+        // 系统深浅色每次显示时读取：系统主题切换后下一次提示生效。
+        CURRENT_DARK.store(
+            self.force_dark
+                .unwrap_or_else(crate::theme::system_prefers_dark),
+            Ordering::Relaxed,
+        );
         unsafe {
             let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, true);
         }
@@ -261,13 +266,9 @@ impl TipRenderer for WinTipRenderer {
 impl Drop for WinTipRenderer {
     fn drop(&mut self) {
         // 🔴 必须显式销毁：CreateWindowExW 创建的窗口不会随进程退出自动释放资源。
-        //    更要紧的是 GDI 画刷 —— Windows 有 10000 个 GDI 对象的进程上限。
         unsafe {
             if let Some(h) = self.hwnd.take() {
                 let _ = DestroyWindow(h);
-            }
-            if let Some(b) = self.brush.take() {
-                let _ = DeleteObject(b.into());
             }
         }
     }
@@ -302,13 +303,14 @@ pub fn mouse_pos() -> kf_core::inputtip::Point {
 ///
 /// 处理 `WM_PAINT` 绘制文本，其余交给默认处理。
 ///
-/// # 绘制流程（对应 `InputTipWindow.ahk:22` 的 `gui.Add("text", "Center", data)`）
+/// # 绘制流程（卡片外观复用 `crate::theme`）
 ///
 /// 1. `BeginPaint` 取设备上下文
-/// 2. 建字体（每次绘制新建 + 删除 —— 缓存在 `WinTipRenderer.font` 会与这里重复持有）
-/// 3. `SetBkMode(TRANSPARENT)` —— 否则文字背景是白色方块，盖住浅黄底
-/// 4. `DrawTextW` 居中绘制
-/// 5. `EndPaint`
+/// 2. 铺卡片底 + 1px 边框（`crate::theme::card_rect_px`，与翻译窗共用原语）
+/// 3. 建字体（每次绘制新建 + 删除）
+/// 4. `SetBkMode(TRANSPARENT)` + `Theme::text` 作字色
+/// 5. `DrawTextW` 居中绘制
+/// 6. `EndPaint`
 ///
 /// 🔴 **必须调 `BeginPaint`/`EndPaint`**，不能只用 `GetDC`。
 ///    缺了 `BeginPaint`，窗口的更新区域永远不被清空 ⇒ `WM_PAINT` 无限重发 ⇒
@@ -321,16 +323,26 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             if !hdc.is_invalid() {
-                // 浅黄背景（见 TIP_BACK_COLOR 的说明）。窗口类没设 hbrBackground，
-                // 所以这里必须自己填，否则更新区是随机的（未定义内容）。
-                let brush = CreateSolidBrush(COLORREF(TIP_BACK_COLOR));
-                let old_brush = SelectObject(hdc, brush.into());
-                let _ = windows::Win32::Graphics::Gdi::FillRect(hdc, &ps.rcPaint, brush);
-                SelectObject(hdc, old_brush);
-                let _ = DeleteObject(brush.into());
+                let th = crate::theme::of(CURRENT_DARK.load(Ordering::Relaxed));
+                let mut rc = RECT::default();
+                let _ = GetClientRect(hwnd, &mut rc);
+                let (w, h) = (rc.right.max(1), rc.bottom.max(1));
+                // 整窗先铺卡片底色：圆角外沿由 DWM 裁掉，不留未绘制区域。
+                crate::gdi::fill_rect(hdc, 0, 0, w, h, th.card);
+                // 卡片底 + 1px 边框：与翻译窗共用同一个绘制原语（改卡片只改 theme）。
+                crate::theme::card_rect_px(
+                    hdc,
+                    0,
+                    0,
+                    w,
+                    h,
+                    crate::theme::CARD_RADIUS,
+                    th.card,
+                    th.border,
+                );
 
                 // 文字。字号 12pt ≈ 16px（96 DPI 下 1pt = 4/3 px）。
-                let name: Vec<u16> = kf_core::inputtip::FONT_FAMILY
+                let name: Vec<u16> = crate::theme::FONT_FAMILY
                     .encode_utf16()
                     .chain(std::iter::once(0))
                     .collect();
@@ -354,14 +366,14 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 );
                 let old_font = SelectObject(hdc, font.into());
 
-                // 🔴 TRANSPARENT：不设它文字背景是白块
+                // 🔴 TRANSPARENT：不设它文字背景会盖住卡片底色
                 SetBkMode(hdc, TRANSPARENT);
-                SetTextColor(hdc, COLORREF(kf_core::inputtip::FONT_COLOR));
+                SetTextColor(hdc, COLORREF(th.text));
 
                 let text = CURRENT_TEXT.lock().map(|s| s.clone()).unwrap_or_default();
                 if !text.is_empty() {
                     let mut wide: Vec<u16> = text.encode_utf16().collect();
-                    let mut rect = ps.rcPaint;
+                    let mut rect = rc;
                     DrawTextW(
                         hdc,
                         &mut wide,

@@ -6,19 +6,19 @@
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, CreatePen, CreateSolidBrush, DeleteObject, DrawTextW, IntersectClipRect,
-    RestoreDC, RoundRect, SaveDC, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, HDC, HFONT,
-    OUT_DEFAULT_PRECIS, PS_SOLID, TRANSPARENT,
+    CreateFontW, DeleteObject, DrawTextW, IntersectClipRect, RestoreDC, SaveDC, SelectObject,
+    SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, HDC, HFONT, OUT_DEFAULT_PRECIS,
+    TRANSPARENT,
 };
 
 use crate::gdi::fill_rect;
+use crate::theme::{sc, Theme, CARD_RADIUS, FONT_FAMILY};
 use crate::translatewin::layout::{
     lang_options_for, lang_picker_rects, max_scroll, rects, text_view_height,
 };
 use crate::translatewin::model::Ui;
-use crate::translatewin::theme::{sc, Theme};
 
 fn rgb(color: u32) -> windows::Win32::Foundation::COLORREF {
     windows::Win32::Foundation::COLORREF(color)
@@ -29,17 +29,8 @@ fn rgb(color: u32) -> windows::Win32::Foundation::COLORREF {
     reason = "GDI 绘制 helper：参数就是坐标与颜色"
 )]
 unsafe fn round_rect(hdc: HDC, l: i32, t: i32, r: i32, b: i32, radius: i32, bg: u32, border: u32) {
-    let brush = CreateSolidBrush(rgb(bg));
-    let pen = CreatePen(PS_SOLID, 1, rgb(border));
-    let old_b = SelectObject(hdc, brush.into());
-    let old_p = SelectObject(hdc, pen.into());
-    // 圆角半径也是 96-DPI 设计值，必须一起缩放
-    let radius = sc(radius);
-    let _ = RoundRect(hdc, l, t, r, b, radius, radius);
-    let _ = SelectObject(hdc, old_b);
-    let _ = SelectObject(hdc, old_p);
-    let _ = DeleteObject(brush.into());
-    let _ = DeleteObject(pen.into());
+    // 共享原语在 crate::theme::card_rect_px；这里只补翻译窗自己的 DPI 缩放。
+    crate::theme::card_rect_px(hdc, l, t, r, b, sc(radius), bg, border);
 }
 
 pub(crate) unsafe fn make_font(size: i32, weight: i32, face: &str) -> HFONT {
@@ -168,8 +159,8 @@ pub fn hint_label(ui: &Ui) -> &'static str {
 /// 绘制整个窗口。
 pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
     // 每次绘制前把全局 DPI 恢复成本窗口的 —— 多窗口不同缩放时否则会串
-    crate::translatewin::theme::set_dpi(ui.dpi);
-    let th = crate::translatewin::theme::of(ui.dark);
+    crate::theme::set_dpi(ui.dpi);
+    let th = crate::theme::of(ui.dark);
     let r = rects(w, h);
 
     fill_rect(hdc, 0, 0, w, h, th.bg);
@@ -211,7 +202,7 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
         r.src_card.top,
         r.src_card.right,
         r.src_card.bottom,
-        10,
+        CARD_RADIUS,
         th.card,
         th.border,
     );
@@ -222,7 +213,7 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
     // 🔴 19 号字：与下方译文框的「复制译文」完全一致。
     //    原来是 12 号，用户实测反馈「上方按钮比下方小一圈」。
     //    下方那个按钮用的是 f_tr（19 号），因为它在 SelectObject 之后没恢复。
-    let f_small = make_font(19, 400, "Microsoft YaHei UI");
+    let f_small = make_font(19, 400, FONT_FAMILY);
     let old_small = SelectObject(hdc, f_small.into());
     icon(
         hdc,
@@ -269,7 +260,7 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
 
     // 「原文已修改」提示：编辑框内容与已提交原文不一致时才出现。
     if ui.src_dirty {
-        let f_hint = make_font(14, 400, "Microsoft YaHei UI");
+        let f_hint = make_font(14, 400, FONT_FAMILY);
         let old_hint = SelectObject(hdc, f_hint.into());
         draw_text(
             hdc,
@@ -340,7 +331,7 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
         th.border,
     );
     // 🔴 13 → 16：用户反馈语言栏字偏小。
-    let f_body2 = make_font(16, 400, "Microsoft YaHei UI");
+    let f_body2 = make_font(16, 400, FONT_FAMILY);
     let old_body2 = SelectObject(hdc, f_body2.into());
     // 🔴 「自动检测」与目标语言都改成**各自在半区内居中**（原来分别贴左、贴右）。
     //    用户明确要求「不要左对齐或右对齐，要居中」。
@@ -411,7 +402,7 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
         r.dst_card.top,
         r.dst_card.right,
         r.dst_card.bottom,
-        10,
+        CARD_RADIUS,
         th.card,
         th.border,
     );
@@ -457,7 +448,7 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
         None => ui.translated.clone(),
     };
     let text_w = w - 2 * r.dst_card.left - sc(32);
-    let f_tr = make_font(19, 400, "Microsoft YaHei UI");
+    let f_tr = make_font(19, 400, FONT_FAMILY);
     let old_tr = SelectObject(hdc, f_tr.into());
     let mut measure: Vec<u16> = body_text.encode_utf16().collect();
     let mut mr = RECT {

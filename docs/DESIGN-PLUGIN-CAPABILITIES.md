@@ -366,7 +366,7 @@ Lua 侧 `kf.http.post_async(url, body, cb)` 已挂载，`ApiView` 通过
 | 原方案 | 实测发现 | 处置 |
 |---|---|---|
 | 把 `round_rect` 也抽出来 | **两个实现完全不同**：translatewin 用 `RoundRect`；clipwin 用 `CreateRoundRectRgn + FillRgn`，其注释原文「实测 RoundRect 在本项目的画笔/画刷组合下画出来仍是直角（6 倍放大确认）」 | **不抽**。合并必然要给某一方塞无用的参数或改掉渲染结果 —— 那是假抽象 |
-| 提供一个 `rgb()` 做 RGB→BGR 转换 | **会毁掉所有颜色**。`translatewin` 原本的 `rgb()` 是恒等转换，主题常量已经是 COLORREF。证据：`theme.rs:32` `accent: 0x00DE6000` 按 COLORREF 读是 `#0060DE`（用户偏好中蓝），按 RGB 读会变橙 | **不提供 rgb()**。模块文档写清「颜色是 COLORREF」，并加测试守住这条约定 |
+| 提供一个 `rgb()` 做 RGB→BGR 转换 | **会毁掉所有颜色**。`translatewin` 原本的 `rgb()` 是恒等转换，主题常量已经是 COLORREF。证据：`crate::theme::LIGHT.accent`（`0x00DE6000`）按 COLORREF 读是 `#0060DE`（用户偏好中蓝），按 RGB 读会变橙 | **不提供 rgb()**。模块文档写清「颜色是 COLORREF」，并加测试守住这条约定 |
 
 验证：`kf-engine` clippy 0、321 测试通过（新增 1 个 `theme_accent_is_coloref_not_rgb`）。
 
@@ -412,7 +412,7 @@ EnumWindows 确认 `KeyFlux_PluginPanel` 窗口存在；截图确认渲染正确
 | 3 | `pluginpanel.rs` `WM_MOUSEWHEEL` | `max_scroll` 只在 paint 里算，首次滚轮时为 0 | `clamp(0, 0)` 吃掉滚动，**用户第一次滚轮毫无反应** | 若 `max_scroll == 0` 先 `UpdateWindow` 强制画一次 |
 | 4 | `luahost.rs` drain_capture/drain_http | `RegistryKey` 从表里 `remove` 后**从未 `remove_registry_value`** | 每取一次词 / 每发一次 HTTP 泄漏一条 mlua 引用（永久不回收） | 所有退出路径（含 3 处 `continue`）都释放 |
 | 5 | `luahost.rs` clear_capture/clear_http | 只 `BTreeMap::clear()` | 插件每次重载泄漏一批 registry 引用 | 先 `mem::take` 换出整表，逐条 `remove_registry_value` |
-| 6 | `gdi/mod.rs` 测试 | 用**字面量**验证字面量（同义反复） | 把 `theme.rs` 的 accent 改成 RGB 写法，测试照样通过，界面从蓝变橙 | 改读 `translatewin::theme::LIGHT.accent` 真常量 |
+| 6 | `gdi/mod.rs` 测试 | 用**字面量**验证字面量（同义反复） | 把 `theme.rs` 的 accent 改成 RGB 写法，测试照样通过，界面从蓝变橙 | 改读 `crate::theme::LIGHT.accent` 真常量 |
 
 **另修 2 处 HTTP 语义问题**：
 - `HttpError::Busy`：队列满/锁竞争原先复用了 `InvalidUrl("队列忙")` —— 插件会以为是**自己的地址写错了**。新增独立变体。

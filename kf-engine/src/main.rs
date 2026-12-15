@@ -98,6 +98,7 @@ mod selectionhost;
 mod selftest;
 mod subcommands;
 mod suggest;
+mod theme;
 mod tiptqueue;
 mod translatehost;
 mod translateplugin;
@@ -1939,13 +1940,21 @@ fn main() {
 
     // 提示窗探测（独立子命令：不需要配置，不需要钩子）
     //
-    // 用法：--tip-test [毫秒]
+    // 用法：--tip-test [毫秒] [--light|--dark]
     //
     // 没有这个子命令时，提示窗的绘制代码**只能编译、无法验证** ——
     // 而「能编译」和「能显示文字」是两件不同的事（第一版就漏了 DrawTextW）。
     if let Some(ms) = arg_value(&args, "--tip-test") {
         let hold: u64 = ms.parse().unwrap_or(2000);
-        std::process::exit(tipflow::run_tip_test(hold));
+        // `--light` / `--dark` 强制主题（验收两套配色用；与 `--translate-demo` 同风格）。
+        let force_dark = if args.iter().any(|a| a == "--light") {
+            Some(false)
+        } else if args.iter().any(|a| a == "--dark") {
+            Some(true)
+        } else {
+            None
+        };
+        std::process::exit(tipflow::run_tip_test_with_theme(hold, force_dark));
     }
 
     // 2.3 `--volume-panel-test <ms>`：建音量面板并停留，验证窗口能出现。

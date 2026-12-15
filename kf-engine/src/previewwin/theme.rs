@@ -1,7 +1,7 @@
 //! 预览窗的配色与度量。
 //!
-//! 复用 `translatewin` 的暖色体系（用户偏好：Claude 暖色 + 中蓝强调 `#0060DE`）。
-//! 数值与 `translatewin/theme.rs` 保持一致，避免两个窗口观感割裂。
+//! 沿用翻译窗同一套设计体系（用户偏好：Claude 暖色 + 中蓝强调 `#0060DE`），
+//! 避免两个窗口观感割裂；本文件只放预览窗自用配色，共享卡片 token 见 `crate::theme`。
 //!
 //! 🔴 颜色是 **COLORREF（0x00BBGGRR）**，不是 RGB。见 `gdi/mod.rs` 的说明。
 

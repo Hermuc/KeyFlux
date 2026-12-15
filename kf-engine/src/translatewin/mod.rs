@@ -4,7 +4,7 @@
 //!
 //! | 模块 | 职责 |
 //! |---|---|
-//! | theme | 深/浅配色、系统主题探测（不依赖窗口） |
+//! | theme | 共享卡片主题与 DPI（`crate::theme`，与 Tip 窗共用） |
 //! | layout | 布局矩形与命中测试（纯函数，可单测） |
 //! | model | 单窗口状态 Ui |
 //! | paint | GDI 绘制（只读 Ui） |
@@ -19,7 +19,6 @@ mod bridge;
 mod layout;
 mod model;
 mod paint;
-pub(crate) mod theme;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -175,7 +174,7 @@ unsafe fn rebuild_edit_brush(ui: &mut model::Ui) {
         let _ = DeleteObject(HBRUSH(ui.edit_brush as *mut std::ffi::c_void).into());
         ui.edit_brush = 0;
     }
-    let th = crate::translatewin::theme::of(ui.dark);
+    let th = crate::theme::of(ui.dark);
     ui.edit_brush = CreateSolidBrush(COLORREF(th.card)).0 as isize;
 }
 
@@ -183,7 +182,7 @@ unsafe fn rebuild_edit_brush(ui: &mut model::Ui) {
 unsafe fn create_src_edit(hwnd: HWND, ui: &mut model::Ui) {
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
-    crate::translatewin::theme::set_dpi(ui.dpi);
+    crate::theme::set_dpi(ui.dpi);
     let rs = layout::rects(rc.right, rc.bottom);
     let class: Vec<u16> = "EDIT".encode_utf16().chain(std::iter::once(0)).collect();
     let text: Vec<u16> = ui
@@ -225,7 +224,7 @@ unsafe fn create_src_edit(hwnd: HWND, ui: &mut model::Ui) {
         return;
     }
     // 字体与原正文一致（16 号 Microsoft YaHei UI），按当前 DPI 缩放。
-    let font = paint::make_font(16, 400, "Microsoft YaHei UI");
+    let font = paint::make_font(16, 400, crate::theme::FONT_FAMILY);
     ui.edit_font = font.0 as isize;
     let _ = SendMessageW(
         edit,
@@ -411,7 +410,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let (x, y) = xy(lparam);
             let mut r = RECT::default();
             let _ = GetClientRect(hwnd, &mut r);
-            crate::translatewin::theme::set_dpi(ui.dpi);
+            crate::theme::set_dpi(ui.dpi);
             let rs = layout::rects(r.right, r.bottom);
             let hit = layout::hit_test(&rs, x, y);
             let mut dirty = false;
@@ -444,7 +443,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let (x, y) = xy(lparam);
             let mut r = RECT::default();
             let _ = GetClientRect(hwnd, &mut r);
-            crate::translatewin::theme::set_dpi(ui.dpi);
+            crate::theme::set_dpi(ui.dpi);
             let rs = layout::rects(r.right, r.bottom);
             let mut hit = layout::hit_test(&rs, x, y);
 
@@ -686,7 +685,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         WM_CTLCOLOREDIT => {
             // 编辑框跟主题走：背景 = 卡片色，文字 = 正文色（画刷由 Ui 持有）
             let hdc = HDC(wparam.0 as *mut std::ffi::c_void);
-            let th = crate::translatewin::theme::of(ui.dark);
+            let th = crate::theme::of(ui.dark);
             SetTextColor(hdc, COLORREF(th.text));
             SetBkColor(hdc, COLORREF(th.card));
             LRESULT(ui.edit_brush)
@@ -703,9 +702,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let y = sy - wr.top;
             let mut r = RECT::default();
             let _ = GetClientRect(hwnd, &mut r);
-            crate::translatewin::theme::set_dpi(ui.dpi);
+            crate::theme::set_dpi(ui.dpi);
             let rs = layout::rects(r.right, r.bottom);
-            if y < crate::translatewin::theme::sc(TOP_H)
+            if y < crate::theme::sc(TOP_H)
                 && !layout::in_rect(&rs.pin, x, y)
                 && !layout::in_rect(&rs.theme, x, y)
                 && !layout::in_rect(&rs.close, x, y)
@@ -934,7 +933,7 @@ fn make_ui(
         original,
         translated,
         provider: provider_label.to_string(),
-        dark: dark.unwrap_or_else(theme::system_prefers_dark),
+        dark: dark.unwrap_or_else(crate::theme::system_prefers_dark),
         pinned: false,
         hot: layout::Hit::None,
         scroll: 0,
@@ -948,7 +947,7 @@ fn make_ui(
         lang_picker_open: false,
         lang_picker_hover: None,
         on_lang_change,
-        dpi: crate::translatewin::theme::dpi(),
+        dpi: crate::theme::dpi(),
         edit_hwnd: 0,
         edit_orig_proc: 0,
         edit_font: 0,
@@ -980,9 +979,9 @@ fn spawn_window(ui: Box<model::Ui>) {
         // 缩放所有尺寸（否则 PMv2 下 640×560 变成物理像素，窗口会变小）。
         let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         let dpi = GetDpiForSystem() as i32;
-        crate::translatewin::theme::set_dpi(dpi);
-        let win_w = crate::translatewin::theme::sc(WIN_W);
-        let win_h = crate::translatewin::theme::sc(WIN_H);
+        crate::theme::set_dpi(dpi);
+        let win_w = crate::theme::sc(WIN_W);
+        let win_h = crate::theme::sc(WIN_H);
         kf_log::try_log_owned(
             kf_log::Level::Info,
             module_path!(),
@@ -1107,7 +1106,7 @@ pub fn provider_label(provider: &str) -> &'static str {
 /// 「鼠标消息 → hit_test」是 Windows 标准路径，与已工作的 CopySrc 同构。
 pub fn selftest_report() -> String {
     let mut out = Vec::new();
-    crate::translatewin::theme::set_dpi(96);
+    crate::theme::set_dpi(96);
     let (w, h) = (640, 560);
     let r = layout::rects(w, h);
 

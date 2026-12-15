@@ -2,7 +2,7 @@
 //!
 //! 从 `main.rs` 拆出（P1 模块化，2026-12-01）。这三个函数是一组：
 //! `show_tip` 是唯一真正调渲染器的入口，`hide_tip` 收尾，
-//! `run_tip_test` 是 `--tip-test` 的验收入口。
+//! `run_tip_test_with_theme` 是 `--tip-test` 的验收入口。
 //!
 //! 2026-12-13 删除了 `fallback_tip`（命令框收不下候选时把它画在提示窗里）。
 //! 判据是实测：日志里「命令框未运行」0 次、「命令框忙（推送超时）」21 次 ——
@@ -24,9 +24,15 @@ use crate::win_impl;
 ///
 /// 第一版实现漏了 `DrawTextW`，编译通过、测试全绿、窗口是空的。
 /// 有了这个子命令才能用截图确认。
-pub(crate) fn run_tip_test(hold_ms: u64) -> i32 {
+/// `force_dark` 为 `None` 时跟随系统主题。
+///
+/// # 为什么要能强制
+///
+/// 卡片配色分深浅两套，而一台机器的系统主题只有一个。要验收「浅色卡片」
+/// 不必去改系统设置（那会影响用户正在用的桌面），在这里强制即可。
+pub(crate) fn run_tip_test_with_theme(hold_ms: u64, force_dark: Option<bool>) -> i32 {
     let mut state = kf_core::inputtip::TipState::new();
-    let mut renderer = tipwin::WinTipRenderer::with_defaults();
+    let mut renderer = tipwin::WinTipRenderer::with_defaults().with_theme(force_dark);
 
     println!("提示窗测试：在鼠标旁显示 3 行文本，持续 {hold_ms}ms");
     show_tip(

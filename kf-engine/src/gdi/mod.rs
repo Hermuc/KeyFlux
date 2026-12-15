@@ -4,24 +4,21 @@
 //!
 //! 只装**参数与行为完全一致**的原语。当前只有一个：`fill_rect`。
 //!
-//! # 为什么不把 `round_rect` 也放进来（重要）
+//! # 圆角卡片原语在哪
 //!
-//! 两个窗口各有一份 `round_rect`，但**实现不同、行为不同**：
+//! 翻译窗与 Tip 窗共用的圆角卡片绘制（`RoundRect` 画笔 + 画刷）在
+//! `crate::theme::card_rect_px`（共享单一真源，见 `theme.rs`）。
 //!
-//! | 模块 | 实现 | 依据 |
-//! |---|---|---|
-//! | `translatewin/paint.rs:40` | `RoundRect`（画笔 + 画刷） | 在该窗口的绘制顺序下圆角正常（截图验证） |
-//! | 列表控件 `uilist/paint.rs` | `CreateRoundRectRgn` + `FillRgn`（区域法） | 实测 RoundRect 在本项目的画笔/画刷组合下**画出来仍是直角**（6 倍放大确认） |
-//!
-//! 把它们合并成一个函数，必然要给某个调用方塞一个「我这不需要」的参数，
-//! 或者悄悄改掉一个窗口的渲染结果 —— 那是**假抽象**，比重复更糟。
-//! 什么时候两者真的需要同一套圆角，什么时候再合并。
+//! 列表控件 `uilist/paint.rs` 仍保留自己的 `CreateRoundRectRgn` + `FillRgn`
+//! （区域法）：实测 `RoundRect` 在本项目的画笔/画刷组合下**画出来仍是直角**
+//! （6 倍放大确认）。两者实现不同、行为不同，不要合并成「假抽象」——
+//! 共享的 `card_rect_px` 只给已验证正常的翻译窗/Tip 窗用。
 //!
 //! # 🔴 颜色是 COLORREF，不是 RGB
 //!
 //! `color: u32` 参数是 **Windows `COLORREF` 格式（0x00BBGGRR）**。
 //!
-//! 证据：`translatewin/theme.rs:32` 的 `accent: 0x00DE6000` ——
+//! 证据：`theme.rs` 的 `LIGHT.accent: 0x00DE6000` ——
 //! 按 COLORREF 读是 `#0060DE`（方案记录的用户偏好中蓝），
 //! 按 RGB 读会变成橙色。
 //!
@@ -71,7 +68,7 @@ mod tests {
         // 第一版这条测试是 `let v = 0x00DE_6000; 拆开断言` —— 那是同义反复：
         // 把 theme.rs 里的 accent 改成 RGB 写法 0x0060DE，测试照样通过，
         // 而界面会从蓝变橙。读真常量才守得住。
-        let v = crate::translatewin::theme::LIGHT.accent;
+        let v = crate::theme::LIGHT.accent;
 
         // COLORREF 是 0x00BBGGRR
         let b = (v >> 16) & 0xFF;

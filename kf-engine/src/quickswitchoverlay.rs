@@ -45,7 +45,7 @@ const CLASS_NAME: &str = "KeyFlux_QuickSwitchOverlay";
 
 static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
 
-// ── 配色（暖色系，与提示窗一致的浅黄底）──────────────────
+// ── 配色（低对比暖色系）────────────────────────────────
 //
 // AHK 版用系统默认配色；这里取一组低对比、不刺眼的暖色，
 // 因为浮层长时间挂在对话框旁边，纯白会很扎眼。

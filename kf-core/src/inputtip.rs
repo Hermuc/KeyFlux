@@ -28,7 +28,7 @@
 //!
 //! | 层 | 内容 | 是否碰 Win32 |
 //! |---|---|---|
-//! | [`TipConfig`] | 尺寸/颜色/偏移的常量与默认值 | 否 |
+//! | [`TipConfig`] | 尺寸/偏移的常量与默认值 | 否 |
 //! | [`TipState`] | 文本状态机 + 位置计算 | 否 |
 //! | [`TipAction`] | 「下一步该对窗口做什么」的意图 | 否 |
 //! | [`TipRenderer`] | 真正建窗/画字/移动窗口 | **是**（trait，可 mock） |
@@ -102,26 +102,6 @@ pub const DEFAULT_TEXT_SPACES: &str = "                       ";
 /// 只有 Windows 实现会用到，但**放在平台无关区**，因为它是配置的一部分，
 /// 测试要能断言它没被改掉。
 pub const FONT_FAMILY: &str = "Microsoft YaHei UI";
-
-/// 字体颜色 `0x000000`（`InputTipWindow.ahk:10`）。
-pub const FONT_COLOR: u32 = 0x0000_0000;
-
-/// 背景颜色 `0xFFFFE0`（`InputTipWindow.ahk:12`）。
-///
-/// 浅黄（light goldenrod）。选它是因为在深色和浅色主题下都能看清黑字，
-/// 且与系统 tooltip 的默认底色区分开 —— 用户一眼知道这是 KeyFlux 的提示，
-/// 不是系统的。
-/// 背景色（浅黄）。
-///
-/// # 🔴 字节序：`COLORREF` 是 `0x00BBGGRR`，不是 `0x00RRGGBB`
-///
-/// AHK 的 `BackColor := "ffffe0"` 是 **RGB** 串（`#FFFFE0` = R=FF, G=FF, B=E0）。
-/// 直接把它当成 `COLORREF` 写成 `0x00FF_FFE0` 会得到 `B=FF, G=FF, R=E0`
-/// = `#E0FFFF` —— 浅青，不是浅黄。
-///
-/// 这个错误**编译期无法发现**：两者都是 `u32`，颜色错了只会显示成另一个颜色。
-/// 是靠 `--tip-test` 截图对比 AHK 版才发现的（Round 68）。
-pub const BACK_COLOR: u32 = 0x00E0_FFFF;
 
 /// 一个点（屏幕坐标，逻辑像素）。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -212,12 +192,6 @@ impl TipPosition {
 /// 小窗的静态配置。
 ///
 /// 全部对应 `InputTipWindow.__New()` 的形参与常量（`:8-19`）。
-///
-/// # 为什么把颜色也放进来
-///
-/// 颜色在 AHK 里是 `__New` 的局部变量，但 Rust 侧渲染器需要从配置读。
-/// 把它们提到 [`TipConfig`] 里，测试就能断言「配色没被随手改掉」——
-/// 这个窗的浅黄底黑字是用户认得出的标识，不是随便一个值。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct TipConfig {
     /// 字号（**像素**），默认 16。
@@ -267,10 +241,6 @@ pub struct TipConfig {
     pub offset_y: i32,
     /// 边框宽度（`+Border` 的等效值）。
     pub border: u32,
-    /// 字体色。
-    pub font_color: u32,
-    /// 背景色。
-    pub back_color: u32,
     /// 单个 ASCII 字符的估算步进宽度（像素）。
     pub ascii_advance: u32,
     /// 窗口最小宽度（以半角字符数计）。
@@ -309,8 +279,6 @@ impl TipConfig {
             offset_y: 7,
             // `+Border` 在 AHK 里是 1px 系统边框
             border: 1,
-            font_color: FONT_COLOR,
-            back_color: BACK_COLOR,
             // 12pt 字体里 ASCII 步进约 6px
             ascii_advance: 6,
             // AHK 预置 23 个空格，窗口最小宽度就是这 23 个空格
@@ -426,7 +394,7 @@ impl TipState {
     ///
     /// AHK 的 `Show("")` 是合法的：不改文本，只重定位（`:38` 仍会调用
     /// `ShowWindow`）。但一个**永远为空**的窗口没有任何意义 —— 它只会
-    /// 在鼠标旁边闪一块浅黄方块。
+    /// 在鼠标旁边闪一块空白小窗。
     ///
     /// 所以区分两种情况：
     ///
@@ -489,7 +457,7 @@ impl TipState {
     /// # 🔴 为什么删到空要 Hide 而不是显示空窗
     ///
     /// AHK 原实现会继续 `Show` 一个只剩内边距的小方块（`:52-53`）。
-    /// 那是个 1~2px 的浅黄点，看起来像屏幕脏了。这里改为收窗。
+    /// 那是个 1~2px 的空窗残点，看起来像屏幕脏了。这里改为收窗。
     ///
     /// # 🔴 空串上调用不能 panic
     ///
@@ -916,20 +884,6 @@ mod tests {
         assert!(s.h >= c.line_height, "空文本高度至少一个行高，实际 {}", s.h);
     }
 
-    /// 🔴 背景色必须是浅黄，不是浅青。
-    ///
-    /// `COLORREF` 是 0x00BBGGRR。把 AHK 的 RGB 串 `ffffe0` 直接当 COLORREF 用
-    /// 会得到 #E0FFFF（浅青）。这条测试钉住字节序。
-    #[test]
-    fn back_color_is_pale_yellow_not_cyan() {
-        let c = BACK_COLOR;
-        let r = c & 0xFF;
-        let g = (c >> 8) & 0xFF;
-        let b = (c >> 16) & 0xFF;
-        // AHK: "ffffe0" = R=FF G=FF B=E0
-        assert_eq!((r, g, b), (0xFF, 0xFF, 0xE0), "应为浅黄 #FFFFE0");
-    }
-
     #[test]
     fn backspace_actually_removes_last_char() {
         let mut st = TipState::new();
@@ -968,14 +922,6 @@ mod tests {
         assert_eq!(c.margin_y, 2, ":8 marginY := 2");
         assert_eq!(c.offset_x, 9, ":8 offsetX := 9");
         assert_eq!(c.offset_y, 7, ":8 offsetY := 7");
-        assert_eq!(c.font_color, 0x0000_0000, ":10 FontColor := 000000");
-        // 🔴 `COLORREF` 是 0x00BBGGRR，AHK 的 "ffffe0" 是 RGB 串。
-        //    直接写 0x00FF_FFE0 会得到 #E0FFFF（浅青）而不是 #FFFFE0（浅黄）。
-        //    原测试固化的是错误字节序，Round 68 靠截图发现并改正。
-        assert_eq!(
-            c.back_color, 0x00E0_FFFF,
-            ":12 BackColor := ffffe0 (RGB→COLORREF)"
-        );
         assert_eq!(FONT_FAMILY, "Microsoft YaHei UI", ":19");
         assert!(c.dwm_composition_required);
     }
@@ -1121,7 +1067,7 @@ mod tests {
 
     #[test]
     fn backspace_to_empty_hides_instead_of_showing_a_blank_box() {
-        // 与 AHK 的有意差异：删到空就收窗，不留一个 1~2px 的浅黄点
+        // 与 AHK 的有意差异：删到空就收窗，不留一个 1~2px 的空窗残点
         let mut s = TipState::new();
         let _ = s.show("a", false, mouse(), screen()).unwrap();
         assert!(s.is_shown());

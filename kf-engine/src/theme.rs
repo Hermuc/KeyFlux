@@ -1,9 +1,18 @@
-//! 翻译窗口的主题令牌。
+//! 共享卡片主题与卡片绘制原语（翻译窗 / Tip 窗共用单一真源）。
 //!
-//! 只包含颜色常量与系统主题探测，不依赖窗口/绘制代码——方便单测与后续换肤。
+//! 颜色、圆角、字体、DPI 与卡片绘制只在这里定义；翻译窗与 Tip 窗直接引用
+//! 同一份 token/原语，后续卡片改版无需复制样式（改这里两处同步）。
+//!
+//! 只包含颜色常量、系统主题探测、DPI 换算与 GDI 卡片原语，不依赖窗口/业务代码——
+//! 方便单测与后续换肤。
+
+use std::sync::atomic::{AtomicI32, Ordering};
 
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::WIN32_ERROR;
+use windows::Win32::Foundation::{COLORREF, WIN32_ERROR};
+use windows::Win32::Graphics::Gdi::{
+    CreatePen, CreateSolidBrush, DeleteObject, RoundRect, SelectObject, HDC, PS_SOLID,
+};
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
 /// 一套完整配色。
@@ -86,6 +95,44 @@ pub fn system_prefers_dark() -> bool {
     }
 }
 
+/// 卡片圆角（96-DPI 设计值；调用方按自身 DPI 换算为物理像素）。
+pub const CARD_RADIUS: i32 = 10;
+
+/// 卡片字体族（翻译窗 / Tip 窗共用，避免两处漂移）。
+pub const FONT_FAMILY: &str = "Microsoft YaHei UI";
+
+/// 画一张圆角卡片：纯色底 + 1px 边框。`radius_px` 为物理像素。
+///
+/// 共享原语：翻译窗与 Tip 窗都走这里；后续改卡片外观（底色/边框/圆角）
+/// 只需改本函数与上方 token。列表控件 `uilist` 的圆角实现不同，不走这里。
+///
+/// # Safety
+/// `hdc` 必须是有效的设备上下文。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GDI 绘制 helper：参数就是坐标与颜色"
+)]
+pub unsafe fn card_rect_px(
+    hdc: HDC,
+    l: i32,
+    t: i32,
+    r: i32,
+    b: i32,
+    radius_px: i32,
+    bg: u32,
+    border: u32,
+) {
+    let brush = CreateSolidBrush(COLORREF(bg));
+    let pen = CreatePen(PS_SOLID, 1, COLORREF(border));
+    let old_b = SelectObject(hdc, brush.into());
+    let old_p = SelectObject(hdc, pen.into());
+    let _ = RoundRect(hdc, l, t, r, b, radius_px, radius_px);
+    let _ = SelectObject(hdc, old_b);
+    let _ = SelectObject(hdc, old_p);
+    let _ = DeleteObject(brush.into());
+    let _ = DeleteObject(pen.into());
+}
+
 // ── DPI 缩放 ────────────────────────────────────────────────────────────
 //
 // # 为什么需要这个
@@ -101,9 +148,6 @@ pub fn system_prefers_dark() -> bool {
 // 再按真实 DPI 缩放所有尺寸 —— 否则切换后窗口会按物理像素变小。
 //
 // 设计基准：96 DPI = 100%，所有布局/字体数字都以 96 为基准书写。
-
-use std::sync::atomic::{AtomicI32, Ordering};
-
 /// 设计基准 DPI（100% 缩放）。
 pub const DESIGN_DPI: i32 = 96;
 

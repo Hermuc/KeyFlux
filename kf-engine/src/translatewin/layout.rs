@@ -2,7 +2,7 @@
 
 use windows::Win32::Foundation::RECT;
 
-use crate::translatewin::theme::sc;
+use crate::theme::sc;
 
 /// 窗口内的全部可交互区域（客户区坐标）。
 #[derive(Clone, Copy)]
@@ -230,7 +230,7 @@ mod tests {
     #[test]
     fn layout_at_96_dpi_matches_design_values() {
         let _g = DPI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::translatewin::theme::set_dpi(96);
+        crate::theme::set_dpi(96);
         let r = rects(640, 560);
         assert_eq!(
             (r.pin.left, r.pin.top, r.pin.right, r.pin.bottom),
@@ -250,11 +250,8 @@ mod tests {
     #[test]
     fn layout_scales_at_125_percent() {
         let _g = DPI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::translatewin::theme::set_dpi(120);
-        let (w, h) = (
-            crate::translatewin::theme::sc(640),
-            crate::translatewin::theme::sc(560),
-        );
+        crate::theme::set_dpi(120);
+        let (w, h) = (crate::theme::sc(640), crate::theme::sc(560));
         assert_eq!((w, h), (800, 700), "640/560 在 125% 下应为 800/700");
         let r = rects(w, h);
         // 左内边距 16 → 20
@@ -268,20 +265,17 @@ mod tests {
         assert!(r.lang.bottom < r.dst_card.top);
         assert!(r.dst_card.bottom <= h);
         assert!(r.close.right <= w);
-        crate::translatewin::theme::set_dpi(96);
+        crate::theme::set_dpi(96);
     }
 
     /// 缩放后译文区可视高度必须为正（否则译文没地方显示）。
     #[test]
     fn text_view_height_positive_at_125_percent() {
         let _g = DPI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::translatewin::theme::set_dpi(120);
-        let r = rects(
-            crate::translatewin::theme::sc(640),
-            crate::translatewin::theme::sc(560),
-        );
+        crate::theme::set_dpi(120);
+        let r = rects(crate::theme::sc(640), crate::theme::sc(560));
         assert!(text_view_height(&r) > 100, "125% 下译文区仍是正的");
-        crate::translatewin::theme::set_dpi(96);
+        crate::theme::set_dpi(96);
     }
 
     /// 原文编辑框必须完全落在原文卡内，且不压到按钮行。
@@ -290,7 +284,7 @@ mod tests {
     #[test]
     fn src_edit_sits_inside_card_and_above_buttons() {
         let _g = DPI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::translatewin::theme::set_dpi(96);
+        crate::theme::set_dpi(96);
         let r = rects(640, 560);
         assert!(r.src_edit.left > r.src_card.left, "编辑框左内缩");
         assert!(r.src_edit.right < r.src_card.right, "编辑框右内缩");
@@ -311,7 +305,7 @@ mod tests {
     #[test]
     fn src_hint_fits_between_buttons_and_chip() {
         let _g = DPI_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        crate::translatewin::theme::set_dpi(96);
+        crate::theme::set_dpi(96);
         let r = rects(640, 560);
         // 「删换行」文字右端 = del_nl.right + 4 + 68（见 rects() 注释）
         let del_nl_text_right = r.del_nl.right + 4 + 68;

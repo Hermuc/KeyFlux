@@ -3,8 +3,8 @@
 //! # 对应 AHK
 //!
 //! `bin/lib/rules/SelectedAction/Menu.ahk:52` 用 `InputTipWindow(...)` 建窗 ——
-//! **复用提示窗那个类**，不是新建 GUI。这里照做：菜单窗与提示窗同款外观
-//! （无边框、置顶、不抢焦点、浅黄底），只是内容是多行候选列表。
+//! **复用提示窗那个类**，不是新建 GUI。这里仍是独立窗口（无边框、置顶、不抢焦点），
+//! 底色与字色取共享卡片主题 `crate::theme`（跟随系统深浅色）。
 //!
 //! # 为什么不复用 `WinTipRenderer`
 //!
@@ -220,15 +220,9 @@ fn paint(hwnd: HWND) {
             return;
         }
 
-        // 🔴 HK-16（2026-11-29 审计）：这里曾硬编码 `0x00FF_FFE0`。
-        //
-        // AHK 的选中动作菜单**复用** `InputTipWindow`（`Menu.ahk:52` 的
-        // `win := InputTipWindow(RTrim(menuText, "`n"), 12, 6, 4, 12, 8)`），
-        // 而它的底色是 `InputTipWindow.ahk:12` 的 `BackColor := "ffffe0"` = 浅黄。
-        //
-        // COLORREF 是 0x00BBGGRR，`0x00FF_FFE0` 解出 B=FF/G=FF/R=E0 = **浅青** ——
-        // 正是用户抱怨的「天蓝色列表」。改用 kf-core 的单一真源。
-        let brush: HBRUSH = CreateSolidBrush(COLORREF(kf_core::inputtip::BACK_COLOR));
+        // 外观取共享卡片主题（与翻译窗 / Tip 窗同源，跟随系统深浅色）。
+        let th = crate::theme::of(crate::theme::system_prefers_dark());
+        let brush: HBRUSH = CreateSolidBrush(COLORREF(th.card));
         let mut rect = windows::Win32::Foundation::RECT::default();
         let _ = windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rect);
         windows::Win32::Graphics::Gdi::FillRect(hdc, &rect, brush);
@@ -243,7 +237,7 @@ fn paint(hwnd: HWND) {
             let font = HFONT(GetStockObject(DEFAULT_GUI_FONT).0);
             let old = SelectObject(hdc, font.into());
             let _ = SetBkMode(hdc, TRANSPARENT);
-            let _ = SetTextColor(hdc, COLORREF(0x0000_0000));
+            let _ = SetTextColor(hdc, COLORREF(th.text));
 
             let mut y = 4;
             for line in text.lines() {
