@@ -26,8 +26,8 @@ pub const APP_CANCEL: u32 = 0x0403;
 pub const WM_CHAR_VAL: u32 = 0x0102;
 
 // ---- 2026-10-04 协议扩展 (Rust 版自有; 引擎对接面) ----
-/// 0x404 = 搜索激活: 摘除 WS_EX_NOACTIVATE + SetForegroundWindow + SetFocus
-/// (IME 组合窗跟随本窗口, 上屏中文经 WM_CHAR 进入文本缓冲)。
+/// 0x404 = 搜索激活: SetForegroundWindow + SetFocus（不改 WS_EX_NOACTIVATE ——
+/// 改 GWL_EXSTYLE 会重置 SetWindowRgn 区域; IME 组合窗跟随本窗口, 上屏中文经 WM_CHAR 进入文本缓冲）。
 pub const APP_SEARCH_ACTIVATE: u32 = 0x0404;
 /// 0x405 = 查询 IME 组合态 (LRESULT 1 = 组合中, 0 = 否)。引擎回车语义判定用。
 pub const APP_SEARCH_STATE: u32 = 0x0405;
@@ -180,7 +180,10 @@ pub const SHADOW_DY_DIP: f64 = 1.6;
 /// 窗口 region (命中测试用) 相对白框的扩展半径 = σ × 本系数 (+ dy)。
 /// 必须扩展, 否则 `SetWindowRgn` 会把框外阴影整条裁掉 (区域同时管合成与命中)。
 pub const SHADOW_REGION_SIGMA: f64 = 3.0;
-/// WS_EX_NOACTIVATE 位。
+/// WS_EX_TOPMOST / WS_EX_TOOLWINDOW / WS_EX_NOACTIVATE 三个语义位。
+/// 各自命名避免再把 TOPMOST 与 NOACTIVATE 的数值写反（历史注释曾写反）。
+pub const WS_EX_TOPMOST: u32 = 0x0000_0008;
+pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 
 /// R17: WM_CHAR wParam 低 16 位 == 8 → 退格。
@@ -250,11 +253,13 @@ pub const TEXT_PAD_RATIO: f64 = 0.14;
 /// ⚠ 换字体时必须同时改这里 —— 族名对不上时 `CreateFontW` 静默回落系统字体。
 pub const FONT_FAMILY: &str = "JetBrains Maple Mono";
 
-/// R4: 壳固定持有的 WS_EX_ 位 = WS_EX_TOPMOST(0x0800_0000) | WS_EX_NOACTIVATE(0x8)
-/// —— 显示语义, 不可放弃 (R4/R9)。后端经 `RenderBackend::ex_style_additions()` 追加:
-/// GDI 后端 += WS_EX_LAYERED(0x0008_0000) → 实际 0x0808_0008
+/// R4: 壳固定持有的 WS_EX_ 位 = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW
+/// —— 显示语义 (R4/R9); TOOLWINDOW 为必选: 本窗口是无 owner 的 WS_POPUP,
+/// 不带它时可见期间会被系统放进任务栏 (并被用户从任务栏关闭)。
+/// 后端经 `RenderBackend::ex_style_additions()` 追加:
+/// GDI 后端 += WS_EX_LAYERED(0x0008_0000) → 实际 0x0808_0088
 /// (NOREDIRECTIONBITMAP 与自合成绑定, 按 spec 附录 C #11 明示许可放弃)。
-pub const WS_EX_BASE: u32 = 0x0800_0000 | 0x8;
+pub const WS_EX_BASE: u32 = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
 
 /// R14: 0x401 的 SetWindowPos flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW = 0x51。
 pub const SWP_SHOW_FLAGS: u32 = 0x51;
@@ -313,12 +318,22 @@ mod tests {
         assert_eq!(crate::results::HEADER_BYTES_V2, 12);
     }
 
-    /// R4/附录 C #11: GDI 后端实际 ex-style = 0x08080008 (design C §4 表)。
+    /// R4/附录 C #11: GDI 后端实际 ex-style = 0x08080088
+    /// (TOPMOST|TOOLWINDOW|LAYERED|NOACTIVATE)。
     #[test]
     fn gdi_ex_style_composition() {
         let gdi_addition: u32 = 0x0008_0000; // WS_EX_LAYERED (GdiBackend 声明位)
-        assert_eq!(WS_EX_BASE | gdi_addition, 0x0808_0008);
-        assert_eq!(WS_EX_BASE & !(0x0800_0000 | 0x8), 0); // 不含额外位
+        assert_eq!(WS_EX_BASE | gdi_addition, 0x0808_0088);
+        assert_ne!(
+            WS_EX_BASE & WS_EX_TOOLWINDOW,
+            0,
+            "无 owner 顶层窗口必须带 WS_EX_TOOLWINDOW, 否则显示期间进任务栏"
+        );
+        assert_eq!(
+            WS_EX_BASE & !(WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW),
+            0,
+            "WS_EX_BASE 不得携带额外位"
+        );
     }
 
     /// R14/R11: SetWindowPos flags 位值。

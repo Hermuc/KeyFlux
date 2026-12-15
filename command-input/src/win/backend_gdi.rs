@@ -1464,7 +1464,7 @@ impl ListLayout {
 }
 
 impl RenderBackend for GdiBackend {
-    /// 追加位 = WS_EX_LAYERED (0x0008_0000) → 实际 ex-style 0x0808_0008
+    /// 追加位 = WS_EX_LAYERED (0x0008_0000) → 实际 ex-style 0x0808_0088
     /// (NOREDIRECTIONBITMAP 按 spec 附录 C #11 明示许可放弃; 逐像素 alpha 由
     /// `UpdateLayeredWindow` 自合成提供, 白边/填充/阴影各自独立 alpha)。
     fn ex_style_additions(&self) -> u32 {

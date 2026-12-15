@@ -1302,6 +1302,23 @@ fn end_ime_session(
     abbrbox::ABBR.clear_candidates();
 }
 
+/// 命令框会话引擎侧状态的唯一清理链。
+///
+/// Close / ExecutePending / `commandbox::show()` 失败回滚三处共用，顺序在此固定：
+/// 隐藏标记 → 清焦点 → 会话结束 → 搜索结束 → IME 守卫复位（含 echo_mode 回 Deliver）。
+fn end_abbr_box_session(
+    session: &mut kf_core::session::InputSession,
+    host: &mut kf_core::imehost::ImeInputHost,
+    guard: &mut kf_core::imeguard::CommandImeGuard,
+    echo_mode: &mut kf_core::echo::EchoMode,
+) {
+    abbrbox::ABBR.mark_hidden();
+    abbrbox::ABBR.clear_focus();
+    session.end();
+    esearchcmd::esearch_end();
+    end_ime_session(host, guard, echo_mode);
+}
+
 /// 从配置构建模式表、引导键机与模式名表。
 ///
 /// # 为什么抽成函数
@@ -2580,7 +2597,9 @@ fn main() {
     // 失败不阻止引擎启动：没有命令框时热键动作仍然可用，
     // 只是缩写会话不可用。降级而不是崩溃。
     match commandbox::ensure_running() {
-        Ok(()) => println!("  命令框已就绪"),
+        Ok(commandbox::EnsureOutcome::AlreadyRunning) => println!("  命令框已就绪"),
+        Ok(commandbox::EnsureOutcome::Started) => println!("  命令框已启动"),
+        Ok(commandbox::EnsureOutcome::CoolingDown) => println!("  命令框正在启动中"),
         Err(e) => println!("  ! {e}（缩写会话将不可用）"),
     }
 
@@ -2777,8 +2796,12 @@ fn main() {
         // EnterCapslockAbbr / EnterSemicolonAbbr 动作只置标志，真正动命令框
         // 必须在这里做（钩子回调不能阻塞，动作线程会被 UIPI 挡）。
         if let Some(scope) = abbrbox::ABBR.take_open() {
-            match commandbox::foreground_hwnd() {
-                Some(h) => {
+            // 命令框是否存在、要不要拉起统一由 ensure_running 判定。
+            // foreground_hwnd 只提供「会话开始前的前台窗口」记录（见下方 begin 参数）。
+            match commandbox::ensure_running() {
+                Ok(commandbox::EnsureOutcome::AlreadyRunning) => {
+                    // 前台窗口可能为空（锁屏/切换桌面瞬态）；backend_hwnd 记 0 即可，不阻断会话。
+                    let backend_hwnd = commandbox::foreground_hwnd().unwrap_or(0);
                     // 🔴 HK-07（2026-11-29 审计，编号重复的第二条）：
                     //    会话开启前补一次 LCtrl 抬起。
                     //
@@ -2796,7 +2819,7 @@ fn main() {
                     }
                     abbr_session = kf_core::session::InputSession::new(scope);
                     abbr_scope = scope;
-                    abbr_session.begin(h);
+                    abbr_session.begin(backend_hwnd);
                     // Everything 搜索会话与缩写会话同生命周期（AHK 的
                     // `CommandInputHooks.BeginSession` 会通知所有 provider）。
                     esearchcmd::esearch_begin();
@@ -2820,48 +2843,39 @@ fn main() {
                         let msg = format!("打开命令框失败：{e}");
                         crate::hooklog::push(format!("  ✗ {msg}"));
                         crate::tiptqueue::push(msg);
+                        // 已 begin 的会话 / IME 守卫必须回滚，否则留下半开状态。
+                        end_abbr_box_session(
+                            &mut abbr_session,
+                            &mut ime_host,
+                            &mut ime_guard,
+                            &mut echo_mode,
+                        );
                     } else {
                         abbrbox::ABBR
                             .mark_visible(echo_mode == kf_core::echo::EchoMode::PassThrough);
                     }
                 }
-                None => {
-                    // 🔴 HK-24 第二条（2026-11-29 审计）：命令框不在时**必须**让用户知道。
-                    //
-                    // AHK `AbbrInput.ahk:64-68`：
-                    //
-                    // ```ahk
-                    // if WinExist(...)
-                    //   PostMessage(...)
-                    // else
-                    //   Tip("无法找到命令框, 可能需要重启 KeyFlux", -3000)
-                    // ```
-                    //
-                    // 旧行为只 `println!` —— 但引擎是 GUI 子系统，`println!` **不落文件**，
-                    // 用户按 CapsLock 看到的是「什么都没有发生」：无框、无提示、无日志。
-                    //
-                    // # 先试着把命令框拉起来
-                    //
-                    // 命令框崩了/被杀是最常见的原因，重启它比让用户重启整个 KeyFlux 轻得多。
-                    // `ensure_running` 已经实现（`commandbox.rs:266`），只是这里没用。
-                    crate::hooklog::push("  ! 命令框不在，尝试重新启动".to_string());
-                    match commandbox::ensure_running() {
-                        Ok(()) => {
-                            // 启动是异步的，窗口不一定立刻可查。这一轮先不开始会话，
-                            // 让用户再按一次 CapsLock —— 比在这里忙等更稳（忙等会卡主循环）。
-                            let msg = "命令框已重新启动，请再按一次热键".to_string();
-                            crate::hooklog::push(format!("  ✓ {msg}"));
-                            crate::tiptqueue::push(msg);
-                        }
-                        Err(e) => {
-                            // 连重启都失败：这是真的坏了，必须留痕。
-                            // 走 `hooklog` 而不是 `println!` —— 前者落文件。
-                            let msg =
-                                format!("命令框未运行且重启失败: {e}（可能需要重启 KeyFlux）");
-                            crate::hooklog::push(format!("  ✗ {msg}"));
-                            crate::tiptqueue::push(msg);
-                        }
-                    }
+                Ok(commandbox::EnsureOutcome::Started) => {
+                    // 命令框不在：ensure_running 已发起启动，但窗口异步建立（约 0.3-1 秒）。
+                    // AHK `AbbrInput.ahk:64-68` 只在找不到命令框时 Tip；这里额外自动拉起。
+                    // 这一轮不开始会话，让用户再按一次 CapsLock —— 比在这里忙等更稳
+                    // （忙等会卡主循环，而主循环是键盘钩子的宿主）。
+                    crate::hooklog::push("  ! 命令框未运行，已重新启动（等待建窗）".to_string());
+                    let msg = "命令框已重新启动，请再按一次热键".to_string();
+                    crate::hooklog::push(format!("  ✓ {msg}"));
+                    crate::tiptqueue::push(msg);
+                }
+                Ok(commandbox::EnsureOutcome::CoolingDown) => {
+                    // 8 秒冷却期内不重复拉起（防双实例）；明确告知，不误报为已启动或失败。
+                    crate::hooklog::push("  · 命令框正在启动中（冷却期内不重复拉起）".to_string());
+                    crate::tiptqueue::push("命令框正在启动，请稍后再按一次热键".to_string());
+                }
+                Err(e) => {
+                    // 路径缺失 / ShellExecute 失败（失败不消耗冷却，下次可立即重试）。
+                    // 走 `hooklog` 而不是 `println!` —— 前者落文件。
+                    let msg = format!("命令框未运行且重启失败: {e}（可能需要重启 KeyFlux）");
+                    crate::hooklog::push(format!("  ✗ {msg}"));
+                    crate::tiptqueue::push(msg);
                 }
             }
         }
@@ -3396,11 +3410,12 @@ fn main() {
                         //
                         //    🔴 任何时候给 `decide()` 加新的 `Close` 分支，
                         //       这里都必须跟一遍。
-                        abbrbox::ABBR.mark_hidden();
-                        abbrbox::ABBR.clear_focus();
-                        abbr_session.end();
-                        esearchcmd::esearch_end();
-                        end_ime_session(&mut ime_host, &mut ime_guard, &mut echo_mode);
+                        end_abbr_box_session(
+                            &mut abbr_session,
+                            &mut ime_host,
+                            &mut ime_guard,
+                            &mut echo_mode,
+                        );
                         tipflow::hide_tip(&mut tip, &mut tip_renderer);
                     }
                     boxlifecycle::BoxAction::ExecutePending { scope, command } => {
@@ -3438,11 +3453,12 @@ fn main() {
                         //
                         //    执行完命令后也必须同步状态：`hide()` 只是让窗口不可见，
                         //    引擎侧的 `visible` 标志还留着，下一轮会再走一次关闭路径。
-                        abbrbox::ABBR.mark_hidden();
-                        abbrbox::ABBR.clear_focus();
-                        abbr_session.end();
-                        esearchcmd::esearch_end();
-                        end_ime_session(&mut ime_host, &mut ime_guard, &mut echo_mode);
+                        end_abbr_box_session(
+                            &mut abbr_session,
+                            &mut ime_host,
+                            &mut ime_guard,
+                            &mut echo_mode,
+                        );
                         tipflow::hide_tip(&mut tip, &mut tip_renderer);
                     }
                 }

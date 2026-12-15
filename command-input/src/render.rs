@@ -4,9 +4,10 @@
 //!   早期的整窗 `LWA_ALPHA` + 色键透明带已被 b9428ec/5e314dd 两轮替换);
 //! - v2 扩展点 = DComp 后端 (D3D11+D2D1+DComp+DirectWrite+UIAnimation, 原链复刻,
 //!   `ex_style_additions` 改声明 WS_EX_NOREDIRECTIONBITMAP(0x20_0000) → ex-style
-//!   0x0820_0008 与原版全等)。两端互不引用, 壳不感知差异。
+//!   0x0820_0088（原版 0x0820_0008 外多一个 WS_EX_TOOLWINDOW，不进任务栏）。
+//!   两端互不引用, 壳不感知差异。
 //!
-//! 为什么 ex-style 由后端声明: R4 的三样式位中 TOPMOST/NOACTIVATE 是显示语义
+//! 为什么 ex-style 由后端声明: R4 的显示语义位 TOPMOST/NOACTIVATE/TOOLWINDOW
 //! (不可放弃, 壳固定持有 `config::WS_EX_BASE`); NOREDIRECTIONBITMAP 是渲染机制的
 //! 绑定位 (spec 附录 C #11 允许条件性放弃), 该决定权归后端。
 //! 为什么 fade_out 在 trait 上: 淡出机制与渲染载体强耦合
@@ -82,7 +83,7 @@ impl std::fmt::Display for BackendError {
 
 pub trait RenderBackend {
     /// 后端对 WS_EX_ 样式的追加位 (GDI → WS_EX_LAYERED 0x8_0000; DComp v2 →
-    /// WS_EX_NOREDIRECTIONBITMAP 0x20_0000)。壳固定持有 TOPMOST|NOACTIVATE。
+    /// WS_EX_NOREDIRECTIONBITMAP 0x20_0000)。壳固定持有 TOPMOST|NOACTIVATE|TOOLWINDOW。
     fn ex_style_additions(&self) -> u32;
 
     /// 渲染设备初始化。壳在**首个 WM_PAINT / 0x401 预绘**时调用

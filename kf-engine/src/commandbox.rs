@@ -45,7 +45,7 @@ pub const APP_SHOW: u32 = 0x0401;
 pub const APP_HIDE: u32 = 0x0402;
 /// 0x403 = cancel 音效 + 立即隐藏，不清空（`config.rs:24`）。
 pub const APP_CANCEL: u32 = 0x0403;
-/// 0x404 = 搜索激活：摘除 WS_EX_NOACTIVATE + 前台 + 焦点（`config.rs:31`）。
+/// 0x404 = 搜索激活：SetForegroundWindow + SetFocus（不改 WS_EX_NOACTIVATE，见 `config.rs:31`）。
 pub const APP_SEARCH_ACTIVATE: u32 = 0x0404;
 /// 0x405 = 查询 IME 组合态，LRESULT 1 = 组合中（`config.rs:33`）。
 pub const APP_SEARCH_STATE: u32 = 0x0405;
@@ -282,7 +282,12 @@ pub fn post_results(payload: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-/// 当前前台窗口句柄（会话开始时记下，供「切回后台窗口」用）。
+/// 当前前台窗口句柄（仅用于会话开始时记录后台窗口，供「切回后台窗口」用）。
+///
+/// 🔴 **不得拿它判断命令框是否在运行**：只要桌面上有任何前台窗口它就返回
+/// `Some`，与命令框存活无关（2026-12-15 实测误用导致「关闭命令框后按
+/// CapsLock 报命令框未运行且不再自愈」）。判断存在性请用 `find_command_box()`
+/// 或 `ensure_running()`。
 pub fn foreground_hwnd() -> Option<isize> {
     use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
     // SAFETY: 无入参。
@@ -296,6 +301,134 @@ pub fn foreground_hwnd() -> Option<isize> {
 
 /// 命令框可执行文件名（部署名）。
 const COMMAND_INPUT_EXE: &str = "KeyFlux-CommandInput.exe";
+
+/// `ensure_running` 的结果：调用方必须区分「窗口已可用」与「正在启动」。
+///
+/// 旧接口 `Result<(), String>` 把「已拉起」「处于冷却期、不重复拉起」都揉成
+/// `Ok(())`，调用方只能猜 —— 冷却期也会被误报成「命令框已重新启动」。三态显式
+/// 表达后，match 的穷举性也保证未来新增状态时所有调用点同步更新。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EnsureOutcome {
+    /// 窗口已在运行：调用方可以直接 `show()`。
+    AlreadyRunning,
+    /// 本次刚发起启动，窗口异步建立中（约 0.3-1 秒）：本轮不要 `show()`。
+    Started,
+    /// 距上次发起启动不足冷却窗口：本次未重复拉起，让调用方稍后再试。
+    CoolingDown,
+}
+
+/// 命令框启动冷却窗口（8 秒来自 2026-12-07 的双实例实测，见 `SpawnCooldown`）。
+const SPAWN_COOLDOWN_WINDOW: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// 命令框启动冷却状态机（防同一时间重复拉起多个实例）。
+///
+/// # 为什么需要冷却（2026-12-07 实测定位）
+///
+/// 命令框从 `ShellExecute` 到建出窗口要几百毫秒。这期间 `find_command_box()`
+/// 仍返回 `None`，于是**下一次调用**又拉起一个：
+///
+/// - 症状：日志连续两次「命令框不在，尝试重新启动」，系统里同时存在两个
+///   `KeyFlux-CommandInput.exe`（实测 PID 15508 + 15564，同一秒启动，各有窗口）。
+/// - 为什么命令框自己的单实例互斥体挡不住：`command-input/src/win/single_instance.rs`
+///   顶部明写「互斥体并不阻止第二进程存活（跨完整性级别并存是实测常态，R31）」；
+///   引擎由计划任务以 Highest 启动、命令框继承同一权限，而用户手动启动的是
+///   普通权限 —— 两者的命名互斥体不在同一会话对象里，互不可见。
+/// - 双实例的后果：`FindWindowW` 只返回其中一个窗口，消息发错进程，表现为
+///   「预览窗在运行，但悬浮不预览」。
+///
+/// 8 秒远大于实测建窗耗时（约 0.3-1 秒），又不至于让「命令框真的崩了」要等太久。
+struct SpawnCooldown {
+    last_spawn: std::sync::Mutex<Option<std::time::Instant>>,
+}
+
+/// 冷却占位凭据：成功过门后返回。`commit()` 表示启动指令已投出；
+/// 未 commit 就 Drop（路径解析/校验/`ShellExecute` 失败）时自动归还冷却槽，
+/// 下一次调用可立即重试，不被一次失败白封 8 秒。
+struct SpawnReservation<'a> {
+    cooldown: &'a SpawnCooldown,
+    committed: bool,
+}
+
+impl SpawnReservation<'_> {
+    fn commit(mut self) {
+        self.committed = true;
+    }
+}
+
+impl Drop for SpawnReservation<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            self.cooldown.clear();
+        }
+    }
+}
+
+impl SpawnCooldown {
+    const fn new() -> Self {
+        Self {
+            last_spawn: std::sync::Mutex::new(None),
+        }
+    }
+
+    /// 以当前时刻尝试过门；冷却中返回 `None`。
+    fn try_acquire(&self) -> Option<SpawnReservation<'_>> {
+        self.try_acquire_at(std::time::Instant::now(), SPAWN_COOLDOWN_WINDOW)
+    }
+
+    /// 注入时刻与窗口的版本（单测无需真等 8 秒）。
+    ///
+    /// 检查与记录在同一把锁内完成：即使将来有多个调用方，也不会同时过门。
+    /// `saturating_duration_since` 避免时钟异常回退时 panic；锁毒化用
+    /// `into_inner` 继续工作，不因一次崩溃永久卡死恢复路径。
+    fn try_acquire_at(
+        &self,
+        now: std::time::Instant,
+        window: std::time::Duration,
+    ) -> Option<SpawnReservation<'_>> {
+        let mut g = self
+            .last_spawn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(last) = *g {
+            if now.saturating_duration_since(last) < window {
+                return None;
+            }
+        }
+        *g = Some(now);
+        Some(SpawnReservation {
+            cooldown: self,
+            committed: false,
+        })
+    }
+
+    fn clear(&self) {
+        let mut g = self
+            .last_spawn
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        *g = None;
+    }
+}
+
+static SPAWN_COOLDOWN: SpawnCooldown = SpawnCooldown::new();
+
+/// 解析命令框可执行文件路径。
+///
+/// 命令框与引擎同目录部署（`bin/` 下两个 exe 并列）。
+/// 用 `current_exe()` 的父目录而不是当前工作目录 —— 后者取决于谁启动的引擎。
+fn resolve_command_input_exe(exe_path: Option<&str>) -> Result<std::path::PathBuf, String> {
+    match exe_path {
+        Some(p) => Ok(std::path::PathBuf::from(p)),
+        None => {
+            let exe_dir = std::env::current_exe()
+                .map_err(|e| format!("取不到引擎路径: {e}"))?
+                .parent()
+                .ok_or_else(|| "引擎路径没有父目录".to_string())?
+                .to_path_buf();
+            Ok(exe_dir.join(COMMAND_INPUT_EXE))
+        }
+    }
+}
 
 /// 确保命令框进程在运行。
 ///
@@ -324,7 +457,14 @@ const COMMAND_INPUT_EXE: &str = "KeyFlux-CommandInput.exe";
 ///
 /// 已在运行就什么都不做。多实例会让 `FindWindowW` 找到其中一个，
 /// 消息发错进程。
-pub fn ensure_running() -> Result<(), String> {
+///
+/// # 返回
+///
+/// - [`EnsureOutcome::AlreadyRunning`]：窗口已在运行，可 `show()`；
+/// - [`EnsureOutcome::Started`]：刚发起启动、窗口尚未建立，本轮不要 `show()`；
+/// - [`EnsureOutcome::CoolingDown`]：启动冷却中，本次未重复拉起；
+/// - `Err`：路径非法/缺失或 `ShellExecute` 失败（不消耗冷却，可立刻重试）。
+pub fn ensure_running() -> Result<EnsureOutcome, String> {
     ensure_running_from(None)
 }
 
@@ -332,78 +472,30 @@ pub fn ensure_running() -> Result<(), String> {
 ///
 /// 默认实现只在引擎自身目录找 `KeyFlux-CommandInput.exe`；
 /// 开发时引擎跑在 `target\release\` 而命令框构建到别处，需要显式指定。
-pub fn ensure_running_from(exe_path: Option<&str>) -> Result<(), String> {
+pub fn ensure_running_from(exe_path: Option<&str>) -> Result<EnsureOutcome, String> {
     // 已经能查到窗口 = 已在运行
     if find_command_box().is_some() {
-        return Ok(());
+        return Ok(EnsureOutcome::AlreadyRunning);
     }
 
-    // 🔴 启动冷却（2026-12-07 实测定位）。
-    //
-    // # 症状
-    //
-    // 日志出现连续两次「命令框不在，尝试重新启动」，随后系统里
-    // **同时存在两个 `KeyFlux-CommandInput.exe`**（实测 PID 15508 + 15564，
-    // 同一秒启动，各有自己的窗口）。
-    //
-    // # 根因：竞态
-    //
-    // 命令框从 `ShellExecute` 到建出窗口要几百毫秒。这期间
-    // `find_command_box()` 仍返回 `None`，于是**下一次调用**又拉起一个。
-    //
-    // # 为什么命令框自己的单实例互斥体挡不住
-    //
-    // `command-input/src/win/single_instance.rs` 顶部明写：
-    // 「互斥体并不阻止第二进程存活（跨完整性级别并存是实测常态，R31）」。
-    // 引擎由计划任务以 Highest 启动、命令框继承同一权限，而用户手动启动的
-    // 是普通权限 —— 两者的命名互斥体不在同一会话对象里，互不可见。
-    //
-    // # 双实例的后果
-    //
-    // `FindWindowW` 只返回**其中一个**窗口。引擎把结果推给 A、
-    // 用户在 B 上操作时，`0x409` 悬浮回推永远到不了引擎 —— 表现为
-    // 「预览窗在运行，但悬浮不预览」。
-    //
-    // # 修法
-    //
-    // 拉起后 8 秒内不再尝试。8 秒远大于实测建窗耗时（约 0.3-1 秒），
-    // 又不至于让「命令框真的崩了」要等太久。
-    {
-        use std::sync::Mutex;
-        use std::time::{Duration, Instant};
-        static LAST_SPAWN: Mutex<Option<Instant>> = Mutex::new(None);
-        let Ok(mut g) = LAST_SPAWN.lock() else {
-            return Err("启动冷却锁不可用".to_string());
-        };
-        if let Some(t) = *g {
-            if t.elapsed() < Duration::from_secs(8) {
-                // 冷却中：说明刚拉过一个，正在建窗。不报错，让调用方稍后重试。
-                return Ok(());
-            }
-        }
-        *g = Some(Instant::now());
-    }
-
-    let cmd_input = match exe_path {
-        Some(p) => std::path::PathBuf::from(p),
-        None => {
-            let exe_dir = std::env::current_exe()
-                .map_err(|e| format!("取不到引擎路径: {e}"))?
-                .parent()
-                .ok_or_else(|| "引擎路径没有父目录".to_string())?
-                .to_path_buf();
-            exe_dir.join(COMMAND_INPUT_EXE)
-        }
-    };
-
+    // 先校验路径再占冷却：缺文件不白封 8 秒，恢复 exe 后可立即重试。
+    let cmd_input = resolve_command_input_exe(exe_path)?;
     if !cmd_input.exists() {
         return Err(format!("命令框不存在: {}", cmd_input.display()));
     }
 
+    let Some(reservation) = SPAWN_COOLDOWN.try_acquire() else {
+        // 冷却中：说明刚拉过一个，正在建窗。不报错，让调用方稍后重试。
+        return Ok(EnsureOutcome::CoolingDown);
+    };
+
     // 用 shell_execute 而不是 CreateProcess：
     // 前者已在本 crate 里实现并测过，且不需要再引 Win32 进程 API。
+    // 失败时 `?` 提前返回，reservation 的 Drop 自动归还冷却槽。
     crate::winexec::shell_execute(&cmd_input.to_string_lossy(), None)
-        .map_err(|e| format!("启动命令框失败: {e}"))
+        .map_err(|e| format!("启动命令框失败: {e}"))?;
+    reservation.commit();
+    Ok(EnsureOutcome::Started)
 }
 
 /// 读命令框当前文本（`WM_GETTEXT` 读回通道）。
@@ -662,5 +754,46 @@ mod tests {
     fn window_class_is_exact() {
         // 类名烧录在 exe 里，写错就是永远找不到窗口。
         assert_eq!(WINDOW_CLASS, "MyKeymap_Command_Input");
+    }
+
+    /// 冷却过门：已 commit 的首次启动在窗口内拒绝，窗口结束后允许。
+    #[test]
+    fn spawn_cooldown_allows_then_cools_down_until_window_ends() {
+        use std::time::{Duration, Instant};
+        let cd = SpawnCooldown::new();
+        let t0 = Instant::now();
+        let win = Duration::from_secs(8);
+
+        let first = cd.try_acquire_at(t0, win).expect("首次应允许启动");
+        first.commit();
+
+        assert!(
+            cd.try_acquire_at(t0 + Duration::from_secs(1), win)
+                .is_none(),
+            "冷却期内不得重复拉起"
+        );
+        assert!(
+            cd.try_acquire_at(t0 + win, win).is_some(),
+            "冷却窗口结束后应允许再次启动"
+        );
+    }
+
+    /// 失败归还：未 commit 的凭据 Drop 后立即允许重试（不被失败白封 8 秒）。
+    #[test]
+    fn spawn_cooldown_releases_uncommitted_reservation() {
+        use std::time::{Duration, Instant};
+        let cd = SpawnCooldown::new();
+        let t0 = Instant::now();
+        let win = Duration::from_secs(8);
+
+        {
+            let r = cd.try_acquire_at(t0, win).expect("首次应允许启动");
+            drop(r); // 模拟路径缺失 / ShellExecute 失败提前返回
+        }
+        assert!(
+            cd.try_acquire_at(t0 + Duration::from_millis(1), win)
+                .is_some(),
+            "失败路径不得消耗冷却"
+        );
     }
 }

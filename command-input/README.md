@@ -119,7 +119,8 @@ src/
 
 - `render.rs` 的 `RenderBackend` trait + `ex_style_additions()`: DComp 后端
   (D3D11+D2D1+DComp+DirectWrite)接入后恢复 `WS_EX_NOREDIRECTIONBITMAP`
-  (ex-style 0x08200008 与原版全等); 届时阴影可换 D2D1Shadow、背景模糊可走系统 Acrylic。
+  (ex-style 0x08200088; 原版 0x08200008 外多一个不进任务栏的 WS_EX_TOOLWINDOW);
+  届时阴影可换 D2D1Shadow、背景模糊可走系统 Acrylic。
 - `win/app.rs` 的 `select_backend()`:`CMDINPUT_BACKEND=dcomp` 选择点已预留。
 - §K 读回通道(R32-R36):`wndproc` WM_NCCREATE 的 GWLP_USERDATA 锚点已按 R32
   形态写入,textbuf 容量语义与 R33/R14 对齐 —— 落地时按 spec §K 逐条补。

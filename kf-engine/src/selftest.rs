@@ -266,7 +266,7 @@ pub(crate) fn run_box_test() {
             println!("  find_command_box -> None（FindWindowW 查不到）");
             println!("  尝试启动命令框...");
             match crate::commandbox::ensure_running() {
-                Ok(()) => println!("  ensure_running -> Ok"),
+                Ok(outcome) => println!("  ensure_running -> {outcome:?}"),
                 Err(e) => println!("  ensure_running -> Err({e})"),
             }
             // 给它 2 秒建窗
