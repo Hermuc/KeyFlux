@@ -323,7 +323,6 @@ pub enum PollAction {
 #[derive(Debug, Default)]
 pub struct PollState {
     dialog_hwnd: isize,
-    last_explorer_fg: isize,
     overlay_visible: bool,
     /// 本对话框实例是否已经尝试过显示浮层。
     ///
@@ -396,7 +395,6 @@ impl PollState {
             // 窗口时句柄不变、只有目录变了，靠 poll_once 里的
             // `note_foreground_explorer` 比较目录是否真的变化来去重。
             if fg.is_explorer && act == PollAction::None {
-                self.last_explorer_fg = fg.hwnd;
                 act = PollAction::NoteExplorer;
             }
             return act;
@@ -464,7 +462,6 @@ impl PollState {
     pub fn reset_for_disabled(&mut self) -> PollAction {
         let was_visible = self.overlay_visible;
         self.dialog_hwnd = 0;
-        self.last_explorer_fg = 0;
         self.overlay_visible = false;
         self.overlay_attempted = false;
         self.auto_jumped = false;

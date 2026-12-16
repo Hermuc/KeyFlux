@@ -511,28 +511,58 @@ pub fn build_candidates(
         // 留痕但继续：坏行只是被跳过，好行仍然有用。
         println!("    · 历史文件有 {} 行损坏，已跳过", diag.bad_lines);
     }
-    // 排除前缀 + 已不存在目录：两者都在进入排序前过滤。
-    let store = history::filter_excluded(&store, &settings.excluded);
-    let store = history::retain_existing(&store, |p| std::path::Path::new(p).is_dir());
-
     // 当前前台资源管理器目录：有则加成，无则退化（不加成，不报错）。
     let explorer = crate::folderdirs::last_foreground_dir();
     // 所有已打开的文件夹（Shell COM 枚举，约 16ms）：置顶显示。
     let opened = crate::folderdirs::collect_explorer_dirs();
-    let text = rank::LocalizedText {
-        translation: &settings.translation,
-    };
-    let mut cands = rank::compose_candidates(
+    build_candidates_from(
         &store,
         &settings.favorites,
         &opened,
         explorer.as_deref(),
+        &settings.excluded,
+        &settings.translation,
+        None,
+    )
+}
+
+/// 从历史/收藏/已打开目录构建候选（`goto` 与浮层共用的唯一过滤口径）。
+///
+/// 过滤规则（历史、收藏、已打开目录**一视同仁**）：
+/// - 命中 `excludedPrefixes` 的不显示；
+/// - 目录已不存在的不显示；
+/// - 传了 `dialog_dir` 时去掉当前对话框所在目录（跳过去是纯抖动）。
+///
+/// 过滤只作用于本次候选构建，**不修改传入的历史**：调用方写盘仍应使用原始表。
+#[allow(clippy::too_many_arguments)]
+pub fn build_candidates_from(
+    store: &history::Store,
+    favorites: &[String],
+    opened: &[String],
+    explorer: Option<&str>,
+    excluded: &[String],
+    translation: &Translation,
+    dialog_dir: Option<&str>,
+) -> Vec<kf_core::quickswitch::rank::Candidate> {
+    let filtered = history::filter_excluded(store, excluded);
+    let filtered = history::retain_existing(&filtered, |p| std::path::Path::new(p).is_dir());
+    let text = rank::LocalizedText { translation };
+    let mut cands = rank::compose_candidates(
+        &filtered,
+        favorites,
+        opened,
+        explorer,
         crate::pluginhost::now_unix(),
         &text,
         crate::pluginhost::month_day,
     );
-    // 收藏/已打开目录也可能是失效路径：同样过滤掉。
-    cands.retain(|c| std::path::Path::new(&c.path).is_dir());
+    // 收藏/已打开目录也可能是失效路径或命中排除前缀：统一过滤。
+    cands.retain(|c| {
+        !history::is_excluded(&c.path, excluded) && std::path::Path::new(&c.path).is_dir()
+    });
+    if let Some(dir) = dialog_dir {
+        cands.retain(|c| c.path != dir);
+    }
     cands
 }
 
@@ -915,6 +945,84 @@ mod tests {
     fn build_candidates_is_empty_when_history_is_missing() {
         let p = std::path::Path::new("__no_such_history_file__.tsv");
         assert!(build_candidates(p, &PollSettings::default()).is_empty());
+    }
+
+    /// 收藏目录同样受排除前缀与存在性约束，且过滤不修改原始历史。
+    #[test]
+    fn favorites_respect_excluded_prefixes_and_existence() {
+        let dir = std::env::temp_dir().join("kf_qs_fav_filter_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let temp_root = dir.join("excluded");
+        let work = dir.join("work");
+        let fav_ok = dir.join("fav_ok");
+        std::fs::create_dir_all(&temp_root).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        std::fs::create_dir_all(&fav_ok).unwrap();
+        let missing = dir.join("fav_missing");
+
+        let mut store = history::Store::new();
+        history::record(&mut store, &temp_root.display().to_string(), 100);
+        history::record(&mut store, &work.display().to_string(), 100);
+        let original_len = store.len();
+
+        let excluded = vec![temp_root.display().to_string()];
+        let favorites = vec![
+            temp_root.display().to_string(),
+            missing.display().to_string(),
+            fav_ok.display().to_string(),
+        ];
+        let translation = Translation::with_lang(kf_core::translation::Lang::Chinese);
+        let cands =
+            build_candidates_from(&store, &favorites, &[], None, &excluded, &translation, None);
+        let paths: Vec<&str> = cands.iter().map(|c| c.path.as_str()).collect();
+        assert!(
+            !paths
+                .iter()
+                .any(|p| p.starts_with(&temp_root.display().to_string())),
+            "收藏命中排除前缀必须被过滤: {paths:?}"
+        );
+        assert!(
+            !paths.iter().any(|p| p == &missing.display().to_string()),
+            "失效收藏必须被过滤: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p == &fav_ok.display().to_string()),
+            "有效收藏必须保留: {paths:?}"
+        );
+        assert!(
+            paths.iter().any(|p| p == &work.display().to_string()),
+            "有效历史必须保留: {paths:?}"
+        );
+        assert_eq!(store.len(), original_len, "过滤不得修改传入的历史");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `dialog_dir` 传入时，候选里去掉当前对话框所在目录。
+    #[test]
+    fn dialog_dir_is_excluded_from_candidates() {
+        let dir = std::env::temp_dir().join("kf_qs_dialog_dir_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let a = dir.join("a");
+        let b = dir.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
+        let mut store = history::Store::new();
+        history::record(&mut store, &a.display().to_string(), 100);
+        history::record(&mut store, &b.display().to_string(), 100);
+        let translation = Translation::with_lang(kf_core::translation::Lang::Chinese);
+        let cands = build_candidates_from(
+            &store,
+            &[],
+            &[],
+            None,
+            &[],
+            &translation,
+            Some(&a.display().to_string()),
+        );
+        let paths: Vec<&str> = cands.iter().map(|c| c.path.as_str()).collect();
+        assert!(!paths.iter().any(|p| p == &a.display().to_string()));
+        assert!(paths.iter().any(|p| p == &b.display().to_string()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// `Collect` 的摘要要带上目录与条数 —— 否则排查时看不出采集到了什么。

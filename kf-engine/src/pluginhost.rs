@@ -606,7 +606,7 @@ fn settings_path(plugins_dir: &std::path::Path) -> std::path::PathBuf {
 /// 不存在目录与当前对话框所在目录都已过滤）。候选浮层由 `show` 动作或
 /// 轮询的 `autoShow` 显示，两者共用同一套候选构建与排序逻辑。
 fn quick_switch_goto(hist: &std::path::Path, settings: &std::path::Path) -> Result<(), String> {
-    use kf_core::quickswitch::{history, rank};
+    use kf_core::quickswitch::history;
 
     // ── 先读历史，再找对话框。
     //
@@ -630,9 +630,12 @@ fn quick_switch_goto(hist: &std::path::Path, settings: &std::path::Path) -> Resu
         read_string_list_setting(settings, "quick_switch", "excludedPrefixes").unwrap_or_default();
     let favorites =
         read_string_list_setting(settings, "quick_switch", "favorites").unwrap_or_default();
-    let store = history::filter_excluded(&store, &excluded);
-    let store = history::retain_existing(&store, |p| std::path::Path::new(p).is_dir());
-    if store.is_empty() {
+    let opened = crate::folderdirs::collect_explorer_dirs();
+    // 🔴 过滤只作用于候选构建，不覆盖 `store`：写盘必须基于原始历史，
+    //    否则命中排除前缀或暂时不存在的目录会被永久从 history.tsv 删掉。
+    //
+    // 空历史不再提前报错：收藏与已打开目录同样能产出候选（与浮层口径一致）。
+    if store.is_empty() && favorites.is_empty() && opened.is_empty() {
         return Err("还没有切换历史：先用过一次才会有记录".to_string());
     }
 
@@ -646,22 +649,17 @@ fn quick_switch_goto(hist: &std::path::Path, settings: &std::path::Path) -> Resu
     let now = now_unix();
     let explorer = crate::folderdirs::last_foreground_dir();
     let translation = resolve_translation(settings);
-    let text = rank::LocalizedText {
-        translation: &translation,
-    };
-    let opened = crate::folderdirs::collect_explorer_dirs();
-    let mut ranked = rank::compose_candidates(
+    // 当前对话框所在目录不跳（纯抖动，且会清掉已输入过滤词）。
+    let dialog_dir = crate::dialoginspector::read_dir(hwnd).path;
+    let ranked = crate::quickswitchpoll::build_candidates_from(
         &store,
         &favorites,
         &opened,
         explorer.as_deref(),
-        now,
-        &text,
-        month_day,
+        &excluded,
+        &translation,
+        dialog_dir.as_deref(),
     );
-    // 当前对话框所在目录不跳（纯抖动，且会清掉已输入过滤词）。
-    let dialog_dir = crate::dialoginspector::read_dir(hwnd).path;
-    ranked.retain(|c| dialog_dir.as_deref() != Some(c.path.as_str()));
     let top = ranked.first().ok_or_else(|| "没有可用候选".to_string())?;
 
     kf_log::try_log_owned(
@@ -796,8 +794,7 @@ pub fn now_unix() -> i64 {
 
 /// `MM-dd` 文案（相对时间的最后一级）。
 ///
-/// 只做简单换算，不引入时区库：用 UTC 日期，误差最多一天。
-/// 🔴 这是已知的近似 —— 完整实现要 `LocalTime`，但那是另一个依赖。
+/// 用本地时区的年月日（[`local_ymd`]）：UTC 会让跨日界的时间显示错一天。
 ///
 /// # 为什么必须先把天数折进一年
 ///
@@ -807,9 +804,7 @@ pub fn now_unix() -> i64 {
 ///
 /// 正确做法：先对年取余得到「年内第几天」，再逐月扣。
 pub fn month_day(ts: i64) -> String {
-    // 用本地时区的年月日：UTC 会让跨日界的时间显示错一天。
-    let (year, month, day) = local_ymd(ts);
-    let _ = year;
+    let (_year, month, day) = local_ymd(ts);
     format!("{month:02}-{day:02}")
 }
 
@@ -820,7 +815,6 @@ fn local_ymd(ts: i64) -> (i64, u32, u32) {
     #[cfg(windows)]
     {
         use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
-        use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
         use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
         // 先转成 UTC FILETIME，再转本地时区。
         let ticks = (ts as i128 + 11_644_473_600i128) * 10_000_000i128;
@@ -838,7 +832,6 @@ fn local_ymd(ts: i64) -> (i64, u32, u32) {
             }
         }
         // 回落：UTC 公历。
-        let _ = FileTimeToLocalFileTime;
     }
     let days = ts.div_euclid(86400);
     let mut y = 1970i64;
@@ -1347,10 +1340,11 @@ mod tests {
         }
     }
 
-    /// 🔴 没有历史文件时 `goto` 必须**明确报错**，不能假装成功。
+    /// 🔴 没有历史文件、也没有收藏/已打开目录时 `goto` 必须**明确报错**。
     ///
     /// 「成功但什么也没发生」比「没有历史记录」更糟：用户会以为程序坏了。
-    /// 用一个不存在的临时目录构造，确保读不到任何历史。
+    /// 用一个不存在的临时目录构造，确保读不到任何历史；同时屏蔽当前
+    /// 资源管理器目录，避免测试机恰好开着资源管理器时产生候选。
     #[test]
     fn goto_reports_clearly_when_there_is_no_history() {
         let api = ApiView::new(&[Permission::Window], "quick_switch");
@@ -1361,11 +1355,105 @@ mod tests {
             .find(|a| a.id == "goto")
             .expect("必须有 goto 动作");
         let r = (goto.run)();
-        assert!(r.is_err(), "没有历史时必须报错");
+        // 当前前台不是文件对话框时，先报「不在文件对话框」也是明确报错；
+        // 测试机若恰好开着资源管理器，则可能走到后续阶段。两种都必须 Err。
+        assert!(r.is_err(), "没有可用候选时必须报错");
+        let msg = r.unwrap_err();
         assert!(
-            r.unwrap_err().contains("还没有切换历史"),
-            "错误消息要说清是「没有历史」，不是别的原因"
+            msg.contains("还没有切换历史") || msg.contains("不是文件对话框"),
+            "错误消息要说清原因，实际: {msg}"
         );
+    }
+
+    /// `goto` 的写盘路径：过滤只影响本次候选，不得把被过滤的历史条目删掉。
+    ///
+    /// 回归：早先 `goto` 把 `filter_excluded/retain_existing` 后的表直接存盘，
+    /// 命中排除前缀或暂时不存在的目录会被永久从 history.tsv 移除。
+    #[test]
+    fn goto_history_write_keeps_filtered_entries() {
+        use kf_core::quickswitch::history;
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("kf-goto-keep-{stamp}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let excluded_dir = root.join("excluded");
+        let work = root.join("work");
+        std::fs::create_dir_all(&excluded_dir).unwrap();
+        std::fs::create_dir_all(&work).unwrap();
+        let missing = root.join("missing");
+
+        let hist = root.join("history.tsv");
+        let mut store = history::Store::new();
+        history::record(&mut store, &excluded_dir.display().to_string(), 100);
+        history::record(&mut store, &work.display().to_string(), 100);
+        history::record(&mut store, &missing.display().to_string(), 100);
+        history::save(&hist, &store, 200).unwrap();
+
+        let excluded = vec![excluded_dir.display().to_string()];
+        let translation =
+            kf_core::translation::Translation::with_lang(kf_core::translation::Lang::Chinese);
+        let cands = crate::quickswitchpoll::build_candidates_from(
+            &store,
+            &[],
+            &[],
+            None,
+            &excluded,
+            &translation,
+            None,
+        );
+        let top = cands.first().expect("至少应有可用候选");
+        assert_eq!(top.path, work.display().to_string());
+        // 模拟 goto 成功后的写盘：基于**原始** store 记录本次访问。
+        history::record(&mut store, &top.path, 200);
+        history::save(&hist, &store, 200).unwrap();
+
+        let (reloaded, _) = history::load(&hist);
+        assert!(
+            reloaded.contains_key(&excluded_dir.display().to_string()),
+            "命中排除前缀的历史条目不得被永久删除"
+        );
+        assert!(
+            reloaded.contains_key(&missing.display().to_string()),
+            "暂时不存在的历史条目不得被永久删除"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 空历史但配了收藏目录：`goto` 不再提前报「还没有切换历史」。
+    #[test]
+    fn goto_does_not_reject_when_only_favorites_exist() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("kf-goto-fav-{stamp}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let settings = root.join("plugin-settings.json");
+        let fav = root.join("fav");
+        std::fs::create_dir_all(&fav).unwrap();
+        // 用 Debug 格式化生成合法 JSON 字符串（自动转义 Windows 路径里的反斜杠）。
+        std::fs::write(
+            &settings,
+            format!(
+                "{{\"quick_switch:favorites\":{:?}}}",
+                fav.display().to_string()
+            ),
+        )
+        .unwrap();
+        let hist = root.join("history.tsv");
+        let r = quick_switch_goto(&hist, &settings);
+        // 有收藏时不应再报「还没有切换历史」；后续失败（不在文件对话框 /
+        // 没有可用候选）都属正常。成功也接受。
+        if let Err(msg) = r {
+            assert!(
+                !msg.contains("还没有切换历史"),
+                "有收藏时不该报没有历史，实际: {msg}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     /// `clear_history` 在没有文件时也**应该成功** —— 清空一个不存在的历史
