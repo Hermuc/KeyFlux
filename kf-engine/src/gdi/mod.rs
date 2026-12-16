@@ -6,13 +6,13 @@
 //!
 //! # 圆角卡片原语在哪
 //!
-//! 翻译窗与 Tip 窗共用的圆角卡片绘制（`RoundRect` 画笔 + 画刷）在
+//! 翻译窗、Tip 窗与 QuickSwitch 浮层共用的圆角卡片绘制（`RoundRect` 画笔 + 画刷）在
 //! `crate::theme::card_rect_px`（共享单一真源，见 `theme.rs`）。
 //!
 //! 列表控件 `uilist/paint.rs` 仍保留自己的 `CreateRoundRectRgn` + `FillRgn`
 //! （区域法）：实测 `RoundRect` 在本项目的画笔/画刷组合下**画出来仍是直角**
 //! （6 倍放大确认）。两者实现不同、行为不同，不要合并成「假抽象」——
-//! 共享的 `card_rect_px` 只给已验证正常的翻译窗/Tip 窗用。
+//! 共享的 `card_rect_px` 只给已验证正常的翻译窗 / Tip 窗 / QuickSwitch 浮层用。
 //!
 //! # 🔴 颜色是 COLORREF，不是 RGB
 //!

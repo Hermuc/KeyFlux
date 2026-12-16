@@ -28,15 +28,14 @@ use std::sync::OnceLock;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-    SelectObject, SetBkMode, SetTextColor, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DRAW_TEXT_FORMAT, FF_DONTCARE, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PROOF_QUALITY, TRANSPARENT,
+    BeginPaint, CreateFontW, DeleteObject, DrawTextW, EndPaint, SelectObject, SetBkMode,
+    SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DRAW_TEXT_FORMAT, FF_DONTCARE, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, RegisterClassW,
-    SetLayeredWindowAttributes, SetWindowPos, ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST,
-    LWA_ALPHA, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, RegisterClassW, SetWindowPos,
+    ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
+    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
 use crate::quickswitchui::{anchor_rect, hit_test, HitResult, LayoutSpec, PanelRect, Rect};
@@ -45,21 +44,8 @@ const CLASS_NAME: &str = "KeyFlux_QuickSwitchOverlay";
 
 static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
 
-// ── 配色（低对比暖色系）────────────────────────────────
-//
-// AHK 版用系统默认配色；这里取一组低对比、不刺眼的暖色，
-// 因为浮层长时间挂在对话框旁边，纯白会很扎眼。
-// 🔴 全部按 **COLORREF** 写，即 `0x00BBGGRR`（B 在高字节，R 在低字节）。
-//
-//    这是 `CreateSolidBrush` / `SetTextColor` / `FillRect` 要的格式。
-//    早先注释把它们当 RGB（`0x00RRGGBB`）描述，导致自检拿 RGB 值
-//    去比 BGR 像素，永远「背景色未命中」—— 实际绘制一直是对的。
-//
-//    读回验证：`BG = 0x00F5F5E8` 解出 R=E8 G=F5 B=F5，即浅米黄。
-const BG: u32 = 0x00F5_F5E8; // R=E8 G=F5 B=F5 浅米黄底
-const ROW_HOVER: u32 = 0x00DC_EFF5; // R=F5 G=EF B=DC 悬停行（浅蓝）
-const TEXT: u32 = 0x0020_2020; // R=20 G=20 B=20 近黑文字
-const TEXT_DIM: u32 = 0x0080_8080; // 灰色（当前未用，留作次要信息）
+// 配色不再本模块自持：全部取自 `crate::theme`（翻译窗 / Tip 窗 / 浮层共用同一套卡片主题，
+// 颜色按 COLORREF 存放，并跟随系统浅色/深色）。
 
 /// 当前要绘制的候选（行文本）。
 ///
@@ -241,10 +227,9 @@ impl OverlayWindow {
             .chain(std::iter::once(0))
             .collect();
 
-        // 🔴 WS_EX_LAYERED 是 SetLayeredWindowAttributes 的前提。
-        //    没有它，SetLayeredWindowAttributes 返回 ERROR_INVALID_PARAMETER，
-        //    窗口以完全不透明出现 —— 淡入淡出静默失效。
-        let ex_style = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
+        // 🔴 不加 WS_EX_LAYERED：分层窗口拿不到 DWM 系统圆角；
+        //    WS_EX_NOACTIVATE 是「不抢对话框焦点」的硬要求。
+        let ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
 
         let hwnd = self.hwnd.unwrap_or_else(|| unsafe {
             CreateWindowExW(
@@ -268,10 +253,10 @@ impl OverlayWindow {
             return None;
         }
         self.hwnd = Some(hwnd);
+        // 外框圆角交给 DWM（与翻译窗 / Tip 窗一致）。
+        let _ = crate::dwmround::apply_round_corners(hwnd);
 
         unsafe {
-            // 完全不透明：候选列表要看得清，不做半透明。
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
             let _ = SetWindowPos(
                 hwnd,
                 Some(HWND_TOPMOST),
@@ -340,15 +325,15 @@ impl OverlayWindow {
 
     /// 回读窗口客户区的像素统计（自检用）。
     ///
-    /// 返回 `(采样数, 背景色数, 其他色数)`。
+    /// 返回像素颜色直方图（颜色 → 采样数）。
     ///
     /// # 为什么在进程内回读，而不是外部抓屏
     ///
-    /// 外部抓屏有三个坑：125% DPI 下逻辑/物理坐标换算、分层窗口需要 `CAPTUREBLT`、
-    /// 以及跨进程的时序竞争（截图时窗口可能还没画完）。
+    /// 外部抓屏有两个坑：125% DPI 下逻辑/物理坐标换算，以及跨进程的时序竞争
+    /// （截图时窗口可能还没画完）。
     ///
     /// 进程内 `GetDC(hwnd)` 拿的是**该窗口自己的客户区**，坐标与 DPI 无关，
-    /// 且调用时 `WM_PAINT` 已经跑过 —— 三个坑一次绕开。
+    /// 且调用时 `WM_PAINT` 已经跑过 —— 两个坑一次绕开。
     ///
     /// 这不是「截图给人看」的替代品（那仍需外部抓屏），
     /// 而是「证明真的画了东西」的机器可判定证据。
@@ -385,11 +370,9 @@ impl OverlayWindow {
 
     /// 背景色在 `GetPixel` 里的值（COLORREF = 0x00BBGGRR）。
     ///
-    /// 🔴 常量 `BG` 是按 COLORREF 写的，所以这里直接返回它，
-    ///    不能再做 RGB/BGR 转换 —— 早先在注释里写反过一次，
-    ///    导致自检拿 RGB 值去比 BGR 像素，永远是「不匹配」。
+    /// 取共享卡片主题的卡片底色（与绘制同源，随系统深浅色变化）。
     pub fn bg_colorref() -> u32 {
-        BG
+        crate::theme::of(crate::theme::system_prefers_dark()).card
     }
 
     /// 诊断快照：窗口是否可见、实际屏幕矩形。
@@ -454,13 +437,13 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             let mut ps = PAINTSTRUCT::default();
             let hdc = BeginPaint(hwnd, &mut ps);
             if !hdc.is_invalid() {
-                let w = PANEL
+                let (w, h) = PANEL
                     .lock()
                     .ok()
                     .and_then(|p| *p)
-                    .map(|p| p.w)
-                    .unwrap_or(400);
-                paint(hdc, &ps, w);
+                    .map(|p| (p.w, p.h))
+                    .unwrap_or((400, 220));
+                paint(hdc, w, h);
                 let _ = EndPaint(hwnd, &ps);
             }
         }
@@ -513,20 +496,29 @@ fn hit_row(px: i32, py: i32) -> Option<usize> {
     }
 }
 
-/// 实际绘制：底色 + 每行文本。
-unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, ps: &PAINTSTRUCT, panel_w: i32) {
+/// 实际绘制：卡片底 + 边框 + 每行文本（共享 `crate::theme` 卡片主题）。
+unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, panel_w: i32, panel_h: i32) {
     let spec = SPEC.lock().ok().and_then(|s| *s).unwrap_or_default();
     let rows = ROWS.lock().map(|r| r.clone()).unwrap_or_default();
     let hover = HOVER.lock().ok().and_then(|h| *h);
+    let th = crate::theme::of(crate::theme::system_prefers_dark());
 
-    // ① 底色。窗口类没设 hbrBackground，必须自己填，
-    //    否则更新区是未定义内容（随机像素）。
-    let bg = CreateSolidBrush(COLORREF(BG));
-    FillRect(hdc, &ps.rcPaint, bg);
-    let _ = DeleteObject(bg.into());
+    // ① 卡片：整窗先铺卡片底色（圆角外沿由 DWM 裁掉），再画 1px 边框。
+    //    窗口类没设 hbrBackground，必须自己填，否则更新区是未定义内容。
+    crate::gdi::fill_rect(hdc, 0, 0, panel_w, panel_h, th.card);
+    crate::theme::card_rect_px(
+        hdc,
+        0,
+        0,
+        panel_w,
+        panel_h,
+        crate::theme::CARD_RADIUS,
+        th.card,
+        th.border,
+    );
 
-    // ② 字体：9pt ≈ 12px。用中文可读的无衬线。
-    let face: Vec<u16> = "Microsoft YaHei UI"
+    // ② 字体族取自共享主题（与翻译窗 / Tip 窗一致）。
+    let face: Vec<u16> = crate::theme::FONT_FAMILY
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
@@ -542,7 +534,7 @@ unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, ps: &PAINTSTRUCT, panel
         DEFAULT_CHARSET,
         OUT_DEFAULT_PRECIS,
         CLIP_DEFAULT_PRECIS,
-        PROOF_QUALITY,
+        CLEARTYPE_QUALITY,
         u32::from(DEFAULT_PITCH.0) | u32::from(FF_DONTCARE.0),
         PCWSTR(face.as_ptr()),
     );
@@ -556,17 +548,18 @@ unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, ps: &PAINTSTRUCT, panel
         }
         let y = spec.chrome_h + i as i32 * spec.row_h;
 
-        // 悬停高亮：整行铺色。
+        // 悬停高亮：圆角行底（共享主题 hover 色）。
         if hover == Some(i) {
-            let hb = CreateSolidBrush(COLORREF(ROW_HOVER));
-            let r = RECT {
-                left: 0,
-                top: y,
-                right: 4096,
-                bottom: y + spec.row_h,
-            };
-            FillRect(hdc, &r, hb);
-            let _ = DeleteObject(hb.into());
+            crate::theme::card_rect_px(
+                hdc,
+                4,
+                y + 1,
+                panel_w - 4,
+                y + spec.row_h - 1,
+                crate::theme::CARD_RADIUS,
+                th.hover,
+                th.hover,
+            );
         }
 
         // 🔴 行文本是 `<路径>\t<附加信息>`，必须**分开画**。
@@ -582,7 +575,7 @@ unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, ps: &PAINTSTRUCT, panel
         };
 
         // 左侧：路径，占大头。
-        SetTextColor(hdc, COLORREF(TEXT));
+        SetTextColor(hdc, COLORREF(th.text));
         let mut wide: Vec<u16> = main.encode_utf16().collect();
         let mut rc = RECT {
             left: 8,
@@ -600,7 +593,7 @@ unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, ps: &PAINTSTRUCT, panel
 
         // 右侧：附加信息，灰字，右对齐。
         if !extra.is_empty() {
-            SetTextColor(hdc, COLORREF(TEXT_DIM));
+            SetTextColor(hdc, COLORREF(th.muted));
             let mut w2: Vec<u16> = extra.encode_utf16().collect();
             let mut rc2 = RECT {
                 left: panel_w - 96,
@@ -620,5 +613,4 @@ unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, ps: &PAINTSTRUCT, panel
 
     SelectObject(hdc, old_font);
     let _ = DeleteObject(font.into());
-    let _ = TEXT_DIM;
 }
