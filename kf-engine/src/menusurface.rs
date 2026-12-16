@@ -4,7 +4,7 @@
 //!
 //! `bin/lib/rules/SelectedAction/Menu.ahk:52` 用 `InputTipWindow(...)` 建窗 ——
 //! **复用提示窗那个类**，不是新建 GUI。这里仍是独立窗口（无边框、置顶、不抢焦点），
-//! 底色与字色取共享卡片主题 `crate::theme`（跟随系统深浅色）。
+//! 底色与字色取「素笺 · Sujian」共享卡片主题 `crate::theme`（跟随系统深浅色）。
 //!
 //! # 为什么不复用 `WinTipRenderer`
 //!
@@ -220,7 +220,7 @@ fn paint(hwnd: HWND) {
             return;
         }
 
-        // 外观取共享卡片主题（与翻译窗 / Tip 窗同源，跟随系统深浅色）。
+        // 外观取「素笺 · Sujian」共享卡片主题（与翻译窗 / Tip 窗 / QuickSwitch 浮层同源，跟随系统深浅色）。
         let th = crate::theme::of(crate::theme::system_prefers_dark());
         let brush: HBRUSH = CreateSolidBrush(COLORREF(th.card));
         let mut rect = windows::Win32::Foundation::RECT::default();

@@ -44,8 +44,8 @@ const CLASS_NAME: &str = "KeyFlux_QuickSwitchOverlay";
 
 static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
 
-// 配色不再本模块自持：全部取自 `crate::theme`（翻译窗 / Tip 窗 / 浮层共用同一套卡片主题，
-// 颜色按 COLORREF 存放，并跟随系统浅色/深色）。
+// 配色不再本模块自持：全部取自「素笺 · Sujian」共享卡片主题 `crate::theme`
+// （翻译窗 / Tip 窗 / 菜单 / 浮层共用，颜色按 COLORREF 存放，跟随系统浅色/深色）。
 
 /// 当前要绘制的候选（行文本）。
 ///
@@ -370,7 +370,7 @@ impl OverlayWindow {
 
     /// 背景色在 `GetPixel` 里的值（COLORREF = 0x00BBGGRR）。
     ///
-    /// 取共享卡片主题的卡片底色（与绘制同源，随系统深浅色变化）。
+    /// 取「素笺 · Sujian」共享卡片主题的卡片底色（与绘制同源，随系统深浅色变化）。
     pub fn bg_colorref() -> u32 {
         crate::theme::of(crate::theme::system_prefers_dark()).card
     }
@@ -496,7 +496,7 @@ fn hit_row(px: i32, py: i32) -> Option<usize> {
     }
 }
 
-/// 实际绘制：卡片底 + 边框 + 每行文本（共享 `crate::theme` 卡片主题）。
+/// 实际绘制：卡片底 + 边框 + 每行文本（「素笺 · Sujian」共享卡片主题 `crate::theme`）。
 unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, panel_w: i32, panel_h: i32) {
     let spec = SPEC.lock().ok().and_then(|s| *s).unwrap_or_default();
     let rows = ROWS.lock().map(|r| r.clone()).unwrap_or_default();

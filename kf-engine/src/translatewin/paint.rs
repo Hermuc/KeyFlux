@@ -29,7 +29,7 @@ fn rgb(color: u32) -> windows::Win32::Foundation::COLORREF {
     reason = "GDI 绘制 helper：参数就是坐标与颜色"
 )]
 unsafe fn round_rect(hdc: HDC, l: i32, t: i32, r: i32, b: i32, radius: i32, bg: u32, border: u32) {
-    // 共享原语在 crate::theme::card_rect_px；这里只补翻译窗自己的 DPI 缩放。
+    // 「素笺 · Sujian」共享原语在 crate::theme::card_rect_px；这里只补翻译窗自己的 DPI 缩放。
     crate::theme::card_rect_px(hdc, l, t, r, b, sc(radius), bg, border);
 }
 

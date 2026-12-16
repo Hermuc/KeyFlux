@@ -1,4 +1,8 @@
-//! 共享卡片主题与卡片绘制原语（翻译窗 / Tip 窗 / 菜单 / QuickSwitch 浮层共用单一真源）。
+//! 素笺（Sujian）共享卡片主题与卡片绘制原语
+//! （翻译窗 / Tip 窗 / 菜单 / QuickSwitch 浮层共用单一真源）。
+//!
+//! 「素笺 · Sujian」是本主题的正式名称：白卡/深卡 + 暖灰细边 + 圆角 + 中蓝强调，
+//! 跟随系统浅色/深色。
 //!
 //! 颜色、圆角、字体、DPI 与卡片绘制只在这里定义；翻译窗、Tip 窗、选中动作菜单
 //! 与 QuickSwitch 浮层直接引用同一份 token/原语，后续卡片改版无需复制样式
@@ -16,7 +20,7 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
-/// 一套完整配色。
+/// 素笺（Sujian）主题的一套完整配色。
 #[derive(Clone, Copy)]
 pub struct Theme {
     pub bg: u32,
@@ -31,7 +35,7 @@ pub struct Theme {
     pub chip: u32,
 }
 
-/// 浅色（默认）。
+/// 素笺浅色（默认）。
 pub const LIGHT: Theme = Theme {
     bg: 0x00F7F7F8,
     card: 0x00FFFFFF,
@@ -45,7 +49,7 @@ pub const LIGHT: Theme = Theme {
     chip: 0x00ECECEE,
 };
 
-/// 深色。
+/// 素笺深色。
 pub const DARK: Theme = Theme {
     bg: 0x001F1F1F,
     card: 0x002B2B2B,

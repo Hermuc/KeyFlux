@@ -110,7 +110,7 @@ kf-core/src/preview.rs          纯逻辑（零 Win32，可任意平台单测）
 kf-engine/src/previewwin/
   ├─ mod.rs          门面：open / update / close / is_visible
   ├─ model.rs        PreviewContent 枚举（纯数据）
-  ├─ theme.rs        配色（复用 translatewin 暖色体系）
+  ├─ theme.rs        配色（与「素笺 · Sujian」共享卡片主题同源）
   ├─ layout.rs       几何：贴命令框右侧、内边距、可见行数
   ├─ paint.rs        GDI：标题栏 + 正文/图片 + 滚动条
   ├─ content.rs      内容加载：读文本、WIC 解码、目录列举

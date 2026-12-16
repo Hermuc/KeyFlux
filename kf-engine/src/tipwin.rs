@@ -7,7 +7,7 @@
 //!
 //! # 外观
 //!
-//! 卡片样式与翻译窗共用 `crate::theme`（共享单一真源）：底色 `Theme::card`、
+//! 卡片样式与翻译窗共用「素笺 · Sujian」共享卡片主题 `crate::theme`（单一真源）：底色 `Theme::card`、
 //! 文字 `Theme::text`、边框 `Theme::border`、圆角 `CARD_RADIUS`、字体
 //! `FONT_FAMILY`，并跟随系统深浅色（卡片改版只改 `crate::theme`，这里自动复用）。
 //!
@@ -306,7 +306,7 @@ pub fn mouse_pos() -> kf_core::inputtip::Point {
 /// # 绘制流程（卡片外观复用 `crate::theme`）
 ///
 /// 1. `BeginPaint` 取设备上下文
-/// 2. 铺卡片底 + 1px 边框（`crate::theme::card_rect_px`，与翻译窗共用原语）
+/// 2. 铺卡片底 + 1px 边框（`crate::theme::card_rect_px`，素笺原语，与翻译窗 / 菜单 / QuickSwitch 浮层共用）
 /// 3. 建字体（每次绘制新建 + 删除）
 /// 4. `SetBkMode(TRANSPARENT)` + `Theme::text` 作字色
 /// 5. `DrawTextW` 居中绘制
@@ -329,7 +329,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
                 let (w, h) = (rc.right.max(1), rc.bottom.max(1));
                 // 整窗先铺卡片底色：圆角外沿由 DWM 裁掉，不留未绘制区域。
                 crate::gdi::fill_rect(hdc, 0, 0, w, h, th.card);
-                // 卡片底 + 1px 边框：与翻译窗共用同一个绘制原语（改卡片只改 theme）。
+                // 卡片底 + 1px 边框：素笺 · Sujian 共享绘制原语（与翻译窗 / 菜单 / QuickSwitch 浮层共用，改卡片只改 theme）。
                 crate::theme::card_rect_px(
                     hdc,
                     0,

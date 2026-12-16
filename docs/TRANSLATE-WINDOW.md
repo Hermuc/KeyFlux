@@ -1,7 +1,7 @@
 # 翻译结果窗口（translatewin）模块说明
 
 日期：2026-12-04
-代码：`kf-engine/src/translatewin/`（共享卡片主题在 `kf-engine/src/theme.rs`）
+代码：`kf-engine/src/translatewin/`（共享卡片主题「素笺 · Sujian」在 `kf-engine/src/theme.rs`）
 
 ## 1. 设计目标
 
@@ -14,7 +14,7 @@
 
 | 文件 | 职责 | 依赖 |
 |---|---|---|
-| `../theme.rs`（共享卡片主题） | `Theme` 配色令牌、`LIGHT`/`DARK`、`system_prefers_dark()`（读注册表）、卡片原语 `card_rect_px`（与 Tip 窗共用） | windows Registry |
+| `../theme.rs`（素笺 · Sujian 共享卡片主题） | `Theme` 配色令牌、`LIGHT`/`DARK`、`system_prefers_dark()`（读注册表）、卡片原语 `card_rect_px`（与 Tip 窗、菜单、QuickSwitch 浮层共用） | windows Registry |
 | `layout.rs` | `Rects` 布局矩形、`hit_test()`、`max_scroll()`（纯函数 + 单测） | 仅 RECT |
 | `model.rs` | 单窗口状态 `Ui`、`Retranslate` 回调类型 | std |
 | `paint.rs` | GDI 绘制：背景/卡片/文本/图标/滚动条 | theme、layout、model |
@@ -66,5 +66,5 @@ pub type Retranslate = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>
 ## 5. 扩展点
 
 - 加按钮：在 `layout::Rects` 加矩形 → `hit_test` 加分支 → `paint` 绘制 → `wndproc` 处理。
-- 换配色：只改共享 `crate::theme`（`kf-engine/src/theme.rs`）的 `LIGHT`/`DARK`；Tip 窗同步跟随。
+- 换配色：只改「素笺 · Sujian」共享主题 `crate::theme`（`kf-engine/src/theme.rs`）的 `LIGHT`/`DARK`；Tip 窗、选中动作菜单与 QuickSwitch 浮层同步跟随。
 - 换布局：只改 `layout::rects()`，绘制与命中自动跟随。

@@ -4,7 +4,7 @@
 //!
 //! | 模块 | 职责 |
 //! |---|---|
-//! | theme | 共享卡片主题与 DPI（`crate::theme`，与 Tip 窗共用） |
+//! | theme | 「素笺 · Sujian」共享卡片主题与 DPI（`crate::theme`，与 Tip 窗 / 菜单 / QuickSwitch 浮层共用） |
 //! | layout | 布局矩形与命中测试（纯函数，可单测） |
 //! | model | 单窗口状态 Ui |
 //! | paint | GDI 绘制（只读 Ui） |
