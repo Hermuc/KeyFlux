@@ -30,11 +30,46 @@ use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow
 
 use crate::dialoginspector;
 use crate::quickswitchui::{Foreground, PollAction, PollState};
+use kf_core::quickswitch::{history, rank};
+use kf_core::translation::Translation;
 
 /// 默认轮询周期（毫秒）。
 ///
 /// 与 AHK 的 `pollIntervalMs` 默认值一致（`QuickSwitch.ahk:52`）。
 pub const DEFAULT_POLL_INTERVAL_MS: u64 = 800;
+
+/// QuickSwitch 轮询/候选构建用到的设置集合。
+///
+/// 全部来自 `plugin-settings.json` 与 `config.json`，启动时读一次
+/// （设置改动会重启引擎，见主循环注释）。
+#[derive(Debug, Clone)]
+pub struct PollSettings {
+    /// `autoShow`：对话框出现时自动显示浮层。
+    pub auto_show: bool,
+    /// `collectEnabled`：关闭后不自动采集/不弹浮层/不自动跳转。
+    pub collect_enabled: bool,
+    /// `maxHistory`：历史裁剪上限。
+    pub max_history: usize,
+    /// `excludedPrefixes`：不收集、不展示、不跳转的目录前缀。
+    pub excluded: Vec<String>,
+    /// `favorites`：收藏目录（置顶显示）。
+    pub favorites: Vec<String>,
+    /// 界面语言（相对时间与提示文案）。
+    pub translation: Translation,
+}
+
+impl Default for PollSettings {
+    fn default() -> Self {
+        Self {
+            auto_show: true,
+            collect_enabled: true,
+            max_history: 200,
+            excluded: Vec::new(),
+            favorites: Vec::new(),
+            translation: Translation::with_lang(kf_core::translation::Lang::Chinese),
+        }
+    }
+}
 
 /// 轮询节拍器。
 ///
@@ -303,23 +338,42 @@ pub fn decide_auto_jump(
 /// （`QuickSwitch.ahk:185-186`）。
 pub fn poll_once(
     state: &mut PollState,
-    auto_show: bool,
+    settings: &PollSettings,
     history_file: Option<&std::path::Path>,
     auto_jump: Option<AutoJumpCtx<'_>>,
 ) -> PollOutcome {
+    // 采集关闭：不采集、不自动显示、不自动跳转；手动 show 仍可用。
+    // 只在对话框消失时隐藏残留浮层（对话框还在时不打扰手动浮层）。
+    if !settings.collect_enabled {
+        let fg = sample_foreground();
+        let action = if fg.is_file_dialog {
+            PollAction::None
+        } else {
+            state.reset_for_disabled()
+        };
+        return PollOutcome {
+            action,
+            dialog_dir: None,
+            candidate_count: 0,
+            candidates: Vec::new(),
+            auto_jump: None,
+        };
+    }
+
     let fg = sample_foreground();
-    let action = state.tick(fg, auto_show);
+    let action = state.tick(fg, settings.auto_show);
 
     match action {
         PollAction::Collect => {
             let hwnd = HWND(fg.hwnd as *mut std::ffi::c_void);
             let rd = dialoginspector::read_dir(hwnd);
-            // 🔴 候选要**真的排出来**，不只是数历史条数。
-            //
-            //    早先这里返回 `store.len()`，那是「历史里有几条」，
-            //    不是「浮层该显示哪几条、按什么顺序」。浮层要渲染的是后者。
-            //    两者在历史很长时完全不同（浮层只显示前 N 条）。
-            let cands = history_file.map(build_candidates).unwrap_or_default();
+            // 对话框出现 = 一次目录访问：记进历史（自动积累，也作为空历史种子）。
+            if let Some(dir) = rd.path.as_deref() {
+                note_history(history_file, dir, settings.max_history);
+            }
+            let cands = history_file
+                .map(|h| build_candidates(h, settings))
+                .unwrap_or_default();
 
             // 🔴 QS-03：自动跳转。AHK 在 `_QuickSwitchCollect` 之后立刻调
             // `_QuickSwitchTryAutoJump`（`QuickSwitch.ahk:185-186`）。
@@ -341,6 +395,9 @@ pub fn poll_once(
                         // 失败不致命：目录可能在判定与执行之间被删。
                         // 记在 outcome 里由调用方写日志。
                         let ok = dialoginspector::jump_to(hwnd, &target).is_ok();
+                        if ok {
+                            note_history(history_file, &target, settings.max_history);
+                        }
                         let mut out = PollOutcome {
                             action,
                             dialog_dir: rd.path,
@@ -362,6 +419,15 @@ pub fn poll_once(
                 }
             }
 
+            // Collect 后若 autoShow 打开且有候选，当场返回 ShowOverlay：
+            // 状态机在 tick 里只返回 Collect，原本要等下一拍才显示浮层，
+            // 多出最多一个 pollIntervalMs 的延迟。
+            let action = if settings.auto_show && !cands.is_empty() {
+                state.mark_overlay_shown();
+                PollAction::ShowOverlay
+            } else {
+                action
+            };
             PollOutcome {
                 action,
                 dialog_dir: rd.path,
@@ -373,14 +439,14 @@ pub fn poll_once(
         PollAction::NoteExplorer => {
             // 🔴 QS-02：记录「当前前台资源管理器目录」。
             //
-            // 这是**唯一**的写入点，对应 AHK `HistNoteForegroundExplorer`
-            // （`FolderHistory.ahk:40-60`）。两个消费方都靠它：
+            // 两个消费方都靠它：
             //   · 候选排序把「当前打开的文件夹」以「刚访问」身份排第一
             //   · QS-03 自动跳转的目标目录
-            //
-            // 放在这里而不是主循环别处：`NoteExplorer` 恰好就是「前台换成
-            // 另一个资源管理器窗口」这个事件，与 AHK 的调用时机一致。
-            crate::folderdirs::note_foreground_explorer();
+            if crate::folderdirs::note_foreground_explorer() {
+                if let Some(dir) = crate::folderdirs::last_foreground_dir() {
+                    note_history(history_file, &dir, settings.max_history);
+                }
+            }
             PollOutcome {
                 action,
                 dialog_dir: None,
@@ -400,7 +466,9 @@ pub fn poll_once(
         //    现在重新读一次历史排出候选。多读一次文件的代价（800ms 一次、
         //    几百字节）远小于「浮层空白」这个故障。
         PollAction::ShowOverlay => {
-            let cands = history_file.map(build_candidates).unwrap_or_default();
+            let cands = history_file
+                .map(|h| build_candidates(h, settings))
+                .unwrap_or_default();
             let dir = dialoginspector::read_dir(HWND(fg.hwnd as *mut std::ffi::c_void)).path;
             PollOutcome {
                 action,
@@ -434,28 +502,56 @@ pub fn poll_once(
 /// 轮询跑在定时路径上，一次读失败不该中断轮询链
 /// （原实现的 `catch` 也只留痕，`QuickSwitch.ahk:192-195`）。
 /// 历史读不到 = 候选为空 = 浮层不显示，这是可接受的降级。
-fn build_candidates(hist: &std::path::Path) -> Vec<kf_core::quickswitch::rank::Candidate> {
-    use kf_core::quickswitch::{history, rank};
-
+pub fn build_candidates(
+    hist: &std::path::Path,
+    settings: &PollSettings,
+) -> Vec<kf_core::quickswitch::rank::Candidate> {
     let (store, diag) = history::load(hist);
     if diag.bad_lines > 0 {
         // 留痕但继续：坏行只是被跳过，好行仍然有用。
         println!("    · 历史文件有 {} 行损坏，已跳过", diag.bad_lines);
     }
-    if store.is_empty() {
-        return Vec::new();
-    }
-    // 时间文案：`MM-dd` 的最后一级。
-    // 🔴 与 `pluginhost` 用同一个 `month_day`，避免两处各算一套日期。
+    // 排除前缀 + 已不存在目录：两者都在进入排序前过滤。
+    let store = history::filter_excluded(&store, &settings.excluded);
+    let store = history::retain_existing(&store, |p| std::path::Path::new(p).is_dir());
+
     // 当前前台资源管理器目录：有则加成，无则退化（不加成，不报错）。
     let explorer = crate::folderdirs::last_foreground_dir();
-    rank::rank_recent(
+    // 所有已打开的文件夹（Shell COM 枚举，约 16ms）：置顶显示。
+    let opened = crate::folderdirs::collect_explorer_dirs();
+    let text = rank::LocalizedText {
+        translation: &settings.translation,
+    };
+    let mut cands = rank::compose_candidates(
         &store,
+        &settings.favorites,
+        &opened,
         explorer.as_deref(),
         crate::pluginhost::now_unix(),
-        &rank::ZhText,
+        &text,
         crate::pluginhost::month_day,
-    )
+    );
+    // 收藏/已打开目录也可能是失效路径：同样过滤掉。
+    cands.retain(|c| std::path::Path::new(&c.path).is_dir());
+    cands
+}
+
+/// 把一次目录访问写进历史（自动积累）。
+///
+/// 读失败/写失败只留痕，不影响轮询链 —— 历史只是排序依据。
+fn note_history(hist: Option<&std::path::Path>, dir: &str, max_history: usize) {
+    let Some(hist) = hist else {
+        return;
+    };
+    if dir.is_empty() {
+        return;
+    }
+    let (mut store, _) = history::load(hist);
+    if history::record(&mut store, dir, crate::pluginhost::now_unix()) {
+        if let Err(e) = history::save(hist, &store, max_history) {
+            eprintln!("  [qs] 写入历史失败: {e}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -738,29 +834,40 @@ mod tests {
         let dir = std::env::temp_dir().join("kf_qs_cands_test");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        // 历史里的目录必须真实存在 —— 不存在的目录会被过滤掉。
+        let old = dir.join("old");
+        let hot = dir.join("hot");
+        let recent = dir.join("recent");
+        for d in [&old, &hot, &recent] {
+            std::fs::create_dir_all(d).unwrap();
+        }
         let p = dir.join("history.tsv");
         let now = crate::pluginhost::now_unix();
         // 三条：一条很久没访问、一条频繁访问、一条刚访问过。
         std::fs::write(
             &p,
             format!(
-                "D:\\old\t1\t{}\nD:\\hot\t100\t{}\nD:\\recent\t1\t{}",
+                "{}\t1\t{}\n{}\t100\t{}\n{}\t1\t{}",
+                old.display(),
                 now - 90 * 86400,
+                hot.display(),
                 now - 30 * 86400,
+                recent.display(),
                 now - 60
             ),
         )
         .unwrap();
 
-        let c = build_candidates(&p);
+        let s = PollSettings::default();
+        let c = build_candidates(&p, &s);
         assert_eq!(c.len(), 3, "三条历史都应成为候选");
         assert_eq!(
             c[0].path,
-            r"D:\recent",
+            recent.display().to_string(),
             "刚访问过的应排第一（recency 权重最高），实际 {:?}",
             c.iter().map(|x| &x.path).collect::<Vec<_>>()
         );
-        assert_eq!(c[2].path, r"D:\old", "很久没访问的应排最后");
+        assert_eq!(c[2].path, old.display().to_string(), "很久没访问的应排最后");
         // 每条都要有可显示的时间文案，否则浮层会显示空白。
         assert!(!c[0].relative_time.is_empty(), "相对时间不能为空");
 
@@ -776,13 +883,22 @@ mod tests {
         let dir = std::env::temp_dir().join("kf_qs_show_overlay");
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("a");
+        let b = dir.join("b");
+        std::fs::create_dir_all(&a).unwrap();
+        std::fs::create_dir_all(&b).unwrap();
         let p = dir.join("history.tsv");
         let now = crate::pluginhost::now_unix();
-        std::fs::write(&p, format!("D:\\a\t3\t{now}\nD:\\b\t1\t{now}")).unwrap();
+        std::fs::write(
+            &p,
+            format!("{}\t3\t{now}\n{}\t1\t{now}", a.display(), b.display()),
+        )
+        .unwrap();
 
         // 直接构造一个 ShowOverlay 结果走 build_candidates，
         // 与 poll_once 里的分支同一条路径。
-        let cands = build_candidates(&p);
+        let s = PollSettings::default();
+        let cands = build_candidates(&p, &s);
         assert_eq!(cands.len(), 2, "两条历史都要成为候选");
         assert!(
             !cands.is_empty(),
@@ -798,7 +914,7 @@ mod tests {
     #[test]
     fn build_candidates_is_empty_when_history_is_missing() {
         let p = std::path::Path::new("__no_such_history_file__.tsv");
-        assert!(build_candidates(p).is_empty());
+        assert!(build_candidates(p, &PollSettings::default()).is_empty());
     }
 
     /// `Collect` 的摘要要带上目录与条数 —— 否则排查时看不出采集到了什么。

@@ -67,6 +67,8 @@ windows = { version = "=0.62.2", features = [
     # SetThreadDpiAwarenessContext：对齐 AHK 的 per-monitor DPI 感知（KeyFlux.ahk:35）
     "Win32_UI_HiDpi",
     "Win32_UI_Input_KeyboardAndMouse",
+    # SetWinEventHook(EVENT_SYSTEM_FOREGROUND)：QuickSwitch 前台变化即时响应。
+    "Win32_UI_Accessibility",
     "Win32_UI_Shell",
     # IInitializeWithFile：系统预览处理器按文件初始化（自建预览窗用，
     # 见 previewwin/handler.rs）。只是打开已有依赖的 feature，不新增 crate。

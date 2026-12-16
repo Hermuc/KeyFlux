@@ -222,6 +222,35 @@ pub struct Options {
     /// 用 `BTreeMap` 保持顺序稳定（日志与测试可复现）。
     #[serde(default, rename = "customMatchTypes")]
     pub custom_match_types: std::collections::BTreeMap<String, CustomMatchTypeDef>,
+    /// 插件开关表（`options.plugins`）。
+    ///
+    /// 面板的插件页把「停用」的插件 id 写进 `plugins.disabled`；
+    /// 引擎据此跳过加载与自动轮询。配置里该字段可能是 `null`，
+    /// 用 `Option` 建模以免反序列化失败。
+    #[serde(default)]
+    pub plugins: PluginsOptions,
+}
+
+/// `options.plugins` 的模型。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PluginsOptions {
+    /// 已停用的插件 id（`null` = 未停用任何插件）。
+    #[serde(default)]
+    pub disabled: Option<Vec<String>>,
+}
+
+impl PluginsOptions {
+    /// 已停用的插件 id 列表（`null` 视为空）。
+    pub fn disabled_ids(&self) -> &[String] {
+        self.disabled.as_deref().unwrap_or(&[])
+    }
+
+    /// 某插件是否被停用（大小写不敏感）。
+    pub fn is_disabled(&self, id: &str) -> bool {
+        self.disabled_ids()
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(id))
+    }
 }
 
 /// 自定义匹配类型定义（配置里的 `options.customMatchTypes.<id>`）。

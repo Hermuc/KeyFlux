@@ -106,7 +106,7 @@ pub fn card_from(config: &Config, manifest: &PluginManifest) -> PluginCard {
         // 2026-10-02 P4: builtin 也放行删除 —— 随包内置插件删目录 + 墓碑
         // (remove_from_registry 写入), 删了不复活; 引擎侧 P2 已解耦, 安全。
         can_delete: true,
-        // P6 收口 (2026-10-02)：可配置 = 声明了 settings（quick_switch 的 9 项
+        // P6 收口 (2026-10-02)：可配置 = 声明了 settings（quick_switch 的
         // 声明式设置走通用编辑器，专用对话框已删）。
         can_configure: manifest
             .settings
@@ -191,7 +191,7 @@ pub fn join_errors(errors: Option<&Vec<String>>) -> Option<String> {
 
 // 2026-10-02 P6 收口：QuickSwitch 专用配置对话框（draft_from/commit_draft/
 // MIN_HISTORY/清空历史）随「配置迁 plugin-settings.json」一并移除 —— quick_switch
-// 的 9 项设置走通用声明式编辑器（plugins_view::setting_row）。已知代价：清空历史
+// 的设置项走通用声明式编辑器（plugins_view::setting_row）。已知代价：清空历史
 // 入口暂缺（可作插件动作/工具项后续回归）；history.tsv 手工可清。
 
 /// 把插件声明的 `filter`（如 `"everything.exe"`）转成 Win32 `GetOpenFileNameW` 的

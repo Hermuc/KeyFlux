@@ -33,6 +33,35 @@ pub struct Entry {
 /// 裁剪时另有按 `last_access` 的排序，但**文件本身的顺序**稳定更便于人看与对比。
 pub type Store = BTreeMap<String, Entry>;
 
+/// 大小写不敏感地查找已有键（Windows 路径语义）。
+///
+/// 返回表里实际存的那个键名，调用方据此更新/删除同一条目。
+pub fn find_key_ci<'a>(store: &'a Store, path: &str) -> Option<&'a String> {
+    if store.contains_key(path) {
+        return store.get_key_value(path).map(|(k, _)| k);
+    }
+    let lower = path.to_lowercase();
+    store.keys().find(|k| k.to_lowercase() == lower)
+}
+
+/// 大小写不敏感地删除一条记录；返回是否真的删除了。
+pub fn remove(store: &mut Store, path: &str) -> bool {
+    let Some(key) = find_key_ci(store, path).cloned() else {
+        return false;
+    };
+    store.remove(&key);
+    true
+}
+
+/// 只保留 `exists(path)` 为真的条目（过滤已不存在的目录）。
+pub fn retain_existing(store: &Store, exists: impl Fn(&str) -> bool) -> Store {
+    store
+        .iter()
+        .filter(|(p, _)| exists(p))
+        .map(|(p, e)| (p.clone(), e.clone()))
+        .collect()
+}
+
 /// 加载诊断。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LoadDiag {
@@ -95,13 +124,21 @@ pub fn parse(text: &str) -> (Store, LoadDiag) {
             bad += 1;
             continue;
         }
-        store.insert(
-            path.to_string(),
-            Entry {
-                count: count as u64,
-                last_access,
-            },
-        );
+        // 大小写不敏感去重：同一目录的不同大小写写法合并成一条。
+        if let Some(existing) = find_key_ci(&store, path).cloned() {
+            if let Some(e) = store.get_mut(&existing) {
+                e.count = e.count.max(count as u64);
+                e.last_access = e.last_access.max(last_access);
+            }
+        } else {
+            store.insert(
+                path.to_string(),
+                Entry {
+                    count: count as u64,
+                    last_access,
+                },
+            );
+        }
     }
 
     let loaded = store.len();
@@ -157,7 +194,8 @@ pub fn record(store: &mut Store, path: &str, ts: i64) -> bool {
     if path.is_empty() || has_control_char(path) {
         return false;
     }
-    match store.get_mut(path) {
+    let existing = find_key_ci(store, path).cloned();
+    match existing.as_deref().and_then(|k| store.get_mut(k)) {
         Some(e) => {
             e.count = e.count.saturating_add(1);
             e.last_access = ts;
@@ -408,5 +446,32 @@ mod tests {
         let out = filter_excluded(&s, &["D:\\Temp".to_string()]);
         assert_eq!(out.len(), 1);
         assert!(out.contains_key("D:\\Work"));
+    }
+
+    #[test]
+    fn record_dedupes_case_insensitively() {
+        let mut s = Store::new();
+        assert!(record(&mut s, "D:\\Work", 100));
+        assert!(record(&mut s, "d:\\work", 200));
+        assert_eq!(s.len(), 1, "同一目录的不同大小写写法应合并成一条");
+        let e = s.values().next().unwrap();
+        assert_eq!(e.count, 2);
+        assert_eq!(e.last_access, 200);
+    }
+
+    #[test]
+    fn remove_matches_case_insensitively() {
+        let mut s = store_of(&[("D:\\Work", 1, 1)]);
+        assert!(remove(&mut s, "d:\\work"));
+        assert!(s.is_empty());
+        assert!(!remove(&mut s, "D:\\Work"));
+    }
+
+    #[test]
+    fn retain_existing_drops_missing_dirs() {
+        let s = store_of(&[("D:\\keep", 1, 1), ("D:\\gone", 1, 2)]);
+        let out = retain_existing(&s, |p| p == "D:\\keep");
+        assert_eq!(out.len(), 1);
+        assert!(out.contains_key("D:\\keep"));
     }
 }

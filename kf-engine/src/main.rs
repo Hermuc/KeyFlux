@@ -91,6 +91,7 @@ mod previewwin;
 mod quickswitchoverlay;
 mod quickswitchpoll;
 mod quickswitchui;
+mod quickswitchwinevent;
 mod regkey;
 mod sampleplay;
 mod searchbridge;
@@ -2474,8 +2475,16 @@ fn main() {
     //
     // 🔴 采集只在句柄跳变时发生（`PollState::tick` 的状态机保证），
     //    因为采集含磁盘 IO —— 原实现的硬约束（`QuickSwitch.ahk:173`）。
-    let mut qs_poll =
-        quickswitchpoll::PollScheduler::new(quickswitchpoll::DEFAULT_POLL_INTERVAL_MS);
+    // 插件停用表：`options.plugins.disabled`。停用的插件不加载、不轮询。
+    let disabled_plugins = cfg.options.plugins.disabled_ids().to_vec();
+    let qs_disabled = cfg.options.plugins.is_disabled("quick_switch");
+
+    // 设置全部在启动时读一次（设置改动会重启引擎，与其他设置一致）。
+    let qs_poll_interval =
+        pluginhost::read_usize_setting(&settings_path, "quick_switch", "pollIntervalMs")
+            .filter(|n| *n >= 50)
+            .unwrap_or(quickswitchpoll::DEFAULT_POLL_INTERVAL_MS as usize) as u64;
+    let mut qs_poll = quickswitchpoll::PollScheduler::new(qs_poll_interval);
     let mut qs_state = quickswitchui::PollState::new();
     // 浮层窗口：懒创建（首次 ShowOverlay 才建窗），复用同一个 HWND。
     let mut qs_overlay = quickswitchoverlay::OverlayWindow::new();
@@ -2487,6 +2496,10 @@ fn main() {
     //    而配置缺失/写错是偶发的；不该因此让整个功能静默关闭。
     let qs_auto_show =
         pluginhost::read_bool_setting(&settings_path, "quick_switch", "autoShow").unwrap_or(true);
+    // `collectEnabled`：关闭后不再自动收集与自动弹出，手动动作仍可用。
+    let qs_collect_enabled =
+        pluginhost::read_bool_setting(&settings_path, "quick_switch", "collectEnabled")
+            .unwrap_or(true);
     // 🔴 QS-03：自动跳转的两个开关，默认值与 `QuickSwitch.ahk:45-46` 一致。
     //
     // 打开型默认 **true**（打开对话框就落在上次的目录 —— 这是插件招牌行为）；
@@ -2501,6 +2514,26 @@ fn main() {
     let qs_excluded =
         pluginhost::read_string_list_setting(&settings_path, "quick_switch", "excludedPrefixes")
             .unwrap_or_default();
+    // 收藏目录（置顶显示）。
+    let qs_favorites =
+        pluginhost::read_string_list_setting(&settings_path, "quick_switch", "favorites")
+            .unwrap_or_default();
+    // 历史条数上限（与 `goto` 同源读取）。
+    let qs_max_history =
+        pluginhost::read_usize_setting(&settings_path, "quick_switch", "maxHistory")
+            .filter(|n| *n > 0)
+            .unwrap_or(200);
+    // 浮层行数（默认 8 / 4，与 `LayoutSpec::default()` 一致）。
+    let qs_overlay_rows =
+        pluginhost::read_usize_setting(&settings_path, "quick_switch", "overlayRows")
+            .filter(|n| *n > 0)
+            .unwrap_or(8) as i32;
+    let qs_overlay_rows_compact =
+        pluginhost::read_usize_setting(&settings_path, "quick_switch", "overlayRowsCompact")
+            .filter(|n| *n > 0)
+            .unwrap_or(4) as i32;
+    qs_overlay.set_layout_rows(qs_overlay_rows, qs_overlay_rows_compact);
+    let qs_translation = pluginhost::resolve_translation(&settings_path);
 
     // 🔴 目录要交给宿主：插件动作要读写自己的数据文件（如 history.tsv），
     //    而 `run_entry` 只有 `ApiView`（权限信息），拿不到路径。
@@ -2511,7 +2544,8 @@ fn main() {
     let mut plugin_host = pluginhost::EnginePluginHost::new()
         .with_host_api(host_api)
         .with_plugins_dir(plugins_dir.clone())
-        .with_settings_path(settings_path.clone());
+        .with_settings_path(settings_path.clone())
+        .with_disabled_plugins(disabled_plugins.clone());
     // 插件动作调用通道：`run_action_by_id` 发请求，主循环执行。
     let pc_rx = crate::pluginchan::init();
     {
@@ -2583,6 +2617,9 @@ fn main() {
     // 彼此不知情，修一处就被另一处抢先 —— 这就是那个 bug 修了六轮的根因。
     // 现在全部收进 `boxlifecycle::decide`，主循环只喂输入、执行动作。
     let mut box_life = boxlifecycle::BoxLifecycle::new();
+    // QuickSwitch 前台变化钩子：把「前台窗口变了」变成即时轮询信号。
+    // 失败（极少数受限环境）只是退回纯轮询，不影响功能。
+    let _qs_winevent = quickswitchwinevent::install();
     // 插件热重载：每 2 秒扫描一次插件目录的 .lua / plugin.json 指纹。
     // 用户在面板/资源管理器里改完插件，不必重启整个引擎。
     let mut plugin_watch = pluginwatch::PluginWatch::new(plugins_dir.clone());
@@ -3846,13 +3883,21 @@ fn main() {
             }
         }
 
+        let qs_poll_settings = quickswitchpoll::PollSettings {
+            auto_show: qs_auto_show,
+            collect_enabled: qs_collect_enabled && !qs_disabled,
+            max_history: qs_max_history,
+            excluded: qs_excluded.clone(),
+            favorites: qs_favorites.clone(),
+            translation: qs_translation,
+        };
         pump_quickswitch(
             &mut qs_overlay,
             &mut qs_poll,
             &mut qs_state,
             &qs_history,
             &QuickSwitchCfg {
-                auto_show: qs_auto_show,
+                settings: &qs_poll_settings,
                 auto_jump_open: qs_auto_jump_open,
                 auto_jump_save: qs_auto_jump_save,
                 excluded: &qs_excluded,
@@ -4304,14 +4349,15 @@ fn handle_qs_pick(
     path: &str,
     history: &std::path::Path,
     overlay: &mut quickswitchoverlay::OverlayWindow,
-) -> String {
+    settings: &quickswitchpoll::PollSettings,
+) -> (String, bool) {
     if path.is_empty() {
-        return "  [qs] 点选失败：路径为空".to_string();
+        return ("  [qs] 点选失败：路径为空".to_string(), false);
     }
 
     // 找当前文件对话框。
     let Some(hwnd) = pluginhost::current_file_dialog() else {
-        return "  [qs] 点选失败：当前前台不是文件对话框".to_string();
+        return ("  [qs] 点选失败：当前前台不是文件对话框".to_string(), false);
     };
 
     match pluginhost::jump_in_dialog(hwnd, path) {
@@ -4321,8 +4367,8 @@ fn handle_qs_pick(
             let now = pluginhost::now_unix();
             let (mut store, _) = kf_core::quickswitch::history::load(history);
             kf_core::quickswitch::history::record(&mut store, path, now);
-            let _ = kf_core::quickswitch::history::save(history, &store, 100);
-            format!("  [qs] 已跳转到 {path}，浮层关闭")
+            let _ = kf_core::quickswitch::history::save(history, &store, settings.max_history);
+            (format!("  [qs] 已跳转到 {path}，浮层关闭"), true)
         }
         Err(e) => {
             // 🔴 QS-07（2026-11-29 审计）：失败必须**让用户看见**，且按原因分流。
@@ -4345,19 +4391,25 @@ fn handle_qs_pick(
             if e.contains("dir_missing") {
                 // 剔除失效行：这一行永远跳不过去，留着只会让用户反复点。
                 let (mut store, _) = kf_core::quickswitch::history::load(history);
-                store.remove(path);
-                let _ = kf_core::quickswitch::history::save(history, &store, 100);
+                kf_core::quickswitch::history::remove(&mut store, path);
+                let _ = kf_core::quickswitch::history::save(history, &store, settings.max_history);
                 // 提示文案与日志分开：日志给排查用，提示给用户看。
                 // 本函数拿不到 `tip`（是纯函数，只有 path/history/overlay），
-                // 所以把文案带回去由调用方显示 —— 见 `QS_PICK_TIP` 标记。
-                let msg = kf_core::translation::Translation::for_language("zh-CN")
+                // 所以把文案带回去由调用方显示（带 `TIP_MARKER` 前缀）。
+                let msg = settings
+                    .translation
                     .get("qs_cancel_jump")
-                    .unwrap_or("目录已不存在，跳转已取消");
+                    .unwrap_or("Folder no longer exists, jump cancelled");
                 kf_core::pluginlog::warn("quick_switch", "handle_qs_pick", &e);
-                format!("  [qs] 跳转失败（目录已不存在，已从历史剔除）: {e}\n{TIP_MARKER}{msg}")
+                (
+                    format!(
+                        "  [qs] 跳转失败（目录已不存在，已从历史剔除）: {e}\n{TIP_MARKER}{msg}"
+                    ),
+                    false,
+                )
             } else {
                 kf_core::pluginlog::warn("quick_switch", "handle_qs_pick", &e);
-                format!("  [qs] 跳转失败（浮层保留）: {e}")
+                (format!("  [qs] 跳转失败（浮层保留）: {e}"), false)
             }
         }
     }
@@ -4374,7 +4426,7 @@ fn handle_qs_pick(
 /// 所以文本必须是 `路径` 在前、附加信息在后，且用固定分隔符。
 fn show_qs_overlay(
     overlay: &mut quickswitchoverlay::OverlayWindow,
-    state: &quickswitchui::PollState,
+    state: &mut quickswitchui::PollState,
     candidates: &[kf_core::quickswitch::rank::Candidate],
 ) {
     use windows::Win32::Foundation::HWND;
@@ -4383,43 +4435,80 @@ fn show_qs_overlay(
     let hwnd = HWND(state.dialog_hwnd() as *mut std::ffi::c_void);
     if hwnd.0.is_null() {
         kf_log::log_debug!(target: "engine/qs", "  [qs] 浮层跳过：没有对话框句柄");
+        state.mark_overlay_empty();
         return;
     }
 
     let Some(dlg) = quickswitchoverlay::window_rect(hwnd) else {
         kf_log::log_debug!(target: "engine/qs", "  [qs] 浮层跳过：读不到对话框矩形");
+        state.mark_overlay_empty();
         return;
     };
     let Some(work) = quickswitchoverlay::work_area(hwnd) else {
         kf_log::log_debug!(target: "engine/qs", "  [qs] 浮层跳过：读不到工作区");
+        state.mark_overlay_empty();
         return;
     };
 
     if candidates.is_empty() {
         kf_log::log_debug!(target: "engine/qs", "  [qs] 浮层跳过：没有候选");
+        state.mark_overlay_empty();
         return;
     }
 
     // 行文本：`<path>` 在前，后面跟次数与相对时间。
     // 🔴 点选时按第一个 `\t` 切出路径 —— 路径本身不会含制表符。
+    // 行尾用语言中性的「×N · 时间」：旧文案硬编码了中文「次」。
     let rows: Vec<String> = candidates
         .iter()
-        .map(|c| format!("{}\t{} 次 · {}", c.path, c.count, c.relative_time))
+        .map(|c| {
+            let mut prefix = String::new();
+            if c.favorite {
+                prefix.push_str("★ ");
+            } else if c.opened {
+                prefix.push_str("▸ ");
+            }
+            let count = if c.count > 0 {
+                format!("×{}", c.count)
+            } else {
+                String::new()
+            };
+            let time = if c.relative_time.is_empty() {
+                String::new()
+            } else {
+                format!(" · {}", c.relative_time)
+            };
+            format!("{}\t{prefix}{count}{time}", c.path)
+        })
         .collect();
 
     match overlay.show(dlg, work, &rows) {
-        Some(p) => kf_log::log_info!(
-            target: "engine/qs",
-            "  [qs] 浮层显示于 ({},{}) {}x{} 行={} 放置={}",
-            p.x,
-            p.y,
-            p.w,
-            p.h,
-            p.rows,
-            p.placement.name()
-        ),
-        None => kf_log::log_warn!(target: "engine/qs", "  [qs] 浮层创建失败"),
+        Some(p) => {
+            state.mark_overlay_shown();
+            kf_log::log_info!(
+                target: "engine/qs",
+                "  [qs] 浮层显示于 ({},{}) {}x{} 行={} 放置={}",
+                p.x,
+                p.y,
+                p.w,
+                p.h,
+                p.rows,
+                p.placement.name()
+            );
+        }
+        None => {
+            state.mark_overlay_empty();
+            kf_log::log_warn!(target: "engine/qs", "  [qs] 浮层创建失败");
+        }
     }
+}
+
+/// 手动显示浮层时现场构建候选（与轮询同一条路径）。
+fn show_qs_candidates(
+    settings: &quickswitchpoll::PollSettings,
+    history: &std::path::Path,
+) -> Vec<kf_core::quickswitch::rank::Candidate> {
+    quickswitchpoll::build_candidates(history, settings)
 }
 
 /// 模板含占位符时展开，否则原样返回（避免无谓的剪贴板操作）。
@@ -4464,8 +4553,8 @@ fn expand_if_needed(plan: ActionPlan) -> Result<ActionPlan, String> {
 /// 加三个（两个开关 + 排除前缀）—— 直接加会到 10 个。
 /// 打成一个只读结构既解决计数，也表达「这些是同一份配置的几项」。
 struct QuickSwitchCfg<'a> {
-    /// `autoShow`：对话框出现时自动显示浮层。
-    auto_show: bool,
+    /// 设置集合（浮层/采集/历史/收藏/本地化）。
+    settings: &'a quickswitchpoll::PollSettings,
     /// `autoJumpOpen`：打开型对话框自动跳到上次目录。
     auto_jump_open: bool,
     /// `autoJumpSave`：保存型对话框自动跳（默认关）。
@@ -4512,7 +4601,12 @@ fn pump_quickswitch(
                 if let Some(text) = qs_overlay.row_text(row) {
                     // 行文本是 `<path>\t<附加信息>`，切出路径部分。
                     let path = text.split('\t').next().unwrap_or("").to_string();
-                    let msg = handle_qs_pick(&path, qs_history, qs_overlay);
+                    let (msg, jumped) =
+                        handle_qs_pick(&path, qs_history, qs_overlay, qs_cfg.settings);
+                    if jumped {
+                        // 点选成功后标记已关闭：同一对话框内不自动重开。
+                        qs_state.mark_overlay_dismissed();
+                    }
                     // 🔴 QS-07：返回串可能带 `TIP_MARKER` 前缀的提示文案。
                     // 拆出来弹提示，日志里只留前半段（提示是给用户看的，
                     // 混进日志会让 grep 出噪声）。
@@ -4542,14 +4636,32 @@ fn pump_quickswitch(
         }
     }
 
+    // ── 手动「显示浮层」动作（plugin.json 的 show 动作）
+    //
+    // 动作线程只置标志，真正建窗在这里做（窗口只能在主线程碰）。
+    if pluginhost::take_show_request() {
+        // 手动 show 时轮询可能还没采到对话框：现场取当前前台文件对话框。
+        if qs_state.dialog_hwnd() == 0 {
+            if let Some(hwnd) = pluginhost::current_file_dialog() {
+                qs_state.set_dialog_hwnd(hwnd.0 as isize);
+            }
+        }
+        let cands = show_qs_candidates(qs_cfg.settings, qs_history);
+        if cands.is_empty() {
+            kf_log::log_info!(target: "engine/qs", "  [qs] 手动显示：没有候选");
+        } else {
+            show_qs_overlay(qs_overlay, qs_state, &cands);
+        }
+    }
+
     // ── QuickSwitch 轮询
     //
     // 🔴 这里只做「到点了吗」的判断（每轮 5ms 一次，很便宜）；
-    //    真正的采样与采集按 800ms 节拍跑。
-    if qs_poll.should_poll(Instant::now()) {
-        // `autoShow` 在启动时读一次（见上方 `qs_cfg.auto_show`）。
-        // 🔴 不在这里每 800ms 读配置文件：那是周期性磁盘 IO，
-        //    而设置改动本来就要重载引擎才生效（与其他设置一致）。
+    //    真正的采样与采集按 pollIntervalMs（默认 800ms）节拍跑。
+    // 🔴 前台变化由 WinEvent 钩子触发额外一次即时轮询（见 `foreground_changed`）。
+    let due =
+        qs_poll.should_poll(Instant::now()) || crate::quickswitchwinevent::take_foreground_change();
+    if due {
         // 🔴 QS-03：自动跳转配置（`plugin.json` 的两个设置项）。
         //
         // 默认值与 `QuickSwitch.ahk:45-46` 一致：打开型 true、保存型 false。
@@ -4560,17 +4672,16 @@ fn pump_quickswitch(
             save: qs_cfg.auto_jump_save,
         };
         // 目标 = 最后一次前台的资源管理器目录（AHK 的 `HistLastForegroundExplorerDir`）。
-        // 本层拿不到 Shell COM 枚举，退化为「历史里最近的一条」—— 见下方说明。
         let aj_target = qs_state.last_explorer_dir();
         let aj_ctx = quickswitchpoll::AutoJumpCtx {
             cfg: aj_cfg,
             target: aj_target.as_deref(),
             excluded: qs_cfg.excluded,
-            collect_enabled: true,
+            collect_enabled: qs_cfg.settings.collect_enabled,
             already_jumped: qs_state.auto_jumped(),
         };
         let outcome =
-            quickswitchpoll::poll_once(qs_state, qs_cfg.auto_show, Some(qs_history), Some(aj_ctx));
+            quickswitchpoll::poll_once(qs_state, qs_cfg.settings, Some(qs_history), Some(aj_ctx));
         // 跳成功 = 这个对话框实例不再跳（AHK 的 `QSSTATE.autoJumped := true`）。
         if matches!(&outcome.auto_jump, Some((_, true))) {
             qs_state.mark_auto_jumped();

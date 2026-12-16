@@ -43,6 +43,11 @@ pub struct EnginePluginHost {
     pub settings_path: std::path::PathBuf,
     /// 外部 Rust 插件监督器（P0 骨架；P1 增加 Job Object/降权）。
     supervisor: std::rc::Rc<std::cell::RefCell<kf_plugin_host::PluginSupervisor>>,
+    /// 面板里被停用的插件 id（`options.plugins.disabled`）。
+    ///
+    /// 停用的插件不注册、不拉起入口 —— 动作不会出现在动作列表里，
+    /// 自动轮询也由主循环跳过。
+    disabled_plugins: Vec<String>,
 }
 
 impl EnginePluginHost {
@@ -54,7 +59,21 @@ impl EnginePluginHost {
             supervisor: std::rc::Rc::new(std::cell::RefCell::new(
                 kf_plugin_host::PluginSupervisor::new(),
             )),
+            disabled_plugins: Vec::new(),
         }
+    }
+
+    /// 指定停用的插件 id 列表（来自 `options.plugins.disabled`）。
+    pub fn with_disabled_plugins(mut self, ids: Vec<String>) -> Self {
+        self.disabled_plugins = ids;
+        self
+    }
+
+    /// 某插件是否被停用（大小写不敏感）。
+    pub fn is_plugin_disabled(&self, id: &str) -> bool {
+        self.disabled_plugins
+            .iter()
+            .any(|x| x.eq_ignore_ascii_case(id))
     }
 
     /// 注入外部插件的 HostApi 实现（kf-engine 的 pluginai）。
@@ -522,6 +541,16 @@ pub fn read_string_list_setting(
     Some(items)
 }
 
+/// 读一个数字（非负整数）设置项；缺失或非法返回 `None`。
+pub fn read_usize_setting(settings: &std::path::Path, scope_id: &str, key: &str) -> Option<usize> {
+    use kf_core::pluginconfig::{FsStore, PluginConfig, PluginScope};
+
+    let scope = PluginScope::new(scope_id).ok()?;
+    let cfg = PluginConfig::new(FsStore::new(settings));
+    let raw = cfg.get(&scope, key).ok()??;
+    raw.trim().parse::<usize>().ok()
+}
+
 /// 供主循环复用：QuickSwitch 历史文件路径。
 ///
 /// 🔴 必须走同一个函数，不能在两处各拼一次路径 ——
@@ -571,14 +600,11 @@ fn settings_path(plugins_dir: &std::path::Path) -> std::path::PathBuf {
 /// 焦点确认、SendInput），却一直没有调用方 —— 写好的安全跳转没人用，
 /// 用的是一条行为不对的捷径。
 ///
-/// # 为什么现在只能做到「跳第一条」
+/// # 与浮层的关系
 ///
-/// 完整语义是「弹出候选列表让用户选」，而候选列表需要 UI 层
-/// （AHK 的 `QuickSwitchUI.ahk` 7,361 B，Win32 绘制，尚未移植）。
-///
-/// 🔴 但「跳最常用的一条」是**真实可用**的行为，不是占位：
-///    用户按一次就跳到最可能的目录。等 UI 层移植后，
-///    这里改成「弹出列表」即可，排序逻辑不用动。
+/// `goto` 是**无 UI 的一键跳转**：直接跳到推荐排序第一条（排除前缀、
+/// 不存在目录与当前对话框所在目录都已过滤）。候选浮层由 `show` 动作或
+/// 轮询的 `autoShow` 显示，两者共用同一套候选构建与排序逻辑。
 fn quick_switch_goto(hist: &std::path::Path, settings: &std::path::Path) -> Result<(), String> {
     use kf_core::quickswitch::{history, rank};
 
@@ -600,6 +626,12 @@ fn quick_switch_goto(hist: &std::path::Path, settings: &std::path::Path) -> Resu
             format!("    · 历史文件有 {} 行损坏，已跳过", diag.bad_lines),
         );
     }
+    let excluded =
+        read_string_list_setting(settings, "quick_switch", "excludedPrefixes").unwrap_or_default();
+    let favorites =
+        read_string_list_setting(settings, "quick_switch", "favorites").unwrap_or_default();
+    let store = history::filter_excluded(&store, &excluded);
+    let store = history::retain_existing(&store, |p| std::path::Path::new(p).is_dir());
     if store.is_empty() {
         return Err("还没有切换历史：先用过一次才会有记录".to_string());
     }
@@ -612,7 +644,24 @@ fn quick_switch_goto(hist: &std::path::Path, settings: &std::path::Path) -> Resu
         .ok_or_else(|| "当前前台不是文件对话框：QuickSwitch 只在这个对话框里跳转".to_string())?;
 
     let now = now_unix();
-    let ranked = rank::rank_recent(&store, None, now, &rank::ZhText, month_day);
+    let explorer = crate::folderdirs::last_foreground_dir();
+    let translation = resolve_translation(settings);
+    let text = rank::LocalizedText {
+        translation: &translation,
+    };
+    let opened = crate::folderdirs::collect_explorer_dirs();
+    let mut ranked = rank::compose_candidates(
+        &store,
+        &favorites,
+        &opened,
+        explorer.as_deref(),
+        now,
+        &text,
+        month_day,
+    );
+    // 当前对话框所在目录不跳（纯抖动，且会清掉已输入过滤词）。
+    let dialog_dir = crate::dialoginspector::read_dir(hwnd).path;
+    ranked.retain(|c| dialog_dir.as_deref() != Some(c.path.as_str()));
     let top = ranked.first().ok_or_else(|| "没有可用候选".to_string())?;
 
     kf_log::try_log_owned(
@@ -623,7 +672,7 @@ fn quick_switch_goto(hist: &std::path::Path, settings: &std::path::Path) -> Resu
             top.path, top.relative_time, top.count
         ),
     );
-    let opened = jump_in_dialog(hwnd, &top.path);
+    let jump_result = jump_in_dialog(hwnd, &top.path);
 
     // 🔴 记录这次访问 —— 这是**唯一**写入历史的地方。
     //
@@ -631,7 +680,7 @@ fn quick_switch_goto(hist: &std::path::Path, settings: &std::path::Path) -> Resu
     // 读取端、排序端、写盘端都写了也测了，但没有任何调用方。
     //
     // 只在**打开成功**后记：失败还记会让「打开不了」的目录越排越前。
-    if opened.is_ok() {
+    if jump_result.is_ok() {
         let mut store2 = store;
         history::record(&mut store2, &top.path, now);
         // 落盘失败不影响跳转已经发生的事实，只留痕。
@@ -645,7 +694,56 @@ fn quick_switch_goto(hist: &std::path::Path, settings: &std::path::Path) -> Resu
             );
         }
     }
-    opened
+    jump_result
+}
+
+/// 按设置解析界面语言：`options.language` 优先，空串回退系统 UI 语言。
+///
+/// `settings` 是 `<config 目录>/plugin-settings.json`，`config.json` 在其同目录。
+pub fn resolve_translation(settings: &std::path::Path) -> kf_core::translation::Translation {
+    use kf_core::translation::{Lang, Translation};
+
+    let config_path = settings
+        .parent()
+        .map(|d| d.join("config.json"))
+        .unwrap_or_else(|| std::path::PathBuf::from("config.json"));
+    let lang = std::fs::read_to_string(&config_path)
+        .ok()
+        .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|v| {
+            v.get("options")
+                .and_then(|o| o.get("language"))
+                .and_then(|l| l.as_str())
+                .map(str::to_string)
+        })
+        .unwrap_or_default();
+    match lang.trim().to_ascii_lowercase().as_str() {
+        "en" => Translation::with_lang(Lang::English),
+        "zh" => Translation::with_lang(Lang::Chinese),
+        _ => {
+            if system_ui_is_chinese() {
+                Translation::with_lang(Lang::Chinese)
+            } else {
+                Translation::with_lang(Lang::English)
+            }
+        }
+    }
+}
+
+/// 系统 UI 语言是否为中文（`options.language` 为空时的回退）。
+fn system_ui_is_chinese() -> bool {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Globalization::GetUserDefaultUILanguage;
+        const LANG_CHINESE_ID: u16 = 0x04;
+        const PRIMARY_MASK: u16 = 0x3FF;
+        let lang = unsafe { GetUserDefaultUILanguage() };
+        (lang & PRIMARY_MASK) == LANG_CHINESE_ID
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
 }
 
 /// 历史条数上限的默认值。
@@ -709,18 +807,62 @@ pub fn now_unix() -> i64 {
 ///
 /// 正确做法：先对年取余得到「年内第几天」，再逐月扣。
 pub fn month_day(ts: i64) -> String {
-    // 1970-01-01 起的天数 → 月日。用简单的累加，不追求闰年精确到日。
-    const DAYS: [i64; 12] = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    const YEAR: i64 = 365;
-    let days = ts.div_euclid(86400);
-    // 🔴 折进一年：否则 rest 会保持两万多天，月名溢出成 13。
-    let mut rest = days.rem_euclid(YEAR);
-    let mut month = 0usize;
-    while month < 11 && rest >= DAYS[month] {
-        rest -= DAYS[month];
-        month += 1;
+    // 用本地时区的年月日：UTC 会让跨日界的时间显示错一天。
+    let (year, month, day) = local_ymd(ts);
+    let _ = year;
+    format!("{month:02}-{day:02}")
+}
+
+/// 把 Unix 秒转成本地时区的 `(年, 月, 日)`，按真实公历（含闰年）。
+///
+/// 失败时退回 UTC 公历换算 —— 显示差一天也比 panic 好。
+fn local_ymd(ts: i64) -> (i64, u32, u32) {
+    #[cfg(windows)]
+    {
+        use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+        use windows::Win32::Storage::FileSystem::FileTimeToLocalFileTime;
+        use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
+        // 先转成 UTC FILETIME，再转本地时区。
+        let ticks = (ts as i128 + 11_644_473_600i128) * 10_000_000i128;
+        if (0..=u64::MAX as i128).contains(&ticks) {
+            let ft = FILETIME {
+                dwLowDateTime: (ticks & 0xFFFF_FFFF) as u32,
+                dwHighDateTime: (ticks >> 32) as u32,
+            };
+            let mut utc = SYSTEMTIME::default();
+            if unsafe { FileTimeToSystemTime(&ft, &mut utc) }.is_ok() {
+                let mut local = SYSTEMTIME::default();
+                if unsafe { SystemTimeToTzSpecificLocalTime(None, &utc, &mut local) }.is_ok() {
+                    return (local.wYear as i64, local.wMonth as u32, local.wDay as u32);
+                }
+            }
+        }
+        // 回落：UTC 公历。
+        let _ = FileTimeToLocalFileTime;
     }
-    format!("{:02}-{:02}", month + 1, rest + 1)
+    let days = ts.div_euclid(86400);
+    let mut y = 1970i64;
+    let mut rest = days;
+    loop {
+        let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+        let year_days = if leap { 366 } else { 365 };
+        if rest < year_days {
+            break;
+        }
+        rest -= year_days;
+        y += 1;
+    }
+    let leap = (y % 4 == 0 && y % 100 != 0) || y % 400 == 0;
+    let mut days_of_month = [31i64, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+    if leap {
+        days_of_month[1] = 29;
+    }
+    let mut m = 0usize;
+    while m < 11 && rest >= days_of_month[m] {
+        rest -= days_of_month[m];
+        m += 1;
+    }
+    (y, (m + 1) as u32, (rest + 1) as u32)
 }
 
 /// 当前前台的**文件对话框**句柄（不是就不返回）。
@@ -813,6 +955,8 @@ fn quick_switch_main(
     let for_goto = std::rc::Rc::clone(&hist_path);
     let for_goto_cfg = std::rc::Rc::clone(&settings_p);
     let for_clear = std::rc::Rc::clone(&hist_path);
+    let for_show = std::rc::Rc::clone(&hist_path);
+    let for_show_cfg = std::rc::Rc::clone(&settings_p);
     Ok(vec![
         PendingAction {
             id: "goto".to_string(),
@@ -830,7 +974,26 @@ fn quick_switch_main(
                 })
             }),
         },
+        PendingAction {
+            id: "show".to_string(),
+            run: Box::new(move || quick_switch_show(&for_show, &for_show_cfg)),
+        },
     ])
+}
+
+/// `show` 动作请求显示浮层（主循环消费这个标志）。
+static SHOW_REQUEST: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// 主循环取走一次「显示浮层」请求。
+pub fn take_show_request() -> bool {
+    SHOW_REQUEST.swap(false, std::sync::atomic::Ordering::SeqCst)
+}
+
+/// `show` 动作体：只置标志，真正建窗由主循环做（UI 只能在主线程碰）。
+fn quick_switch_show(hist: &std::path::Path, settings: &std::path::Path) -> Result<(), String> {
+    let _ = (hist, settings);
+    SHOW_REQUEST.store(true, std::sync::atomic::Ordering::SeqCst);
+    Ok(())
 }
 
 // ═══════════════════════════════════════════════════════════════
@@ -969,6 +1132,14 @@ pub fn load_all(
                 ));
                 continue;
             }
+            if host.is_plugin_disabled(&id) {
+                kf_log::try_log_owned(
+                    kf_log::Level::Info,
+                    module_path!(),
+                    format!("    · [plugin] 跳过已停用的插件 [{id}]"),
+                );
+                continue;
+            }
             let manifest = kf_core::pluginmgr::PluginManifest {
                 id: id.clone(),
                 entry: Some(PluginEntry::lua(file_name)),
@@ -1021,6 +1192,14 @@ pub fn load_all(
         };
 
         let id = parsed.manifest.id.clone();
+        if host.is_plugin_disabled(&id) {
+            kf_log::try_log_owned(
+                kf_log::Level::Info,
+                module_path!(),
+                format!("    · [plugin] 跳过已停用的插件 [{id}]"),
+            );
+            continue;
+        }
 
         // 🔴 目录名必须与 manifest.id 一致 —— 否则 Lua 入口找不到脚本。
         //
@@ -1122,9 +1301,50 @@ mod tests {
         let ids: Vec<&str> = acts.iter().map(|a| a.id.as_str()).collect();
         assert_eq!(
             ids,
-            vec!["goto", "clear_history"],
+            vec!["goto", "clear_history", "show"],
             "必须与 plugin.json 的 provides 一致"
         );
+    }
+
+    /// 停用的插件不注册、不拉起入口。
+    #[test]
+    fn disabled_plugin_is_skipped_by_load_all() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!("kf-disabled-{stamp}"));
+        let dir = root.join("quick_switch");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("plugin.json"),
+            r#"{"id":"quick_switch","name":"QS","entry":{"kind":"builtin","func":"QuickSwitchMain"},"permissions":["window"]}"#,
+        )
+        .unwrap();
+        let mut mgr = PluginManager::new();
+        let mut host = EnginePluginHost::new()
+            .with_plugins_dir(root.clone())
+            .with_disabled_plugins(vec!["quick_switch".to_string()]);
+        let mut bus = kf_core::eventbus::EventBus::new();
+        let report = load_all(&root, &mut mgr, &mut host, &mut bus);
+        assert!(report.loaded.is_empty(), "停用的插件不应加载: {report:?}");
+        assert!(mgr.get("quick_switch").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 本地时间换算必须给出合法日期，且闰年 2 月有 29 日。
+    #[test]
+    fn local_ymd_handles_leap_years() {
+        // 2024-02-29 00:00:00 UTC 的附近时刻：本地日期仍是 02-29 或 03-01，
+        // 但绝不能出现 02-30 这类非法日期。
+        let ts = 1_709_164_800i64; // 2024-02-29 00:00:00 UTC
+        let (y, m, d) = local_ymd(ts);
+        assert!(y >= 2024, "年份应正确: {y}");
+        assert!((1..=12).contains(&m), "月份越界: {m}");
+        assert!((1..=31).contains(&d), "日期越界: {d}");
+        if m == 2 {
+            assert!(d <= 29, "2 月最多 29 日: {d}");
+        }
     }
 
     /// 🔴 没有历史文件时 `goto` 必须**明确报错**，不能假装成功。

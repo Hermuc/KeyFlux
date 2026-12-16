@@ -39,6 +39,10 @@ pub struct Candidate {
     pub score: f64,
     /// 相对时间文案（「刚刚」/「5 分钟前」/「昨天」/「11-28」）。
     pub relative_time: String,
+    /// 是否来自收藏（置顶显示）。
+    pub favorite: bool,
+    /// 是否来自「当前已打开的文件夹」（置顶显示）。
+    pub opened: bool,
 }
 
 /// 相对时间的文案来源。
@@ -69,6 +73,36 @@ impl TimeText for ZhText {
     }
     fn yesterday(&self) -> String {
         "昨天".into()
+    }
+}
+
+/// 按界面语言取相对时间文案（接 `crate::translation` 的 `qs_time_*` 键）。
+pub struct LocalizedText<'a> {
+    pub translation: &'a crate::translation::Translation,
+}
+
+impl TimeText for LocalizedText<'_> {
+    fn just_now(&self) -> String {
+        self.translation
+            .get("qs_time_just_now")
+            .unwrap_or("just now")
+            .to_string()
+    }
+    fn minutes_ago(&self, n: i64) -> String {
+        self.translation
+            .get_with("qs_time_min_ago", &n.to_string())
+            .unwrap_or_else(|| format!("{n} min ago"))
+    }
+    fn hours_ago(&self, n: i64) -> String {
+        self.translation
+            .get_with("qs_time_hour_ago", &n.to_string())
+            .unwrap_or_else(|| format!("{n} h ago"))
+    }
+    fn yesterday(&self) -> String {
+        self.translation
+            .get("qs_time_yesterday")
+            .unwrap_or("yesterday")
+            .to_string()
     }
 }
 
@@ -126,7 +160,9 @@ pub fn build_candidates(
             let recency = (-age / HALF_LIFE_SEC).exp();
             let freq = (1.0 + *count as f64).ln();
             let boost = match explorer_dir {
-                Some(dir) if !dir.is_empty() && path == dir => EXPLORER_BOOST,
+                Some(dir) if !dir.is_empty() && path.to_lowercase() == dir.to_lowercase() => {
+                    EXPLORER_BOOST
+                }
                 _ => 0.0,
             };
             Candidate {
@@ -135,6 +171,8 @@ pub fn build_candidates(
                 last_access: *last_access,
                 score: 2.0 * recency + 0.5 * freq + boost,
                 relative_time: relative_time(*last_access, now, text, &fmt_month_day),
+                favorite: false,
+                opened: false,
             }
         })
         .collect()
@@ -177,6 +215,87 @@ pub fn rank_by_time(
             .then_with(|| a.path.cmp(&b.path))
     });
     list
+}
+
+/// 组装浮层候选：**收藏**与**当前已打开的文件夹**置顶，其后是历史推荐。
+///
+/// - 去重大小写不敏感（Windows 路径语义）；
+/// - 收藏项无论是否在历史里都会出现（`count = 0`，`score = 0`）；
+/// - 已打开文件夹排在最前（收藏之后），并标记 `opened`；
+/// - 排除前缀在调用方先过滤（此处只做合并）。
+pub fn compose_candidates(
+    store: &Store,
+    favorites: &[String],
+    opened_dirs: &[String],
+    explorer_dir: Option<&str>,
+    now: i64,
+    text: &impl TimeText,
+    fmt_month_day: impl Fn(i64) -> String + Copy,
+) -> Vec<Candidate> {
+    let ranked = rank_recent(store, explorer_dir, now, text, fmt_month_day);
+    let mut out: Vec<Candidate> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+
+    for fav in favorites {
+        let p = fav.trim();
+        if p.is_empty() || seen.iter().any(|s| s == &p.to_lowercase()) {
+            continue;
+        }
+        seen.push(p.to_lowercase());
+        let from_hist = ranked
+            .iter()
+            .find(|c| c.path.to_lowercase() == p.to_lowercase());
+        out.push(match from_hist {
+            Some(c) => Candidate {
+                favorite: true,
+                ..c.clone()
+            },
+            None => Candidate {
+                path: p.to_string(),
+                count: 0,
+                last_access: 0,
+                score: 0.0,
+                relative_time: String::new(),
+                favorite: true,
+                opened: false,
+            },
+        });
+    }
+
+    for dir in opened_dirs {
+        let p = dir.trim();
+        if p.is_empty() || seen.iter().any(|s| s == &p.to_lowercase()) {
+            continue;
+        }
+        seen.push(p.to_lowercase());
+        let from_hist = ranked
+            .iter()
+            .find(|c| c.path.to_lowercase() == p.to_lowercase());
+        out.push(match from_hist {
+            Some(c) => Candidate {
+                opened: true,
+                ..c.clone()
+            },
+            None => Candidate {
+                path: p.to_string(),
+                count: 0,
+                last_access: 0,
+                score: 0.0,
+                relative_time: String::new(),
+                favorite: false,
+                opened: true,
+            },
+        });
+    }
+
+    for c in ranked {
+        if seen.iter().any(|s| s == &c.path.to_lowercase()) {
+            continue;
+        }
+        seen.push(c.path.to_lowercase());
+        out.push(c);
+    }
+    out
 }
 
 #[cfg(test)]
@@ -280,6 +399,46 @@ mod tests {
     fn empty_store_yields_no_candidates() {
         let s = Store::new();
         assert!(rank_recent(&s, None, 1000, &ZhText, md).is_empty());
+    }
+
+    /// 收藏置顶，其次是已打开目录，再是历史推荐；重复项大小写不敏感去重。
+    #[test]
+    fn compose_puts_favorites_then_opened_then_history() {
+        let s = store_of(&[("D:\\hist", 5, 900), ("D:\\fav", 1, 100)]);
+        let favs = vec!["d:\\fav".to_string(), "D:\\fav".to_string()];
+        let opened = vec!["D:\\opened".to_string(), "D:\\hist".to_string()];
+        let r = compose_candidates(&s, &favs, &opened, None, 1000, &ZhText, md);
+        assert_eq!(r[0].path, "D:\\fav", "收藏排最前（命中历史时沿用历史路径）");
+        assert!(r[0].favorite);
+        assert_eq!(r.len(), 3, "重复的收藏与已打开目录都要去重");
+        assert_eq!(r[1].path, "D:\\opened");
+        assert!(r[1].opened);
+        assert_eq!(r[2].path, "D:\\hist");
+        assert!(r[2].opened, "已在历史里的已打开目录保留 opened 标记");
+    }
+
+    /// 收藏不在历史里也出现（count=0，score=0）。
+    #[test]
+    fn favorite_without_history_still_shows() {
+        let s = Store::new();
+        let r = compose_candidates(&s, &["D:\\fav".to_string()], &[], None, 1000, &ZhText, md);
+        assert_eq!(r.len(), 1);
+        assert_eq!(r[0].count, 0);
+        assert_eq!(r[0].score, 0.0);
+    }
+
+    /// 本地化文案：英文/中文都取得到，且占位符被替换。
+    #[test]
+    fn localized_text_uses_translation() {
+        use crate::translation::{Lang, Translation};
+        let en = Translation::with_lang(Lang::English);
+        let zh = Translation::with_lang(Lang::Chinese);
+        let te = LocalizedText { translation: &en };
+        let tz = LocalizedText { translation: &zh };
+        assert_eq!(te.just_now(), "just now");
+        assert_eq!(te.minutes_ago(5), "5 min ago");
+        assert_eq!(tz.hours_ago(2), "2 小时前");
+        assert_eq!(te.yesterday(), "yesterday");
     }
 
     /// 半衰期恰好 3 天：3 天后 recency 应为 e^-1 ≈ 0.368。

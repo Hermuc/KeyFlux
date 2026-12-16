@@ -792,9 +792,9 @@ mod tests {
         assert_eq!(builtin.entry.func, "QuickSwitchMain");
         assert_eq!(builtin.entry.file, "builtin");
         assert!(builtin.has_permission("window"));
-        // P5 (2026-10-02)：9 项声明式设置 + settings 能力位。
+        // P5 (2026-10-02)：声明式设置 + settings 能力位。
         assert!(builtin.has_permission("settings"));
-        assert_eq!(builtin.settings.len(), 9);
+        assert_eq!(builtin.settings.len(), 10);
         let excluded = builtin
             .settings
             .iter()
@@ -805,9 +805,10 @@ mod tests {
         // P7b (2026-10-02)：quick_switch 声明 entry.late + provides.actions（消费切换完成）。
         assert!(builtin.bundled, "随包分发标记");
         let provides = builtin.provides.as_ref().expect("provides 已声明");
-        assert_eq!(provides.actions.len(), 2);
+        assert_eq!(provides.actions.len(), 3);
         assert_eq!(provides.actions[0].id, "goto");
         assert_eq!(provides.actions[1].id, "clear_history");
+        assert_eq!(provides.actions[2].id, "show");
         assert!(
             provides
                 .actions

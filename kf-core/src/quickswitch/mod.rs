@@ -8,13 +8,13 @@
 //! | `FolderRanker.ahk` | 142 | [`rank`] |
 //! | `FolderHistory.ahk` | 61 | 留在引擎层（Shell COM） |
 //! | `DialogInspector.ahk` | 270 | 留在引擎层（Win32） |
-//! | `QuickSwitch.ahk` | 457 | 待移植（UI 状态机） |
-//! | `QuickSwitchUI.ahk` | 236 | 待移植（Win32 绘制） |
+//! | `QuickSwitch.ahk` | 457 | 引擎层（轮询状态机） |
+//! | `QuickSwitchUI.ahk` | 236 | 引擎层（浮层绘制） |
 //!
-//! # 为什么先做这两个
+//! # 分层
 //!
-//! 它们是**纯函数层**（AHK 自己的注释就写着「本文件是纯函数层, 绝不触碰外部世界」），
-//! 可以完整移植并逐条对照测试。UI 与 COM 层依赖 Win32，留在引擎侧。
+//! 这里是**纯函数层**（历史存储与排序），可脱离 Win32 单测；
+//! 轮询、浮层与 COM 层在 `kf-engine`。
 
 pub mod history;
 pub mod rank;

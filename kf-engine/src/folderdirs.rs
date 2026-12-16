@@ -60,6 +60,11 @@ pub fn note_foreground_explorer() -> bool {
         return false;
     }
     if let Ok(mut g) = LAST_FOREGROUND_DIR.lock() {
+        // 同目录不重复更新：调用方据此决定是否记历史，避免每轮轮询
+        // 都把访问计数 +1。
+        if g.as_deref() == Some(dir.as_str()) {
+            return false;
+        }
         *g = Some(dir);
         return true;
     }
@@ -73,10 +78,7 @@ pub fn note_foreground_explorer() -> bool {
 /// `Document.Folder.Self.Path` 就是它当前显示的目录。
 ///
 /// 失败（没有资源管理器、COM 不可用）返回空 `Vec` —— 不报错，见模块文档。
-/// 目前**没有调用方**：自动跳转只需要「前台那一个目录」，候选排序也只用它。
-/// 保留是因为它对应 AHK 的 `HistCollectExplorerDirs`，且是「枚举所有窗口」
-/// 这条 COM 路径的唯一验证点 —— 将来要做「多资源管理器窗口」相关功能时直接可用。
-#[allow(dead_code)]
+/// 候选构建用它把「当前所有已打开的文件夹」置顶展示。
 pub fn collect_explorer_dirs() -> Vec<String> {
     let mut out = Vec::new();
     for (_, path) in enumerate_explorer_windows() {

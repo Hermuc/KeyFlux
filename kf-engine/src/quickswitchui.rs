@@ -103,6 +103,17 @@ impl Default for LayoutSpec {
     }
 }
 
+impl LayoutSpec {
+    /// 按设置覆盖行数（`overlayRows` / `overlayRowsCompact`）。
+    ///
+    /// 0 或负数会被钳到 1 —— 面板高度至少一行，否则算出的矩形没有意义。
+    pub fn with_rows(mut self, rows: i32, rows_compact: i32) -> Self {
+        self.rows = rows.max(1);
+        self.rows_compact = rows_compact.max(1);
+        self
+    }
+}
+
 /// 算出的浮层矩形。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PanelRect {
@@ -307,6 +318,13 @@ pub struct PollState {
     dialog_hwnd: isize,
     last_explorer_fg: isize,
     overlay_visible: bool,
+    /// 本对话框实例是否已经尝试过显示浮层。
+    ///
+    /// 与 `overlay_visible` 分开：空候选时浮层没法显示（`show_qs_overlay`
+    /// 直接返回），若只看 `overlay_visible`，下一 tick 会再次要求显示，
+    /// 形成每 800ms 一次的空转。用这个标记记住「已经试过了」，
+    /// 新对话框出现时重置。
+    overlay_attempted: bool,
     /// 🔴 QS-03：本对话框实例是否已自动跳转过。
     ///
     /// 对应 AHK `QSSTATE.autoJumped`（`QuickSwitch.ahk:177` 在新对话框出现时
@@ -321,10 +339,7 @@ impl PollState {
         Self::default()
     }
 
-    /// 浮层当前是否处于「已显示」状态。
-    ///
-    /// 🔴 只给测试用：生产代码在 `tick` 内部直接读写 `self.overlay_visible`，
-    ///    不需要外部访问器。
+    /// 浮层当前是否处于「已显示」状态（只给测试用）。
     #[cfg(test)]
     pub fn overlay_visible(&self) -> bool {
         self.overlay_visible
@@ -332,6 +347,11 @@ impl PollState {
 
     pub fn dialog_hwnd(&self) -> isize {
         self.dialog_hwnd
+    }
+
+    /// 设置当前对话框句柄（手动 `show` 动作在轮询尚未采到对话框时用）。
+    pub fn set_dialog_hwnd(&mut self, hwnd: isize) {
+        self.dialog_hwnd = hwnd;
     }
 
     /// 本对话框实例是否已自动跳转过（QS-03）。
@@ -365,11 +385,12 @@ impl PollState {
             }
             self.dialog_hwnd = 0;
 
-            if fg.is_explorer && fg.hwnd != self.last_explorer_fg {
+            // 前台是资源管理器时每轮都要求记录：同一窗口内导航或切回同一
+            // 窗口时句柄不变、只有目录变了，靠 poll_once 里的
+            // `note_foreground_explorer` 比较目录是否真的变化来去重。
+            if fg.is_explorer && act == PollAction::None {
                 self.last_explorer_fg = fg.hwnd;
-                if act == PollAction::None {
-                    act = PollAction::NoteExplorer;
-                }
+                act = PollAction::NoteExplorer;
             }
             return act;
         }
@@ -377,6 +398,7 @@ impl PollState {
         if self.dialog_hwnd != fg.hwnd {
             self.dialog_hwnd = fg.hwnd;
             self.overlay_visible = false;
+            self.overlay_attempted = false;
             // 🔴 QS-03：新对话框实例 —— 重置「已自动跳过」标记。
             //
             // 对应 AHK `QuickSwitch.ahk:177` 的 `QSSTATE.autoJumped := false`。
@@ -390,21 +412,60 @@ impl PollState {
         //    早先这里是「置 overlay_visible = true，返回 None」——
         //    状态说「浮层已显示」，但没有任何代码去显示它。
         //    调用方拿到 None 也不会做任何事，浮层永远不出现。
-        if auto_show && !self.overlay_visible {
+        if auto_show && !self.overlay_visible && !self.overlay_attempted {
             self.overlay_visible = true;
+            self.overlay_attempted = true;
             return PollAction::ShowOverlay;
         }
 
         PollAction::None
     }
 
-    /// 标记浮层已隐藏（用户点了关闭、或跳转完成）。
+    /// 标记浮层已隐藏（用户点了关闭）。
     ///
-    /// 🔴 只给测试用：生产代码的隐藏走 `tick` 返回 `HideOverlay`，
-    ///    主循环拿到后调 `OverlayWindow::hide()` 并让下一 tick 自然复位。
+    /// 隐藏后允许下一 tick 重新显示（与 AHK 的自动重开一致）。
     #[cfg(test)]
     pub fn mark_overlay_hidden(&mut self) {
         self.overlay_visible = false;
+        self.overlay_attempted = false;
+    }
+
+    /// 标记浮层已由点选/跳转关闭：本对话框内不再自动重开。
+    ///
+    /// 与 [`mark_overlay_hidden`] 的区别：这里置 `overlay_attempted = true`，
+    /// 避免跳转成功后下一 tick 又把浮层弹回来。新对话框会重置。
+    pub fn mark_overlay_dismissed(&mut self) {
+        self.overlay_visible = false;
+        self.overlay_attempted = true;
+    }
+
+    /// 标记浮层已显示（Collect 后直接显示浮层的路径用）。
+    pub fn mark_overlay_shown(&mut self) {
+        self.overlay_visible = true;
+        self.overlay_attempted = true;
+    }
+
+    /// 标记本对话框实例的浮层尝试结束（空候选、没有对话框句柄等）。
+    ///
+    /// 不再重试显示，避免每轮轮询都白白构建候选。新对话框会重置。
+    pub fn mark_overlay_empty(&mut self) {
+        self.overlay_visible = false;
+        self.overlay_attempted = true;
+    }
+
+    /// 关闭采集时的状态复位：返回是否需要隐藏已有浮层。
+    pub fn reset_for_disabled(&mut self) -> PollAction {
+        let was_visible = self.overlay_visible;
+        self.dialog_hwnd = 0;
+        self.last_explorer_fg = 0;
+        self.overlay_visible = false;
+        self.overlay_attempted = false;
+        self.auto_jumped = false;
+        if was_visible {
+            PollAction::HideOverlay
+        } else {
+            PollAction::None
+        }
     }
 }
 #[cfg(test)]
@@ -659,12 +720,14 @@ mod tests {
         assert_eq!(s.tick(fg_dlg(200), true), PollAction::Collect);
     }
 
+    /// 前台是资源管理器时每轮都要检查目录：同一窗口内导航后句柄不变，
+    /// 只在句柄变化时记录会漏掉目录更新。目录是否真的变了由
+    /// `note_foreground_explorer` 比较后决定是否写历史（避免重复计数）。
     #[test]
-    fn explorer_note_only_on_handle_change() {
-        // 🔴 每 tick 枚举 Shell 会明显卡顿（原实现设计 D6）。
+    fn explorer_note_runs_every_tick() {
         let mut s = PollState::new();
         assert_eq!(s.tick(fg_explorer(50), true), PollAction::NoteExplorer);
-        assert_eq!(s.tick(fg_explorer(50), true), PollAction::None);
+        assert_eq!(s.tick(fg_explorer(50), true), PollAction::NoteExplorer);
         assert_eq!(s.tick(fg_explorer(51), true), PollAction::NoteExplorer);
     }
 
@@ -845,6 +908,56 @@ mod tests {
         assert!(!s.overlay_visible());
         s.tick(fg_dlg(100), true);
         assert!(s.overlay_visible(), "隐藏后下一 tick 应重新显示");
+    }
+
+    /// 点选/跳转关闭浮层后，本对话框内不再自动重开。
+    #[test]
+    fn dismissed_overlay_does_not_auto_reopen() {
+        let mut s = PollState::new();
+        s.tick(fg_dlg(100), true);
+        s.tick(fg_dlg(100), true);
+        assert!(s.overlay_visible());
+        s.mark_overlay_dismissed();
+        assert!(!s.overlay_visible());
+        assert_eq!(
+            s.tick(fg_dlg(100), true),
+            PollAction::None,
+            "跳转成功后同一对话框内不应自动重开浮层"
+        );
+        // 新对话框仍会重新采集并显示。
+        assert_eq!(s.tick(fg_dlg(200), true), PollAction::Collect);
+        assert_eq!(s.tick(fg_dlg(200), true), PollAction::ShowOverlay);
+    }
+
+    /// 空候选后调用 mark_overlay_empty：同一对话框内不再反复要求显示。
+    #[test]
+    fn mark_overlay_empty_stops_retry() {
+        let mut s = PollState::new();
+        s.tick(fg_dlg(100), true);
+        assert_eq!(s.tick(fg_dlg(100), true), PollAction::ShowOverlay);
+        s.mark_overlay_empty();
+        assert_eq!(
+            s.tick(fg_dlg(100), true),
+            PollAction::None,
+            "空候选后不应每拍都重试 ShowOverlay"
+        );
+        // 新对话框重置后仍可显示。
+        assert_eq!(s.tick(fg_dlg(200), true), PollAction::Collect);
+        assert_eq!(s.tick(fg_dlg(200), true), PollAction::ShowOverlay);
+    }
+
+    /// 采集关闭（或插件停用）时复位状态，并隐藏残留浮层。
+    #[test]
+    fn reset_for_disabled_hides_visible_overlay() {
+        let mut s = PollState::new();
+        s.tick(fg_dlg(100), true);
+        s.tick(fg_dlg(100), true);
+        assert!(s.overlay_visible());
+        assert_eq!(s.reset_for_disabled(), PollAction::HideOverlay);
+        assert!(!s.overlay_visible());
+        assert_eq!(s.dialog_hwnd(), 0);
+        // 再次复位时没有浮层可隐藏。
+        assert_eq!(s.reset_for_disabled(), PollAction::None);
     }
 
     #[test]

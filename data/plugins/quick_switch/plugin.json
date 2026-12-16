@@ -29,6 +29,12 @@
         "label": "清空切换历史",
         "labelEn": "Clear switch history",
         "kind": "plugin"
+      },
+      {
+        "id": "show",
+        "label": "显示快速切换浮层",
+        "labelEn": "Show quick switch overlay",
+        "kind": "plugin"
       }
     ]
   },
@@ -99,6 +105,16 @@
       "default": "",
       "hint": "每行一个路径前缀, 匹配的目录不收集。",
       "hintEn": "One path prefix per line. Matching folders are not collected.",
+      "multiline": true
+    },
+    {
+      "key": "favorites",
+      "type": "text",
+      "label": "收藏目录",
+      "labelEn": "Favorite folders",
+      "default": "",
+      "hint": "每行一个目录路径, 收藏项置顶显示。",
+      "hintEn": "One folder path per line. Favorites are shown first.",
       "multiline": true
     }
   ]

@@ -195,6 +195,13 @@ impl OverlayWindow {
         }
     }
 
+    /// 按设置覆盖浮层行数（`overlayRows` / `overlayRowsCompact`）。
+    ///
+    /// 必须在 `show` 之前调用：`show` 用 `self.spec` 算面板高度。
+    pub fn set_layout_rows(&mut self, rows: i32, rows_compact: i32) {
+        self.spec = self.spec.with_rows(rows, rows_compact);
+    }
+
     /// 显示浮层：给定对话框矩形、候选列表、工作区。
     ///
     /// 返回算出的面板矩形（调用方可用于日志）。
