@@ -4419,8 +4419,8 @@ fn handle_qs_pick(
 ///
 /// # 为什么候选文本要带「访问次数」后缀
 ///
-/// 浮层只有一列，没有标题栏（C16 定的范围）。用户看到一串目录名时，
-/// 很难判断为什么第一个排在最前 —— 带上次数能直接解释排序。
+/// 浮层按 Listary V7 风格绘制：顶部搜索栏式标题区、中间候选行、底部当前目录面包屑。
+/// 用户看到一串目录名时，很难判断为什么第一个排在最前 —— 带上次数能直接解释排序。
 ///
 /// 同时保留完整路径：点选时要从这一行还原出目标目录，
 /// 所以文本必须是 `路径` 在前、附加信息在后，且用固定分隔符。
@@ -4482,7 +4482,19 @@ fn show_qs_overlay(
         })
         .collect();
 
-    match overlay.show(dlg, work, &rows) {
+    // 顶部标题与底部面包屑（Listary V7 风格）：标题取当前对话框所在目录名，
+    // 面包屑显示完整当前目录。
+    let dialog_dir = if state.dialog_hwnd() == 0 {
+        String::new()
+    } else {
+        quickswitchoverlay::dialog_dir_text(state.dialog_hwnd())
+    };
+    let title = dialog_dir
+        .rsplit(['\\', '/'])
+        .find(|s| !s.is_empty())
+        .unwrap_or("Quick Switch")
+        .to_string();
+    match overlay.show_with_chrome(dlg, work, &rows, &title, &dialog_dir) {
         Some(p) => {
             state.mark_overlay_shown();
             kf_log::log_info!(

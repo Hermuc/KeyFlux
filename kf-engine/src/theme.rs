@@ -33,6 +33,8 @@ pub struct Theme {
     pub accent_text: u32,
     pub hover: u32,
     pub chip: u32,
+    /// 选中/悬停行的浅蓝底（Listary 风格高亮）。
+    pub accent_soft: u32,
 }
 
 /// 素笺浅色（默认）。
@@ -47,6 +49,8 @@ pub const LIGHT: Theme = Theme {
     accent_text: 0x00FFFFFF,
     hover: 0x00EDEDEF,
     chip: 0x00ECECEE,
+    // #E6F0FB 的 COLORREF
+    accent_soft: 0x00FBF0E6,
 };
 
 /// 素笺深色。
@@ -61,6 +65,8 @@ pub const DARK: Theme = Theme {
     accent_text: 0x00FFFFFF,
     hover: 0x003A3A3A,
     chip: 0x003A3A3A,
+    // #2A3A4D 的 COLORREF
+    accent_soft: 0x004D3A2A,
 };
 
 /// 按布尔取主题。

@@ -58,6 +58,10 @@ static ROWS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
 static HOVER: std::sync::Mutex<Option<usize>> = std::sync::Mutex::new(None);
 static SPEC: std::sync::Mutex<Option<LayoutSpec>> = std::sync::Mutex::new(None);
 static PANEL: std::sync::Mutex<Option<PanelRect>> = std::sync::Mutex::new(None);
+/// 顶部标题区文字（搜索栏样式）。
+static TITLE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// 底部面包屑文字（当前对话框目录）。
+static FOOTER: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 
 /// 最近一次点击命中的行。
 ///
@@ -206,6 +210,18 @@ impl OverlayWindow {
     ///
     /// 返回算出的面板矩形（调用方可用于日志）。
     pub fn show(&mut self, dlg: Rect, work: Rect, rows: &[String]) -> Option<PanelRect> {
+        self.show_with_chrome(dlg, work, rows, "Quick Switch", "")
+    }
+
+    /// 显示浮层并带顶部标题与底部面包屑（Listary 风格）。
+    pub fn show_with_chrome(
+        &mut self,
+        dlg: Rect,
+        work: Rect,
+        rows: &[String],
+        title: &str,
+        footer: &str,
+    ) -> Option<PanelRect> {
         Self::ensure_class();
 
         let panel = anchor_rect(dlg, work, self.spec);
@@ -223,6 +239,12 @@ impl OverlayWindow {
         }
         if let Ok(mut p) = PANEL.lock() {
             *p = Some(panel);
+        }
+        if let Ok(mut t) = TITLE.lock() {
+            *t = title.to_string();
+        }
+        if let Ok(mut f) = FOOTER.lock() {
+            *f = footer.to_string();
         }
         // 清掉上一次的点击，避免复用时立刻触发。
         if let Ok(mut c) = CLICKED.lock() {
@@ -503,15 +525,77 @@ fn hit_row(px: i32, py: i32) -> Option<usize> {
     }
 }
 
-/// 实际绘制：卡片底 + 边框 + 每行文本（「素笺 · Sujian」共享卡片主题 `crate::theme`）。
+/// 读取对话框当前目录（供标题/面包屑显示）。
+///
+/// 失败返回空串（调用方显示默认标题、不画面包屑）。
+pub fn dialog_dir_text(hwnd: isize) -> String {
+    use windows::Win32::Foundation::HWND;
+    let h = HWND(hwnd as *mut std::ffi::c_void);
+    if h.0.is_null() {
+        return String::new();
+    }
+    crate::dialoginspector::read_dir(h).path.unwrap_or_default()
+}
+
+/// 把路径拆成（目录名, 父路径）。根目录与驱动器根的父路径为空。
+fn split_name_parent(path: &str) -> (String, String) {
+    let trimmed = path.trim_end_matches(['\\', '/']);
+    if trimmed.is_empty() {
+        return (path.to_string(), String::new());
+    }
+    // 驱动器根：C: 或 C:\（trim 后长度 2 且第 2 字节是 ':'）。
+    if trimmed.len() == 2 && trimmed.as_bytes()[1] == b':' {
+        return (path.to_string(), String::new());
+    }
+    match trimmed.rfind(['\\', '/']) {
+        Some(pos) => {
+            let name = trimmed[pos + 1..].to_string();
+            let parent = trimmed[..pos].to_string();
+            (name, parent)
+        }
+        None => (trimmed.to_string(), String::new()),
+    }
+}
+
+/// 画一行文本（单行 + 垂直居中 + 可选右对齐/省略）。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "GDI 绘制 helper：参数就是坐标与颜色"
+)]
+unsafe fn draw_text(
+    hdc: windows::Win32::Graphics::Gdi::HDC,
+    text: &str,
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+    color: u32,
+    flags: u32,
+) {
+    if text.is_empty() || right <= left {
+        return;
+    }
+    SetTextColor(hdc, COLORREF(color));
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    let mut rc = RECT {
+        left,
+        top,
+        right,
+        bottom,
+    };
+    DrawTextW(hdc, &mut wide, &mut rc, DRAW_TEXT_FORMAT(flags));
+}
+
+/// 实际绘制：Listary V7 风格卡片（搜索栏标题 + 图标行 + 底部面包屑）。
 unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, panel_w: i32, panel_h: i32) {
     let spec = SPEC.lock().ok().and_then(|s| *s).unwrap_or_default();
     let rows = ROWS.lock().map(|r| r.clone()).unwrap_or_default();
     let hover = HOVER.lock().ok().and_then(|h| *h);
+    let title = TITLE.lock().ok().map(|t| t.clone()).unwrap_or_default();
+    let footer = FOOTER.lock().ok().map(|f| f.clone()).unwrap_or_default();
     let th = crate::theme::of(crate::theme::system_prefers_dark());
 
     // ① 卡片：整窗先铺卡片底色（圆角外沿由 DWM 裁掉），再画 1px 边框。
-    //    窗口类没设 hbrBackground，必须自己填，否则更新区是未定义内容。
     crate::gdi::fill_rect(hdc, 0, 0, panel_w, panel_h, th.card);
     crate::theme::card_rect_px(
         hdc,
@@ -524,38 +608,102 @@ unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, panel_w: i32, panel_h: 
         th.border,
     );
 
-    // ② 字体族取自共享主题（与翻译窗 / Tip 窗一致）。
+    // ② 字体：常规行文本 + 标题（SemiBold 用字重 600 近似）。
     let face: Vec<u16> = crate::theme::FONT_FAMILY
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    let font = CreateFontW(
-        -13,
-        0,
-        0,
-        0,
-        400,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS,
-        CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY,
-        u32::from(DEFAULT_PITCH.0) | u32::from(FF_DONTCARE.0),
-        PCWSTR(face.as_ptr()),
-    );
+    let make_font = |height: i32, weight: i32| -> windows::Win32::Graphics::Gdi::HFONT {
+        CreateFontW(
+            -height,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            u32::from(DEFAULT_PITCH.0) | u32::from(FF_DONTCARE.0),
+            PCWSTR(face.as_ptr()),
+        )
+    };
+    let font = make_font(13, 400);
+    let small_font = make_font(12, 400);
+    let title_font = make_font(13, 600);
     let old_font = SelectObject(hdc, font.into());
     SetBkMode(hdc, TRANSPARENT);
 
-    // ③ 逐行绘制。
+    // ③ 顶部搜索栏样式的标题区（圆角胶囊 + 左侧搜索图标 + 标题 + 右侧星标/时钟图标）。
+    let bar_l = 8;
+    let bar_t = 8;
+    let bar_r = panel_w - 8;
+    let bar_b = spec.chrome_h - 8;
+    crate::theme::card_rect_px(
+        hdc,
+        bar_l,
+        bar_t,
+        bar_r,
+        bar_b,
+        crate::theme::CARD_RADIUS,
+        th.chip,
+        th.border,
+    );
+    // 放大镜图标（用 Unicode 符号近似）。
+    draw_text(
+        hdc,
+        "\u{1F50D}",
+        bar_l + 8,
+        bar_t,
+        bar_l + 30,
+        bar_b,
+        th.muted,
+        0x0020 | 0x0004,
+    );
+    // 标题。
+    SelectObject(hdc, title_font.into());
+    draw_text(
+        hdc,
+        &title,
+        bar_l + 30,
+        bar_t,
+        bar_r - 70,
+        bar_b,
+        th.text,
+        0x0020 | 0x0004 | 0x8000,
+    );
+    // 右侧：收藏（星标）与历史（时钟）图标。
+    draw_text(
+        hdc,
+        "\u{2605}",
+        bar_r - 64,
+        bar_t,
+        bar_r - 38,
+        bar_b,
+        th.muted,
+        0x0020 | 0x0004,
+    );
+    draw_text(
+        hdc,
+        "\u{1F552}",
+        bar_r - 38,
+        bar_t,
+        bar_r - 10,
+        bar_b,
+        th.muted,
+        0x0020 | 0x0004,
+    );
+    SelectObject(hdc, font.into());
+
+    // ④ 逐行绘制：悬停浅蓝圆角底 + 文件夹图标 + 目录名 + 父路径 + 右侧附加信息。
     for (i, text) in rows.iter().enumerate() {
         if i as i32 >= spec.rows {
             break;
         }
         let y = spec.chrome_h + i as i32 * spec.row_h;
-
-        // 悬停高亮：圆角行底（共享主题 hover 色）。
         if hover == Some(i) {
             crate::theme::card_rect_px(
                 hdc,
@@ -564,60 +712,90 @@ unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, panel_w: i32, panel_h: 
                 panel_w - 4,
                 y + spec.row_h - 1,
                 crate::theme::CARD_RADIUS,
-                th.hover,
-                th.hover,
+                th.accent_soft,
+                th.accent_soft,
             );
         }
 
-        // 🔴 行文本是 `<路径>\t<附加信息>`，必须**分开画**。
-        //
-        //    早先整行交给 `DrawTextW`，制表符被画成零宽，
-        //    结果 `D:\UserData\Downloads30 次 · 1 小时前` ——
-        //    路径和次数粘在一起，看起来像路径的一部分。
-        //
-        //    现在按 `\t` 切开：路径用主色画左边，附加信息用灰字画右边。
         let (main, extra) = match text.split_once('\t') {
             Some((a, b)) => (a, b),
             None => (text.as_str(), ""),
         };
+        let (name, parent) = split_name_parent(main);
 
-        // 左侧：路径，占大头。
-        SetTextColor(hdc, COLORREF(th.text));
-        let mut wide: Vec<u16> = main.encode_utf16().collect();
-        let mut rc = RECT {
-            left: 8,
-            top: y + 2,
-            right: panel_w - 96,
-            bottom: y + spec.row_h,
-        };
-        // DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS
-        DrawTextW(
+        // 文件夹图标：用 emoji 近似（📁）。
+        draw_text(
             hdc,
-            &mut wide,
-            &mut rc,
-            DRAW_TEXT_FORMAT(0x0020 | 0x0004 | 0x8000),
+            "\u{1F4C1}",
+            10,
+            y,
+            30,
+            y + spec.row_h,
+            th.text,
+            0x0020 | 0x0004,
         );
 
-        // 右侧：附加信息，灰字，右对齐。
-        if !extra.is_empty() {
-            SetTextColor(hdc, COLORREF(th.muted));
-            let mut w2: Vec<u16> = extra.encode_utf16().collect();
-            let mut rc2 = RECT {
-                left: panel_w - 96,
-                top: y + 2,
-                right: panel_w - 6,
-                bottom: y + spec.row_h,
-            };
-            // DT_SINGLELINE | DT_VCENTER | DT_RIGHT
-            DrawTextW(
+        // 目录名（主色）+ 父路径（灰字，紧跟其后）。
+        let name_right = (panel_w - 110).max(120);
+        SelectObject(hdc, font.into());
+        draw_text(
+            hdc,
+            &name,
+            32,
+            y,
+            name_right,
+            y + spec.row_h,
+            th.text,
+            0x0020 | 0x0004 | 0x8000,
+        );
+        SelectObject(hdc, small_font.into());
+        if !parent.is_empty() {
+            // 父路径放在右侧区域靠左，与附加信息共用右侧空间。
+            draw_text(
                 hdc,
-                &mut w2,
-                &mut rc2,
-                DRAW_TEXT_FORMAT(0x0020 | 0x0004 | 0x0002),
+                &parent,
+                panel_w / 2,
+                y,
+                panel_w - 92,
+                y + spec.row_h,
+                th.muted,
+                0x0020 | 0x0004 | 0x8000,
             );
         }
+        if !extra.is_empty() {
+            draw_text(
+                hdc,
+                extra,
+                panel_w - 92,
+                y,
+                panel_w - 6,
+                y + spec.row_h,
+                th.muted,
+                0x0020 | 0x0004 | 0x0002,
+            );
+        }
+        SelectObject(hdc, font.into());
+    }
+
+    // ⑤ 底部面包屑：分隔线 + 当前目录路径。
+    if !footer.is_empty() && spec.footer_h > 0 {
+        let fy = panel_h - spec.footer_h;
+        crate::gdi::fill_rect(hdc, 1, fy, panel_w - 1, fy + 1, th.border);
+        SelectObject(hdc, small_font.into());
+        draw_text(
+            hdc,
+            &footer,
+            10,
+            fy + 2,
+            panel_w - 8,
+            panel_h - 2,
+            th.muted,
+            0x0020 | 0x0004 | 0x8000,
+        );
     }
 
     SelectObject(hdc, old_font);
     let _ = DeleteObject(font.into());
+    let _ = DeleteObject(small_font.into());
+    let _ = DeleteObject(title_font.into());
 }

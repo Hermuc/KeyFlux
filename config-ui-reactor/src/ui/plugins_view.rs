@@ -197,6 +197,13 @@ fn toggle_block<T: IntoPayloadCallback<bool>, D: IntoUnitCallback>(
     toggle_block
 }
 
+/// 卡片外观变体：默认（Flow 风格）与 QuickSwitch（Listary V7 风格）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CardStyle {
+    Default,
+    Listary,
+}
+
 /// 插件卡（由 `title_row` / `info_block` / `toggle_block` 三块组装）。
 ///
 /// `expanded` = 展开区（`None` = 不展开）：传了就渲染在卡片内部下方，与 Flow
@@ -208,6 +215,7 @@ fn assemble_card(
     info: View,
     toggles: View,
     expanded: Option<View>,
+    style: CardStyle,
 ) -> View {
     let title = title_row(card, english);
     let header: View = Grid::new()
@@ -236,8 +244,6 @@ fn assemble_card(
 
     // 展开区：在卡片内部、body 之下，用一条分隔线隔开（Flow Launcher 也是
     // `BorderThickness="0 1 0 0"` 的顶部分隔线 + 独立底色）。
-    // 展开区：在卡片内部、body 之下，用一条分隔线隔开（Flow Launcher 也是
-    // `BorderThickness="0 1 0 0"` 的顶部分隔线 + 独立底色）。
     //
     // 🔴 结构必须**恒定**（2026-12-14，用户报「展开/收起时图标和开关闪一下」）：
     //    早先写成 `None => body` / `Some => StackPanel[body, 展开区]` —— 两种状态
@@ -263,14 +269,29 @@ fn assemble_card(
             .content(panel),
     ));
 
-    // 旧 `Border.pluginCard`：Ivory 面 + 淡冷边 2px + 圆角 14 + Padding 20,16 + 底距 10
+    // 默认（Flow 风格）：Ivory 面 + 淡冷边 2px + 圆角 14 + Padding 20,16 + 底距 10。
+    // QuickSwitch（Listary V7 风格）：更紧凑的内边距、1px 细描边与较小圆角。
+    let (padding, margin, border, radius) = match style {
+        CardStyle::Default => (
+            Thickness::new(20.0, 16.0, 20.0, 16.0),
+            Thickness::new(0.0, 0.0, 0.0, 10.0),
+            theme::card_border(),
+            theme::radius_card(),
+        ),
+        CardStyle::Listary => (
+            Thickness::new(18.0, 14.0, 18.0, 14.0),
+            Thickness::new(0.0, 0.0, 0.0, 12.0),
+            theme::hairline(),
+            theme::radius_md(),
+        ),
+    };
     Border::new()
-        .padding(Thickness::new(20.0, 16.0, 20.0, 16.0))
-        .margin(Thickness::new(0.0, 0.0, 0.0, 10.0))
+        .padding(padding)
+        .margin(margin)
         .background(theme::ivory())
         .border_brush(theme::border_faint())
-        .border_thickness(theme::card_border())
-        .corner_radius(theme::radius_card())
+        .border_thickness(border)
+        .corner_radius(radius)
         .content(inner)
 }
 
@@ -305,6 +326,33 @@ where
         info_block(card, on_configure),
         toggle_block(card, on_toggle, on_delete),
         expanded,
+        CardStyle::Default,
+    )
+}
+
+/// QuickSwitch 卡片（Listary V7 风格：更紧凑的圆角卡片 + 细描边）。
+pub fn quick_switch_card<T, D, P>(
+    card: &PluginCard,
+    english: bool,
+    on_toggle: T,
+    on_delete: D,
+    on_configure: P,
+    icon: View,
+    expanded: Option<View>,
+) -> View
+where
+    T: IntoPayloadCallback<bool>,
+    D: IntoUnitCallback,
+    P: IntoPayloadCallback<PointerEventInfo>,
+{
+    assemble_card(
+        card,
+        english,
+        icon,
+        info_block(card, on_configure),
+        toggle_block(card, on_toggle, on_delete),
+        expanded,
+        CardStyle::Listary,
     )
 }
 
@@ -488,18 +536,27 @@ pub fn market_entry<C: IntoUnitCallback>(
         .content(StackPanel::new().spacing(0.0).keyed_children(rows))
 }
 
+/// 设置行外观变体：默认（Flow 风格）与 QuickSwitch（Listary V7 风格）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SettingRowStyle {
+    Default,
+    Listary,
+}
+
 /// 声明式设置行：标签 + 提示 + 编辑器（`char`/`text`/`number`/`file` 用文本框；
 /// `bool` 用开关且并入标签行右侧，无标签时独立成行）。
 ///
 /// 编辑器选型（2026-12-14 补 `select`）：`bool` → 开关、`select` → 下拉、
 /// 其余 → 文本框。三种分支互斥，同一时刻只渲染一个。
-#[allow(clippy::too_many_lines)] // 三种编辑器分支 + 标签/提示/范围三块文字，线性铺开比拆函数更好读
+/// `style` 只改行间距/留白，不改变编辑器选型。
+#[allow(clippy::too_many_lines)]
 pub fn setting_row<C: IntoPayloadCallback<String>, T: IntoPayloadCallback<bool>>(
     setting: &crate::models::PluginSetting,
     value: &str,
     english: bool,
     on_change: C,
     on_toggle: T,
+    style: SettingRowStyle,
 ) -> View {
     let mut children: Vec<(usize, View)> = Vec::new();
     // `on_change` 在两条互斥分支里各用一次（select 下拉 / 普通文本框），
@@ -638,9 +695,13 @@ pub fn setting_row<C: IntoPayloadCallback<String>, T: IntoPayloadCallback<bool>>
         ));
     }
 
+    let (spacing, bottom) = match style {
+        SettingRowStyle::Default => (4.0, 14.0),
+        SettingRowStyle::Listary => (3.0, 12.0),
+    };
     StackPanel::new()
-        .spacing(4.0)
-        .margin(Thickness::new(0.0, 0.0, 0.0, 14.0))
+        .spacing(spacing)
+        .margin(Thickness::new(0.0, 0.0, 0.0, bottom))
         .keyed_children(children)
 }
 

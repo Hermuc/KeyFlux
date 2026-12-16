@@ -48,6 +48,20 @@ impl Shell {
         }
     }
 
+    /// QuickSwitch 设置项 → 分组标题（Listary V7 风格的分节）。
+    ///
+    /// 只对 `quick_switch` 卡片生效；其它插件仍走 [`Self::plugin_setting_group`]。
+    fn quick_switch_setting_group(key: &str) -> Option<&'static str> {
+        match key {
+            "collectEnabled" => Some("收集"),
+            "autoShow" | "overlayRows" | "overlayRowsCompact" => Some("浮层"),
+            "autoJumpOpen" | "autoJumpSave" => Some("自动跳转"),
+            "maxHistory" | "excludedPrefixes" | "favorites" => Some("历史与目录"),
+            "pollIntervalMs" => Some("高级"),
+            _ => None,
+        }
+    }
+
     /// 插件设置的内联展开区（2026-12-14）。
     ///
     /// 只有「`ps_open` 且 `ps_id` 等于本卡 id」时才返回内容，否则 `None`（卡片不展开）。
@@ -65,6 +79,7 @@ impl Shell {
             return None;
         }
         let english = matches!(i18n::language(), i18n::Lang::En);
+        let is_quick_switch = card_id == "quick_switch";
         let mut rows: Vec<(usize, View)> = Vec::new();
         // 当前已插入的分组（`None` = 尚未插过 / 落在无分组区）。
         // 只在**前缀变化时**插一条标题，同一节内连续排。
@@ -92,11 +107,29 @@ impl Shell {
                     .into(),
             ));
         }
-        for (index, (setting, value)) in self.ps_rows.iter().enumerate() {
+        // QuickSwitch 的设置项按分组重排渲染（保留原索引用于写回）：
+        // plugin.json 的声明顺序与分组顺序不一致，直接遍历会让同一分组标题
+        // 重复出现（如「浮层」被「高级」隔开）。
+        let mut order: Vec<usize> = (0..self.ps_rows.len()).collect();
+        if is_quick_switch {
+            const GROUP_ORDER: [&str; 5] = ["收集", "浮层", "自动跳转", "历史与目录", "高级"];
+            let rank = |key: &str| -> usize {
+                Self::quick_switch_setting_group(key)
+                    .and_then(|g| GROUP_ORDER.iter().position(|x| *x == g))
+                    .unwrap_or(GROUP_ORDER.len())
+            };
+            order.sort_by_key(|i| rank(&self.ps_rows[*i].0.key));
+        }
+        for index in order {
+            let (setting, value) = &self.ps_rows[index];
             // 分节标题（2026-12-14）：声明式设置协议没有分组字段，按「键名前缀 →
             // 节标题」在渲染侧插视觉分隔。划词翻译 12 项横跨四家服务，平铺会分不清
             // 哪几项属于谁。只在**前缀变化时**插一条，同一节内连续排。
-            let group = Self::plugin_setting_group(&setting.key);
+            let group = if is_quick_switch {
+                Self::quick_switch_setting_group(&setting.key)
+            } else {
+                Self::plugin_setting_group(&setting.key)
+            };
             if group != last_group {
                 if let Some(title) = group {
                     rows.push((rows.len(), plugins_view::setting_group_header(title)));
@@ -113,6 +146,11 @@ impl Shell {
                     context.callback(move |on: bool| {
                         Message::PsValue(index, if on { "true" } else { "false" }.to_string())
                     }),
+                    if is_quick_switch {
+                        plugins_view::SettingRowStyle::Listary
+                    } else {
+                        plugins_view::SettingRowStyle::Default
+                    },
                 ),
             ));
         }
@@ -135,6 +173,7 @@ impl Shell {
     ///
     /// 卡片由「当前配置 + 目录快照」**每次渲染即时派生** ⇒ 开关状态天然与配置同步
     /// （无需额外的双向同步标记，旧版的 `_syncingFromConfig` 因此省去）。
+    #[allow(clippy::too_many_lines)]
     pub(in crate::app) fn plugins_page(&self, context: &mut ViewContext<Self>) -> View {
         let Some(config) = self.config.as_ref() else {
             return TextBlock::new().text("配置未加载").into();
@@ -217,23 +256,41 @@ impl Shell {
             );
             rows.push((
                 rows.len(),
-                plugins_view::plugin_card(
-                    card,
-                    english,
-                    context.callback(move |enabled: bool| Message::PluginToggle {
-                        id: toggle_id.clone(),
-                        is_builtin,
-                        enabled,
-                    }),
-                    context.message(Message::PluginDelete(delete_id)),
-                    context.callback(move |_info: PointerEventInfo| {
-                        Message::PluginConfigure(configure_id.clone())
-                    }),
-                    icon,
-                    // 内联展开区：只有「当前展开的就是这个插件」才给内容。
-                    // 同一时刻只允许一个（`ps_id` 单值），点另一个会切换。
-                    self.plugin_settings_panel(context, &card.id),
-                ),
+                if card.id == "quick_switch" {
+                    plugins_view::quick_switch_card(
+                        card,
+                        english,
+                        context.callback(move |enabled: bool| Message::PluginToggle {
+                            id: toggle_id.clone(),
+                            is_builtin,
+                            enabled,
+                        }),
+                        context.message(Message::PluginDelete(delete_id)),
+                        context.callback(move |_info: PointerEventInfo| {
+                            Message::PluginConfigure(configure_id.clone())
+                        }),
+                        icon,
+                        self.plugin_settings_panel(context, &card.id),
+                    )
+                } else {
+                    plugins_view::plugin_card(
+                        card,
+                        english,
+                        context.callback(move |enabled: bool| Message::PluginToggle {
+                            id: toggle_id.clone(),
+                            is_builtin,
+                            enabled,
+                        }),
+                        context.message(Message::PluginDelete(delete_id)),
+                        context.callback(move |_info: PointerEventInfo| {
+                            Message::PluginConfigure(configure_id.clone())
+                        }),
+                        icon,
+                        // 内联展开区：只有「当前展开的就是这个插件」才给内容。
+                        // 同一时刻只允许一个（`ps_id` 单值），点另一个会切换。
+                        self.plugin_settings_panel(context, &card.id),
+                    )
+                },
             ));
         }
 
@@ -298,6 +355,43 @@ mod tests {
                 "设置项「{key}」的分组不对"
             );
         }
+    }
+
+    /// QuickSwitch 设置分组：5 节按固定顺序，所有 10 个设置项都有归属。
+    #[test]
+    fn quick_switch_settings_group_in_order() {
+        let cases = [
+            ("collectEnabled", Some("收集")),
+            ("autoShow", Some("浮层")),
+            ("overlayRows", Some("浮层")),
+            ("overlayRowsCompact", Some("浮层")),
+            ("autoJumpOpen", Some("自动跳转")),
+            ("autoJumpSave", Some("自动跳转")),
+            ("maxHistory", Some("历史与目录")),
+            ("excludedPrefixes", Some("历史与目录")),
+            ("favorites", Some("历史与目录")),
+            ("pollIntervalMs", Some("高级")),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(
+                Shell::quick_switch_setting_group(key),
+                expected,
+                "QuickSwitch 设置项「{key}」的分组不对"
+            );
+        }
+        // 分组顺序必须与渲染用的 GROUP_ORDER 一致。
+        let order = ["收集", "浮层", "自动跳转", "历史与目录", "高级"];
+        let mut seen: Vec<&str> = Vec::new();
+        for (key, _) in cases {
+            if let Some(g) = Shell::quick_switch_setting_group(key)
+                && !seen.contains(&g)
+            {
+                seen.push(g);
+            }
+        }
+        let mut sorted = seen.clone();
+        sorted.sort_by_key(|g| order.iter().position(|x| x == g).unwrap_or(usize::MAX));
+        assert_eq!(seen, sorted, "设置项的分组出现顺序必须与 GROUP_ORDER 一致");
     }
 
     /// 其它插件的键名不该被误分节（否则它们的设置区会冒出无意义标题）。

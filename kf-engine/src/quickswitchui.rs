@@ -86,6 +86,8 @@ pub struct LayoutSpec {
     pub chrome_h: i32,
     /// 高度下限（低于这个就没法用了）。
     pub min_h: i32,
+    /// 底部面包屑区高度（显示当前对话框目录）。
+    pub footer_h: i32,
 }
 
 impl Default for LayoutSpec {
@@ -94,11 +96,12 @@ impl Default for LayoutSpec {
             rows: 8,
             rows_compact: 4,
             gap: 8,
-            want_w: 420,
+            want_w: 480,
             min_w: 240,
-            row_h: 22,
-            chrome_h: 44,
+            row_h: 26,
+            chrome_h: 48,
             min_h: 80,
+            footer_h: 24,
         }
     }
 }
@@ -135,7 +138,7 @@ pub struct PanelRect {
 /// 对话框的主要操作区在中间和底部（文件列表、文件名框、按钮）。
 /// 右侧通常是空的，不遮挡任何东西。
 pub fn anchor_rect(dlg: Rect, work: Rect, spec: LayoutSpec) -> PanelRect {
-    let panel_h = spec.chrome_h + spec.rows * spec.row_h;
+    let panel_h = spec.chrome_h + spec.rows * spec.row_h + spec.footer_h;
 
     // ① 右侧。
     let rx = dlg.x + dlg.w + spec.gap;
@@ -182,7 +185,7 @@ pub fn anchor_rect(dlg: Rect, work: Rect, spec: LayoutSpec) -> PanelRect {
 
     // ④ 兜底：压到工作区顶部，**降为 4 行**。
     let rows = spec.rows_compact;
-    let compact_h = spec.chrome_h + rows * spec.row_h;
+    let compact_h = spec.chrome_h + rows * spec.row_h + spec.footer_h;
     let fy = dlg.y.max(work.y);
     let aw = dlg.w.min(spec.want_w);
     let ah = compact_h.min(work.y + work.h - fy - spec.gap);
@@ -239,6 +242,10 @@ pub fn hit_test(
     // 标题区（chrome）不算行。
     let rel = py - spec.chrome_h;
     if rel < 0 {
+        return HitResult::Inside;
+    }
+    // 底部面包屑区不算行。
+    if rel >= panel.rows * spec.row_h {
         return HitResult::Inside;
     }
     let row = (rel / spec.row_h) as usize;
@@ -503,7 +510,7 @@ mod tests {
     #[test]
     fn right_side_width_is_capped_by_want_w() {
         let r = anchor_rect(dlg(), work(), LayoutSpec::default());
-        assert_eq!(r.w, 420, "右侧空间够，用期望宽度");
+        assert_eq!(r.w, 480, "右侧空间够，用期望宽度");
     }
 
     #[test]
