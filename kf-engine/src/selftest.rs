@@ -108,6 +108,39 @@ pub(crate) fn run_qs_overlay_test() {
                 ),
                 None => println!("  诊断: 无窗口句柄"),
             }
+            // ── 光标自检：类光标必须是标准箭头（悬停时不能沿用旧光标/圆圈）。
+            if let Some(h) = ow.raw_hwnd() {
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    GetClassLongPtrW, LoadCursorW, SendMessageW, GCLP_HCURSOR, IDC_ARROW,
+                    WM_SETCURSOR,
+                };
+                let class_cursor = unsafe { GetClassLongPtrW(h, GCLP_HCURSOR) };
+                let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+                println!(
+                    "  类光标: 0x{:X} (IDC_ARROW 0x{:X})",
+                    class_cursor, arrow.0 as usize
+                );
+                if class_cursor == arrow.0 as usize {
+                    println!("  ✓ 类光标是标准箭头");
+                } else {
+                    println!("  ✗ 类光标不是标准箭头");
+                }
+                // 同一线程发 WM_SETCURSOR：wndproc 应显式 SetCursor 并返回 1。
+                let ret = unsafe {
+                    SendMessageW(
+                        h,
+                        WM_SETCURSOR,
+                        Some(windows::Win32::Foundation::WPARAM(0)),
+                        Some(windows::Win32::Foundation::LPARAM(0x0200_0000)),
+                    )
+                };
+                if ret.0 == 1 {
+                    println!("  ✓ WM_SETCURSOR 返回 1");
+                } else {
+                    println!("  ✗ WM_SETCURSOR 返回 {}（期望 1）", ret.0);
+                }
+            }
+
             // 命中自检。
             let s = crate::quickswitchui::LayoutSpec::default();
             for (name, px, py) in [
@@ -191,7 +224,12 @@ pub(crate) fn run_qs_overlay_test() {
             let flag = std::env::temp_dir().join("qs_overlay_ready.flag");
             let _ = std::fs::write(&flag, format!("{} {} {} {}", p.x, p.y, p.w, p.h));
             println!("  浮层保持显示 6 秒供截图...");
-            std::thread::sleep(std::time::Duration::from_millis(6000));
+            // 保持期间持续泵消息：外部悬停/点击时浮层要能响应（光标与高亮）。
+            let hold_until = std::time::Instant::now() + std::time::Duration::from_millis(6000);
+            while std::time::Instant::now() < hold_until {
+                pump_messages_for(50);
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
             let _ = std::fs::remove_file(&flag);
             ow.hide();
             println!("=== 自检结束 ===");

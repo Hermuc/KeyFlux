@@ -28,9 +28,9 @@ use std::sync::OnceLock;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, DeleteObject, DrawTextW, EndPaint, SelectObject, SetBkMode,
-    SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DRAW_TEXT_FORMAT, FF_DONTCARE, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+    BeginPaint, CreateFontW, DrawTextW, EndPaint, SelectObject, SetBkMode, SetTextColor,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT,
+    FF_DONTCARE, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, RegisterClassW, SetWindowPos,
@@ -62,6 +62,58 @@ static PANEL: std::sync::Mutex<Option<PanelRect>> = std::sync::Mutex::new(None);
 static TITLE: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
 /// 底部面包屑文字（当前对话框目录）。
 static FOOTER: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// 主题判定缓存：注册表只读一次（悬停重绘时不再每帧查询）。
+static THEME_DARK: OnceLock<bool> = OnceLock::new();
+
+/// 读取并缓存系统深色主题判定。
+fn theme_dark() -> bool {
+    *THEME_DARK.get_or_init(crate::theme::system_prefers_dark)
+}
+
+/// 绘制字体句柄缓存（首次创建，之后跨帧复用；进程退出时随进程回收）。
+///
+/// 存 `isize` 是为了让静态 `Mutex` 满足 `Send`/`Sync`；句柄只在窗口线程使用。
+static FONT_CACHE: std::sync::Mutex<Option<(isize, isize, isize)>> = std::sync::Mutex::new(None);
+
+/// 取缓存的三个字体句柄：常规行、小字（父路径/面包屑）、标题。
+unsafe fn cached_fonts() -> (HFONT, HFONT, HFONT) {
+    let mut g = FONT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some((a, b, c)) = *g {
+        return (
+            HFONT(a as *mut std::ffi::c_void),
+            HFONT(b as *mut std::ffi::c_void),
+            HFONT(c as *mut std::ffi::c_void),
+        );
+    }
+    let face: Vec<u16> = crate::theme::FONT_FAMILY
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let make = |height: i32, weight: i32| -> HFONT {
+        CreateFontW(
+            -height,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            OUT_DEFAULT_PRECIS,
+            CLIP_DEFAULT_PRECIS,
+            CLEARTYPE_QUALITY,
+            u32::from(DEFAULT_PITCH.0) | u32::from(FF_DONTCARE.0),
+            PCWSTR(face.as_ptr()),
+        )
+    };
+    let font = make(13, 400);
+    let small = make(12, 400);
+    let title = make(13, 600);
+    *g = Some((font.0 as isize, small.0 as isize, title.0 as isize));
+    (font, small, title)
+}
 
 /// 最近一次点击命中的行。
 ///
@@ -150,6 +202,15 @@ impl OverlayWindow {
             let wc = WNDCLASSW {
                 style: CS_HREDRAW | CS_VREDRAW,
                 lpfnWndProc: Some(wndproc),
+                // 标准箭头光标：类没设 hCursor 时系统会沿用上一个窗口的光标，
+                // 悬停时短暂显示忙碌/旧光标（用户实测「圆圈几秒」）。
+                hCursor: unsafe {
+                    windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
+                        None,
+                        windows::Win32::UI::WindowsAndMessaging::IDC_ARROW,
+                    )
+                }
+                .unwrap_or_default(),
                 lpszClassName: PCWSTR(name.as_ptr()),
                 ..Default::default()
             };
@@ -461,6 +522,20 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
 
     use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONUP, WM_MOUSEMOVE};
 
+    // 显式设标准箭头光标：类 hCursor 缺失时系统会沿用上一个窗口的光标，
+    // 悬停时短暂显示忙碌/旧光标（用户实测「圆圈几秒」）。
+    if msg == windows::Win32::UI::WindowsAndMessaging::WM_SETCURSOR {
+        unsafe {
+            if let Ok(cur) = windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
+                None,
+                windows::Win32::UI::WindowsAndMessaging::IDC_ARROW,
+            ) {
+                windows::Win32::UI::WindowsAndMessaging::SetCursor(Some(cur));
+            }
+        }
+        return LRESULT(1);
+    }
+
     if msg == WM_PAINT {
         unsafe {
             let mut ps = PAINTSTRUCT::default();
@@ -593,7 +668,9 @@ unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, panel_w: i32, panel_h: 
     let hover = HOVER.lock().ok().and_then(|h| *h);
     let title = TITLE.lock().ok().map(|t| t.clone()).unwrap_or_default();
     let footer = FOOTER.lock().ok().map(|f| f.clone()).unwrap_or_default();
-    let th = crate::theme::of(crate::theme::system_prefers_dark());
+    // 主题与字体句柄跨帧缓存：悬停跨行时每帧都重绘，若每帧读注册表并重建
+    // 3 个 HFONT，会把窗口线程拖住（用户实测光标变圆圈几秒）。
+    let th = crate::theme::of(theme_dark());
 
     // ① 卡片：整窗先铺卡片底色（圆角外沿由 DWM 裁掉），再画 1px 边框。
     crate::gdi::fill_rect(hdc, 0, 0, panel_w, panel_h, th.card);
@@ -608,32 +685,8 @@ unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, panel_w: i32, panel_h: 
         th.border,
     );
 
-    // ② 字体：常规行文本 + 标题（SemiBold 用字重 600 近似）。
-    let face: Vec<u16> = crate::theme::FONT_FAMILY
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let make_font = |height: i32, weight: i32| -> windows::Win32::Graphics::Gdi::HFONT {
-        CreateFontW(
-            -height,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            u32::from(DEFAULT_PITCH.0) | u32::from(FF_DONTCARE.0),
-            PCWSTR(face.as_ptr()),
-        )
-    };
-    let font = make_font(13, 400);
-    let small_font = make_font(12, 400);
-    let title_font = make_font(13, 600);
+    // ② 字体：缓存句柄（首次创建，之后复用；进程退出时随进程回收）。
+    let (font, small_font, title_font) = cached_fonts();
     let old_font = SelectObject(hdc, font.into());
     SetBkMode(hdc, TRANSPARENT);
 
@@ -795,7 +848,4 @@ unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, panel_w: i32, panel_h: 
     }
 
     SelectObject(hdc, old_font);
-    let _ = DeleteObject(font.into());
-    let _ = DeleteObject(small_font.into());
-    let _ = DeleteObject(title_font.into());
 }

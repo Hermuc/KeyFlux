@@ -888,8 +888,10 @@ mod tests {
         )
         .unwrap();
 
-        let s = PollSettings::default();
-        let c = build_candidates(&p, &s);
+        // 用受控输入构建候选，避免真实桌面已打开的文件夹混入（测试不依赖环境）。
+        let (store, _) = history::load(&p);
+        let translation = Translation::with_lang(kf_core::translation::Lang::Chinese);
+        let c = build_candidates_from(&store, &[], &[], None, &[], &translation, None);
         assert_eq!(c.len(), 3, "三条历史都应成为候选");
         assert_eq!(
             c[0].path,
@@ -925,10 +927,11 @@ mod tests {
         )
         .unwrap();
 
-        // 直接构造一个 ShowOverlay 结果走 build_candidates，
-        // 与 poll_once 里的分支同一条路径。
-        let s = PollSettings::default();
-        let cands = build_candidates(&p, &s);
+        // 直接构造一个 ShowOverlay 结果走 build_candidates_from（受控输入），
+        // 与 poll_once 里的分支同一条路径；不依赖真实桌面已打开的文件夹。
+        let (store, _) = history::load(&p);
+        let translation = Translation::with_lang(kf_core::translation::Lang::Chinese);
+        let cands = build_candidates_from(&store, &[], &[], None, &[], &translation, None);
         assert_eq!(cands.len(), 2, "两条历史都要成为候选");
         assert!(
             !cands.is_empty(),
@@ -944,7 +947,10 @@ mod tests {
     #[test]
     fn build_candidates_is_empty_when_history_is_missing() {
         let p = std::path::Path::new("__no_such_history_file__.tsv");
-        assert!(build_candidates(p, &PollSettings::default()).is_empty());
+        // 缺失的历史 → 空表；受控输入下无收藏/已打开目录，候选必为空。
+        let (store, _) = history::load(p);
+        let translation = Translation::with_lang(kf_core::translation::Lang::Chinese);
+        assert!(build_candidates_from(&store, &[], &[], None, &[], &translation, None).is_empty());
     }
 
     /// 收藏目录同样受排除前缀与存在性约束，且过滤不修改原始历史。
