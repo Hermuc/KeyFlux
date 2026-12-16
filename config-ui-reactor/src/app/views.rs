@@ -6,7 +6,7 @@
 //! 体量超过 `ui/` 下任何一个完整文件；2026-10-09 又按页面内分区边界把各超长装配函数拆小）。
 //!
 //! 本文件只留**外壳**（`pane_footer` / 三态内容区 `content`）与**路由**
-//! （`page_view` / `current_title` / `placeholder_page`）；页面本身见 `app::pages`。
+//! （`page_view` / `current_title`）；页面本身见 `app::pages`。
 //! 迁移为纯代码搬移，方法体逐字未改 —— 由脚本执行并以「方法集合 + 逐方法 SHA256」
 //! 双重对账（与 2026-10-07 拆 `update` 时同一手法）。
 
@@ -197,65 +197,21 @@ impl Shell {
             return self.plugins_page(context);
         }
 
-        // 选项页（keymap id=4）：方案卡 + 手风琴分区
+        // 选项页（keymap id=4）：手风琴分区
         if entry.kind == PageKind::Settings {
             return self.settings_page(context);
         }
 
-        let hint = match entry.kind {
-            PageKind::SelectedAction => {
-                return self.selected_action_page(context);
-            }
-            PageKind::Plugins => "内置 QuickSwitch 卡 + 用户插件卡 + zip 导入 + 市场入口",
-            PageKind::Settings => "快捷键方案 / 外观材质 / 语言 / 其他设置",
+        match entry.kind {
+            PageKind::SelectedAction => self.selected_action_page(context),
             // 缩写页与矩阵页共享同一编辑核心（旧 `KeymapEditorCore`）：左侧换成 chips + 命令框。
-            PageKind::Abbr(id) => {
-                return self.abbr_page(context, id);
+            PageKind::Abbr(id) => self.abbr_page(context, id),
+            PageKind::Keymap(id) => self.keymap_page(context, id),
+            // Guide / Plugins / Settings 已在上方提前返回。
+            PageKind::Guide | PageKind::Plugins | PageKind::Settings => {
+                unreachable!("Guide/Plugins/Settings 已提前返回")
             }
-            PageKind::Keymap(id) => {
-                return self.keymap_page(context, id);
-            }
-            PageKind::Guide => unreachable!("Guide 已提前返回"),
-        };
-        self.placeholder_page(hint, &self.current_title())
-    }
-
-    pub(in crate::app) fn placeholder_page(&self, hint: &str, title: &str) -> View {
-        let keymap_count = self
-            .config
-            .as_ref()
-            .map(|config| config.keymaps.len())
-            .unwrap_or(0);
-
-        StackPanel::new()
-            .spacing(10.0)
-            .margin(theme::pad_lg())
-            .children((
-                TextBlock::new()
-                    .text(title.to_string())
-                    .font_size(28.0)
-                    .font_weight(FontWeight::BOLD)
-                    .foreground(theme::near_black()),
-                TextBlock::new()
-                    .text(hint.to_string())
-                    .foreground(theme::stone_gray())
-                    .text_wrapping(TextWrapping::Wrap),
-                TextBlock::new()
-                    .text(format!("后端已连接 · keymap {keymap_count} 个"))
-                    .font_size(theme::FONT_CAPTION)
-                    .foreground(theme::solid(theme::SLATE_GRAY)),
-                Border::new()
-                    .padding(theme::pad_md())
-                    .background(theme::card_background())
-                    .border_brush(theme::card_stroke())
-                    .border_thickness(theme::hairline())
-                    .corner_radius(theme::radius_md())
-                    .content(
-                        TextBlock::new()
-                            .text("Phase 3 进行中：本页内容待迁移。")
-                            .opacity(0.75),
-                    ),
-            ))
+        }
     }
 }
 

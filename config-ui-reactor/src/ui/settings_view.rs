@@ -1,7 +1,7 @@
 //! 选项页视图构件（keymap id=4「Settings」）。
 //!
-//! 与旧 `Views/SettingsPageView.axaml` 的对应：手风琴分区卡（点击头部开合）+ 左列
-//! 「快捷键方案」卡（方案行内直接编辑名称/触发键/开关）。全部走 theme.rs 的 Claude 令牌。
+//! 与旧 `Views/SettingsPageView.axaml` 的对应：手风琴分区卡（点击头部开合）。
+//! 全部走 theme.rs 的 Claude 令牌。
 
 use windows_reactor::*;
 
@@ -186,7 +186,7 @@ pub fn field_row_with_end_button<B: IntoUnitCallback>(
         ))
 }
 
-/// 说明文字（无绑定提示，如 763/911）。
+/// 说明文字（无绑定提示，如 763）。
 pub fn hint_row(text: impl Into<String>) -> View {
     TextBlock::new()
         .text(text.into())
@@ -195,8 +195,6 @@ pub fn hint_row(text: impl Into<String>) -> View {
         .text_wrapping(TextWrapping::Wrap)
         .into()
 }
-
-// ------------------------------------------- 「快捷键方案」三列契约（表头 ⇄ 数据行共用）
 
 // ------------------------------------------- 「自定义热键」两列契约（表头 ⇄ 数据行共用）
 
@@ -294,7 +292,7 @@ where
 /// 「程序分组」行：组名(602) / 条件(605-608 下拉) / 窗口标识符(603) / 删除(✕)。
 ///
 /// 单行四列 (2026-10-06 用户报障「标识符显示不完整」→ 首版两行被否「要和其他框
-/// 同一行」)：可用宽的前提是右列 460 → 520（见 `views.rs::settings_page`——单行
+/// 同一行」)：可用宽的前提是右列 460 → 520（见 `app/pages/settings.rs::settings_page`——单行
 /// 四控件需 ~440 DIP，460 卡内 380 放不下，这是标识符一直被裁的根因）。
 /// 列宽用**加权 STAR**：标识符列 (Star 1.35) 比组名列 (Star 1.0) 宽 ~35% ——
 /// `ahk_exe xxx.exe` 比常规组名长；条件列固定 88（文案已简化：前台/存在/非前台/
