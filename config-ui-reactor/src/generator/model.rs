@@ -16,7 +16,7 @@
 //! * `Config.KeyMapping` 同理（渲染期由 `handle_key_remapping` 生成）。
 //!
 //! 未在此实现的 Go 成员（留给后续单元）：`ParseConfig` 的默认值/迁移、渲染用字符串方法
-//! （`window_groups` / `path_variables` / `custom_match_types` 的 AHK 片段）。
+//! （`window_groups` / `custom_match_types` 的 AHK 片段）。
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -123,8 +123,6 @@ pub struct Options {
     pub scroll: Scroll,
     #[serde(rename = "commandInputSkin")]
     pub command_input_skin: CommandInputSkin,
-    #[serde(rename = "pathVariables")]
-    pub path_variables: Vec<PathVariable>,
     pub startup: bool,
     pub language: String,
     #[serde(rename = "keyMapping")]
@@ -224,13 +222,6 @@ pub struct CommandFontOption {
     #[serde(rename = "sourcePath")]
     pub source_path: String,
     pub weight: String,
-}
-
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PathVariable {
-    pub name: String,
-    pub value: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -619,22 +610,6 @@ impl Config {
             .iter()
             .find(|g| g.name == name)
             .map(|g| &g.exts)
-    }
-
-    /// Go `(*Config).PathVariables`（AHK 片段）。
-    pub fn path_variables(&self) -> String {
-        let mut out = String::new();
-        for variable in &self.options.path_variables {
-            if variable.name.trim().is_empty() {
-                continue;
-            }
-            out.push_str("  ");
-            out.push_str(&variable.name);
-            out.push_str(" := ");
-            out.push_str(&to_ahk_func_arg(&variable.value));
-            out.push('\n');
-        }
-        out
     }
 
     /// Go `(*Config).WindowGroups`（AHK 片段）。

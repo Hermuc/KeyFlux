@@ -350,10 +350,6 @@ impl Shell {
             | OptEdit::LayoutPreset(..)
             | OptEdit::KeyboardLayoutSet(..) => self.apply_opt_mouse_layout(edit),
             OptEdit::Skin(..) => self.apply_opt_skin(edit),
-            OptEdit::PathVarName(..)
-            | OptEdit::PathVarValue(..)
-            | OptEdit::PathVarAdd
-            | OptEdit::PathVarRemove(..) => self.apply_opt_path_vars(edit),
             OptEdit::GroupName(..)
             | OptEdit::GroupValue(..)
             | OptEdit::GroupCondition(..)
@@ -523,32 +519,6 @@ impl Shell {
             && let Some(field) = settings::SKIN_FIELDS.get(index)
         {
             settings::skin_set(&mut config.options.command_input_skin, field.key, &value);
-        }
-    }
-
-    /// 选项编辑：路径变量（名称/值/增删）。
-    fn apply_opt_path_vars(&mut self, edit: OptEdit) {
-        let Some(config) = self.config.as_mut() else {
-            return;
-        };
-        match edit {
-            OptEdit::PathVarName(index, value) => {
-                if let Some(row) = config.options.path_variables.get_mut(index) {
-                    row.name = value;
-                }
-            }
-            OptEdit::PathVarValue(index, value) => {
-                if let Some(row) = config.options.path_variables.get_mut(index) {
-                    row.value = value;
-                }
-            }
-            OptEdit::PathVarAdd => {
-                settings::add_path_variable(config);
-            }
-            OptEdit::PathVarRemove(index) => {
-                settings::remove_path_variable(config, index);
-            }
-            _ => {}
         }
     }
 

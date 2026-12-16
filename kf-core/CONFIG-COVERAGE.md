@@ -8,10 +8,10 @@
 | 判定 | 数量 | 说明 |
 |---|---|---|
 | ✅ 引擎已接管 | 6 类 | keymaps / options.mouse / options.scroll / selectedAction / windowGroups / 动作全部 12 字段 |
-| ⚠️ 引擎不读，但**当前无害** | 5 个 | 各有其他消费者，或当前配置未使用 |
-| 🔴 引擎不读且**将来会有害** | 2 个 | 一旦配置用上就静默失效 |
+| ⚠️ 引擎不读，但**当前无害** | 4 个 | 各有其他消费者，或当前配置未使用 |
+| 🔴 引擎不读且**将来会有害** | 1 个 | 一旦配置用上就静默失效 |
 
-**当前配置下没有会导致错误行为的缺口。** 但有两个字段是「埋着的坑」。
+**当前配置下没有会导致错误行为的缺口。** 但有一个字段是「埋着的坑」。
 
 ## 二、引擎已接管（正常）
 
@@ -48,14 +48,7 @@
 
 **Rust 引擎不需要读** —— 开机启动由 Windows 计划任务管，引擎本身不处理自启注册。
 
-### 3.4 `pathVariables`（实测 1 条 `programs`）
-
-**实测：动作里 0 处使用 `%programs%`。** 所以当前完全无害。
-
-⚠️ 但这是**将来会出问题**的：一旦用户写了 `%programs%\foo.lnk` 作为 target，
-Rust 引擎不会展开它（`execctx` 只认 `selected` 等内置变量）。
-
-### 3.5 `keyMapping`（实测空串 `""`）
+### 3.4 `keyMapping`（实测空串 `""`）
 
 当前为空，无害。语义是键位重映射，若启用则 AHK 生成 `RemapInHotIf` 系列。
 
@@ -77,8 +70,6 @@ Rust 引擎不会展开它（`execctx` 只认 `selected` 等内置变量）。
 `kf-core` 已有 `commandresolver.rs:36` 的 `ConditionType` 与 `condition_matches()`
 （5 种语义齐全），但那条路径服务的是**缩写命令链**，不是热键动作表。
 
-### 4.2 `pathVariables` 的变量展开（见 3.4）
-
 ## 五、已排除的风险
 
 ### 5.1 同键多动作 —— 不存在
@@ -98,6 +89,5 @@ Rust 引擎不会展开它（`execctx` 只认 `selected` 等内置变量）。
 | 项 | 优先级 | 理由 |
 |---|---|---|
 | 给 `LegacyAction` 补 `conditionType` 并在动作表查表时过滤 | **高** | 用户一改设置就会踩到，且现象是「错误生效」而非「不生效」，更难察觉 |
-| `execctx` 支持 `pathVariables` | 中 | 当前 0 使用，但属于设置面板可配置项 |
 | `keyMapping` 键位重映射 | 低 | 当前为空 |
 | `commandInputSkin` / `commandFont` / `startup` | 无需处理 | 已有正确消费者，引擎本就不该读 |

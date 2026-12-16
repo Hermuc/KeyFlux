@@ -622,7 +622,6 @@ impl LegacyConfig {
             "hideMatrix",
             "keyfluxVersion",
             "commandInputSkin",
-            "pathVariables",
             "startup",
             "keyMapping",
             "keyboardLayout",

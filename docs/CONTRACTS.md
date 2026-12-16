@@ -218,7 +218,7 @@ class CommandResolver {
   static Strategy := ""                ; 解析策略对象, 可插拔 (阶段 4 留桩; 空串 = 未设置,
                                        ; 部署版 AHK v2.0.19 无 null 关键字)
   static Register(scope, command, steps) {}
-                                       ; 由生成脚本在 InitKeymap 内调用 (路径变量之后);
+                                       ; 由生成脚本在 InitKeymap 内调用;
                                        ; 重复命令: 记日志, 不覆盖先到者 (约束 4)
   static Resolve(scope, command, hook := "") {}
   ; 策略契约(冻结): 精确命中 → 按 steps 顺序执行;
@@ -229,7 +229,7 @@ class CommandResolver {
 }
 
 ; 步骤数据: 闭包即"待执行数据"。生成端把原 switch case 体编译为闭包,
-; 保留任意表达式 (含遗留代码载荷/路径变量引用), 参数在执行时求值,
+; 保留任意表达式 (含遗留代码载荷引用), 参数在执行时求值,
 ; {selected} 等运行时替换语义不变。
 class CommandStep {
   call := ""                           ; Funcref, 无参闭包 () => <原 case 体语句>

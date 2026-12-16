@@ -398,9 +398,6 @@ pub struct Options {
     pub command_input_skin: CommandInputSkin,
 
     #[serde(default)]
-    pub path_variables: Vec<PathVariable>,
-
-    #[serde(default)]
     pub startup: bool,
 
     #[serde(default)]
@@ -508,17 +505,6 @@ pub struct Scroll {
 
     #[serde(default)]
     pub once_line_count: String,
-}
-
-/// 对应 Go `struct PathVariable`。
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct PathVariable {
-    #[serde(default)]
-    pub name: String,
-
-    #[serde(default)]
-    pub value: String,
 }
 
 /// 对应 Go `struct CommandInputSkin`（18 个字段均为字符串）。

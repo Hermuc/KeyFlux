@@ -683,26 +683,6 @@
     "zh": "隐藏悬浮按键矩阵窗口 (headless 场景/低打扰需求)",
     "en": "Hide the floating key-matrix window"
   },
-  "907": {
-    "zh": "编辑路径变量",
-    "en": "Path Variables"
-  },
-  "909": {
-    "zh": "变量名",
-    "en": "Name"
-  },
-  "910": {
-    "zh": "路径",
-    "en": "Path"
-  },
-  "911": {
-    "zh": "先定义一个 programs 变量，值为 C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\，然后就能在「程序路径」中使用 ahk-expression: programs \"Microsoft Edge.lnk\" 表示完整路径",
-    "en": "Define a 'programs' variable pointing to the Start Menu Programs folder, then use ahk-expression: programs \"Microsoft Edge.lnk\" in action paths."
-  },
-  "912": {
-    "zh": "删除",
-    "en": "Delete"
-  },
   "913": {
     "zh": "使用指南",
     "en": "Guide"
@@ -750,10 +730,6 @@
   "932": {
     "zh": "帮助文档暂不可用 (后端未提供 config_doc.md)",
     "en": "Help document unavailable (backend has no config_doc.md)"
-  },
-  "933": {
-    "zh": "新增",
-    "en": "Add"
   },
   "934": {
     "zh": "KeyFlux 是一个按键层工具: 按住触发键进入某个模式, 该模式下普通按键被映射为自定义动作。",

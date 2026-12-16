@@ -1493,24 +1493,6 @@
         "windowShadowOpacity": "",
         "windowShadowSize": ""
       },
-      "pathVariables": [
-        {
-          "name": "editor",
-          "value": "D:\\tools\\edit.exe"
-        },
-        {
-          "name": "desktop",
-          "value": "ahk-expression: A_Desktop"
-        },
-        {
-          "name": "",
-          "value": "ignored-blank-name"
-        },
-        {
-          "name": "   ",
-          "value": "ignored-space-name"
-        }
-      ],
       "startup": false,
       "language": "",
       "keyMapping": "",

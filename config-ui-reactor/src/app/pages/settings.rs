@@ -39,7 +39,7 @@ impl Shell {
     /// 选项页（keymap id=4）：手风琴分区栈（原左列「快捷键方案」卡已于 2026-12-14 移除）。
     ///
     /// 分区顺序对齐旧 `SettingsPageView.axaml`：其他设置 / 程序分组 / 自定义热键 /
-    /// 鼠标参数 / 滚轮 / 键盘布局 / 触发延时 / 命令框皮肤 / 路径变量。
+    /// 鼠标参数 / 滚轮 / 键盘布局 / 触发延时 / 命令框皮肤。
     pub(in crate::app) fn settings_page(&self, context: &mut ViewContext<Self>) -> View {
         if self.config.is_none() {
             return TextBlock::new().text("配置未加载").into();
@@ -98,10 +98,6 @@ impl Shell {
         sections.push((
             sections.len(),
             self.section(context, "skin", "741", Self::settings_section_skin),
-        ));
-        sections.push((
-            sections.len(),
-            self.section(context, "pathvars", "907", Self::settings_section_path_vars),
         ));
 
         // 右列：旧 `StackPanel Width="460" Spacing="16" Margin="24,0,24,24"`（卡间距由
@@ -468,39 +464,5 @@ impl Shell {
             ));
         }
         StackPanel::new().keyed_children(rows)
-    }
-
-    /// 907 编辑路径变量：行编辑 + 新增（933）。
-    fn settings_section_path_vars(&self, context: &mut ViewContext<Self>) -> View {
-        let variables = self
-            .config
-            .as_ref()
-            .map(|config| config.options.path_variables.clone())
-            .unwrap_or_default();
-        let mut rows: Vec<(usize, View)> = Vec::new();
-        for (row, variable) in variables.iter().enumerate() {
-            rows.push((
-                row,
-                settings_view::pathvar_row(
-                    &variable.name,
-                    &variable.value,
-                    context.callback(move |value: String| {
-                        Message::Opt(OptEdit::PathVarName(row, value))
-                    }),
-                    context.callback(move |value: String| {
-                        Message::Opt(OptEdit::PathVarValue(row, value))
-                    }),
-                    context.message(Message::Opt(OptEdit::PathVarRemove(row))),
-                ),
-            ));
-        }
-        StackPanel::new().children((
-            settings_view::pathvar_header(),
-            settings_view::hint_row(i18n::t("911")),
-            StackPanel::new().keyed_children(rows),
-            Button::new()
-                .on_click(context.message(Message::Opt(OptEdit::PathVarAdd)))
-                .content(TextBlock::new().text(i18n::t("933"))),
-        ))
     }
 }

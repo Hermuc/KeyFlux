@@ -207,7 +207,7 @@ impl Shell {
                 return self.selected_action_page(context);
             }
             PageKind::Plugins => "内置 QuickSwitch 卡 + 用户插件卡 + zip 导入 + 市场入口",
-            PageKind::Settings => "快捷键方案 / 外观材质 / 语言 / 路径变量 / 其他设置",
+            PageKind::Settings => "快捷键方案 / 外观材质 / 语言 / 其他设置",
             // 缩写页与矩阵页共享同一编辑核心（旧 `KeymapEditorCore`）：左侧换成 chips + 命令框。
             PageKind::Abbr(id) => {
                 return self.abbr_page(context, id);

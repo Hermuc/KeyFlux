@@ -94,7 +94,6 @@ mod tests {
                 "keyfluxVersion",
                 "language",
                 "mouse",
-                "pathVariables",
                 "plugins",
                 "scroll",
                 "startup",

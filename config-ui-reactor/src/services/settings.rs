@@ -2,12 +2,12 @@
 //!
 //! 对照旧 `config-ui-avalonia/Views/SettingsPageView.axaml` + `SettingsPageViewModel.cs`
 //! （git `1f3dc9f~1`）逐分区复刻：键盘布局预设、开机自启命令映射、鼠标/滚轮字符串型数值、
-//! 命令框皮肤 18 字段表、路径变量行编辑。
+//! 命令框皮肤 18 字段表。
 //!
 //! 保存语义：除「开机自启」（计划任务命令 3/4 入队，随保存链路统一发送）外，
 //! 全部随保存链路（Ctrl+S 或页脚按钮 → `Message::Save` → `PUT /config` → 服务端重启引擎）。
 
-use crate::models::{Config, PathVariable};
+use crate::models::Config;
 
 // ---------------------------------------------------------------- 键盘布局预设
 
@@ -287,21 +287,6 @@ pub fn validate_skin_field(field: &SkinField, value: &str) -> Option<String> {
     }
 }
 
-// ---------------------------------------------------------------- 路径变量
-
-/// 追加一个空行（返回新行下标）。
-pub fn add_path_variable(config: &mut Config) -> usize {
-    config.options.path_variables.push(PathVariable::default());
-    config.options.path_variables.len() - 1
-}
-
-/// 删除第 `index` 行（越界忽略）。
-pub fn remove_path_variable(config: &mut Config, index: usize) {
-    if index < config.options.path_variables.len() {
-        config.options.path_variables.remove(index);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -439,22 +424,6 @@ mod tests {
             validate_skin_field(&number, "abc").as_deref(),
             Some("number")
         );
-    }
-
-    #[test]
-    fn path_variable_row_editing() {
-        let mut config = Config::default();
-        let index = add_path_variable(&mut config);
-        assert_eq!(index, 0);
-        config.options.path_variables[0] = PathVariable {
-            name: "programs".to_string(),
-            value: "C:/ProgramData/Microsoft/Windows/Start Menu/Programs/".to_string(),
-        };
-        assert_eq!(config.options.path_variables.len(), 1);
-
-        remove_path_variable(&mut config, 0);
-        assert!(config.options.path_variables.is_empty());
-        remove_path_variable(&mut config, 9); // 越界忽略，不 panic
     }
 
     #[test]

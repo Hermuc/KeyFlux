@@ -9,7 +9,7 @@
 //!   例外：Go 对**结构体**的 omitempty 不生效（`ConfigDTO.Options` 恒输出），Rust
 //!   直接用非 Option 字段即可。
 //! * **空集合恒 `[]`**：`ConfigToDTO` 保证 keymaps/fileGroups/matchTypes/mappings
-//!   永不缺键（dto.go:208-235）。`options.windowGroups` / `pathVariables` 在 Go 侧
+//!   永不缺键（dto.go:208-235）。`options.windowGroups` 在 Go 侧
 //!   nil 时输出 `null`，Rust 模型（`Vec`）无法区分 nil 与空，恒输出 `[]`
 //!   （真实配置无 null 形态，见下）。
 //! * **`hotkeys` map**：Go nil map 输出 `null`、空 map 输出 `{}`；Rust 模型
@@ -260,8 +260,6 @@ pub struct OptionsDto {
     pub scroll: ScrollDto,
     #[serde(rename = "commandInputSkin")]
     pub command_input_skin: CommandInputSkinDto,
-    #[serde(rename = "pathVariables")]
-    pub path_variables: Vec<PathVariableDto>,
     pub startup: bool,
     pub language: String,
     #[serde(rename = "keyMapping")]
@@ -334,14 +332,6 @@ pub struct ScrollDto {
     pub delay2: String,
     #[serde(rename = "onceLineCount")]
     pub once_line_count: String,
-}
-
-/// Go `PathVariableDTO`。
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct PathVariableDto {
-    pub name: String,
-    pub value: String,
 }
 
 /// Go `CommandInputSkinDTO`：18 字段，无 omitempty，字段序逐字对齐。
@@ -694,14 +684,6 @@ fn options_to_dto(o: &m::Options) -> OptionsDto {
             window_shadow_opacity: o.command_input_skin.window_shadow_opacity.clone(),
             window_shadow_size: o.command_input_skin.window_shadow_size.clone(),
         },
-        path_variables: o
-            .path_variables
-            .iter()
-            .map(|pv| PathVariableDto {
-                name: pv.name.clone(),
-                value: pv.value.clone(),
-            })
-            .collect(),
         startup: o.startup,
         language: o.language.clone(),
         key_mapping: o.key_mapping.clone(),
@@ -885,14 +867,6 @@ fn dto_to_options(o: &OptionsDto) -> m::Options {
             window_shadow_opacity: o.command_input_skin.window_shadow_opacity.clone(),
             window_shadow_size: o.command_input_skin.window_shadow_size.clone(),
         },
-        path_variables: o
-            .path_variables
-            .iter()
-            .map(|pv| m::PathVariable {
-                name: pv.name.clone(),
-                value: pv.value.clone(),
-            })
-            .collect(),
         startup: o.startup,
         language: o.language.clone(),
         key_mapping: o.key_mapping.clone(),
@@ -950,7 +924,7 @@ mod tests {
              \"gridlineColor\":\"\",\"gridlineOpacity\":\"\",\"keyColor\":\"\",\
              \"keyOpacity\":\"\",\"hideAnimationDuration\":\"\",\"windowYPos\":\"\",\
              \"windowWidth\":\"\",\"windowShadowColor\":\"\",\"windowShadowOpacity\":\"\",\
-             \"windowShadowSize\":\"\"},\"pathVariables\":[],\"startup\":false,\
+             \"windowShadowSize\":\"\"},\"startup\":false,\
              \"language\":\"\",\"keyMapping\":\"\",\"keyboardLayout\":\"\",\
              \"plugins\":{\"disabled\":[]},\
              \"commandFont\":{\"sourcePath\":\"\",\"weight\":\"\"}},\
@@ -1112,7 +1086,6 @@ mod tests {
                 {"id":2,"name":"空热键表","hotkeys":{}}],
             "options":{"hideMatrix":true,"keyfluxVersion":"9.9","windowGroups":[
                 {"id":1,"name":"g","value":"a.exe","conditionType":1}],
-                "pathVariables":[{"name":"P","value":"V"}],
                 "plugins":{"disabled":["p1"]},
                 "commandFont":{"sourcePath":"C:/f.ttf","weight":"bold"}},
             "selectedAction":{"hotkey":"^!s","enable":true,"mappings":[

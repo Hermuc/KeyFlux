@@ -291,55 +291,6 @@ where
         ))
 }
 
-/// 「路径变量」列头（909 变量名 / 910 路径）——旧表头在说明行下方、行区上方。
-pub fn pathvar_header() -> View {
-    Grid::new()
-        .columns([GridLength::Pixel(112.0), GridLength::STAR])
-        .children((
-            TextBlock::new()
-                .text(i18n::t("909"))
-                .font_size(theme::FONT_CAPTION)
-                .foreground(theme::stone_gray()),
-            Border::new().grid_column(1).content(
-                TextBlock::new()
-                    .text(i18n::t("910"))
-                    .font_size(theme::FONT_CAPTION)
-                    .foreground(theme::stone_gray()),
-            ),
-        ))
-}
-
-/// 「路径变量」行：变量名(909) / 路径(910) / 删除(912)。
-pub fn pathvar_row<N, V, D>(name: &str, value: &str, on_name: N, on_value: V, on_delete: D) -> View
-where
-    N: IntoPayloadCallback<String>,
-    V: IntoPayloadCallback<String>,
-    D: IntoUnitCallback,
-{
-    let name_box: View = TextBox::new()
-        .text(name.to_string())
-        .min_width(110.0)
-        .on_text_changed(on_name)
-        .into();
-    let value_box: View = TextBox::new()
-        .text(value.to_string())
-        .min_width(220.0)
-        .on_text_changed(on_value)
-        .into();
-    let delete: View = Button::new()
-        .on_click(on_delete)
-        .content(TextBlock::new().text(i18n::t("912")));
-
-    Grid::new()
-        .columns([GridLength::Pixel(112.0), GridLength::STAR, GridLength::Auto])
-        .margin(Thickness::new(0.0, 0.0, 0.0, 2.0))
-        .children((
-            name_box,
-            Border::new().grid_column(1).content(value_box),
-            Border::new().grid_column(2).content(delete),
-        ))
-}
-
 /// 「程序分组」行：组名(602) / 条件(605-608 下拉) / 窗口标识符(603) / 删除(✕)。
 ///
 /// 单行四列 (2026-10-06 用户报障「标识符显示不完整」→ 首版两行被否「要和其他框

@@ -2258,12 +2258,6 @@
       "windowShadowOpacity": "0.5",
       "windowShadowSize": "3.0"
     },
-    "pathVariables": [
-      {
-        "name": "programs",
-        "value": "C:\\ProgramData\\Microsoft\\Windows\\Start Menu\\Programs\\"
-      }
-    ],
     "startup": false,
     "language": "",
     "keyMapping": "",

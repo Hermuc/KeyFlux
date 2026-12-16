@@ -497,7 +497,6 @@ exec-test 完成
 | 项 | 现状 | 触发条件 |
 |---|---|---|
 | `samenu` 菜单 | 4 组各 1 条 | 任一组加第 2 条 |
-| `pathVariables` | 动作里 0 处使用 | 用户写 `%programs%\x.lnk` |
 | `keyMapping` | 空串 | 用户启用键位重映射 |
 | 鼠标模式 `exit_and_forward` | 两个鼠标 keymap 都是 `enable=False` | 用户启用鼠标模式 |
 | BindWindow 长按半 | 只实现短按 | 用户配置长按动作 |
