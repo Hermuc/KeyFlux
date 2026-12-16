@@ -376,12 +376,11 @@ impl Component for Shell {
             | StartupToggle(..)
             | Opt(..)
             | DelayScheme(..) => self.handle_keymap(message, context),
-            // 杂项域（通知 / 自定义热键编辑 / 字体浏览 / 查看引擎日志）
+            // 杂项域（通知 / 自定义热键编辑 / 查看引擎日志）
             ClearNotice
             | Notice(..)
             | CustomHotkeyEdit(..)
             | CustomHotkeyEditClose
-            | FontBrowse
             | OpenEngineLog => self.handle_misc(message, context),
             // 选中动作域
             SaHotkey(..)
@@ -496,10 +495,11 @@ impl Component for Shell {
                 NavigationViewPaneDisplayMode::LeftCompact
             })
             .is_pane_open(self.pane_overlay_open)
-            // 亚克力：覆盖 NavigationView 的三处主题资源（内容区透明 + 窗格轻玻璃）——
-            // 框架自带的内容区不透明底会盖住系统背板材质（MS Learn 官方口径：
-            // 「不要给 Window / NavigationView / 页面 Grid 设不透明背景」）。
-            .resource_overrides(self.acrylic.then(glass::navigation_glass_resources))
+            // 侧栏窗格背景统一清透明（避免 SplitView 的圆角裁剪；亚克力开启时侧栏
+            // 底色改由下方自绘直角底栏承担）；毛玻璃开启时再清内容背景——框架自带
+            // 的内容区不透明底会盖住系统背板材质（MS Learn 官方口径：「不要给
+            // Window / NavigationView / 页面 Grid 设不透明背景」）。
+            .resource_overrides(Some(glass::navigation_resources(self.acrylic)))
             .on_is_pane_open_changed(context.callback(Message::PaneOverlay))
             .is_settings_visible(false)
             .on_selected_tag_changed(context.callback(|tag: Option<String>| Message::Nav(tag)))
@@ -508,6 +508,27 @@ impl Component for Shell {
                 SlotView::new(NavigationViewSlot::PaneFooter, self.pane_footer(context)),
                 SlotView::new(NavigationViewSlot::Content, self.content(context)),
             ]);
+
+        // 侧栏底栏：NavigationView 的窗格背景已清透明，亚克力开启时用自绘底栏承载
+        // 侧栏白色半透明叠层——只保留右上角 8 的圆角，右下角必须直角（用户要求）；
+        // 关态窗格透明直接显示系统背板。窄轨与展开态分别对齐侧栏宽度。
+        let sidebar_backdrop: View = if self.acrylic {
+            let sidebar_width = if self.pane_overlay_open {
+                theme::SIDEBAR_WIDTH
+            } else {
+                48.0
+            };
+            let view: View = Border::new()
+                .grid_row(1)
+                .horizontal_alignment(HorizontalAlignment::Left)
+                .width(sidebar_width)
+                .background(theme::solid(glass::pane_tint()))
+                .corner_radius(CornerRadius::new(0.0, 8.0, 0.0, 0.0))
+                .into();
+            view
+        } else {
+            View::empty()
+        };
 
         Grid::new()
             .rows([GridLength::Auto, GridLength::STAR])
@@ -518,6 +539,7 @@ impl Component for Shell {
             .key_accelerators(self.window_accelerators(context))
             .children((
                 title_bar,
+                sidebar_backdrop,
                 nav,
                 self.market_dialog(context),
                 self.sa_delete_dialog(context),
@@ -536,15 +558,16 @@ impl Shell {
     ///
     /// `nav` 是扁平叶子序，这里只按 [`NavGroup`] 把组内项收进父项的 `MenuItems`
     /// 槽：父项不承载页面、不可被选中（`SelectsOnInvoked=false`），所以不会产生
-    /// `group-modes` 的选中事件 —— `page_index` 的语义完全不动。
+    /// `group-keyboard-modes` / `group-mouse-modes` 的选中事件 —— `page_index` 的语义完全不动。
     fn nav_menu(&self, context: &mut ViewContext<Self>) -> Vec<(String, View)> {
-        let mut top: Vec<(String, View)> = Vec::with_capacity(self.nav.len() + 1);
-        let mut modes: Vec<(String, View)> = Vec::new();
+        let mut top: Vec<(String, View)> = Vec::with_capacity(self.nav.len() + 2);
+        let mut group_items: [Vec<(String, View)>; 2] = std::array::from_fn(|_| Vec::new());
         // 父项的删除项要逐个列出模式名 —— `Menu` 回调只回传 label，故这里按渲染序
         // 存下名字，点选后按名字反查 keymap id（`unique_mode_name` 保证不重名）。
-        let mut mode_names: Vec<String> = Vec::new();
+        let mut group_names: [Vec<String>; 2] = std::array::from_fn(|_| Vec::new());
         // 父项插在**组内第一项原来的位置**，侧栏顺序与收纳前一致。
-        let mut modes_at: Option<usize> = None;
+        let mut group_at: [Option<usize>; 2] = [None, None];
+        let mut group_order: Vec<NavGroup> = Vec::new();
 
         for entry in &self.nav {
             // 新增模式一落地就进编辑态：该项的 Content 换成输入框。
@@ -589,10 +612,11 @@ impl Shell {
                 ),
                 SlotView::new(NavigationViewItemSlot::Content, content),
             ]);
-            // 模式子项：右键只弹它自己的删除项。`nested_ok()` 让菜单跳过「祖先里不能有
-            // Menu」的检查 —— 否则子项（在父项 Menu 节点之下）挂菜单会让面板启动即退出。
+            // 模式子项：右键只弹它自己的删除项（键盘模式与鼠标模式两组同样适用）。
+            // `nested_ok()` 让菜单跳过「祖先里不能有 Menu」的检查 —— 否则子项（在父项
+            // Menu 节点之下）挂菜单会让面板启动即退出。
             let item: View = match (entry.group, entry.kind) {
-                (Some(NavGroup::Modes), PageKind::Keymap(id)) => item.menu(
+                (Some(_), PageKind::Keymap(id)) => item.menu(
                     Menu::new(
                         [MenuItem::item(
                             format!("delete-{id}"),
@@ -605,58 +629,89 @@ impl Shell {
                 _ => item,
             };
             match entry.group {
-                Some(NavGroup::Modes) => {
-                    modes_at.get_or_insert(top.len());
-                    modes.push((entry.tag.clone(), item));
-                    mode_names.push(entry.label.clone());
+                Some(group) => {
+                    let index = group.index();
+                    if group_at[index].is_none() {
+                        group_at[index] = Some(top.len());
+                        group_order.push(group);
+                    }
+                    group_items[index].push((entry.tag.clone(), item));
+                    group_names[index].push(entry.label.clone());
                 }
                 None => top.push((entry.tag.clone(), item)),
             }
         }
 
-        if let Some(index) = modes_at {
-            // 展开态：用户裁定「默认展开」。属性写回做 diff（值不变不重设）⇒ 首挂载
-            // 设 true 之后由原生控件自己维护，用户手动收起不会被后续重渲染打回
-            // （与 `is_pane_open` 的受控要求相反，这里**不能**做成受控属性）。
-            let group: View = NavigationViewItem::new()
-                .tag(GROUP_MODES_TAG)
-                .selects_on_invoked(false)
-                .is_expanded(true)
-                .slots([
-                    SlotView::new(
-                        NavigationViewItemSlot::Icon,
-                        FontIcon::new().glyph("\u{E8B7}"),
-                    ),
-                    SlotView::new(
-                        NavigationViewItemSlot::Content,
-                        TextBlock::new().text(i18n::t(GROUP_MODES_LABEL)),
-                    ),
-                    SlotView::collection(NavigationViewItemSlot::MenuItems, modes),
-                ])
-                // 右键菜单：P11 让 `MenuExt` 落到 `UIElement.ContextFlyout`，
-                // 所以这里挂的是**真右键**菜单（非 Button 的点击弹出）。
-                .menu(Menu::new(
-                    {
-                        let mut items = vec![MenuItem::item("add-mode", i18n::t("2630"))];
-                        if !mode_names.is_empty() {
-                            items.push(MenuItem::separator("sep"));
-                            // 每个模式一行「删除「X」」：扁平列出而不是塞进子菜单 ——
-                            // 子菜单要多一次悬停，而这本就是个两次点击的操作。
-                            for name in &mode_names {
-                                items.push(MenuItem::item(
-                                    name.clone(),
-                                    format!("{}「{}」", i18n::t("2633"), name),
-                                ));
-                            }
-                        }
-                        items
-                    },
-                    context.callback(|label: String| Message::NavMenu(label)),
-                ));
-            top.insert(index, (GROUP_MODES_TAG.to_string(), group));
+        // 父项按组内首项出现顺序插入（同一位置多组时保持原顺序）。
+        let mut inserts: Vec<(usize, &'static str, View)> = Vec::new();
+        for group in group_order {
+            let index = group.index();
+            let Some(at) = group_at[index] else { continue };
+            let view = Self::nav_group_item(
+                group,
+                std::mem::take(&mut group_items[index]),
+                &group_names[index],
+                context,
+            );
+            inserts.push((at, group.tag(), view));
+        }
+        // 同一位置插入多个分组时按 encounter order 依次后移。
+        for (offset, (at, tag, group_view)) in inserts.into_iter().enumerate() {
+            top.insert(at + offset, (tag.to_string(), group_view));
         }
 
         top
+    }
+
+    /// 构造侧栏分组父项（键盘模式 / 鼠标模式）：标题、子项与父项右键菜单。
+    ///
+    /// 鼠标组父项右键只列组成员删除项；「新增模式」会创建键盘方案，只挂在键盘组。
+    fn nav_group_item(
+        group: NavGroup,
+        items: Vec<(String, View)>,
+        names: &[String],
+        context: &mut ViewContext<Self>,
+    ) -> View {
+        let mut menu_items: Vec<MenuItem> = Vec::new();
+        if matches!(group, NavGroup::KeyboardModes) {
+            menu_items.push(MenuItem::item("add-mode", i18n::t("2630")));
+        }
+        if !names.is_empty() && !menu_items.is_empty() {
+            menu_items.push(MenuItem::separator("sep"));
+        }
+        // 每个模式一行「删除「X」」：扁平列出而不是塞进子菜单 ——
+        // 子菜单要多一次悬停，而这本就是个两次点击的操作。
+        for name in names {
+            menu_items.push(MenuItem::item(
+                name.clone(),
+                format!("{}「{}」", i18n::t("2633"), name),
+            ));
+        }
+        // 展开态：用户裁定「默认展开」。属性写回做 diff（值不变不重设）⇒ 首挂载
+        // 设 true 之后由原生控件自己维护，用户手动收起不会被后续重渲染打回
+        // （与 `is_pane_open` 的受控要求相反，这里**不能**做成受控属性）。
+        let view: View = NavigationViewItem::new()
+            .tag(group.tag())
+            .selects_on_invoked(false)
+            .is_expanded(true)
+            .slots([
+                SlotView::new(
+                    NavigationViewItemSlot::Icon,
+                    FontIcon::new().glyph("\u{E8B7}"),
+                ),
+                SlotView::new(
+                    NavigationViewItemSlot::Content,
+                    TextBlock::new().text(i18n::t(group.label_key())),
+                ),
+                SlotView::collection(NavigationViewItemSlot::MenuItems, items),
+            ])
+            // 右键菜单：P11 让 `MenuExt` 落到 `UIElement.ContextFlyout`，
+            // 所以这里挂的是**真右键**菜单（非 Button 的点击弹出）。
+            .menu(Menu::new(
+                menu_items,
+                context.callback(|label: String| Message::NavMenu(label)),
+            ));
+        view
     }
 }
 
@@ -714,7 +769,7 @@ mod tests {
         assert_eq!(nav[3].kind, PageKind::Keymap(5));
         assert!(nav[3].enabled && nav[4].enabled, "启用项标记为 enabled");
         assert!(!nav[5].enabled, "禁用模式仍在侧栏，但标记为未启用（灰显）");
-        assert_eq!(nav[5].group, Some(NavGroup::Modes));
+        assert_eq!(nav[5].group, Some(NavGroup::KeyboardModes));
     }
 
     #[test]
@@ -744,18 +799,58 @@ mod tests {
         assert_eq!(build_nav(&config.keymaps).len(), 3);
     }
 
-    /// 「模式」组的成员判定：**只看配置里的方案名**是否含「模式」。
+    /// 分组判定：鼠标触发键优先；否则按配置里的方案名是否含「模式」入键盘模式组。
     ///
-    /// 这是用户裁定的规则（不按 id 白名单）—— 所以 CapsLock 方案被改名为
-    /// 「CapsLock 模式」；若把它改回「CapsLock」，它会静默掉出分组。
+    /// 键盘模式仍按名字规则（不按 id 白名单）—— CapsLock 方案因此改名为
+    /// 「CapsLock 模式」；鼠标模式按 keymap.hotkey 判定，名字不含「模式」也能进组。
     #[test]
-    fn nav_group_rule_is_name_based() {
-        assert_eq!(nav_group_of("F 模式"), Some(NavGroup::Modes));
-        assert_eq!(nav_group_of("CapsLock 模式"), Some(NavGroup::Modes));
-        assert_eq!(nav_group_of("Tab 模式"), Some(NavGroup::Modes));
-        assert_eq!(nav_group_of("CapsLock"), None, "旧名字不含「模式」⇒ 不进组");
-        assert_eq!(nav_group_of("Command"), None);
-        assert_eq!(nav_group_of(""), None);
+    fn nav_group_rule_mouse_hotkey_first_then_name() {
+        assert_eq!(
+            nav_group_of(&keymap(5, "F 模式", "f", true)),
+            Some(NavGroup::KeyboardModes)
+        );
+        assert_eq!(
+            nav_group_of(&keymap(6, "CapsLock 模式", "*CapsLock", true)),
+            Some(NavGroup::KeyboardModes)
+        );
+        assert_eq!(
+            nav_group_of(&keymap(7, "Tab 模式", "Tab", true)),
+            Some(NavGroup::KeyboardModes)
+        );
+        assert_eq!(
+            nav_group_of(&keymap(8, "CapsLock", "f", true)),
+            None,
+            "旧名字不含「模式」⇒ 不进组"
+        );
+        assert_eq!(
+            nav_group_of(&keymap(9, "Command", "capslockAbbr", true)),
+            None
+        );
+        assert_eq!(nav_group_of(&keymap(10, "", "k", true)), None);
+        for hotkey in [
+            "RButton",
+            "XButton1",
+            "*XButton2",
+            "MButton",
+            "LButton",
+            "WheelUp",
+            "WheelDown",
+            "WheelLeft",
+            "WheelRight",
+            "!RButton",
+            "{RButton}",
+        ] {
+            assert_eq!(
+                nav_group_of(&keymap(16, "鼠标右键", hotkey, true)),
+                Some(NavGroup::MouseModes),
+                "{hotkey} 应归鼠标模式组"
+            );
+        }
+        assert_eq!(
+            nav_group_of(&keymap(17, "侧键 模式", "XButton1", true)),
+            Some(NavGroup::MouseModes),
+            "名字含「模式」但鼠标触发 ⇒ 鼠标模式组优先"
+        );
     }
 
     /// 组内项仍以扁平顺序留在 nav 里（page_index 依赖它），只是带上分组标记。
@@ -774,7 +869,7 @@ mod tests {
 
         let grouped: Vec<&str> = nav
             .iter()
-            .filter(|entry| entry.group == Some(NavGroup::Modes))
+            .filter(|entry| entry.group == Some(NavGroup::KeyboardModes))
             .map(|entry| entry.label.as_str())
             .collect();
         assert_eq!(
@@ -790,6 +885,42 @@ mod tests {
         );
         // 固定页与特殊方案留在顶层。
         assert_eq!(nav[0].group, None);
+        assert!(
+            nav.iter()
+                .any(|entry| entry.label == "Command" && entry.group.is_none())
+        );
+    }
+
+    /// 鼠标触发的方案（含禁用的）都进「鼠标模式」组；名字含「模式」的键盘方案留在「键盘模式」组。
+    #[test]
+    fn nav_marks_mouse_keymaps_for_mouse_group() {
+        let config = Config {
+            keymaps: vec![
+                keymap(5, "CapsLock 模式", "*CapsLock", true),
+                keymap(16, "鼠标右键", "RButton", false),
+                keymap(17, "鼠标侧键( Back )", "XButton1", true),
+                keymap(2, "Command", "capslockAbbr", true),
+            ],
+            ..Default::default()
+        };
+        let nav = build_nav(&config.keymaps);
+        let keyboard: Vec<&str> = nav
+            .iter()
+            .filter(|entry| entry.group == Some(NavGroup::KeyboardModes))
+            .map(|entry| entry.label.as_str())
+            .collect();
+        assert_eq!(keyboard, vec!["CapsLock 模式"]);
+        let mouse: Vec<&str> = nav
+            .iter()
+            .filter(|entry| entry.group == Some(NavGroup::MouseModes))
+            .map(|entry| entry.label.as_str())
+            .collect();
+        assert_eq!(mouse, vec!["鼠标右键", "鼠标侧键( Back )"]);
+        assert!(
+            nav.iter()
+                .any(|entry| entry.label == "鼠标右键" && !entry.enabled),
+            "禁用的鼠标模式仍留在鼠标模式组并灰显"
+        );
         assert!(
             nav.iter()
                 .any(|entry| entry.label == "Command" && entry.group.is_none())

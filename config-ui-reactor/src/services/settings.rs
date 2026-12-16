@@ -2,7 +2,7 @@
 //!
 //! 对照旧 `config-ui-avalonia/Views/SettingsPageView.axaml` + `SettingsPageViewModel.cs`
 //! （git `1f3dc9f~1`）逐分区复刻：键盘布局预设、开机自启命令映射、鼠标/滚轮字符串型数值、
-//! 命令框皮肤 18 字段表、命令框字重枚举、路径变量行编辑。
+//! 命令框皮肤 18 字段表、路径变量行编辑。
 //!
 //! 保存语义：除「开机自启」（计划任务命令 3/4 入队，随保存链路统一发送）外，
 //! 全部随保存链路（Ctrl+S 或页脚按钮 → `Message::Save` → `PUT /config` → 服务端重启引擎）。
@@ -287,29 +287,6 @@ pub fn validate_skin_field(field: &SkinField, value: &str) -> Option<String> {
     }
 }
 
-// ---------------------------------------------------------------- 命令框字体
-
-/// 字重档位（Go `CommandFontOption.Weight`："thin"/"light"/"regular"/"semibold"/"bold"）。
-pub const FONT_WEIGHTS: [&str; 5] = ["thin", "light", "regular", "semibold", "bold"];
-
-/// 字重档位 → 文案键（2526 极细 / 2549 细 / 2509 常规 / 2511 半粗 / 2516 粗体）。
-pub fn font_weight_label_key(weight: &str) -> &'static str {
-    match weight {
-        "thin" => "2526",
-        "light" => "2549",
-        "semibold" => "2511",
-        "bold" => "2516",
-        _ => "2509",
-    }
-}
-
-/// 「恢复默认」（2507）：清空自定义字体路径并回到常规字重（空 = 未自定义，用内置字体）。
-pub fn font_reset(config: &mut Config) {
-    config.options.command_font.source_path = String::new();
-    // 默认字重 = semibold（2026-09-21 口径订正：与用户实际在用档位一致）
-    config.options.command_font.weight = "semibold".to_string();
-}
-
 // ---------------------------------------------------------------- 路径变量
 
 /// 追加一个空行（返回新行下标）。
@@ -461,35 +438,6 @@ mod tests {
         assert_eq!(
             validate_skin_field(&number, "abc").as_deref(),
             Some("number")
-        );
-    }
-
-    #[test]
-    fn font_weights_cover_go_enum_with_labels() {
-        assert_eq!(
-            FONT_WEIGHTS,
-            ["thin", "light", "regular", "semibold", "bold"]
-        );
-        assert_eq!(font_weight_label_key("thin"), "2526");
-        assert_eq!(font_weight_label_key("light"), "2549");
-        assert_eq!(font_weight_label_key("regular"), "2509");
-        assert_eq!(font_weight_label_key("semibold"), "2511");
-        assert_eq!(font_weight_label_key("bold"), "2516");
-        // 未知档位回退「常规」
-        assert_eq!(font_weight_label_key("zzz"), "2509");
-    }
-
-    #[test]
-    fn font_reset_clears_customization() {
-        let mut config = Config::default();
-        config.options.command_font.source_path = "D:/fonts/mi.ttf".to_string();
-        config.options.command_font.weight = "bold".to_string();
-
-        font_reset(&mut config);
-        assert_eq!(config.options.command_font.source_path, "");
-        assert_eq!(
-            config.options.command_font.weight, "semibold",
-            "恢复默认字重 = semibold（2026-09-21 口径订正）"
         );
     }
 

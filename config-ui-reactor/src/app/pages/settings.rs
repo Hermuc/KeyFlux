@@ -39,7 +39,7 @@ impl Shell {
     /// 选项页（keymap id=4）：手风琴分区栈（原左列「快捷键方案」卡已于 2026-12-14 移除）。
     ///
     /// 分区顺序对齐旧 `SettingsPageView.axaml`：其他设置 / 程序分组 / 自定义热键 /
-    /// 鼠标参数 / 滚轮 / 键盘布局 / 触发延时 / 命令框皮肤 / 命令框字体 / 路径变量。
+    /// 鼠标参数 / 滚轮 / 键盘布局 / 触发延时 / 命令框皮肤 / 路径变量。
     pub(in crate::app) fn settings_page(&self, context: &mut ViewContext<Self>) -> View {
         if self.config.is_none() {
             return TextBlock::new().text("配置未加载").into();
@@ -98,10 +98,6 @@ impl Shell {
         sections.push((
             sections.len(),
             self.section(context, "skin", "741", Self::settings_section_skin),
-        ));
-        sections.push((
-            sections.len(),
-            self.section(context, "font", "2503", Self::settings_section_font),
         ));
         sections.push((
             sections.len(),
@@ -472,44 +468,6 @@ impl Shell {
             ));
         }
         StackPanel::new().keyed_children(rows)
-    }
-
-    /// 2503 命令框字体：路径+[浏览] / 字重+[恢复默认] 两行 (按钮在对应控件右侧)。
-    fn settings_section_font(&self, context: &mut ViewContext<Self>) -> View {
-        let (source, weight_index) = self
-            .config
-            .as_ref()
-            .map(|config| {
-                let index = settings::FONT_WEIGHTS
-                    .iter()
-                    .position(|weight| *weight == config.options.command_font.weight)
-                    .unwrap_or(2);
-                (config.options.command_font.source_path.clone(), index)
-            })
-            .unwrap_or_default();
-        let weights: Vec<String> = settings::FONT_WEIGHTS
-            .iter()
-            .map(|w| i18n::t(settings::font_weight_label_key(w)))
-            .collect();
-        StackPanel::new().children((
-            settings_view::text_field_end_button(
-                i18n::t("2504"),
-                &source,
-                context.callback(|value: String| Message::Opt(OptEdit::FontSource(value))),
-                i18n::t("2582"),
-                context.message(Message::FontBrowse),
-            ),
-            settings_view::combo_row_end_button(
-                i18n::t("2508"),
-                &weights,
-                weight_index,
-                context.callback(|value: Option<usize>| {
-                    Message::Opt(OptEdit::FontWeight(value.unwrap_or(2)))
-                }),
-                i18n::t("2507"),
-                context.message(Message::Opt(OptEdit::FontReset)),
-            ),
-        ))
     }
 
     /// 907 编辑路径变量：行编辑 + 新增（933）。

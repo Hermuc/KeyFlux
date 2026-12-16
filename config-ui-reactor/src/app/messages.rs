@@ -52,23 +52,79 @@ impl PageKind {
 /// 因此选中保持、页面分发与撤销记录都不受影响。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavGroup {
-    /// 「模式」组。
-    Modes,
+    /// 「键盘模式」组。
+    KeyboardModes,
+    /// 「鼠标模式」组（按触发热键为鼠标键判定）。
+    MouseModes,
 }
 
-/// 「模式」父项的 tag。**刻意不进** `Shell::nav` ⇒ `nav_to` 查不到它，
-/// 点父项不会切页（父项另设 `SelectsOnInvoked=false`，不产生选中事件）。
-pub const GROUP_MODES_TAG: &str = "group-modes";
+impl NavGroup {
+    /// 分组在固定数组中的下标（`app::nav_menu` 收集组员用）。
+    pub const fn index(self) -> usize {
+        match self {
+            NavGroup::KeyboardModes => 0,
+            NavGroup::MouseModes => 1,
+        }
+    }
 
-/// 「模式」父项标题的 i18n key。
-pub const GROUP_MODES_LABEL: &str = "2629";
+    /// 分组父项 tag。**刻意不进** `Shell::nav` ⇒ `nav_to` 查不到它，
+    /// 点父项不会切页（父项另设 `SelectsOnInvoked=false`，不产生选中事件）。
+    pub const fn tag(self) -> &'static str {
+        match self {
+            NavGroup::KeyboardModes => "group-keyboard-modes",
+            NavGroup::MouseModes => "group-mouse-modes",
+        }
+    }
 
-/// 方案归哪个分组：**按配置里的方案名**判定，名字含「模式」即入「模式」组。
+    /// 分组父项标题的 i18n key。
+    pub const fn label_key(self) -> &'static str {
+        match self {
+            NavGroup::KeyboardModes => "2629",
+            NavGroup::MouseModes => "2635",
+        }
+    }
+}
+
+/// 鼠标按键触发的热键判定：`keymap.hotkey` 可能带 `*` / 修饰符前缀或 `{}`，
+/// 取清理后的键名与鼠标 9 键比较（忽略大小写）。
 ///
-/// 用户裁定用统一名字规则而非 id 白名单 —— 新启用的模式方案自动进组，不必再改
-/// 代码；CapsLock 方案也因此改名为「CapsLock 模式」以满足该规则。
-pub fn nav_group_of(name: &str) -> Option<NavGroup> {
-    name.contains("模式").then_some(NavGroup::Modes)
+/// 仅用于侧栏分组；引擎的实际按键解析仍以 `kf-core` 为准。
+pub fn is_mouse_hotkey(hotkey: &str) -> bool {
+    const MOUSE_KEYS: [&str; 9] = [
+        "lbutton",
+        "rbutton",
+        "mbutton",
+        "xbutton1",
+        "xbutton2",
+        "wheelup",
+        "wheeldown",
+        "wheelleft",
+        "wheelright",
+    ];
+    let key: String = hotkey
+        .trim()
+        .trim_matches(|c| c == '{' || c == '}')
+        .trim_start_matches(|c: char| !c.is_ascii_alphanumeric())
+        .to_ascii_lowercase();
+    MOUSE_KEYS.contains(&key.as_str())
+}
+
+/// 方案归哪个分组：
+/// * 触发热键为鼠标键 → 「鼠标模式」组（优先于名字规则）；
+/// * 否则名字含「模式」→ 「键盘模式」组；
+/// * 其余不进组。
+///
+/// 键盘模式仍按名字规则而非 id 白名单（CapsLock 方案也因此改名为
+/// 「CapsLock 模式」）；鼠标模式按触发热键判定，所以「鼠标右键」「鼠标侧键」
+/// 等名字不含「模式」的旧方案也能自动进组。
+pub fn nav_group_of(keymap: &Keymap) -> Option<NavGroup> {
+    if is_mouse_hotkey(&keymap.hotkey) {
+        Some(NavGroup::MouseModes)
+    } else if keymap.name.contains("模式") {
+        Some(NavGroup::KeyboardModes)
+    } else {
+        None
+    }
 }
 
 /// 解析「删除模式「X」」菜单项回传的 label → 目标模式名。
@@ -85,8 +141,8 @@ pub fn parse_delete_label(label: &str) -> Option<String> {
 
 /// 归一化「模式」名称：空 → 默认名；不含「模式」→ 补后缀；与其它方案重名 → 追加序号。
 ///
-/// 「补后缀」不是装饰：分组判定只认名字（[`nav_group_of`]），少了这一步，
-/// 用户把新模式改名成 `foo` 保存后，它下一帧就会掉出「模式」分组。
+/// 「补后缀」不是装饰：键盘模式的分组判定只认名字（[`nav_group_of`]），少了这一步，
+/// 用户把新模式改名成 `foo` 保存后，它下一帧就会掉出「键盘模式」分组。
 pub fn unique_mode_name(keymaps: &[Keymap], raw: &str, exclude: Option<i32>) -> String {
     let mut base = raw.trim().to_string();
     if base.is_empty() {
@@ -128,7 +184,7 @@ pub struct NavEntry {
 
 /// 导航构建（复刻 `MainViewModel.BuildNav`）：
 /// 使用指南 + 选中动作 + 插件 + `id != 1` 的 keymap：
-/// **「模式」组成员无论启用与否都进导航**（禁用只在侧栏灰显，不消失），其余方案仍只收启用的。
+/// **「键盘模式」/「鼠标模式」组成员无论启用与否都进导航**（禁用只在侧栏灰显，不消失），其余方案仍只收启用的。
 ///
 /// `id == 1`（自定义热键）不入导航 —— 2026-09-08 起迁入设置页「其他设置」卡片。
 pub fn build_nav(keymaps: &[Keymap]) -> Vec<NavEntry> {
@@ -159,7 +215,7 @@ pub fn build_nav(keymaps: &[Keymap]) -> Vec<NavEntry> {
     for keymap in keymaps.iter().filter(|km| km.id != 1) {
         // 模式成员的启用态只影响灰显与引擎生成，不影响它在侧栏的存在：
         // 用户点开关是「禁用模式」，不是「删除模式」。其他方案沿用「未启用不显示」。
-        let is_mode = nav_group_of(&keymap.name).is_some();
+        let is_mode = nav_group_of(keymap).is_some();
         if !is_mode && !keymap.enable {
             continue;
         }
@@ -185,7 +241,7 @@ pub fn build_nav(keymaps: &[Keymap]) -> Vec<NavEntry> {
             tag: format!("keymap-{}", keymap.id),
             label,
             kind,
-            group: nav_group_of(&keymap.name),
+            group: nav_group_of(keymap),
             enabled: keymap.enable,
         });
     }
@@ -494,8 +550,6 @@ pub enum Message {
     StartupToggle(bool),
     /// 「触发延时」分区当前选中的方案（渲染态）。
     DelayScheme(usize),
-    /// 「命令框字体」浏览按钮（Win32 文件对话框，UI 线程同步弹出）。
-    FontBrowse,
     /// 「查看引擎日志」：用系统默认程序打开部署树的 `logs/engine_error.log`
     /// （错误可观测性闭环 —— 错误 Tip 已带日志路径，本入口让用户一键到达该文件）。
     OpenEngineLog,
@@ -558,9 +612,6 @@ pub enum OptEdit {
     LayoutPreset(&'static str),
     KeyboardLayoutSet(String),
     Skin(usize, String),
-    FontSource(String),
-    FontWeight(usize),
-    FontReset,
     PathVarName(usize, String),
     PathVarValue(usize, String),
     PathVarAdd,

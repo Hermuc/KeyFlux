@@ -1451,10 +1451,6 @@
     "zh": "选项",
     "en": "Options"
   },
-  "2582": {
-    "zh": "浏览",
-    "en": "Browse"
-  },
   "2583": {
     "zh": "选择文件",
     "en": "Choose a file"
@@ -1486,58 +1482,6 @@
   "2590": {
     "zh": "已选择「{0}」，该字体集合同时包含多个语言版本；命令框只会使用其中的第一个版本。",
     "en": "Selected \"{0}\". This font collection bundles several language variants; only the first one is used by the command box."
-  },
-  "2591": {
-    "zh": "字体已选定，重启命令框后生效。",
-    "en": "Font selected. Restart the command box to apply."
-  },
-  "2592": {
-    "zh": "无法读取该文件，可能已损坏或不是字体文件。",
-    "en": "Cannot read this file; it may be corrupted or not a font file."
-  },
-  "2503": {
-    "zh": "命令框字体",
-    "en": "Command box font"
-  },
-  "2504": {
-    "zh": "字体文件",
-    "en": "Font file"
-  },
-  "2505": {
-    "zh": "选择本地字体文件 (.ttf / .otf / .ttc)",
-    "en": "Choose a local font file (.ttf / .otf / .ttc)"
-  },
-  "2506": {
-    "zh": "未选择（沿用当前字体）",
-    "en": "Not set (keep the current font)"
-  },
-  "2507": {
-    "zh": "恢复默认",
-    "en": "Reset"
-  },
-  "2508": {
-    "zh": "字重",
-    "en": "Weight"
-  },
-  "2509": {
-    "zh": "常规",
-    "en": "Regular"
-  },
-  "2511": {
-    "zh": "半粗",
-    "en": "Semibold"
-  },
-  "2516": {
-    "zh": "粗体",
-    "en": "Bold"
-  },
-  "2526": {
-    "zh": "极细",
-    "en": "Thin"
-  },
-  "2549": {
-    "zh": "细",
-    "en": "Light"
   },
   "2593": {
     "zh": "亚克力毛玻璃效果",
@@ -1640,8 +1584,8 @@
     "en": "OK"
   },
   "2629": {
-    "zh": "模式",
-    "en": "Modes"
+    "zh": "键盘模式",
+    "en": "Keyboard modes"
   },
   "2630": {
     "zh": "新增模式",
@@ -1662,5 +1606,9 @@
   "2634": {
     "zh": "搜索插件（名称或描述）",
     "en": "Search plugins (name or description)"
+  },
+  "2635": {
+    "zh": "鼠标模式",
+    "en": "Mouse modes"
   }
 }

@@ -11,7 +11,7 @@
 //!
 //! 动机（2026-09-30 透明度重做）：此前「亚克力开关」的语义散落三处
 //! （`theme::set_acrylic` 进程级开关 / `WindowSpec::with_acrylic` /
-//! `navigation_glass_resources` 门控），背板材质选型与各层表面 alpha 互不关联。
+//! `navigation_resources` 门控），背板材质选型与各层表面 alpha 互不关联。
 //! 本模块把「开毛玻璃时整个窗口长什么样」收敛为一个 [`GlassPolicy`]：
 //! 背板材质 + 三层自绘表面 alpha + 导航窗格 alpha。各消费方只读策略；
 //! 后续任何调参（例如透明度滑条、参数化 `DesktopAcrylicController`）只改这里。
@@ -116,17 +116,27 @@ pub fn dilute(color: Color, alpha: u8) -> Color {
     }
 }
 
-/// 毛玻璃模式下给 NavigationView 的资源覆盖（WinUI 用**主题资源**而非属性控制
-/// NavigationView 背景，资源键名见 MS Learn《NavigationView / Pane Backgrounds》）：
-/// * `NavigationViewContentBackground` = 全透明 —— 官方文档明确不透明背景盖住材质；
-/// * `NavigationViewExpandedPaneBackground` / `...DefaultPaneBackground` =
-///   白色按 [`GlassPolicy::pane`] alpha（保留层次又高度透光）。
-pub fn navigation_glass_resources() -> ResourceOverrides {
-    let pane = Color::argb(current().pane, 0xFF, 0xFF, 0xFF);
-    ResourceOverrides::new()
-        .set("NavigationViewContentBackground", Color::transparent())
-        .set("NavigationViewExpandedPaneBackground", pane)
-        .set("NavigationViewDefaultPaneBackground", pane)
+/// 侧栏窗格在亚克力开启时的自绘底色（白色按 [`GlassPolicy::pane`] alpha，叠在系统 Acrylic 背板上）。
+pub fn pane_tint() -> Color {
+    Color::argb(GLASS.pane, 0xFF, 0xFF, 0xFF)
+}
+
+/// NavigationView 资源覆盖：
+/// * 常驻：把 NavigationView 自身两处窗格背景清为透明——WinUI 模板的
+///   `SplitView.CornerRadius` 会裁剪窗格背景并产生右下圆角，且该 Binding Source
+///   不受元素级 `OverlayCornerRadius` 资源覆盖影响；侧栏底色改由 `app::Shell::view`
+///   的自绘底栏承载（保留右上角 8，右下角直角）。
+/// * 毛玻璃开启时再叠加：`NavigationViewContentBackground` = 全透明（否则不透明
+///   内容底会盖住系统背板材质，见 MS Learn《NavigationView / Pane Backgrounds》）；
+///   关态保留默认内容背景。
+pub fn navigation_resources(acrylic: bool) -> ResourceOverrides {
+    let resources = ResourceOverrides::new()
+        .set("NavigationViewExpandedPaneBackground", Color::transparent())
+        .set("NavigationViewDefaultPaneBackground", Color::transparent());
+    if !acrylic {
+        return resources;
+    }
+    resources.set("NavigationViewContentBackground", Color::transparent())
 }
 
 #[cfg(test)]
@@ -159,6 +169,20 @@ mod tests {
             "卡片不透明度不得低于页面层，否则正文可读性无兜底"
         );
     };
+
+    /// 窗格背景常驻透明（侧栏改由自绘底栏），内容背景透明仅随毛玻璃开关启用。
+    #[test]
+    fn navigation_resources_make_pane_transparent() {
+        let pane_only = ResourceOverrides::new()
+            .set("NavigationViewExpandedPaneBackground", Color::transparent())
+            .set("NavigationViewDefaultPaneBackground", Color::transparent());
+        assert_eq!(navigation_resources(false), pane_only);
+        assert_eq!(
+            navigation_resources(true),
+            pane_only.set("NavigationViewContentBackground", Color::transparent())
+        );
+        assert_eq!(pane_tint(), Color::argb(GLASS.pane, 0xFF, 0xFF, 0xFF));
+    }
 
     /// 开关改变表面 alpha；该用例触碰进程级开关 ⇒ 全仓唯一触碰点
     /// （theme 的同名用例已并入此处，避免跨模块并行测试互踩全局量）。

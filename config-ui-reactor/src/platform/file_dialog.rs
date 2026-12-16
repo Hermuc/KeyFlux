@@ -66,7 +66,7 @@ fn wide_null(value: &str) -> Vec<u16> {
 /// （2026-10-07 审查报告 #7b 的标本案例：`app.rs` 因此长期被 grep 跳过，随后字节随代码
 /// 迁移到 `handlers/plugin.rs`）。把约定收在本模块，调用方只给标签与模式串即可。
 ///
-/// 与 `ZIP_FILTER` / `FONT_FILTER` 等常量同一编码；那些常量因需 `const` 而不能用 `format!`。
+/// 与 `ZIP_FILTER` 等常量同一编码；那些常量因需 `const` 而不能用 `format!`。
 pub fn single_filter(label: &str, patterns: &str) -> String {
     format!("{label}\0{patterns}\0\0")
 }
@@ -76,10 +76,6 @@ pub const ZIP_FILTER: &str = "插件包 (*.zip)\0*.zip\0所有文件 (*.*)\0*.*\
 
 /// 不限类型的过滤器串（插件设置项未声明 `filter` 时兜底）。
 pub const ALL_FILES_FILTER: &str = "所有文件 (*.*)\0*.*\0\0";
-
-/// 命令框字体过滤器串（`.ttf/.otf`）。
-pub const FONT_FILTER: &str =
-    "字体文件 (*.ttf;*.otf;*.ttc)\0*.ttf;*.otf;*.ttc\0所有文件 (*.*)\0*.*\0\0";
 
 #[cfg(test)]
 mod tests {

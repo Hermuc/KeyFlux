@@ -1,9 +1,8 @@
-//! misc —— `Shell::update` 的 杂项: 提示条 / 自定义热键 / 字体浏览 消息处理臂 (自 app.rs 逐字迁移, 2026-10-07)。
+//! misc —— `Shell::update` 的 杂项: 提示条 / 自定义热键消息处理臂 (自 app.rs 逐字迁移, 2026-10-07)。
 //!
 //! 2026-10-08 批 W3b：**纯臂逻辑**抽为本文件的 `fn`（测试经子模块直测），
 //! `handle_misc` 变薄壳。例外（不可脱离窗口测试，保持原样）：`Notice-Ok`
-//! （`schedule_notice_clear` 含 `spawn_background` + sleep）、`FontBrowse`
-//! （同步模态文件对话框）。
+//! （`schedule_notice_clear` 含 `spawn_background` + sleep）。
 
 use super::super::*;
 
@@ -29,18 +28,6 @@ impl Shell {
             // ------------------------------------------------------------- 选中动作页
             Message::CustomHotkeyEdit(row) => self.custom_hotkey_edit(row),
             Message::CustomHotkeyEditClose => self.custom_hotkey_edit_close(),
-            // ---------------------------------------------------------- 插件页
-            Message::FontBrowse => {
-                let selected = platform::file_dialog::pick_open_file(
-                    &i18n::t("2504"),
-                    platform::file_dialog::FONT_FILTER,
-                );
-                if let Some(path) = selected
-                    && let Some(config) = self.config.as_mut()
-                {
-                    config.options.command_font.source_path = path.to_string_lossy().into_owned();
-                }
-            }
             // ---------------------------------------------------------- 引擎可观测性
             Message::OpenEngineLog => self.open_engine_log(),
             _ => {}

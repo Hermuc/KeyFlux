@@ -349,10 +349,7 @@ impl Shell {
             | OptEdit::ScrollOnceLine(..)
             | OptEdit::LayoutPreset(..)
             | OptEdit::KeyboardLayoutSet(..) => self.apply_opt_mouse_layout(edit),
-            OptEdit::Skin(..)
-            | OptEdit::FontSource(..)
-            | OptEdit::FontWeight(..)
-            | OptEdit::FontReset => self.apply_opt_font_skin(edit),
+            OptEdit::Skin(..) => self.apply_opt_skin(edit),
             OptEdit::PathVarName(..)
             | OptEdit::PathVarValue(..)
             | OptEdit::PathVarAdd
@@ -517,25 +514,15 @@ impl Shell {
         }
     }
 
-    /// 选项编辑：命令框皮肤 / 字体。
-    fn apply_opt_font_skin(&mut self, edit: OptEdit) {
+    /// 选项编辑：命令框皮肤。
+    fn apply_opt_skin(&mut self, edit: OptEdit) {
         let Some(config) = self.config.as_mut() else {
             return;
         };
-        match edit {
-            OptEdit::Skin(index, value) => {
-                if let Some(field) = settings::SKIN_FIELDS.get(index) {
-                    settings::skin_set(&mut config.options.command_input_skin, field.key, &value);
-                }
-            }
-            OptEdit::FontSource(value) => config.options.command_font.source_path = value,
-            OptEdit::FontWeight(index) => {
-                if let Some(weight) = settings::FONT_WEIGHTS.get(index) {
-                    config.options.command_font.weight = (*weight).to_string();
-                }
-            }
-            OptEdit::FontReset => settings::font_reset(config),
-            _ => {}
+        if let OptEdit::Skin(index, value) = edit
+            && let Some(field) = settings::SKIN_FIELDS.get(index)
+        {
+            settings::skin_set(&mut config.options.command_input_skin, field.key, &value);
         }
     }
 
