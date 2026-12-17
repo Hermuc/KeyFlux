@@ -122,6 +122,10 @@ pub fn open_or_activate<E: OpenEnv>(
     args: Option<&str>,
     working_dir: Option<&str>,
 ) -> Result<OpenDecision, String> {
+    // 与设置面板 TypeID 1 的 target 同一口径：允许用户粘贴资源管理器
+    // 「复制文件地址」给出的带英文双引号路径。引号不是路径的一部分，
+    // 不剥的话 `.exe` 扩展名会带尾引号，`resolve_exe_name` 直接判成非程序目标。
+    let target = crate::programpath::strip_outer_quotes(target);
     let Some(exe) = env.resolve_exe_name(target) else {
         env.launch(target, args, working_dir)?;
         return Ok(OpenDecision::OpenedNonProgram);
@@ -331,5 +335,36 @@ mod tests {
         let _ = open_or_activate(&mut env, "x.exe", Some("/IM foo /F"), None);
         assert_eq!(env.launches[0].1.as_deref(), Some("/IM foo /F"));
         assert!(env.launches[0].2.is_none(), "没给工作目录时不该凭空造一个");
+    }
+
+    /// 带英文双引号的程序路径要先剥引号，再解析进程名与启动。
+    #[test]
+    fn quoted_program_target_is_unwrapped_before_resolve_and_launch() {
+        struct QuotedEnv;
+        impl OpenEnv for QuotedEnv {
+            fn resolve_exe_name(&self, target: &str) -> Option<String> {
+                assert_eq!(target, r"C:\Program Files\App\app.exe");
+                Some("app.exe".into())
+            }
+            fn process_exists(&self, _exe: &str) -> bool {
+                false
+            }
+            fn activate_by_process(&mut self, _exe: &str) -> bool {
+                false
+            }
+            fn launch(
+                &mut self,
+                target: &str,
+                _args: Option<&str>,
+                _working_dir: Option<&str>,
+            ) -> Result<(), String> {
+                assert_eq!(target, r"C:\Program Files\App\app.exe");
+                Ok(())
+            }
+        }
+        let mut env = QuotedEnv;
+        let d =
+            open_or_activate(&mut env, r#""C:\Program Files\App\app.exe""#, None, None).unwrap();
+        assert_eq!(d, OpenDecision::LaunchedBecauseNotRunning);
     }
 }

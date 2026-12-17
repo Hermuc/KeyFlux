@@ -127,6 +127,10 @@ impl RunEnv for RealRunEnv {
         run_as_admin: bool,
         hidden: bool,
     ) -> Result<(), String> {
+        // 设置面板允许 target 带外层英文双引号（`"D:\...\app.exe"`）。
+        // 先剥掉再补全与记日志，否则 `resolved.path != target` 会把「去引号」
+        // 误报成「程序路径补全」，日志与实际执行路径不一致。
+        let target = kf_core::programpath::strip_outer_quotes(target);
         if self.dry_run {
             println!(
                 "    [dry-run] run {target} {args:?} workdir={workdir:?} admin={run_as_admin} hidden={hidden}"

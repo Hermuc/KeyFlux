@@ -622,6 +622,9 @@ pub fn force_foreground(hwnd: windows::Win32::Foundation::HWND) -> bool {
 /// 🔴 这是**启发式**：`.lnk` 文件里才有真实目标，解析它需要 COM。
 /// 当前只处理「target 本身就是 exe」和「已知中文名映射」两种，其余返回 None。
 pub fn infer_process_name(target: &str) -> Option<String> {
+    // 设置面板的 target 允许带英文双引号（`"D:\...\app.exe"`）；
+    // 直接取文件名会把尾引号算进去，导致 `.exe` 判定失败。
+    let target = kf_core::programpath::strip_outer_quotes(target);
     let name = target.rsplit(['/', '\\']).next().unwrap_or(target);
     if name.to_lowercase().ends_with(".exe") {
         return Some(name.to_string());
@@ -964,6 +967,11 @@ pub fn shell_execute_full(
     use windows::Win32::UI::Shell::ShellExecuteW;
     use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
 
+    // `ShellExecuteW` 的 `lpFile` 是**文件路径本身**，不是命令行 —— 带外层
+    // 引号会被当成文件名的一部分而找不到文件。设置面板输入框允许粘贴
+    // `"D:\...\app.exe"`，选中动作 `open_path` 也会传 `quote_if_space` 包过
+    // 引号的路径，所以在唯一出口统一剥掉，避免每个调用方各自处理。
+    let target = kf_core::programpath::strip_outer_quotes(target);
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
     }
@@ -2972,6 +2980,9 @@ impl Executor for WinExecutor {
         use windows::Win32::UI::Shell::ShellExecuteW;
         use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
+        // 与 `shell_execute_full` 同一口径：`ShellExecuteW` 的 `lpFile` 是
+        // 路径本身而非命令行，带外层引号会被当成文件名的一部分。
+        let target = kf_core::programpath::strip_outer_quotes(target);
         if self.dry_run {
             println!("    [dry-run] run target={target:?} args={args:?}");
             return Ok(());
@@ -4036,6 +4047,48 @@ mod tests {
         assert_ne!(SwitchOutcome::Minimized, SwitchOutcome::Failed);
         assert_ne!(SwitchOutcome::Activated, SwitchOutcome::Minimized);
         assert_eq!(SwitchOutcome::Activated, SwitchOutcome::Activated);
+    }
+
+    /// `ShellExecuteW` 的 `lpFile` 不是命令行：带外层引号的路径必须在
+    /// 唯一出口剥掉，否则系统把引号算进文件名而找不到目标。
+    /// 这里用必然失败的不存在路径验证：错误信息里的目标应是不带引号的。
+    #[test]
+    fn shell_execute_full_unwraps_outer_quotes_from_target() {
+        let err = shell_execute_full(
+            r#""Z:\__kf_no_such_dir__\missing.exe""#,
+            None,
+            "",
+            false,
+            true,
+        )
+        .expect_err("不存在的路径必须失败");
+        assert!(
+            err.contains(r"Z:\__kf_no_such_dir__\missing.exe"),
+            "错误信息应包含干净路径，实际: {err}"
+        );
+        assert!(
+            !err.contains(r#""Z:"#),
+            "错误信息不应保留外层引号，实际: {err}"
+        );
+    }
+
+    /// 带英文双引号的 target 也要能推出进程名 —— 设置面板允许粘贴
+    /// `"D:\...\etalien.exe"` 这种形态；不剥引号时尾引号混进进程名，
+    /// `.exe` 判断失败，已开着的窗口会被再启动一个实例。
+    #[test]
+    fn infer_process_name_unwraps_quoted_target() {
+        assert_eq!(
+            infer_process_name(r#""D:\InstalledApps\xyz\ETAlien Booster\etalien.exe""#),
+            Some("etalien.exe".to_string())
+        );
+        assert_eq!(
+            infer_process_name(r#""shortcuts\微信.lnk""#),
+            Some("Weixin.exe".to_string())
+        );
+        assert_eq!(
+            infer_process_name(r"D:\a\notepad.exe"),
+            Some("notepad.exe".to_string())
+        );
     }
 
     /// 🔴 `force_foreground` 必须**回读确认**，不能假定成功。

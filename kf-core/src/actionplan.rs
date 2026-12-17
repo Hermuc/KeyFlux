@@ -275,7 +275,12 @@ impl ActionPlan {
                     .target
                     .as_deref()
                     .ok_or(PlanError::MissingField("target"))?;
-                let target = resolve_field(raw, host).map_err(PlanError::EvalFailed)?;
+                let evaluated = resolve_field(raw, host).map_err(PlanError::EvalFailed)?;
+                // 设置面板的「当窗口不存在时要启动的」允许输入带英文双引号
+                // 包裹的地址（`"D:\...\app.exe"`）：先剥掉外层引号再进入
+                // 识别与执行链，否则 `infer_process_name` 与 `ShellExecuteW`
+                // 会把引号算进文件名。
+                let target = crate::programpath::strip_outer_quotes(&evaluated).to_string();
                 // 🔴 有些「TypeID 1」其实是在借 `AutoHotkey64.exe` 跑一个内置脚本。
                 //    那类动作本质是内建能力，转成 `BuiltinCode` 才能让 AHK 退场。
                 //
@@ -609,6 +614,37 @@ mod tests {
                 assert_eq!(target, r"D:\install\FoxitReader.exe");
                 assert_eq!(win_match.exe.as_deref(), Some("FoxitReader.exe"));
             }
+            other => panic!("期望 ActivateOrRun，得到 {other:?}"),
+        }
+    }
+
+    /// 设置面板允许在 target 里输入带英文双引号包裹的地址（资源管理器
+    /// 「复制文件地址」的形态）。解析计划时必须剥掉外层引号，否则后续
+    /// 进程名推断与 ShellExecute 都会把引号算进文件名。
+    #[test]
+    fn type1_quoted_target_is_unwrapped() {
+        let h = TestHost::new();
+        let mut a = act(1, None);
+        a.target = Some(r#""D:\InstalledApps\xyz\ETAlien Booster\etalien.exe""#.into());
+        let p = ActionPlan::from_legacy(&a, &h).unwrap();
+        match p {
+            ActionPlan::ActivateOrRun { target, .. } => {
+                assert_eq!(target, r"D:\InstalledApps\xyz\ETAlien Booster\etalien.exe");
+            }
+            other => panic!("期望 ActivateOrRun，得到 {other:?}"),
+        }
+    }
+
+    /// 带引号的占位符模板在解析期剥掉外层引号，展开期仍由
+    /// `quote_if_space` 按需加引号 —— 两个阶段的职责不混。
+    #[test]
+    fn type1_quoted_template_target_is_unwrapped() {
+        let h = TestHost::new();
+        let mut a = act(1, None);
+        a.target = Some("\"{selected}\"".into());
+        let p = ActionPlan::from_legacy(&a, &h).unwrap();
+        match p {
+            ActionPlan::ActivateOrRun { target, .. } => assert_eq!(target, "{selected}"),
             other => panic!("期望 ActivateOrRun，得到 {other:?}"),
         }
     }

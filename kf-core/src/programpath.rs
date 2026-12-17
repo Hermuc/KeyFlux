@@ -113,6 +113,36 @@ pub trait PathResolver {
     fn app_path(&self, name: &str) -> Option<String>;
 }
 
+/// 去掉程序目标外层成对的英文引号（单引号或双引号，并修剪首尾空白）。
+///
+/// # 为什么需要
+///
+/// 设置面板的「当窗口不存在时要启动的」输入框允许用户直接粘贴
+/// `"D:\Program Files\app.exe"` —— 资源管理器「复制文件地址」给的正是这种
+/// 带英文双引号的形式。引号是命令行分隔符，不是路径的一部分：
+/// 不剥掉的话，`is_file` / `infer_process_name` 会把引号算进文件名，
+/// `ShellExecuteW(lpFile)` 也会拿带引号的串去查文件而失败。
+///
+/// # 边界
+///
+/// - 仅当（trim 后）首尾是同一种英文引号（`"` 或 `'`）且内部不含该引号时
+///   剥除；不配对、含多段引号（`"a" "b"`）或内部有同名引号（`'D:\O'Brien\x.exe'`）
+///   原样保留，避免把命令行串或带引号的合法文件名误当包裹；
+/// - 不处理内部引号（Windows 文件名本身不允许 `"`）；
+/// - 普通路径只做 trim，原样返回。
+pub fn strip_outer_quotes(target: &str) -> &str {
+    let trimmed = target.trim();
+    for quote in ['"', '\''] {
+        if trimmed.len() >= 2 && trimmed.starts_with(quote) && trimmed.ends_with(quote) {
+            let inner = &trimmed[1..trimmed.len() - 1];
+            if !inner.contains(quote) {
+                return inner.trim();
+            }
+        }
+    }
+    trimmed
+}
+
 /// 判断 target 是否带协议前缀（`shell:`、`ms-settings:`、`steam://`）。
 ///
 /// # 为什么要排除单字母盘符
@@ -172,6 +202,10 @@ pub fn is_absolute_path(target: &str) -> bool {
 /// **不存在的绝对路径** 结果不同 —— 第 1 级拼出来的必然是垃圾路径（检查失败），
 /// 第 2 级也失败，最后走 PATH 与 App Paths。照抄顺序才能保证同样的兜底。
 pub fn resolve_with<R: PathResolver + ?Sized>(target: &str, r: &R) -> ResolvedPath {
+    // 目标可能来自设置面板输入框：用户会把资源管理器「复制文件地址」
+    // 得到的带英文双引号形式粘贴进来（`"D:\...\app.exe"`）。引号不是路径的
+    // 一部分，这里统一剥掉，后续四级补全与返回的 path 都基于干净路径。
+    let target = strip_outer_quotes(target);
     // 空 target：无从补全，原样返回（调用方会因空串失败，这是 AHK 的行为）。
     if target.is_empty() {
         return ResolvedPath {
@@ -446,6 +480,96 @@ mod tests {
         let got = resolve_with("", &r);
         assert_eq!(got.source, ProgramSource::Unresolved);
         assert_eq!(got.path, "");
+    }
+
+    // ---- 外层英文引号（设置面板输入框兼容）
+
+    #[test]
+    fn strip_outer_quotes_handles_quoted_and_plain_targets() {
+        assert_eq!(strip_outer_quotes(r#""D:\a b\app.exe""#), r"D:\a b\app.exe");
+        assert_eq!(strip_outer_quotes(r"D:\a b\app.exe"), r"D:\a b\app.exe");
+        assert_eq!(
+            strip_outer_quotes(r#"  "D:\a b\app.exe"  "#),
+            r"D:\a b\app.exe"
+        );
+        // 不配对的引号原样保留
+        assert_eq!(strip_outer_quotes(r#""D:\a\app.exe"#), r#""D:\a\app.exe"#);
+        assert_eq!(strip_outer_quotes(r#"D:\a\app.exe""#), r#"D:\a\app.exe""#);
+        assert_eq!(strip_outer_quotes(""), "");
+        assert_eq!(strip_outer_quotes("\""), "\"");
+        assert_eq!(strip_outer_quotes("\"\""), "");
+        // 单引号包裹同样剥除
+        assert_eq!(strip_outer_quotes("'D:\\a b\\app.exe'"), r"D:\a b\app.exe");
+        // 内部有同名单引号（合法文件名）不剥，避免歧义
+        assert_eq!(
+            strip_outer_quotes("'D:\\O'Brien\\app.exe'"),
+            "'D:\\O'Brien\\app.exe'"
+        );
+        // 混用引号不剥
+        assert_eq!(strip_outer_quotes(r#""D:\a\app.exe'"#), r#""D:\a\app.exe'"#);
+        // 多段引号不是单个地址，原样保留（避免破坏命令行串）
+        assert_eq!(
+            strip_outer_quotes(r#""D:\a.exe" "D:\b.exe""#),
+            r#""D:\a.exe" "D:\b.exe""#
+        );
+        assert_eq!(
+            strip_outer_quotes(r#""https://example.com/a b""#),
+            "https://example.com/a b"
+        );
+    }
+
+    /// 带引号的绝对路径（含空格）要能命中第 2 级并返回干净路径。
+    #[test]
+    fn quoted_absolute_target_resolves_without_quotes() {
+        let r = Fake::new(r"D:\cwd").with_file(r"D:\InstalledApps\xyz\ETAlien Booster\etalien.exe");
+        let got = resolve_with(r#""D:\InstalledApps\xyz\ETAlien Booster\etalien.exe""#, &r);
+        assert_eq!(got.source, ProgramSource::Absolute);
+        assert_eq!(
+            got.path,
+            r"D:\InstalledApps\xyz\ETAlien Booster\etalien.exe"
+        );
+    }
+
+    /// 带引号的相对路径仍走第 1 级（工作目录）。
+    #[test]
+    fn quoted_relative_target_resolves_in_workdir() {
+        let r = Fake::new(r"D:\PortableApps\KeyFlux-compiled")
+            .with_file(r"D:\PortableApps\KeyFlux-compiled\shortcuts\QQ.lnk");
+        let got = resolve_with(r#""shortcuts\QQ.lnk""#, &r);
+        assert_eq!(got.source, ProgramSource::WorkDir);
+        assert_eq!(
+            got.path,
+            r"D:\PortableApps\KeyFlux-compiled\shortcuts\QQ.lnk"
+        );
+    }
+
+    /// 带引号的裸文件名仍走第 3 级（PATH）。
+    #[test]
+    fn quoted_bare_name_resolves_through_path_env() {
+        let r = Fake::new(r"D:\cwd")
+            .with_path_dir(r"C:\Windows\System32")
+            .with_file(r"C:\Windows\System32\wt.exe");
+        let got = resolve_with(r#""wt.exe""#, &r);
+        assert_eq!(got.source, ProgramSource::PathEnv);
+        assert_eq!(got.path, r"C:\Windows\System32\wt.exe");
+    }
+
+    /// 带引号的协议目标原样通过（不把引号带进最终路径）。
+    #[test]
+    fn quoted_uri_scheme_passes_through_without_quotes() {
+        let r = Fake::new(r"D:\cwd");
+        let got = resolve_with(r#""steam://rungameid/431960""#, &r);
+        assert_eq!(got.source, ProgramSource::Absolute);
+        assert_eq!(got.path, "steam://rungameid/431960");
+    }
+
+    /// 带引号但四级都未命中时，Unresolved 返回的 path 也不该带引号。
+    #[test]
+    fn quoted_missing_target_returns_clean_path() {
+        let r = Fake::new(r"D:\cwd");
+        let got = resolve_with(r#""D:\nope\missing.exe""#, &r);
+        assert_eq!(got.source, ProgramSource::Unresolved);
+        assert_eq!(got.path, r"D:\nope\missing.exe");
     }
 
     /// 工作目录末尾带分隔符时不产生双分隔符。
