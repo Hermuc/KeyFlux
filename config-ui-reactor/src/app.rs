@@ -608,7 +608,7 @@ impl Shell {
             let item: View = NavigationViewItem::new().tag(entry.tag.clone()).slots([
                 SlotView::new(
                     NavigationViewItemSlot::Icon,
-                    FontIcon::new().glyph(entry.kind.glyph()),
+                    FontIcon::new().glyph(entry.glyph()),
                 ),
                 SlotView::new(NavigationViewItemSlot::Content, content),
             ]);

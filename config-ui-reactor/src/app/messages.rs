@@ -182,6 +182,19 @@ pub struct NavEntry {
     pub(super) enabled: bool,
 }
 
+impl NavEntry {
+    /// 侧栏条目图标：鼠标模式组用 Mouse（`E962`），其余沿用页面种类字形。
+    ///
+    /// 子项 `kind` 仍是 `Keymap(id)`，只有分组信息能区分键盘/鼠标模式；
+    /// `PageKind::glyph` 的契约测试不受影响。
+    pub(super) fn glyph(&self) -> &'static str {
+        match self.group {
+            Some(NavGroup::MouseModes) => "\u{E962}", // Mouse（鼠标模式）
+            _ => self.kind.glyph(),
+        }
+    }
+}
+
 /// 导航构建（复刻 `MainViewModel.BuildNav`）：
 /// 使用指南 + 选中动作 + 插件 + `id != 1` 的 keymap：
 /// **「键盘模式」/「鼠标模式」组成员无论启用与否都进导航**（禁用只在侧栏灰显，不消失），其余方案仍只收启用的。
@@ -661,6 +674,35 @@ mod tests {
         assert_eq!(Settings.glyph(), "\u{E713}"); // Setting（选项）
         assert_eq!(Abbr(2).glyph(), "\u{E8C1}"); // Link（缩写）
         assert_eq!(Keymap(5).glyph(), "\u{E765}"); // Keyboard（按键矩阵）
+    }
+
+    /// 鼠标模式组成员用 Mouse 字形（E962），键盘模式组与其它页仍用页面种类字形。
+    #[test]
+    fn nav_entry_glyph_uses_mouse_icon_for_mouse_modes() {
+        let mouse = NavEntry {
+            tag: "keymap-16".to_string(),
+            label: "鼠标右键".to_string(),
+            kind: PageKind::Keymap(16),
+            group: Some(NavGroup::MouseModes),
+            enabled: true,
+        };
+        let keyboard = NavEntry {
+            tag: "keymap-5".to_string(),
+            label: "CapsLock 模式".to_string(),
+            kind: PageKind::Keymap(5),
+            group: Some(NavGroup::KeyboardModes),
+            enabled: true,
+        };
+        let plain = NavEntry {
+            tag: "keymap-9".to_string(),
+            label: "其它".to_string(),
+            kind: PageKind::Keymap(9),
+            group: None,
+            enabled: true,
+        };
+        assert_eq!(mouse.glyph(), "\u{E962}"); // Mouse
+        assert_eq!(keyboard.glyph(), "\u{E765}"); // Keyboard
+        assert_eq!(plain.glyph(), "\u{E765}");
     }
 
     /// 标题契约：静态页走 i18n（非空）；键位/缩写页标题为空（标题由页内热键名提供）。
