@@ -165,7 +165,7 @@ mod win_impl {
     use windows::Win32::UI::WindowsAndMessaging::{
         HHOOK, MSG, PM_REMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
         WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
-        WM_SYSKEYUP, WM_XBUTTONDOWN,
+        WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
     };
 
     /// 🔴 拦截判定器。钩子回调里同步访问，所以必须是全局的。
@@ -337,7 +337,9 @@ mod win_impl {
             if super::winexec::is_injecting() {
                 return CallNextHookEx(None, ncode, wparam, lparam);
             }
-            let data = hook_key(lparam);
+            let Some(data) = hook_key(lparam) else {
+                return CallNextHookEx(None, ncode, wparam, lparam);
+            };
             // 🔴 第二道回环防护：`keybd_event` 异步入队，`InjectGuard` 早在本
             //    函数之前就 Drop 了。补发的键到这里时 `is_injecting()` 已是 false，
             //    单靠上面那道拦不住 ⇒ 补发的 f 被当成真实按键 ⇒ 再走 delay
@@ -351,7 +353,9 @@ mod win_impl {
             let is_up = matches!(wparam.0 as u32, WM_KEYUP | WM_SYSKEYUP);
             if down || is_up {
                 let vk = data.vk_code as u16;
-                let at = data.time as u64;
+                // 统一使用 64 位单调时钟：KBDLLHOOKSTRUCT.time 是 32 位消息时间，
+                // 系统运行约 49.7 天回绕后会与 GetTickCount64 失配。
+                let at = win_impl::now_ms();
                 // 🔴 维护按键状态位图：这是 `is_key_down` 的唯一数据源。
                 //    钩子回调一定收到每个键的 Down/Up，比系统查询可靠 ——
                 //    见 `is_key_down` 的文档（`GetAsyncKeyState` 实测恒为 false）。
@@ -661,14 +665,23 @@ mod win_impl {
                         // 当前**根本不会执行**（`HotkeyGuard::allows` 在无守卫时直接返回）。
                         let win = hosts::current_window();
                         let mods = current_mods();
-                        let Some((d, hold)) = GATE.with(|gate| {
+                        let Some((d, tick, hold)) = GATE.with(|gate| {
                             let d = gate.decide_with_window(ev, mods, win.as_ref());
-                            let _ = gate.on_tick(win_impl::now_ms());
+                            let tick = gate.on_tick(win_impl::now_ms());
                             let hold = if !down { gate.note_up(vk, at) } else { None };
-                            (d, hold)
+                            (d, tick, hold)
                         }) else {
                             return CallNextHookEx(None, ncode, wparam, lparam);
                         };
+                        // on_tick 也可能产生 SwallowAndReplay：必须像主循环的
+                        // gate_on_tick 一样补发，否则被吞的引导键会永久丢失。
+                        if let Some(vk) = tick.replay_vk() {
+                            if d.replay_vk() != Some(vk) {
+                                if let Some(q) = REPLAY.get() {
+                                    let _ = q.send(vk);
+                                }
+                            }
+                        }
 
                         // ── 推进 delay 窗口（**必须在 decide 之后**）
                         //
@@ -932,24 +945,29 @@ mod win_impl {
         }
     }
 
+    /// 当前 Alt 是否按下（读取钩子维护的 64 位位图，跨线程安全）。
+    pub fn is_alt_down() -> bool {
+        is_key_down(0xA4) || is_key_down(0xA5) || is_key_down(VK_MENU.0)
+    }
+
     /// 低级鼠标钩子回调。
     ///
     /// 🔴 与键盘钩子同一套铁律：绝不阻塞、绝不 panic、未命中必须放行。
     ///
     /// 只处理**按下**：AHK 的 `MouseKeymap` 里鼠标绑定都在按下时触发。
     extern "system" fn ms_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if ncode >= 0 && super::winexec::is_injecting() {
+            return CallNextHookEx(None, ncode, wparam, lparam);
+        }
+        let mouse = if ncode >= 0 { hook_mouse(lparam) } else { None };
         if ncode >= 0 && INTERCEPT.load(Ordering::Relaxed) {
-            if super::winexec::is_injecting() {
-                return CallNextHookEx(None, ncode, wparam, lparam);
-            }
             let button = match wparam.0 as u32 {
                 WM_LBUTTONDOWN => Some(kf_core::gate::MouseButton::Left),
                 WM_RBUTTONDOWN => Some(kf_core::gate::MouseButton::Right),
                 WM_MBUTTONDOWN => Some(kf_core::gate::MouseButton::Middle),
                 WM_XBUTTONDOWN => {
                     // MSLLHOOKSTRUCT.mouseData 高字 = XBUTTON1(1)/XBUTTON2(2)
-                    let data = hook_mouse(lparam);
-                    let which = (data.mouse_data >> 16) & 0xFFFF;
+                    let which = mouse.map(|m| (m.mouse_data >> 16) & 0xFFFF).unwrap_or(0);
                     Some(if which == 1 {
                         kf_core::gate::MouseButton::X1
                     } else {
@@ -959,30 +977,41 @@ mod win_impl {
                 _ => None,
             };
             if let Some(b) = button {
-                if let Some(d) = GATE.with(|gate| gate.decide_mouse(b, current_mods())) {
-                    if d.blocks() {
-                        if let Some(action) = d.action_id() {
-                            if let Some(q) = ACTIONS.get() {
-                                let _ = q.send(action.to_string());
+                if !super::winexec::take_if_injected(vk_of(b)) {
+                    if let Some(d) = GATE.with(|gate| gate.decide_mouse(b, current_mods())) {
+                        if d.blocks() {
+                            if let Some(action) = d.action_id() {
+                                if let Some(q) = ACTIONS.get() {
+                                    let _ = q.send(action.to_string());
+                                }
                             }
+                            // 长按跟踪：按下启动会话，主循环负责推进
+                            if let Some(h) = MOUSE_DOWN.get() {
+                                let _ = h.send((vk_of(b), d.action_id().map(|s| s.to_string())));
+                            }
+                            return LRESULT(1);
                         }
-                        // 长按跟踪：按下启动会话，主循环负责推进
-                        if let Some(h) = MOUSE_DOWN.get() {
-                            let _ = h.send((vk_of(b), d.action_id().map(|s| s.to_string())));
-                        }
-                        return LRESULT(1);
                     }
                 }
             }
         }
         // 抬起事件：结束长按（必须在 INTERCEPT 判断之外，否则松开收不到）
         if ncode >= 0 {
-            if let Some(b) = match wparam.0 as u32 {
+            let btn = match wparam.0 as u32 {
                 WM_LBUTTONUP => Some(kf_core::gate::MouseButton::Left),
                 WM_RBUTTONUP => Some(kf_core::gate::MouseButton::Right),
                 WM_MBUTTONUP => Some(kf_core::gate::MouseButton::Middle),
+                WM_XBUTTONUP => {
+                    let which = mouse.map(|m| (m.mouse_data >> 16) & 0xFFFF).unwrap_or(0);
+                    Some(if which == 1 {
+                        kf_core::gate::MouseButton::X1
+                    } else {
+                        kf_core::gate::MouseButton::X2
+                    })
+                }
                 _ => None,
-            } {
+            };
+            if let Some(b) = btn {
                 if let Some(h) = MOUSE_DOWN.get() {
                     let _ = h.send((vk_of(b), None));
                 }

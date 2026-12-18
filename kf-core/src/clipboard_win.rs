@@ -131,6 +131,11 @@ mod win {
     }
 
     pub fn restore(snap: &ClipboardSnapshot) -> Option<RestoreReport> {
+        // 没有任何可写格式时不要先清空原剪贴板（否则全是 GDI 格式的快照会把
+        // 用户内容永久清空）；返回 None 让调用方知道无法还原。
+        if snap.formats.iter().all(|f| f.data.is_none()) && !snap.formats.is_empty() {
+            return None;
+        }
         if !open_with_retry() {
             return None;
         }

@@ -279,7 +279,10 @@ extern "system" fn proc_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESU
         return CallNextHookEx(None, code, wparam, lparam);
     }
 
-    let vk = api_hook_key(lparam).vk_code;
+    let Some(data) = api_hook_key(lparam) else {
+        return CallNextHookEx(None, code, wparam, lparam);
+    };
+    let vk = data.vk_code;
 
     // Ctrl+数字 → 直接选中
     let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000 != 0;

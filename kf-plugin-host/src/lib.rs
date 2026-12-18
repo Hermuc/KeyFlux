@@ -5,11 +5,11 @@
 //! 这里刻意不依赖 kf-engine：宿主通过 HostApi trait 与引擎能力解耦。
 
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::io::{BufRead, BufReader, Write};
+use std::process::{Child, Command, Stdio};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
@@ -87,6 +87,11 @@ impl HostApi for NoopHostApi {
     }
 }
 
+fn send_buf(tx: &Sender<Vec<u8>>, buf: Vec<u8>) -> Result<(), HostError> {
+    tx.send(buf)
+        .map_err(|_| HostError::Io("plugin stdin closed".to_string()))
+}
+
 impl PluginSpec {
     pub fn new(id: impl Into<String>, exe: impl Into<std::path::PathBuf>) -> Self {
         Self {
@@ -101,7 +106,7 @@ impl PluginSpec {
 
 struct PluginProcess {
     child: Child,
-    stdin: ChildStdin,
+    stdin_tx: Sender<Vec<u8>>,
     stdout_rx: Receiver<String>,
     next_id: u64,
     timeout: Duration,
@@ -165,7 +170,9 @@ impl PluginProcess {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+            // CREATE_NO_WINDOW | CREATE_SUSPENDED：先挂起创建，入 Job 后再恢复，
+            // 防止插件在 AssignProcessToJobObject 之前创建逃逸的子进程。
+            command.creation_flags(0x0800_0000 | 0x0000_0004);
         }
         let mut child = match command.spawn() {
             Ok(child) => child,
@@ -185,6 +192,12 @@ impl PluginProcess {
                 let _ = kf_win::api::CloseHandle(job);
                 return Err(HostError::Spawn(format!("AssignProcessToJobObject: {e}")));
             }
+            if let Err(e) = kf_win::api::resume_process_threads(child.id()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = kf_win::api::CloseHandle(job);
+                return Err(HostError::Spawn(format!("ResumeThread: {e}")));
+            }
         }
 
         let stdin = child
@@ -201,6 +214,16 @@ impl PluginProcess {
             .ok_or_else(|| HostError::Spawn("stderr unavailable".to_string()))?;
 
         let (tx, rx): (Sender<String>, Receiver<String>) = mpsc::channel();
+        // 独立写线程：插件不读 stdin 时写管道会阻塞；请求线程必须仍能按 deadline 超时返回。
+        let (stdin_tx, stdin_rx) = mpsc::channel::<Vec<u8>>();
+        std::thread::spawn(move || {
+            let mut stdin = stdin;
+            while let Ok(bytes) = stdin_rx.recv() {
+                if stdin.write_all(&bytes).is_err() || stdin.flush().is_err() {
+                    break;
+                }
+            }
+        });
         let stderr_plugin_id = spec.id.clone();
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -221,7 +244,7 @@ impl PluginProcess {
 
         Ok(Self {
             child,
-            stdin,
+            stdin_tx,
             stdout_rx: rx,
             next_id: 1,
             timeout: spec.timeout,
@@ -237,12 +260,19 @@ impl PluginProcess {
         let id = format!("{}", self.next_id);
         self.next_id += 1;
         let req = RpcRequest::new(id.clone(), method, params);
-        write_frame(&mut self.stdin, &req).map_err(|e| HostError::Io(e.to_string()))?;
+        let deadline = Instant::now() + self.timeout;
+        let mut payload = Vec::new();
+        write_frame(&mut payload, &req).map_err(|e| HostError::Io(e.to_string()))?;
+        send_buf(&self.stdin_tx, payload)?;
 
         loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(HostError::Timeout(format!("timeout waiting {method}")));
+            }
             let line = self
                 .stdout_rx
-                .recv_timeout(self.timeout)
+                .recv_timeout(remaining)
                 .map_err(|_| HostError::Timeout(format!("timeout waiting {method}")))?;
             let value: Value = serde_json::from_str(&line)
                 .map_err(|e| HostError::Protocol(format!("invalid json: {e}")))?;
@@ -266,8 +296,9 @@ impl PluginProcess {
                     }
                     Err(error) => RpcResponse::error(req.id, -32004, error.to_string()),
                 };
-                write_frame(&mut self.stdin, &response)
-                    .map_err(|e| HostError::Io(e.to_string()))?;
+                let mut payload = Vec::new();
+                write_frame(&mut payload, &response).map_err(|e| HostError::Io(e.to_string()))?;
+                send_buf(&self.stdin_tx, payload)?;
                 continue;
             }
             let resp: RpcResponse = serde_json::from_value(value)

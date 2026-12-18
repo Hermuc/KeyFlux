@@ -7,6 +7,7 @@ use windows::Win32::Media::Audio::{HWAVEOUT, MIDI_WAVE_OPEN_TYPE, WAVEFORMATEX, 
 struct Api {
     wave_out_open: fn(Option<&mut HWAVEOUT>, u32, &WAVEFORMATEX, MIDI_WAVE_OPEN_TYPE) -> u32,
     wave_out_prepare_header: fn(HWAVEOUT, &mut WAVEHDR, u32) -> u32,
+    wave_out_reset: fn(HWAVEOUT) -> u32,
     wave_out_write: fn(HWAVEOUT, &mut WAVEHDR, u32) -> u32,
     wave_out_unprepare_header: fn(HWAVEOUT, &mut WAVEHDR, u32) -> u32,
     wave_out_close: fn(HWAVEOUT) -> u32,
@@ -14,7 +15,8 @@ struct Api {
 
 static API: LazyLock<Api> = LazyLock::new(|| unsafe {
     use windows::Win32::Media::Audio::{
-        waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutUnprepareHeader, waveOutWrite,
+        waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader,
+        waveOutWrite,
     };
     Api {
         wave_out_open: |dev, device_id, wfx, flags| {
@@ -30,6 +32,7 @@ static API: LazyLock<Api> = LazyLock::new(|| unsafe {
         wave_out_prepare_header: |hwo, hdr, size| {
             waveOutPrepareHeader(hwo, hdr as *mut WAVEHDR, size)
         },
+        wave_out_reset: |hwo| waveOutReset(hwo),
         wave_out_write: |hwo, hdr, size| waveOutWrite(hwo, hdr as *mut WAVEHDR, size),
         wave_out_unprepare_header: |hwo, hdr, size| {
             waveOutUnprepareHeader(hwo, hdr as *mut WAVEHDR, size)
@@ -57,6 +60,10 @@ pub fn waveOutWrite(hwo: HWAVEOUT, pwh: &mut WAVEHDR, cbwh: u32) -> u32 {
 
 pub fn waveOutUnprepareHeader(hwo: HWAVEOUT, pwh: &mut WAVEHDR, cbwh: u32) -> u32 {
     (API.wave_out_unprepare_header)(hwo, pwh, cbwh)
+}
+
+pub fn waveOutReset(hwo: HWAVEOUT) -> u32 {
+    (API.wave_out_reset)(hwo)
 }
 
 pub fn waveOutClose(hwo: HWAVEOUT) -> u32 {

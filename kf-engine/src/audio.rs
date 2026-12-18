@@ -74,23 +74,49 @@ pub fn enumerate_sessions() -> Result<Vec<SessionInfo>, String> {
     Ok(out)
 }
 
+fn locate_com_session(
+    sessions: &windows::Win32::Media::Audio::IAudioSessionEnumerator,
+    count: i32,
+    target: &SessionInfo,
+) -> Result<i32, String> {
+    use kf_win::api::{
+        audio_cast_control2, audio_get_process_id, audio_get_session, audio_get_session_identifier,
+    };
+    for i in 0..count {
+        let Ok(ctrl) = audio_get_session(sessions, i) else {
+            continue;
+        };
+        let Ok(ctrl2) = audio_cast_control2(&ctrl) else {
+            continue;
+        };
+        let id = audio_get_session_identifier(&ctrl2).unwrap_or_default();
+        let pid = audio_get_process_id(&ctrl2).unwrap_or(0);
+        if (!target.id.is_empty() && id == target.id) || (target.id.is_empty() && pid == target.pid)
+        {
+            return Ok(i);
+        }
+    }
+    Err(format!("音频会话已消失: pid {}", target.pid))
+}
+
 /// 切换指定进程的静音状态。返回切换后的状态。
 pub fn toggle_mute_for_pid(pid: u32) -> Result<bool, String> {
     use kf_win::api::{
         audio_activate_session_manager, audio_cast_volume_from_control, audio_get_default_endpoint,
-        audio_get_session, audio_get_session_enumerator, audio_set_mute,
+        audio_get_session, audio_get_session_count, audio_get_session_enumerator, audio_set_mute,
         co_create_mm_device_enumerator, CoInitializeEx,
     };
     use windows::Win32::System::Com::COINIT_MULTITHREADED;
 
     let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
 
-    // 先枚举找到目标会话的索引
+    // 先枚举找到目标会话
     let list = enumerate_sessions()?;
     let Some(idx) = find_session(&list, pid) else {
         return Err(format!("进程 {pid} 没有音频会话"));
     };
-    let current = list[idx].muted;
+    let target_info = list[idx].clone();
+    let current = target_info.muted;
     let (target, _) = kf_core::audiosession::toggle_mute(current);
 
     let enumerator =
@@ -100,10 +126,11 @@ pub fn toggle_mute_for_pid(pid: u32) -> Result<bool, String> {
     let manager = audio_activate_session_manager(&device).map_err(|e| format!("Activate: {e}"))?;
     let sessions =
         audio_get_session_enumerator(&manager).map_err(|e| format!("GetSessionEnumerator: {e}"))?;
+    let count = audio_get_session_count(&sessions).map_err(|e| format!("GetCount: {e}"))?;
 
-    // 用与 enumerate 相同的顺序定位（同一时刻快照，顺序稳定）
-    let ctrl =
-        audio_get_session(&sessions, idx as i32).map_err(|e| format!("GetSession({idx}): {e}"))?;
+    // 二次枚举后按会话标识重新定位，不能复用旧索引（期间会话可能增减）。
+    let idx = locate_com_session(&sessions, count, &target_info)?;
+    let ctrl = audio_get_session(&sessions, idx).map_err(|e| format!("GetSession({idx}): {e}"))?;
     let vol = audio_cast_volume_from_control(&ctrl)
         .map_err(|e| format!("cast(ISimpleAudioVolume): {e}"))?;
     audio_set_mute(&vol, target).map_err(|e| format!("SetMute: {e}"))?;
@@ -111,22 +138,8 @@ pub fn toggle_mute_for_pid(pid: u32) -> Result<bool, String> {
     Ok(target)
 }
 
-/// 设置指定会话索引的音量（0.0..=1.0）。
-///
-/// # 为什么按**索引**而不是按 pid
-///
-/// 面板持有的是 `enumerate_sessions()` 的快照索引。用索引可以直接复用
-/// 调用方已经枚举好的顺序，不必二次 `find_session` —— 那会在会话数变化时
-/// 定位到别的会话。
-///
-/// 代价是：索引必须来自**同一次**枚举。面板每次重绘都重枚举，
-/// 所以索引始终是新鲜的。
-///
-/// # 索引越界
-///
-/// 返回 `Err` 而不是静默忽略：那说明面板状态与系统状态脱节，
-/// 静默会让用户拖了滑块却没反应。
-pub fn set_session_volume(index: usize, volume: f32) -> Result<(), String> {
+/// 按会话标识（pid + COM session id）设置音量，避免二次枚举索引漂移。
+pub fn set_session_volume(target: &SessionInfo, volume: f32) -> Result<(), String> {
     use kf_win::api::{
         audio_activate_session_manager, audio_cast_volume_from_control, audio_get_default_endpoint,
         audio_get_session, audio_get_session_count, audio_get_session_enumerator,
@@ -145,22 +158,17 @@ pub fn set_session_volume(index: usize, volume: f32) -> Result<(), String> {
     let sessions =
         audio_get_session_enumerator(&manager).map_err(|e| format!("GetSessionEnumerator: {e}"))?;
     let count = audio_get_session_count(&sessions).map_err(|e| format!("GetCount: {e}"))?;
-    if (index as i32) >= count {
-        return Err(format!("会话索引 {index} 越界（当前 {count} 个）"));
-    }
-    let ctrl = audio_get_session(&sessions, index as i32)
-        .map_err(|e| format!("GetSession({index}): {e}"))?;
+    let index = locate_com_session(&sessions, count, target)?;
+    let ctrl =
+        audio_get_session(&sessions, index).map_err(|e| format!("GetSession({index}): {e}"))?;
     let vol = audio_cast_volume_from_control(&ctrl)
         .map_err(|e| format!("cast(ISimpleAudioVolume): {e}"))?;
     audio_set_master_volume(&vol, v).map_err(|e| format!("SetMasterVolume: {e}"))?;
     Ok(())
 }
 
-/// 设置指定会话索引的静音状态。
-///
-/// 与 [`toggle_mute_for_pid`] 的区别：这个按**索引**定位，供面板用；
-/// 那个按 pid 定位，供「静音当前应用」热键用。
-pub fn set_session_mute(index: usize, muted: bool) -> Result<(), String> {
+/// 按会话标识设置静音状态，供面板用。
+pub fn set_session_mute(target: &SessionInfo, muted: bool) -> Result<(), String> {
     use kf_win::api::{
         audio_activate_session_manager, audio_cast_volume_from_control, audio_get_default_endpoint,
         audio_get_session, audio_get_session_count, audio_get_session_enumerator, audio_set_mute,
@@ -178,11 +186,9 @@ pub fn set_session_mute(index: usize, muted: bool) -> Result<(), String> {
     let sessions =
         audio_get_session_enumerator(&manager).map_err(|e| format!("GetSessionEnumerator: {e}"))?;
     let count = audio_get_session_count(&sessions).map_err(|e| format!("GetCount: {e}"))?;
-    if (index as i32) >= count {
-        return Err(format!("会话索引 {index} 越界（当前 {count} 个）"));
-    }
-    let ctrl = audio_get_session(&sessions, index as i32)
-        .map_err(|e| format!("GetSession({index}): {e}"))?;
+    let index = locate_com_session(&sessions, count, target)?;
+    let ctrl =
+        audio_get_session(&sessions, index).map_err(|e| format!("GetSession({index}): {e}"))?;
     let vol = audio_cast_volume_from_control(&ctrl)
         .map_err(|e| format!("cast(ISimpleAudioVolume): {e}"))?;
     audio_set_mute(&vol, muted).map_err(|e| format!("SetMute: {e}"))?;

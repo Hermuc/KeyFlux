@@ -416,7 +416,10 @@ fn paint(hwnd: HWND, st: &mut PanelState) {
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_PAINT => {
-            kf_win::state::with(hwnd, |st: &mut PanelState| paint(hwnd, st));
+            if kf_win::state::with(hwnd, |st: &mut PanelState| paint(hwnd, st)).is_none() {
+                // 状态缺失或重入借用失败：交默认过程完成更新区校验，避免 WM_PAINT 死循环。
+                return DefWindowProcW(hwnd, msg, wparam, lparam);
+            }
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
@@ -615,7 +618,7 @@ pub fn show(panel: Panel) {
         let mut msg = MSG::default();
         loop {
             let r = GetMessageW(&mut msg, None, 0, 0);
-            if !r.as_bool() {
+            if r.0 <= 0 {
                 kf_log::try_log_owned(
                     kf_log::Level::Info,
                     module_path!(),

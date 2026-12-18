@@ -89,8 +89,9 @@ mod imp {
         BLACK_BRUSH, DEFAULT_GUI_FONT, HBRUSH, PAINTSTRUCT, TRANSPARENT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-        WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+        CS_DBLCLKS, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, WM_DESTROY, WM_LBUTTONDBLCLK,
+        WM_LBUTTONDOWN, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_POPUP,
     };
 
     /// 窗口类名。必须唯一，撞名会让 `RegisterClassW` 失败。
@@ -128,6 +129,7 @@ mod imp {
         let hinst = GetModuleHandleW(None).unwrap_or_default();
 
         let wc = WNDCLASSW {
+            style: CS_DBLCLKS,
             lpfnWndProc: Some(wndproc),
             hInstance: hinst.into(),
             lpszClassName: CLASS,
@@ -229,18 +231,20 @@ mod imp {
         for row in 0..MAX_ROWS {
             let g = slider_geom(row);
             if g.hit(x, y) {
-                // 索引与 `paint` 用同一个排序 ⇒ 行的序号就是会话索引。
+                // 面板按 `order_for_panel` 排序绘制；COM 写入仍按原始索引。
                 if toggle_mute {
                     // 先读当前静音状态再取反 —— 面板不缓存状态，
                     // 缓存会在用户用系统混音器改过之后变成陈旧值。
                     if let Ok(list) = super::super::audio::enumerate_sessions() {
                         if let Some(s) = kf_core::audiosession::order_for_panel(&list).get(row) {
-                            let _ = super::super::audio::set_session_mute(row, !s.muted);
+                            let _ = super::super::audio::set_session_mute(s, !s.muted);
                         }
                     }
-                } else {
-                    let v = kf_core::audiosession::quantize_volume(g.volume_at(x));
-                    let _ = super::super::audio::set_session_volume(row, v);
+                } else if let Ok(list) = super::super::audio::enumerate_sessions() {
+                    if let Some(s) = kf_core::audiosession::order_for_panel(&list).get(row) {
+                        let v = kf_core::audiosession::quantize_volume(g.volume_at(x));
+                        let _ = super::super::audio::set_session_volume(s, v);
+                    }
                 }
                 invalidate();
                 return;

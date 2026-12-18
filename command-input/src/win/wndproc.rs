@@ -1,8 +1,7 @@
 //! 唯一 Win32→core 翻译层 (design C §2.7 `wndproc`)。
 //!
 //! 分派表 = 协议速查表 (spec.md:162-172) 的逐行翻译, 仅下列分支:
-//!   WM_CREATE / 0x401 / 0x402 / 0x403 / WM_CHAR / WM_PAINT / WM_DESTROY
-//!   (+ WM_NCCREATE 锚点写入, 内部细节无消息契约, R3 注)
+//!   0x401 / 0x402 / 0x403 / WM_CHAR / WM_PAINT / WM_DESTROY
 //!   (+ 2026-10-04 结果列表面板: 0x406 WM_COPYDATA / 0x407 / 0x408 / 鼠标三消息)。
 //!
 //! ⚠ R19 阴性面 (原版契约): 原版对 WM_GETTEXT / WM_SETTEXT / WM_IME_* 等一律
@@ -20,16 +19,16 @@
 //!   后端区域重建 (区域是窗口坐标, 变高后必须重建, 否则新增的下半部分被旧区域裁掉)。
 
 use kf_win::api::{
-    bind_window_state, copy_data, create_struct_lp, with_window_user_data, write_utf16_raw,
-    DefWindowProcW, GetCursorPos, GetKeyState, GetSystemMetrics, PeekMessageW, PostQuitMessage,
-    ScreenToClient, SetFocus, SetWindowPos,
+    copy_data, in_send_message, with_window_user_data, write_utf16_raw, DefWindowProcW,
+    GetCursorPos, GetKeyState, GetSystemMetrics, PeekMessageW, PostQuitMessage, ScreenToClient,
+    SetFocus, SetWindowPos,
 };
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT;
 use windows::Win32::UI::WindowsAndMessaging::{
     HWND_TOPMOST, MSG, PEEK_MESSAGE_REMOVE_TYPE, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
-    SWP_NOACTIVATE, SW_HIDE, WM_CREATE, WM_DESTROY, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCCREATE, WM_PAINT,
+    SWP_NOACTIVATE, SW_HIDE, WM_CLOSE, WM_DESTROY, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_PAINT,
 };
 
 use crate::config;
@@ -49,7 +48,7 @@ pub struct Shell {
     pub skin: Skin,
     /// 会话状态 (文本 + 可见性 + 淡出时长 + 结果列表, R22)
     pub state: AppState,
-    /// DPI (R12: WM_CREATE 一次定案; dpi.0 = dpiX, dpi.1 = dpiY)
+    /// DPI (R12: on_create 一次定案; dpi.0 = dpiX, dpi.1 = dpiY)
     pub dpi: (f64, f64),
     /// **基准**窗口几何存值 (R12: 0x401 显示用创建期存值 X/Y, 不重算; 高 = 无列表态)
     pub geom: FrameGeom,
@@ -107,8 +106,8 @@ fn shift_is_down() -> bool {
     GetKeyState(VK_SHIFT.0 as i32) < 0
 }
 
-/// WM_CREATE: R11 几何一次定案 (R12: 之后不再查询); 列表可视行数按屏幕收敛。
-fn on_create(hwnd: HWND, shell: &mut Shell) -> Result<(), String> {
+/// 窗口创建后初始化: R11 几何一次定案 (R12: 之后不再查询); 列表可视行数按屏幕收敛。
+pub(crate) fn on_create(hwnd: HWND, shell: &mut Shell) -> Result<(), String> {
     let (dx, dy) = dpi::monitor_dpi(hwnd)
         .map_err(|hr| format!("GetDpiForMonitor failed (HRESULT {hr:#X})"))?;
     let sw = GetSystemMetrics(SM_CXSCREEN);
@@ -383,6 +382,9 @@ fn activate_for_search(hwnd: HWND) -> LRESULT {
 
 /// 读回通道: 文本缓冲按 UTF-16 写入调用方缓冲 (系统跨进程编组), 返回拷贝码元数 (不含 NUL)。
 fn copy_text_out(shell: &Shell, cap: usize, lparam: LPARAM) -> usize {
+    if lparam.0 == 0 || cap == 0 {
+        return 0;
+    }
     let units = shell.state.text.units();
     write_utf16_raw(lparam.0 as *mut u16, cap, units)
 }
@@ -429,6 +431,11 @@ fn on_results_data(
 /// WM_COPYDATA 分流: dwData = 'KFC1' → 0x40C 查询桥; 其余交 0x406 流程
 /// (内部再验 'KFR2', 不符即拒收)。
 fn on_copydata(shell: &mut Shell, hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    // WM_COPYDATA 的 lParam 只有经 SendMessage 才由系统编组；PostMessage
+    // 投递的是发送方进程里的裸指针，直接解引用会崩溃。
+    if !in_send_message() {
+        return LRESULT(0);
+    }
     let Some(cds) = copy_data(lparam, results::MAX_PAYLOAD_BYTES) else {
         return LRESULT(0);
     };
@@ -573,22 +580,13 @@ pub(crate) extern "system" fn wndproc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // WM_NCCREATE: 对象指针存入 GWLP_USERDATA (R3 注「自选等价机制」; 若未来提供
-    // §K 读回通道 R32, 此锚点即该通道强制形态)
-    if msg == WM_NCCREATE {
-        if let Some(params) = create_struct_lp(lparam) {
-            bind_window_state(hwnd, params);
-        }
-        return DefWindowProcW(hwnd, msg, wparam, lparam); // 必须继续默认流程完成创建
+    // WM_CLOSE 不能进入状态借用：DefWindowProcW 会同步 DestroyWindow 并重入
+    // WM_DESTROY；若此时仍持有 &mut Shell，重入会拿不到状态而漏掉退出流程。
+    if msg == WM_CLOSE {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
 
     with_window_user_data(hwnd, |shell: &mut Shell| match msg {
-        WM_CREATE => match on_create(hwnd, shell) {
-            Ok(()) => LRESULT(0),
-            // R11 失败路径: 弹错误详情后进程立即终止, 绝不以错误几何继续运行
-            Err(e) => error::fatal(file!(), line!(), &e, 0),
-        },
-
         // ---- 引擎消息协议 (R7 常量绝对值) ----
         // R14: 0x401 = show 音效 → 清空 → 收起列表 → 预绘+重绘 → SetWindowPos 显示
         config::APP_SHOW => dispatch_event(shell, hwnd, AppEvent::ShowClear),
@@ -627,7 +625,15 @@ pub(crate) extern "system" fn wndproc(
         // ---- 2026-10-04 协议扩展 (Rust 版自有; 中文检索读回/激活/组合态) ----
         config::APP_SEARCH_ACTIVATE => activate_for_search(hwnd),
         config::APP_SEARCH_STATE => LRESULT(shell.composing as isize),
-        config::WM_GETTEXT_VAL => LRESULT(copy_text_out(shell, wparam.0, lparam) as isize),
+        config::WM_GETTEXT_VAL => {
+            // 只接受 SendMessage 编组的读回消息；PostMessage 的 lParam 是
+            // 未编组指针，写入会触发访问冲突。
+            if in_send_message() {
+                LRESULT(copy_text_out(shell, wparam.0, lparam) as isize)
+            } else {
+                LRESULT(0)
+            }
+        }
         config::WM_GETTEXTLENGTH_VAL => LRESULT(shell.state.text.len() as isize),
         config::WM_IME_START => {
             shell.composing = true;

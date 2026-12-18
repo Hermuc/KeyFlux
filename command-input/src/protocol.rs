@@ -115,7 +115,7 @@ pub struct AppState {
 
 impl AppState {
     /// R22: 启动态 = 空串、隐藏、无结果列表、无徽标。
-    /// 可视行数上限先取兜底值, WM_CREATE 拿到屏幕尺寸后经
+    /// 可视行数上限先取兜底值, on_create 拿到屏幕尺寸后经
     /// `results.set_visible_max` 收敛 (见 win::wndproc::on_create)。
     pub fn new(fade_duration_secs: f64) -> Self {
         Self {

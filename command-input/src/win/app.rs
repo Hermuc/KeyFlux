@@ -90,9 +90,9 @@ pub fn run() -> i32 {
     let shell = Box::new(Shell {
         state: AppState::new(skin.hide_animation_duration), // R26: hideAnimationDuration → R15
         skin,
-        dpi: (config::DIP_BASE_DPI, config::DIP_BASE_DPI), // WM_CREATE 定案 (R11/R12)
+        dpi: (config::DIP_BASE_DPI, config::DIP_BASE_DPI), // on_create 定案 (R11/R12)
         geom: Default::default(),
-        cur_h: 0, // WM_CREATE 定案 (= geom.h; 有结果列表时 = geom.h + list_extra)
+        cur_h: 0, // on_create 定案 (= geom.h; 有结果列表时 = geom.h + list_extra)
         backend: Box::new(backend),
         sound: Box::new(sound),
         inited: false,
@@ -131,7 +131,7 @@ pub fn run() -> i32 {
     }
 
     // ⑧ R4: CreateWindowExW —— WS_POPUP; ex = TOPMOST|NOACTIVATE|后端位;
-    //    标题 = " "; CW_USEDEFAULT×4 (创建后 WM_CREATE 一次定位, R11); 初始隐藏
+    //    标题 = " "; CW_USEDEFAULT×4 (创建后 on_create 一次定位, R11); 初始隐藏
     let title = wide(config::WINDOW_TITLE);
     let ex_style = WINDOW_EX_STYLE(config::WS_EX_BASE | shell.backend.ex_style_additions());
     let hwnd = CreateWindowExW(
@@ -146,21 +146,20 @@ pub fn run() -> i32 {
         None,
         None,
         Some(HINSTANCE(hmodule.0)),
-        Some(&*shell as *const Shell as *const core::ffi::c_void), // → WM_NCCREATE 锚点
+        None,
     );
-    if hwnd.is_err() {
-        error::fatal(
-            file!(),
-            line!(),
-            &format!(
-                "CreateWindowExW failed: {:?}",
-                hwnd.as_ref().err().map(|e| e.to_string())
-            ),
-            0,
-        );
+    let hwnd = match hwnd {
+        Ok(h) => h,
+        Err(e) => error::fatal(file!(), line!(), &format!("CreateWindowExW failed: {e}"), 0),
+    };
+    // 先完成窗口初始化，再把所有权交给模块级状态槽；避免创建期窗口过程
+    // 重入时与本地 `&mut Shell` 形成别名。
+    let mut shell = shell;
+    if let Err(e) = crate::win::wndproc::on_create(hwnd, &mut shell) {
+        error::fatal(file!(), line!(), &e, 0);
     }
-    // shell 有意泄漏: 指针已存入 GWLP_USERDATA, 与窗口同生命周期 (进程常驻, R1)
-    std::mem::forget(shell);
+    let shell_ptr = Box::into_raw(shell);
+    kf_win::api::bind_window_state(hwnd, shell_ptr as *mut core::ffi::c_void);
 
     // ⑨ R1: GetMessageW → TranslateMessage → DispatchMessageW 常驻循环;
     //     TranslateMessage 必须 (物理键盘 / IME 文本全靠它转 WM_CHAR, R19);

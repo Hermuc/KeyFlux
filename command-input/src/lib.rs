@@ -25,7 +25,7 @@
 //! 行为规格: `D:\PortableApps\cmdinput-re\spec.md` (R1-R37; 24 must)。
 //! 选定设计: 方案 C (模块化优先: RenderBackend trait + GDI 首版落地 + DComp 渐进补齐),
 //! 见 `D:\PortableApps\cmdinput-re\design-C.md`; §K 读回通道 (R32-R36) 本轮不实现,
-//! 扩展点 = wndproc 的 WM_NCCREATE 锚点与 textbuf 容量语义。
+//! 扩展点 = wndproc 的状态绑定（窗口创建后由 app 绑定）与 textbuf 容量语义。
 
 pub mod badge;
 pub mod compose;

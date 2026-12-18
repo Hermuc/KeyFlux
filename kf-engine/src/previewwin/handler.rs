@@ -78,7 +78,14 @@ fn parse_guid(s: &str) -> Option<GUID> {
     // 期望形如 {3A84F9C2-6164-485C-A7D9-4B27F8AC009E}
     let t = s.trim().trim_start_matches('{').trim_end_matches('}');
     let parts: Vec<&str> = t.split('-').collect();
-    if parts.len() != 5 {
+    if parts.len() != 5
+        || !t.is_ascii()
+        || parts[0].len() != 8
+        || parts[1].len() != 4
+        || parts[2].len() != 4
+        || parts[3].len() != 4
+        || parts[4].len() != 12
+    {
         return None;
     }
     let d1 = u32::from_str_radix(parts[0], 16).ok()?;
@@ -195,6 +202,9 @@ mod tests {
     fn rejects_malformed_guid() {
         assert!(parse_guid("not-a-guid").is_none());
         assert!(parse_guid("{1234}").is_none());
+        assert!(parse_guid("{1-2-3-4-5}").is_none());
+        assert!(parse_guid("{3A84F9C2-6164-485C-ä7D9-4B27F8AC009E}").is_none());
+        assert!(parse_guid("{3A84F9C2-6164-485C-A7D9-4B27F8AC009E0}").is_none());
     }
 
     /// 本机实测：.pdf 有处理器；.txt 没有（文本由引擎自绘）。

@@ -23,19 +23,22 @@ mod win {
     use crate::inject::InjectGuard;
     use crate::selection_get::{SelectionError, SelectionOutcome};
 
-    /// 清空剪贴板。
-    fn clear() {
+    /// 清空剪贴板；返回是否成功（失败时旧内容仍在，不能继续取选区）。
+    fn clear() -> bool {
         use kf_win::api::{CloseClipboard, EmptyClipboard, OpenClipboard};
         if OpenClipboard(None).is_ok() {
-            let _ = EmptyClipboard();
+            let ok = EmptyClipboard().is_ok();
             let _ = CloseClipboard();
+            ok
+        } else {
+            false
         }
     }
 
     /// 发 Ctrl+C 到前台窗口。
     ///
     /// 🔴 全程持有 `InjectGuard`，否则 KeyFlux 自己的钩子会收到这四个事件。
-    fn send_copy() {
+    fn send_copy() -> bool {
         use kf_win::api::SendInput;
         use windows::Win32::UI::Input::KeyboardAndMouse::{
             INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_C,
@@ -75,13 +78,25 @@ mod win {
         ];
 
         let _guard = InjectGuard::enter();
-        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        let sent = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        if sent as usize != inputs.len() {
+            return false;
+        }
+        // keybd_event/SendInput 是异步入队：记录全部被注入键，供钩子跳过。
+        crate::inject::note_injected(0x11);
+        crate::inject::note_injected(0x43);
+        true
     }
 
     /// 完整的「获取选中内容」。
     ///
     /// 这是 `kf-core` 对外暴露的最终入口，内部用真实平台调用。
     pub fn get_selection() -> Result<SelectionOutcome, SelectionError> {
+        // 选区抓取会清空/恢复全局剪贴板，并发执行会互相破坏内容，直接串行化。
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let Ok(_guard) = LOCK.try_lock() else {
+            return Err(SelectionError::ClipboardBusy);
+        };
         let (selection, restore) = crate::selection_get::get_selection(
             clipboard_win::snapshot,
             clear,

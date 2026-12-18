@@ -123,8 +123,8 @@ pub fn get_selection<S, C, K, P, R>(
 ) -> Result<(Selection, Option<RestoreReport>), SelectionError>
 where
     S: FnOnce() -> Option<ClipboardSnapshot>,
-    C: FnOnce(),
-    K: FnOnce(),
+    C: FnOnce() -> bool,
+    K: FnOnce() -> bool,
     P: FnMut() -> Option<ClipboardSnapshot>,
     R: FnOnce(&ClipboardSnapshot) -> Option<RestoreReport>,
 {
@@ -132,10 +132,19 @@ where
     let Some(saved) = snapshot() else {
         return Err(SelectionError::ClipboardBusy);
     };
+    // 快照里全是无法复制的格式（例如 GIF/BITMAP）：不覆盖用户剪贴板。
+    if !saved.is_empty() && saved.saved_count() == 0 {
+        return Err(SelectionError::UnsupportedFormat);
+    }
 
     // 2. 清空 + 发 Ctrl+C
-    clear();
-    send_copy();
+    if !clear() {
+        return Err(SelectionError::ClipboardBusy);
+    }
+    if !send_copy() {
+        let _ = restore(&saved);
+        return Err(SelectionError::NoContent);
+    }
 
     // 3. 轮询等待内容出现
     let found = poll_until(|| {
@@ -531,8 +540,8 @@ mod tests {
         let restored = std::cell::Cell::new(false);
         let r = get_selection(
             || Some(ClipboardSnapshot::default()),
-            || {},
-            || {},
+            || true,
+            || true,
             // poll 永远返回空 → 一定走超时，不碰真实剪贴板
             || Some(ClipboardSnapshot::default()),
             |_| {
@@ -563,12 +572,66 @@ mod tests {
     }
 
     #[test]
+    fn clear_failure_aborts_without_copying_or_restore() {
+        let restored = std::cell::Cell::new(false);
+        let r = get_selection(
+            || Some(snap(&[(13, utf16("旧内容"))])),
+            || false,
+            || panic!("清空失败时不应发 Ctrl+C"),
+            || panic!("清空失败时不应轮询"),
+            |_| {
+                restored.set(true);
+                None
+            },
+        );
+        assert_eq!(r, Err(SelectionError::ClipboardBusy));
+        assert!(!restored.get());
+    }
+
+    #[test]
+    fn send_copy_failure_restores_clipboard() {
+        let restored = std::cell::Cell::new(false);
+        let r = get_selection(
+            || Some(snap(&[(13, utf16("旧内容"))])),
+            || true,
+            || false,
+            || panic!("发送失败时不应轮询"),
+            |_| {
+                restored.set(true);
+                None
+            },
+        );
+        assert_eq!(r, Err(SelectionError::NoContent));
+        assert!(restored.get(), "发送失败也必须还原剪贴板");
+    }
+
+    #[test]
+    fn unsupported_only_snapshot_is_not_cleared() {
+        let mut s = snap(&[(13, utf16("x"))]);
+        s.formats[0].data = None;
+        let r = get_selection(
+            || Some(s),
+            || panic!("无法还原的快照不应清空剪贴板"),
+            || panic!("不应发 Ctrl+C"),
+            || panic!("不应轮询"),
+            |_| panic!("不应 restore"),
+        );
+        assert_eq!(r, Err(SelectionError::UnsupportedFormat));
+    }
+
+    #[test]
     fn clear_and_copy_are_called_in_order() {
         let log = std::cell::RefCell::new(Vec::new());
         let _ = get_selection(
             || Some(ClipboardSnapshot::default()),
-            || log.borrow_mut().push("clear"),
-            || log.borrow_mut().push("copy"),
+            || {
+                log.borrow_mut().push("clear");
+                true
+            },
+            || {
+                log.borrow_mut().push("copy");
+                true
+            },
             || Some(ClipboardSnapshot::default()),
             |_| {
                 log.borrow_mut().push("restore");

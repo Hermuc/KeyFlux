@@ -70,7 +70,15 @@ fn main() -> ExitCode {
     // 🔴 用 `creation_flags(CREATE_NO_WINDOW)` 而不是 `Command::new("cmd")`：
     //    后者会闪一个黑框。`schtasks.exe` 是控制台程序，直接调也会闪，
     //    所以两个都要加标志。
-    let mut cmd = Command::new("schtasks");
+    let schtasks = std::env::var_os("SystemRoot")
+        .map(|root| {
+            std::path::PathBuf::from(root)
+                .join("System32")
+                .join("schtasks.exe")
+        })
+        .filter(|p| p.is_file())
+        .unwrap_or_else(|| std::path::PathBuf::from("schtasks"));
+    let mut cmd = Command::new(schtasks);
     cmd.args(["/run", "/tn", TASK_NAME]);
 
     #[cfg(windows)]
@@ -90,14 +98,12 @@ fn main() -> ExitCode {
                 "启动失败：schtasks 退出码 {:?}\n\n请检查计划任务「{TASK_NAME}」是否存在、是否被禁用。\n\n可在终端执行：\n    schtasks /query /tn {TASK_NAME}\n\n若任务缺失，请重新运行安装脚本。",
                 s.code()
             );
-            eprintln!("{msg}");
             kf_log::log_error!(target: "launcher", "schtasks 退出码 {:?}", s.code());
             show_error(&msg);
             ExitCode::FAILURE
         }
         Err(e) => {
             let msg = format!("启动失败：无法执行 schtasks（{e}）");
-            eprintln!("{msg}");
             kf_log::log_error!(target: "launcher", "无法执行 schtasks: {e}");
             show_error(&msg);
             ExitCode::FAILURE

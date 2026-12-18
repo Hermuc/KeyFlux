@@ -1,5 +1,6 @@
 //! 窗口 / 消息 / 菜单循环的安全封装。
 
+use std::cell::RefCell;
 use std::sync::LazyLock;
 
 use windows::core::{BOOL, PCWSTR};
@@ -8,10 +9,10 @@ use windows::Win32::Graphics::Gdi::{HMONITOR, MONITORINFO, MONITOR_FROM_FLAGS};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CREATESTRUCTW, GET_ANCESTOR_FLAGS, GET_CLASS_LONG_INDEX, GUITHREADINFO, GWLP_USERDATA,
-    GWLP_WNDPROC, HCURSOR, MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MSG, PEEK_MESSAGE_REMOVE_TYPE,
-    SET_WINDOW_POS_FLAGS, SHOW_WINDOW_CMD, SYSTEM_METRICS_INDEX, TIMERPROC, WINDOWPLACEMENT,
-    WINDOW_EX_STYLE, WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WNDCLASSW, WNDENUMPROC, WNDPROC,
+    GET_ANCESTOR_FLAGS, GET_CLASS_LONG_INDEX, GUITHREADINFO, GWLP_USERDATA, GWLP_WNDPROC, HCURSOR,
+    MESSAGEBOX_RESULT, MESSAGEBOX_STYLE, MSG, PEEK_MESSAGE_REMOVE_TYPE, SET_WINDOW_POS_FLAGS,
+    SHOW_WINDOW_CMD, SYSTEM_METRICS_INDEX, TIMERPROC, WINDOWPLACEMENT, WINDOW_EX_STYLE,
+    WINDOW_LONG_PTR_INDEX, WINDOW_STYLE, WNDCLASSW, WNDENUMPROC, WNDPROC,
 };
 
 /// `WM_COPYDATA` 的只读拷贝（避免上层持有系统临时指针）。
@@ -27,6 +28,8 @@ pub struct CopyData {
 pub struct HookKey {
     pub vk_code: u32,
     pub time: u32,
+    /// `KBDLLHOOKSTRUCT.flags`（含 `LLKHF_INJECTED`）。
+    pub flags: u32,
 }
 
 /// 低级鼠标钩子的必要字段拷贝。
@@ -35,6 +38,8 @@ pub struct HookMouse {
     pub x: i32,
     pub y: i32,
     pub mouse_data: u32,
+    /// `MSLLHOOKSTRUCT.flags`（含 `LLMHF_INJECTED`）。
+    pub flags: u32,
 }
 
 struct Api {
@@ -129,8 +134,9 @@ struct Api {
         LPARAM,
     ) -> BOOL,
     copy_data: fn(LPARAM, usize) -> Option<CopyData>,
-    hook_key: fn(LPARAM) -> HookKey,
-    hook_mouse: fn(LPARAM) -> HookMouse,
+    in_send_message: fn() -> BOOL,
+    hook_key: fn(LPARAM) -> Option<HookKey>,
+    hook_mouse: fn(LPARAM) -> Option<HookMouse>,
     call_window_proc_w: fn(WNDPROC, HWND, u32, WPARAM, LPARAM) -> LRESULT,
     get_wndproc: fn(HWND) -> isize,
     set_wndproc: fn(HWND, WNDPROC) -> isize,
@@ -241,31 +247,46 @@ static API: LazyLock<Api> = LazyLock::new(|| unsafe {
             }
             let cds = &*(lp.0 as *const COPYDATASTRUCT);
             let cb_data = cds.cbData as usize;
-            if cds.lpData.is_null() || cb_data > max_bytes {
+            if cb_data > max_bytes {
                 return None;
             }
-            let bytes =
-                core::slice::from_raw_parts(cds.lpData as *const u8, cds.cbData as usize).to_vec();
+            let bytes = if cb_data == 0 {
+                Vec::new()
+            } else {
+                if cds.lpData.is_null() {
+                    return None;
+                }
+                core::slice::from_raw_parts(cds.lpData as *const u8, cb_data).to_vec()
+            };
             Some(CopyData {
                 dw_data: cds.dwData,
-                cb_data: cds.cbData as usize,
+                cb_data,
                 bytes,
             })
         },
+        in_send_message: || um::InSendMessage(),
         hook_key: |lp| {
+            if lp.0 == 0 {
+                return None;
+            }
             let kb = &*(lp.0 as *const um::KBDLLHOOKSTRUCT);
-            HookKey {
+            Some(HookKey {
                 vk_code: kb.vkCode,
                 time: kb.time,
-            }
+                flags: kb.flags.0,
+            })
         },
         hook_mouse: |lp| {
+            if lp.0 == 0 {
+                return None;
+            }
             let ms = &*(lp.0 as *const um::MSLLHOOKSTRUCT);
-            HookMouse {
+            Some(HookMouse {
                 x: ms.pt.x,
                 y: ms.pt.y,
                 mouse_data: ms.mouseData,
-            }
+                flags: ms.flags,
+            })
         },
     }
 });
@@ -540,23 +561,15 @@ pub fn EnumDisplayMonitors(
 }
 /// 解析 `WM_COPYDATA` 的系统编组指针（拷贝出字节，不保留指针）。
 /// `max_bytes` 为业务允许的最大载荷；空指针或超限返回 `None`。
+/// 调用方必须确认消息经 `SendMessage` 编组（见 [`in_send_message`]），
+/// 拒绝 `PostMessage` 投递的未编组指针。
 pub fn copy_data(lparam: LPARAM, max_bytes: usize) -> Option<CopyData> {
     (API.copy_data)(lparam, max_bytes)
 }
 
-/// 读取 `WM_NCCREATE` 的 `CREATESTRUCTW.lpCreateParams`（为空返回 `None`）。
-pub fn create_struct_lp(lparam: LPARAM) -> Option<*mut core::ffi::c_void> {
-    let cs = lparam.0 as *const CREATESTRUCTW;
-    if cs.is_null() {
-        return None;
-    }
-    // SAFETY: WM_NCCREATE 的 lParam 在消息处理期间指向有效的 CREATESTRUCTW。
-    let params = unsafe { (*cs).lpCreateParams };
-    if params.is_null() {
-        None
-    } else {
-        Some(params)
-    }
+/// 当前窗口过程是否正在处理经 `SendMessage` 发送的消息（`PostMessage` 为 false）。
+pub fn in_send_message() -> bool {
+    (API.in_send_message)().as_bool()
 }
 
 /// 把对象指针绑到 `GWLP_USERDATA` 槽（用于窗口生命周期内的状态挂载）。
@@ -564,27 +577,70 @@ pub fn bind_window_state(hwnd: HWND, params: *mut core::ffi::c_void) {
     SetWindowLongPtrW(hwnd, GWLP_USERDATA, params as isize);
 }
 
+thread_local! {
+    /// 当前线程正在被 `with_window_user_data` / `with_lparam_mut` 借用的指针。
+    /// 同步重入时直接返回 `None`，避免同时构造重叠的 `&mut T`。
+    static ACTIVE_PTRS: RefCell<Vec<usize>> = const { RefCell::new(Vec::new()) };
+}
+
+struct PtrBorrowGuard(usize);
+
+impl PtrBorrowGuard {
+    fn enter(ptr: *const ()) -> Option<Self> {
+        let key = ptr as usize;
+        let entered = ACTIVE_PTRS.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if stack.contains(&key) {
+                false
+            } else {
+                stack.push(key);
+                true
+            }
+        });
+        entered.then_some(Self(key))
+    }
+}
+
+impl Drop for PtrBorrowGuard {
+    fn drop(&mut self) {
+        ACTIVE_PTRS.with(|stack| {
+            let mut stack = stack.borrow_mut();
+            if let Some(pos) = stack.iter().rposition(|&x| x == self.0) {
+                stack.remove(pos);
+            }
+        });
+    }
+}
+
 /// 取回 `bind_window_state` 绑定的状态并执行闭包。
+///
+/// 同步消息重入同一状态时返回 `None`（由调用方回退到默认窗口过程），
+/// 避免同一裸指针同时产生两个 `&mut T`。
 pub fn with_window_user_data<T, R>(hwnd: HWND, f: impl FnOnce(&mut T) -> R) -> Option<R> {
     let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut T;
     if ptr.is_null() {
         return None;
     }
+    let _guard = PtrBorrowGuard::enter(ptr as *const ())?;
     // SAFETY: 调用方约定该槽由 bind_window_state 写入指向 T 的有效指针，
-    // 且生命周期覆盖当前窗口消息处理。
+    // 且生命周期覆盖当前窗口消息处理；PtrBorrowGuard 阻止同步重入。
     Some(f(unsafe { &mut *ptr }))
 }
 
 /// 按 `WM_GETTEXT` 语义把 `src` 写入调用方缓冲（NUL 结尾），返回写入码元数（不含 NUL）。
+/// `dst == NULL` 或 `cap == 0` 时不写入并返回 0。
 pub fn write_utf16_raw(dst: *mut u16, cap: usize, src: &[u16]) -> usize {
+    if dst.is_null() || cap == 0 {
+        return 0;
+    }
     (API.write_utf16_raw)(dst, cap, src)
 }
-/// 读取低级键盘钩子的字段（仅在 `WH_KEYBOARD_LL` 回调内调用）。
-pub fn hook_key(lparam: LPARAM) -> HookKey {
+/// 读取低级键盘钩子的字段（仅在 `WH_KEYBOARD_LL` 回调内调用）；空指针返回 `None`。
+pub fn hook_key(lparam: LPARAM) -> Option<HookKey> {
     (API.hook_key)(lparam)
 }
-/// 读取低级鼠标钩子的字段（仅在 `WH_MOUSE_LL` 回调内调用）。
-pub fn hook_mouse(lparam: LPARAM) -> HookMouse {
+/// 读取低级鼠标钩子的字段（仅在 `WH_MOUSE_LL` 回调内调用）；空指针返回 `None`。
+pub fn hook_mouse(lparam: LPARAM) -> Option<HookMouse> {
     (API.hook_mouse)(lparam)
 }
 /// 调用窗口类的原始窗口过程。
@@ -619,6 +675,7 @@ pub fn with_lparam_mut<T, R>(lparam: LPARAM, f: impl FnOnce(&mut T) -> R) -> Opt
     if ptr.is_null() {
         return None;
     }
-    // SAFETY: 回调约定 lParam 指向调用方在回调期间存活的 T。
+    let _guard = PtrBorrowGuard::enter(ptr as *const ())?;
+    // SAFETY: 回调约定 lParam 指向调用方在回调期间存活的 T；PtrBorrowGuard 阻止重入。
     Some(f(unsafe { &mut *ptr }))
 }

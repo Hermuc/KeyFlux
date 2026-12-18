@@ -136,7 +136,7 @@ impl ResultsState {
         self.visible_max
     }
 
-    /// 重设可视行数上限 (WM_CREATE 拿到屏幕尺寸后调用一次); 会重新收敛滚动。
+    /// 重设可视行数上限 (on_create 拿到屏幕尺寸后调用一次); 会重新收敛滚动。
     pub fn set_visible_max(&mut self, n: usize) {
         self.visible_max = n.max(1);
         self.clamp_scroll();
@@ -260,16 +260,17 @@ impl ResultsState {
 
         // 2) 高亮跟随内容：鼠标下的那一项滚走了，它原来的屏幕位置现在
         //    显示的是另一项 —— 高亮应当跟到那一项上，保持「鼠标下永远高亮」。
-        //
-        //    anchor_row 是滚动前的绝对行号；滚动 delta 行后，
-        //    同一个屏幕位置对应 anchor_row + delta。
-        if let Some(anchor) = anchor_row {
-            let target = (anchor as i32 + delta).clamp(0, n as i32 - 1);
-            self.selected = target;
-        } else if self.selected >= 0 {
-            // 鼠标不在列表上 → 高亮跟着内容一起滚，但不越界。
-            let t = (self.selected + delta).clamp(0, n as i32 - 1);
-            self.selected = t;
+        //    在顶部/底部滚动被 clamp 时，实际位移为 0，高亮不得再动。
+        let effective = new_scroll - before_scroll as i32;
+        if effective != 0 {
+            if let Some(anchor) = anchor_row {
+                let target = (anchor as i32 + effective).clamp(0, n as i32 - 1);
+                self.selected = target;
+            } else if self.selected >= 0 {
+                // 鼠标不在列表上 → 高亮跟着内容一起滚，但不越界。
+                let t = (self.selected + effective).clamp(0, n as i32 - 1);
+                self.selected = t;
+            }
         }
 
         // 3) 收敛：确保高亮落在可视窗口内（正常情况下已经满足）。
@@ -629,6 +630,23 @@ mod tests {
         assert!(changed);
         assert_eq!(st.scroll(), 3);
         assert_eq!(st.selected(), 5);
+    }
+
+    /// 到达边界后继续滚：滚动不变时高亮也不应跳跃。
+    #[test]
+    fn wheel_scroll_at_boundary_keeps_highlight() {
+        let mut st = wheel_fixture(20, 5, 0);
+        st.wheel_scroll(15, Some(2));
+        assert_eq!(st.scroll(), 15);
+        let sel = st.selected();
+        assert!(!st.wheel_scroll(3, Some(17)));
+        assert_eq!(st.scroll(), 15);
+        assert_eq!(st.selected(), sel);
+        let mut top = wheel_fixture(20, 5, 0);
+        let sel_top = top.selected();
+        assert!(!top.wheel_scroll(-3, Some(1)));
+        assert_eq!(top.scroll(), 0);
+        assert_eq!(top.selected(), sel_top);
     }
 
     /// 空表滚轮不 panic、不变化。

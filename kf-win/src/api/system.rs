@@ -9,12 +9,13 @@ use windows::Win32::Foundation::{
 use windows::Win32::Graphics::Gdi::HMONITOR;
 use windows::Win32::System::Com::COINIT;
 use windows::Win32::System::Diagnostics::ToolHelp::{
-    CREATE_TOOLHELP_SNAPSHOT_FLAGS, PROCESSENTRY32W,
+    CREATE_TOOLHELP_SNAPSHOT_FLAGS, PROCESSENTRY32W, THREADENTRY32,
 };
 use windows::Win32::System::JobObjects::JOBOBJECTINFOCLASS;
 use windows::Win32::System::Shutdown::{EXIT_WINDOWS_FLAGS, SHUTDOWN_REASON};
 use windows::Win32::System::Threading::{
     GET_GUI_RESOURCES_FLAGS, PROCESS_ACCESS_RIGHTS, PROCESS_CREATION_FLAGS, PROCESS_NAME_FORMAT,
+    THREAD_ACCESS_RIGHTS,
 };
 use windows::Win32::System::Time::TIME_ZONE_INFORMATION;
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT, MONITOR_DPI_TYPE, PROCESS_DPI_AWARENESS};
@@ -30,6 +31,10 @@ struct Api {
         fn(CREATE_TOOLHELP_SNAPSHOT_FLAGS, u32) -> windows::core::Result<HANDLE>,
     process32_first_w: fn(HANDLE, *mut PROCESSENTRY32W) -> windows::core::Result<()>,
     process32_next_w: fn(HANDLE, *mut PROCESSENTRY32W) -> windows::core::Result<()>,
+    thread32_first: fn(HANDLE, *mut THREADENTRY32) -> windows::core::Result<()>,
+    thread32_next: fn(HANDLE, *mut THREADENTRY32) -> windows::core::Result<()>,
+    open_thread: fn(THREAD_ACCESS_RIGHTS, bool, u32) -> windows::core::Result<HANDLE>,
+    resume_thread: fn(HANDLE) -> u32,
     query_full_process_image_name_w:
         fn(HANDLE, PROCESS_NAME_FORMAT, PWSTR, *mut u32) -> windows::core::Result<()>,
     get_current_process: fn() -> HANDLE,
@@ -45,6 +50,7 @@ struct Api {
     get_module_handle_w: fn(Option<PCWSTR>) -> windows::core::Result<HMODULE>,
     get_module_file_name_w: fn(Option<HMODULE>, &mut [u16]) -> u32,
     load_library_w: fn(PCWSTR) -> windows::core::Result<HMODULE>,
+    free_library: fn(HMODULE) -> windows::core::Result<()>,
     get_proc_address: fn(HMODULE, PCSTR) -> windows::Win32::Foundation::FARPROC,
     get_tick_count64: fn() -> u64,
     get_local_time: fn() -> SYSTEMTIME,
@@ -119,7 +125,7 @@ static API: LazyLock<Api> = LazyLock::new(|| unsafe {
     use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, CoUninitialize};
     use windows::Win32::System::Console::SetConsoleCtrlHandler;
     use windows::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW,
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, Thread32First, Thread32Next,
     };
     use windows::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject,
@@ -132,8 +138,8 @@ static API: LazyLock<Api> = LazyLock::new(|| unsafe {
     use windows::Win32::System::SystemInformation::{GetLocalTime, GetTickCount64};
     use windows::Win32::System::Threading::{
         CreateEventW, CreateMutexW, GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId,
-        GetGuiResources, OpenProcess, QueryFullProcessImageNameW, SetPriorityClass, Sleep,
-        TerminateProcess, WaitForSingleObject,
+        GetGuiResources, OpenProcess, OpenThread, QueryFullProcessImageNameW, ResumeThread,
+        SetPriorityClass, Sleep, TerminateProcess, WaitForSingleObject,
     };
     use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
     use windows::Win32::UI::HiDpi::{
@@ -149,6 +155,10 @@ static API: LazyLock<Api> = LazyLock::new(|| unsafe {
         create_toolhelp32_snapshot: |flags, pid| CreateToolhelp32Snapshot(flags, pid),
         process32_first_w: |snap, e| Process32FirstW(snap, e),
         process32_next_w: |snap, e| Process32NextW(snap, e),
+        thread32_first: |snap, e| Thread32First(snap, e),
+        thread32_next: |snap, e| Thread32Next(snap, e),
+        open_thread: |access, inherit, tid| OpenThread(access, inherit, tid),
+        resume_thread: |h| ResumeThread(h),
         query_full_process_image_name_w: |h, flags, buf, len| {
             QueryFullProcessImageNameW(h, flags, buf, len)
         },
@@ -163,6 +173,7 @@ static API: LazyLock<Api> = LazyLock::new(|| unsafe {
         get_module_handle_w: |name| GetModuleHandleW(name.unwrap_or(PCWSTR::null())),
         get_module_file_name_w: |hmod, buf| GetModuleFileNameW(hmod, buf),
         load_library_w: |name| LoadLibraryW(name),
+        free_library: |h| windows::Win32::Foundation::FreeLibrary(h),
         get_proc_address: |hmod, name| GetProcAddress(hmod, name),
         get_tick_count64: || GetTickCount64(),
         get_local_time: || GetLocalTime(),
@@ -240,6 +251,37 @@ pub fn Process32FirstW(hsnapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> windows
 pub fn Process32NextW(hsnapshot: HANDLE, lppe: *mut PROCESSENTRY32W) -> windows::core::Result<()> {
     (API.process32_next_w)(hsnapshot, lppe)
 }
+
+/// 恢复指定进程里仍被挂起的线程（用于 CREATE_SUSPENDED 入 Job 后再启动）。
+pub fn resume_process_threads(pid: u32) -> Result<(), String> {
+    use windows::Win32::System::Diagnostics::ToolHelp::TH32CS_SNAPTHREAD;
+    use windows::Win32::System::Threading::THREAD_SUSPEND_RESUME;
+
+    let snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0)
+        .map_err(|e| format!("CreateToolhelp32Snapshot: {e}"))?;
+    let mut entry = THREADENTRY32 {
+        dwSize: std::mem::size_of::<THREADENTRY32>() as u32,
+        ..Default::default()
+    };
+    let mut ok = (API.thread32_first)(snap, &mut entry).is_ok();
+    let mut resumed = 0u32;
+    while ok {
+        if entry.th32OwnerProcessID == pid {
+            if let Ok(h) = (API.open_thread)(THREAD_SUSPEND_RESUME, false, entry.th32ThreadID) {
+                let _ = (API.resume_thread)(h);
+                let _ = CloseHandle(h);
+                resumed += 1;
+            }
+        }
+        ok = (API.thread32_next)(snap, &mut entry).is_ok();
+    }
+    let _ = CloseHandle(snap);
+    if resumed == 0 {
+        Err(format!("进程 {pid} 没有可恢复的线程"))
+    } else {
+        Ok(())
+    }
+}
 pub fn QueryFullProcessImageNameW(
     hprocess: HANDLE,
     dwflags: PROCESS_NAME_FORMAT,
@@ -278,6 +320,9 @@ pub fn GetModuleFileNameW(hmodule: Option<HMODULE>, lpfilename: &mut [u16]) -> u
 }
 pub fn LoadLibraryW(lplibfilename: PCWSTR) -> windows::core::Result<HMODULE> {
     (API.load_library_w)(lplibfilename)
+}
+pub fn FreeLibrary(hlibmodule: HMODULE) -> windows::core::Result<()> {
+    (API.free_library)(hlibmodule)
 }
 pub fn GetProcAddress(hmodule: HMODULE, lpprocname: PCSTR) -> windows::Win32::Foundation::FARPROC {
     (API.get_proc_address)(hmodule, lpprocname)
@@ -394,10 +439,20 @@ pub fn MultiByteToWideChar(
     lpmultibytestr: &[u8],
     lpwidecharstr: Option<&mut [u16]>,
 ) -> i32 {
+    // Win32 把 cbMultiByte == 0 解释为「输入以 NUL 结尾」；空切片会传递
+    // 悬垂非空指针（通常为 0x1），必须在这里短路，不能转发给系统。
+    if lpmultibytestr.is_empty() {
+        return 0;
+    }
     (API.multi_byte_to_wide_char)(codepage, dwflags, lpmultibytestr, lpwidecharstr)
 }
 /// 把 `GetProcAddress` 返回的地址转换成指定函数指针类型。
-pub fn get_proc_address_as<T: Copy>(hmodule: HMODULE, name: PCSTR) -> Option<T> {
+///
+/// # Safety
+///
+/// `T` 必须是与该导出符号 ABI 完全匹配的函数指针类型，且大小与裸指针相同；
+/// 函数内部不再对 ABI 做运行期校验。
+pub unsafe fn get_proc_address_as<T: Copy>(hmodule: HMODULE, name: PCSTR) -> Option<T> {
     let p = GetProcAddress(hmodule, name)?;
     let raw: *const () = p as *const ();
     assert_eq!(
@@ -405,7 +460,6 @@ pub fn get_proc_address_as<T: Copy>(hmodule: HMODULE, name: PCSTR) -> Option<T> 
         std::mem::size_of::<*const ()>(),
         "get_proc_address_as 的目标类型必须是函数指针/裸指针大小"
     );
-    // SAFETY: p 来自 GetProcAddress；调用方保证 T 是该符号的 ABI 匹配函数指针且与裸指针等大。
     Some(unsafe { std::mem::transmute_copy(&raw) })
 }
 

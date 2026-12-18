@@ -616,7 +616,9 @@ pub fn activate_search_sync() -> Result<(), String> {
         WPARAM(0),
         LPARAM(0),
         SMTO_ABORTIFHUNG,
-        300,
+        // 钩子回调内不能长时间等待；正常路径是微秒级，100ms 仍远低于
+        // LowLevelHooksTimeout，超时则交给后续按键重试。
+        100,
         Some(&mut result),
     );
     if ok.0 == 0 {
@@ -650,21 +652,14 @@ pub fn activate_search_sync() -> Result<(), String> {
 /// 返回 `true` 表示焦点已确认在命令框。
 pub fn bring_to_foreground(box_hwnd: HWND) -> bool {
     use kf_win::api::{
-        AttachThreadInput, GetCurrentThreadId, GetWindowThreadProcessId, SetFocus,
-        SetForegroundWindow,
+        AttachThreadInput, GetCurrentThreadId, GetForegroundWindow, GetWindowThreadProcessId,
+        SetFocus, SetForegroundWindow,
     };
 
-    // ── 第 1 层：SetForegroundWindow
+    // 本函数在低级键盘钩子回调中执行，绝不能 sleep/轮询：单次尝试后立即返回，
+    // 失败由上层在下一次输入事件重试。
     let _ = SetForegroundWindow(box_hwnd);
-    // 🔴 预算必须小：本函数在**钩子回调**里同步执行，
-    //    而 `WH_KEYBOARD_LL` 回调跑在安装钩子的线程上 ——
-    //    在这里阻塞 = 键盘卡住（`main.rs:1529` 的注释）。
-    //
-    //    120ms 是实测的激活延迟上界（`CommandDisplay.ahk:189` 说 NOACTIVATE
-    //    窗口激活可能慢一拍）；两层合计 180ms，用户感觉不到，但也不会卡键。
-    //
-    //    Round 99 这里是 20×20 + 10×20 = 600ms —— 失败路径会让键盘停 0.6 秒。
-    if wait_foreground(box_hwnd, 12, 10) {
+    if GetForegroundWindow() == box_hwnd {
         return true;
     }
 
@@ -687,24 +682,7 @@ pub fn bring_to_foreground(box_hwnd: HWND) -> bool {
         let _ = SetFocus(Some(box_hwnd));
     }
 
-    wait_foreground(box_hwnd, 6, 10)
-}
-
-/// 轮询等命令框成为前台窗口。
-///
-/// `tries` 次 × `interval_ms` 毫秒。NOACTIVATE 窗口的激活可能慢一拍
-/// （`CommandDisplay.ahk:189` 的注释），所以要等而不是假设立即成功。
-fn wait_foreground(box_hwnd: HWND, tries: u32, interval_ms: u64) -> bool {
-    use kf_win::api::GetForegroundWindow;
-    for _ in 0..tries {
-        if GetForegroundWindow() == box_hwnd {
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(interval_ms));
-    }
-    // 最后一次回读：循环里已经 sleep 过，这里不再等。
-    let fg = GetForegroundWindow();
-    fg == box_hwnd
+    GetForegroundWindow() == box_hwnd
 }
 
 #[cfg(test)]

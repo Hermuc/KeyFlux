@@ -6,7 +6,7 @@
 
 use std::mem::size_of;
 use std::thread::sleep;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use kf_win::api::{
     CancelIoEx, CloseHandle, CreateEventW, CreateFileW, GetLastError, GetOverlappedResult,
@@ -27,8 +27,9 @@ use super::Error;
 const PIPE_BASE: &str = r"\\.\pipe\Everything IPC";
 /// 依次尝试的实例后缀：默认（无名实例）→ 1.5a → 1.5。
 const INSTANCE_SUFFIXES: [&str; 3] = ["", " (1.5a)", " (1.5)"];
-/// 单次 IO 等待上限：一次查询完整往返的保守上界（活体实测 ~12ms，见 §4.7）。
-const IO_TIMEOUT_MS: u32 = 3000;
+/// 整次查询（写请求 + 读响应）的截止预算：引擎侧 `SEND_TIMEOUT_MS = 3500`，
+/// 再给连接重试最多 500ms 留余量（活体往返实测 ~12ms）。
+const IO_TIMEOUT_MS: u32 = 2500;
 /// 管道忙时的重试节奏。
 ///
 /// 2026-10-27 由 2×50ms（总 100ms）放宽到 5×100ms（总 500ms）：Everything 同一时刻
@@ -40,6 +41,10 @@ const BUSY_RETRIES: u32 = 5;
 const BUSY_RETRY_DELAY: Duration = Duration::from_millis(100);
 /// 单条消息数据段的内存上限（防异常响应撑爆内存）。
 const MAX_MESSAGE: usize = 64 * 1024 * 1024;
+/// 一次查询所有消息的总数据预算。
+const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
+/// 一次查询最多接受的消息帧数（防对端刷空帧）。
+const MAX_RESPONSE_MESSAGES: u32 = 65_536;
 /// 分块读写的块大小。
 const CHUNK_SIZE: usize = 64 * 1024;
 
@@ -147,30 +152,53 @@ impl Conn {
         };
 
         // 自动复位事件：一次只有一个未决 IO，触发后自动复位，无需手工 ResetEvent。
-        let event = CreateEventW(None, false, false, None).map_err(|_| Error::OutOfMemory)?;
+        let event = match CreateEventW(None, false, false, None) {
+            Ok(e) => e,
+            Err(_) => {
+                let _ = CloseHandle(pipe);
+                return Err(Error::OutOfMemory);
+            }
+        };
 
         Ok(Conn { pipe, event })
     }
 
+    fn deadline() -> Instant {
+        Instant::now() + Duration::from_millis(IO_TIMEOUT_MS as u64)
+    }
+
+    fn remaining_ms(deadline: Instant) -> Option<u32> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            None
+        } else {
+            Some(left.as_millis().min(u128::from(u32::MAX)).max(1) as u32)
+        }
+    }
+
     /// 发送一条命令消息并进入响应读取。
     fn request(&self, code: u32, packet: &[u8]) -> Result<ReplyReader<'_>, Error> {
+        let deadline = Self::deadline();
         let mut header = [0u8; 8];
         header[0..4].copy_from_slice(&code.to_le_bytes());
         header[4..8].copy_from_slice(&(packet.len() as u32).to_le_bytes());
-        self.write_all(&header)?;
-        self.write_all(packet)?;
+        self.write_all(&header, deadline)?;
+        self.write_all(packet, deadline)?;
         Ok(ReplyReader {
             conn: self,
             avail: 0,
             eof: false,
+            deadline,
+            remaining_budget: MAX_RESPONSE_BYTES,
+            messages_left: MAX_RESPONSE_MESSAGES,
         })
     }
 
-    /// 原样写出全部字节（分块；overlapped + 超时）。
-    fn write_all(&self, mut buf: &[u8]) -> Result<(), Error> {
+    /// 原样写出全部字节（分块；overlapped + 共享截止时间）。
+    fn write_all(&self, mut buf: &[u8], deadline: Instant) -> Result<(), Error> {
         while !buf.is_empty() {
             let chunk = buf.len().min(CHUNK_SIZE);
-            let written = self.io_write(&buf[..chunk])?;
+            let written = self.io_write(&buf[..chunk], deadline)?;
             if written == 0 {
                 return Err(Error::Disconnected);
             }
@@ -179,12 +207,12 @@ impl Conn {
         Ok(())
     }
 
-    /// 原样读满全部字节（overlapped + 超时）。
-    fn read_exact(&self, buf: &mut [u8]) -> Result<(), Error> {
+    /// 原样读满全部字节（overlapped + 共享截止时间）。
+    fn read_exact(&self, buf: &mut [u8], deadline: Instant) -> Result<(), Error> {
         let mut filled = 0;
         while filled < buf.len() {
             let chunk = (buf.len() - filled).min(CHUNK_SIZE);
-            let read = self.io_read(&mut buf[filled..filled + chunk])?;
+            let read = self.io_read(&mut buf[filled..filled + chunk], deadline)?;
             if read == 0 {
                 return Err(Error::Disconnected);
             }
@@ -193,8 +221,8 @@ impl Conn {
         Ok(())
     }
 
-    /// 单次 overlapped 写；返回传输字节数。超时先取消再报错。
-    fn io_write(&self, buf: &[u8]) -> Result<usize, Error> {
+    /// 单次 overlapped 写；返回传输字节数。超时先取消并等 IRP 结束再报错。
+    fn io_write(&self, buf: &[u8], deadline: Instant) -> Result<usize, Error> {
         let mut overlapped = OVERLAPPED {
             hEvent: self.event,
             ..Default::default()
@@ -206,11 +234,11 @@ impl Conn {
             Some(&mut transferred),
             Some(&mut overlapped),
         );
-        self.finish_io(immediate, &mut overlapped, transferred)
+        self.finish_io(immediate, &mut overlapped, transferred, deadline)
     }
 
-    /// 单次 overlapped 读；返回传输字节数。超时先取消再报错。
-    fn io_read(&self, buf: &mut [u8]) -> Result<usize, Error> {
+    /// 单次 overlapped 读；返回传输字节数。超时先取消并等 IRP 结束再报错。
+    fn io_read(&self, buf: &mut [u8], deadline: Instant) -> Result<usize, Error> {
         let mut overlapped = OVERLAPPED {
             hEvent: self.event,
             ..Default::default()
@@ -222,27 +250,43 @@ impl Conn {
             Some(&mut transferred),
             Some(&mut overlapped),
         );
-        self.finish_io(immediate, &mut overlapped, transferred)
+        self.finish_io(immediate, &mut overlapped, transferred, deadline)
     }
 
-    /// 等待一次未决 IO 完成（即时完成则直接返回）；超时先取消再报错。
+    /// 取消未决 IO 并阻塞等待内核确认完成，确保返回后栈上 OVERLAPPED 与
+    /// 调用方缓冲可以安全释放。
+    fn cancel_and_wait(&self, overlapped: &mut OVERLAPPED) {
+        let _ = CancelIoEx(self.pipe, Some(overlapped as *const OVERLAPPED));
+        // CancelIoEx 是异步的：必须等到完成事件（INFINITE），否则返回即 UAF。
+        let _ = WaitForSingleObject(self.event, u32::MAX);
+        let mut ignored = 0u32;
+        let _ = GetOverlappedResult(self.pipe, overlapped, &mut ignored, false);
+    }
+
+    /// 等待一次未决 IO 完成（即时完成则直接返回）；超时先取消并等待完成再报错。
     fn finish_io(
         &self,
         immediate: windows::core::Result<()>,
         overlapped: &mut OVERLAPPED,
         mut transferred: u32,
+        deadline: Instant,
     ) -> Result<usize, Error> {
         if immediate.is_err() {
             let err = GetLastError();
             if err != ERROR_IO_PENDING {
                 return Err(Error::Disconnected);
             }
-            let wait = WaitForSingleObject(self.event, IO_TIMEOUT_MS);
+            let Some(wait_ms) = Self::remaining_ms(deadline) else {
+                self.cancel_and_wait(overlapped);
+                return Err(Error::Timeout);
+            };
+            let wait = WaitForSingleObject(self.event, wait_ms);
             if wait.0 == WAIT_TIMEOUT.0 {
-                let _ = CancelIoEx(self.pipe, None);
+                self.cancel_and_wait(overlapped);
                 return Err(Error::Timeout);
             }
             if wait.0 != WAIT_OBJECT_0.0 {
+                self.cancel_and_wait(overlapped);
                 return Err(Error::Disconnected);
             }
             let ok = GetOverlappedResult(self.pipe, overlapped, &mut transferred, false);
@@ -262,6 +306,12 @@ pub(crate) struct ReplyReader<'a> {
     avail: usize,
     /// 是否已消费完最后一条（200）消息。
     eof: bool,
+    /// 整次请求的截止时间（与写请求共享）。
+    deadline: Instant,
+    /// 所有响应消息累计剩余预算。
+    remaining_budget: usize,
+    /// 剩余允许的消息帧数。
+    messages_left: u32,
 }
 
 impl StreamRead for ReplyReader<'_> {
@@ -275,7 +325,8 @@ impl StreamRead for ReplyReader<'_> {
                 self.pull_message()?;
             }
             let n = self.avail.min(out.len() - filled);
-            self.conn.read_exact(&mut out[filled..filled + n])?;
+            self.conn
+                .read_exact(&mut out[filled..filled + n], self.deadline)?;
             filled += n;
             self.avail -= n;
         }
@@ -286,13 +337,18 @@ impl StreamRead for ReplyReader<'_> {
 impl ReplyReader<'_> {
     /// 读取下一消息头，登记数据段长度；错误码直接映射为 `Error::Server`。
     fn pull_message(&mut self) -> Result<(), Error> {
-        let mut header = [0u8; size_of::<u32>() * 2];
-        self.conn.read_exact(&mut header)?;
-        let code = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
-        let size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
-        if size > MAX_MESSAGE {
+        if self.messages_left == 0 {
             return Err(Error::BadResponse);
         }
+        self.messages_left -= 1;
+        let mut header = [0u8; size_of::<u32>() * 2];
+        self.conn.read_exact(&mut header, self.deadline)?;
+        let code = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
+        let size = u32::from_le_bytes([header[4], header[5], header[6], header[7]]) as usize;
+        if size > MAX_MESSAGE || size > self.remaining_budget {
+            return Err(Error::BadResponse);
+        }
+        self.remaining_budget -= size;
         match code {
             RESPONSE_OK => {
                 self.avail = size;

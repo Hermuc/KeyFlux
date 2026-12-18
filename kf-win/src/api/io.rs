@@ -229,7 +229,7 @@ impl MemoryMapping {
         }
         // SAFETY: view 指向 len 字节的有效映射内存，本结构独占可写映射。
         unsafe {
-            core::ptr::copy_nonoverlapping(data.as_ptr(), self.view.Value as *mut u8, data.len());
+            core::ptr::copy(data.as_ptr(), self.view.Value as *mut u8, data.len());
         }
         true
     }

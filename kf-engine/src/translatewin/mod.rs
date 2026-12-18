@@ -20,6 +20,7 @@ mod layout;
 mod model;
 mod paint;
 
+use std::sync::atomic::{AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -228,54 +229,77 @@ fn create_src_edit(hwnd: HWND, ui: &mut model::Ui) {
     rebuild_edit_brush(ui);
     // 子类化：保存原过程，转发时用。子窗口随父窗口销毁，无需恢复。
     ui.edit_orig_proc = get_wndproc(edit);
+    EDIT_ORIG_PROC.with(|p| p.store(ui.edit_orig_proc, Ordering::SeqCst));
     set_wndproc(edit, Some(edit_proc));
     ui.edit_hwnd = edit.0 as isize;
 }
 
+thread_local! {
+    /// EDIT 子类保存的原始窗口过程（每线程一个翻译窗）。
+    static EDIT_ORIG_PROC: AtomicIsize = const { AtomicIsize::new(0) };
+}
+
 /// 编辑框的子类过程：只接管 回车 / Esc / Ctrl+A，其余原样转发。
+///
+/// 不需要 Ui 的消息直接转发给原 EDIT 过程：父窗口可能正持有 `&mut Ui`
+/// （例如 `GetWindowTextW` 触发的同步 WM_GETTEXT），不能再借用父状态。
 extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let parent = GetParent(hwnd).unwrap_or_default();
-    if parent.0.is_null() {
+    let orig = EDIT_ORIG_PROC.with(|p| p.load(Ordering::SeqCst));
+    if orig == 0 {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    with_window_user_data::<model::Ui, LRESULT>(parent, |ui| {
-        let orig = ui.edit_orig_proc;
-        let forward = || call_wndproc_addr(orig, hwnd, msg, wparam, lparam);
-        let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-        let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-        match msg {
-            WM_KEYDOWN => {
-                let vk = wparam.0 as u32;
-                if vk == VK_RETURN.0 as u32 && !shift {
-                    // 回车 = 以编辑框当前文本重新翻译
+    let forward = || call_wndproc_addr(orig, hwnd, msg, wparam, lparam);
+    if msg != WM_KEYDOWN && msg != WM_CHAR {
+        return forward();
+    }
+    let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+    let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+    match msg {
+        WM_KEYDOWN => {
+            let vk = wparam.0 as u32;
+            if vk == VK_ESCAPE.0 as u32 {
+                // 🔴 焦点在编辑框里时父窗口收不到 Esc —— 必须转发，
+                //    否则「先收语言列表、再关窗」的两级 Esc 就废了。
+                let parent = GetParent(hwnd).unwrap_or_default();
+                if parent.0.is_null() {
+                    return forward();
+                }
+                return SendMessageW(parent, WM_KEYDOWN, Some(wparam), Some(lparam));
+            }
+            if vk == VK_A.0 as u32 && ctrl {
+                // 标准 EDIT 不支持 Ctrl+A 全选（常见抱怨），这里补上。
+                edit_set_caret_to_end(hwnd, true);
+                return LRESULT(0);
+            }
+            if vk == VK_RETURN.0 as u32 && !shift {
+                let parent = GetParent(hwnd).unwrap_or_default();
+                if parent.0.is_null() {
+                    return forward();
+                }
+                // 回车 = 以编辑框当前文本重新翻译
+                if with_window_user_data::<model::Ui, LRESULT>(parent, |ui| {
                     submit_from_edit(parent, ui);
+                    LRESULT(0)
+                })
+                .is_some()
+                {
                     return LRESULT(0);
                 }
-                if vk == VK_ESCAPE.0 as u32 {
-                    // 🔴 焦点在编辑框里时父窗口收不到 Esc —— 必须转发，
-                    //    否则「先收语言列表、再关窗」的两级 Esc 就废了。
-                    return SendMessageW(parent, WM_KEYDOWN, Some(wparam), Some(lparam));
-                }
-                if vk == VK_A.0 as u32 && ctrl {
-                    // 标准 EDIT 不支持 Ctrl+A 全选（常见抱怨），这里补上。
-                    edit_set_caret_to_end(hwnd, true);
-                    return LRESULT(0);
-                }
-                forward()
+                return forward();
             }
-            WM_CHAR => {
-                // 🔴 只拦 KEYDOWN 不够：`TranslateMessage` 已经生成了 WM_CHAR，
-                //    多行 EDIT 是在 WM_CHAR 里插入换行的。
-                //    Shift+回车（换行）放行，其余回车一律吞掉。
-                if wparam.0 as u32 == 13 && !shift {
-                    return LRESULT(0);
-                }
-                forward()
-            }
-            _ => forward(),
+            forward()
         }
-    })
-    .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
+        WM_CHAR => {
+            // 🔴 只拦 KEYDOWN 不够：`TranslateMessage` 已经生成了 WM_CHAR，
+            //    多行 EDIT 是在 WM_CHAR 里插入换行的。
+            //    Shift+回车（换行）放行，其余回车一律吞掉。
+            if wparam.0 as u32 == 13 && !shift {
+                return LRESULT(0);
+            }
+            forward()
+        }
+        _ => forward(),
+    }
 }
 
 /// 把键盘焦点还给编辑框（点按钮之后调用）。
@@ -379,7 +403,8 @@ fn paint_window(hwnd: HWND, ui: &model::Ui) {
 }
 
 extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    with_window_user_data::<model::Ui, LRESULT>(hwnd, |ui| match msg {
+    let mut destroy = false;
+    let result = with_window_user_data::<model::Ui, LRESULT>(hwnd, |ui| match msg {
         WM_PAINT => {
             paint_window(hwnd, ui);
             LRESULT(0)
@@ -451,8 +476,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
 
             match hit {
                 layout::Hit::Close => {
-                    let _ = DestroyWindow(hwnd);
-                    // 窗口没了，别再把焦点还给它（下面会 refocus 编辑框）
+                    // DestroyWindow 会同步重入 WM_DESTROY；等当前 Ui 借用
+                    // 结束之后再销毁，否则重入的窗口过程拿不到状态。
+                    destroy = true;
                     return LRESULT(0);
                 }
                 layout::Hit::Pin => {
@@ -643,7 +669,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                     ui.lang_picker_hover = None;
                     let _ = InvalidateRect(Some(hwnd), None, false);
                 } else {
-                    let _ = DestroyWindow(hwnd);
+                    destroy = true;
                 }
             }
             LRESULT(0)
@@ -698,10 +724,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
             });
             LRESULT(0)
         }
-        WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
-            LRESULT(0)
-        }
         WM_DESTROY => {
             let _ = KillTimer(Some(hwnd), TIMER_COPY);
             let _ = KillTimer(Some(hwnd), TIMER_RETRY);
@@ -717,12 +739,20 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 ui.edit_brush = 0;
             }
             bind_window_state(hwnd, std::ptr::null_mut());
+            EDIT_ORIG_PROC.with(|p| p.store(0, Ordering::SeqCst));
             PostQuitMessage(0);
             LRESULT(0)
         }
+        WM_CLOSE => {
+            destroy = true;
+            LRESULT(0)
+        }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    })
-    .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
+    });
+    if destroy {
+        let _ = DestroyWindow(hwnd);
+    }
+    result.unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
 }
 
 fn register_class() {
@@ -997,17 +1027,22 @@ fn spawn_window(ui: Box<model::Ui>) {
             None,
             None,
         );
+        let win_id = ui.win_id;
         let Ok(hwnd) = hwnd else {
-            bridge::unregister(ui.win_id);
+            bridge::unregister(win_id);
             return;
         };
         if hwnd.0.is_null() {
-            bridge::unregister(ui.win_id);
+            bridge::unregister(win_id);
             return;
         }
-        bind_window_state(hwnd, (&mut *ui as *mut model::Ui).cast());
+        // 编辑框在绑定状态前创建：CreateWindowExW 会向父窗口同步发送
+        // WM_PARENTNOTIFY，此时不应与本地 `&mut ui` 形成状态别名。
+        create_src_edit(hwnd, &mut ui);
+        let ui_ptr = &mut *ui as *mut model::Ui;
+        bind_window_state(hwnd, ui_ptr.cast());
         let _state_binding = StateBinding(hwnd);
-        bridge::set_hwnd(ui.win_id, hwnd.0 as isize);
+        bridge::set_hwnd(win_id, hwnd.0 as isize);
         // 圆角交给 DWM（见 dwmround.rs：区域裁剪与分层窗口都在
         // 微软「永远不给圆角」的名单里）。
         crate::dwmround::apply_round_corners(hwnd);
@@ -1017,11 +1052,12 @@ fn spawn_window(ui: Box<model::Ui>) {
         // AttachThreadInput 临时并入当前前台线程的输入队列后再设焦点，
         // 这是 Windows 下唯一稳定可行的做法。
         force_foreground(hwnd);
-        // 原文编辑框：窗口一出现就能直接改，光标停在末尾（接着打字 = 追加）。
-        create_src_edit(hwnd, &mut ui);
-        refocus_edit(&ui);
-        if ui.edit_hwnd != 0 {
-            let edit = HWND(ui.edit_hwnd as *mut std::ffi::c_void);
+        // 以下不再直接借用本地 `ui`，全部经状态槽访问。
+        let edit_hwnd =
+            with_window_user_data::<model::Ui, isize>(hwnd, |ui| ui.edit_hwnd).unwrap_or(0);
+        if edit_hwnd != 0 {
+            let edit = HWND(edit_hwnd as *mut std::ffi::c_void);
+            let _ = SetFocus(Some(edit));
             // 光标停在末尾：打开就能接着打字（追加），不用先点一下
             edit_set_caret_to_end(edit, false);
         }
@@ -1035,7 +1071,11 @@ fn spawn_window(ui: Box<model::Ui>) {
             SWP_NOMOVE | SWP_NOSIZE,
         );
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            let r = GetMessageW(&mut msg, None, 0, 0);
+            if r.0 <= 0 {
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

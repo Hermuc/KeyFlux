@@ -56,6 +56,10 @@ const ITEM_FLAG_FOLDER: u8 = 0x01;
 
 /// 结果条目数分配上限（防御异常响应；正常请求 max_results 远小于此）。
 const MAX_ITEMS: u64 = 100_000;
+/// 单个字符串字段的最大字节数（防畸形 VLQ 直接触发巨量分配）。
+const MAX_FIELD_BYTES: usize = 4 * 1024 * 1024;
+/// 响应头里排序/属性回显的最大条数。
+const MAX_HEADER_COUNT: usize = 256;
 
 /// 字节流读取抽象：生产实现为管道 [`ReplyReader`]，测试实现为内存缓冲。
 pub(crate) trait StreamRead {
@@ -107,8 +111,11 @@ pub(crate) trait StreamRead {
         value.checked_add(full as usize).ok_or(Error::BadResponse)
     }
 
-    /// 读取 `len` 字节。
+    /// 读取 `len` 字节；超过字段上限直接拒绝，避免先分配再读。
     fn read_bytes(&mut self, len: usize) -> Result<Vec<u8>, Error> {
+        if len > MAX_FIELD_BYTES {
+            return Err(Error::BadResponse);
+        }
         let mut buf = vec![0u8; len];
         self.read_exact(&mut buf)?;
         Ok(buf)
@@ -269,6 +276,9 @@ fn parse_reply<R: StreamRead + ?Sized>(reader: &mut R) -> Result<SearchReply, Er
 
     // 排序回显：跳过。
     let sort_count = reader.read_vlq()?;
+    if sort_count > MAX_HEADER_COUNT {
+        return Err(Error::BadResponse);
+    }
     for _ in 0..sort_count {
         reader.read_u32()?;
         reader.read_u32()?;
@@ -276,6 +286,9 @@ fn parse_reply<R: StreamRead + ?Sized>(reader: &mut R) -> Result<SearchReply, Er
 
     // 属性请求回显：服务器告知每个属性的实际值类型。
     let preq_count = reader.read_vlq()?;
+    if preq_count > MAX_HEADER_COUNT {
+        return Err(Error::BadResponse);
+    }
     let mut preqs = Vec::with_capacity(preq_count.min(64));
     for _ in 0..preq_count {
         let id = reader.read_u32()?;

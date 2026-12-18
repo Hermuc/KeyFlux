@@ -70,7 +70,7 @@ pub fn set_icon_by_file(_file: &str) -> bool {
 mod imp {
     use super::*;
     use kf_win::api::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
         DispatchMessageW, GetCursorPos, GetMessageW, GetModuleHandleW, LoadImageW, PostQuitMessage,
         RegisterClassW, Shell_NotifyIconW, TrackPopupMenu, TranslateMessage,
     };
@@ -207,6 +207,27 @@ mod imp {
         None
     }
 
+    /// 缓存两个托盘图标的 HICON，避免每次暂停/恢复都泄漏一个 USER 句柄。
+    static ICON_NORMAL: AtomicIsize = AtomicIsize::new(0);
+    static ICON_PAUSED: AtomicIsize = AtomicIsize::new(0);
+
+    fn load_icon_cached(file: &str) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
+        let slot = if file == "logo2.ico" {
+            &ICON_PAUSED
+        } else {
+            &ICON_NORMAL
+        };
+        let raw = slot.load(Ordering::SeqCst);
+        if raw != 0 {
+            return Some(windows::Win32::UI::WindowsAndMessaging::HICON(
+                raw as *mut core::ffi::c_void,
+            ));
+        }
+        let h = load_tray_icon(file)?;
+        slot.store(h.0 as isize, Ordering::SeqCst);
+        Some(h)
+    }
+
     /// 供模块级 `set_icon_by_file` 调用（HK-20）。
     pub(super) fn set_icon_by_file(file: &str) -> bool {
         let raw = TRAY_HWND.load(Ordering::SeqCst);
@@ -224,7 +245,7 @@ mod imp {
     /// 调用方据此决定是否记日志。
     fn set_icon(hwnd: HWND, file: &str) -> bool {
         use windows::Win32::UI::Shell::{NIF_ICON, NIM_MODIFY};
-        let Some(h) = load_tray_icon(file) else {
+        let Some(h) = load_icon_cached(file) else {
             return false;
         };
         let mut n = nid(hwnd);
@@ -411,7 +432,7 @@ mod imp {
         //
         // `LoadImageW` + `LR_LOADFROMFILE` 才能读 .ico 文件；
         // `LoadIconW` 只认 exe 内嵌资源。
-        if let Some(icon) = load_tray_icon("logo.ico") {
+        if let Some(icon) = load_icon_cached("logo.ico") {
             n.hIcon = icon;
         } else {
             eprintln!("  ⚠ 找不到托盘图标文件，图标将为空白");
@@ -420,13 +441,25 @@ mod imp {
 
         // 消息泵
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        loop {
+            let r = GetMessageW(&mut msg, None, 0, 0);
+            if r.0 <= 0 {
+                break;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
 
-        // 退出前移除图标
+        // 退出前移除图标并释放缓存 HICON
         let _ = Shell_NotifyIconW(NIM_DELETE, &n);
+        for slot in [&ICON_NORMAL, &ICON_PAUSED] {
+            let raw = slot.swap(0, Ordering::SeqCst);
+            if raw != 0 {
+                let _ = DestroyIcon(windows::Win32::UI::WindowsAndMessaging::HICON(
+                    raw as *mut core::ffi::c_void,
+                ));
+            }
+        }
         kf_win::destroy_window(hwnd);
         TRAY_HWND.store(0, Ordering::SeqCst);
     }

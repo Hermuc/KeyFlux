@@ -2570,8 +2570,12 @@ impl WinExecutor {
 
         let Some(target) = target else {
             // 两级都失效：清掉绑定，别让用户对着死键按。
-            println!("    · 绑定的窗口已不存在，已清除绑定");
-            self.bind.clear(key_id);
+            if self.dry_run {
+                println!("    [dry-run] 绑定的窗口已不存在（不清除绑定）");
+            } else {
+                println!("    · 绑定的窗口已不存在，已清除绑定");
+                self.bind.clear(key_id);
+            }
             return Ok(());
         };
 
@@ -3302,6 +3306,16 @@ impl Executor for WinExecutor {
                 inputs.len()
             )));
         }
+        // 鼠标按下事件的注入标记（ms_proc 用于跳过自身注入）。
+        let vk = match action {
+            MouseAction::LeftClick | MouseAction::LeftButtonDown => Some(1u16),
+            MouseAction::RightClick => Some(2u16),
+            MouseAction::MiddleClick => Some(4u16),
+            _ => None,
+        };
+        if let Some(vk) = vk {
+            kf_core::inject::note_injected(vk);
+        }
         Ok(())
     }
 
@@ -3468,7 +3482,7 @@ impl Executor for WinExecutor {
             }
             // ToggleCapslock 不依赖引擎状态：直接切 CapsLock 键
             K::ToggleCapslock => {
-                use kf_win::api::{GetKeyState, SendInput};
+                use kf_win::api::SendInput;
                 use windows::Win32::UI::Input::KeyboardAndMouse::{
                     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
                 };
@@ -3478,18 +3492,13 @@ impl Executor for WinExecutor {
                     ));
                 }
 
-                // 读「此刻 Alt 是否按着」，交给纯函数决定序列。
-                //
-                // 这里用 `GetKeyState` 而非 `is_key_down` 位图：本函数跑在**主循环
-                // 线程**（`arx` 由主循环消费，见 `main.rs` 的动作队列），不是钩子
-                // 线程，`GetKeyState` 可用。同文件的 `release_lctrl_if_down`
-                // 也在主循环用同样的调用，有先例。
-                //
-                // 高位（符号位）置位 = 当前按下。
-                let alt_down = GetKeyState(VK_MENU) < 0;
-
-                let inputs: Vec<INPUT> = capslock_plan(alt_down)
-                    .into_iter()
+                // 主循环线程不接收前台键盘消息，GetKeyState 的线程队列状态不可靠；
+                // 使用钩子线程维护的按键位图（与 current_mods 同源）。
+                let alt_down = crate::win_impl::is_alt_down();
+                let plan = capslock_plan(alt_down);
+                let inputs: Vec<INPUT> = plan
+                    .iter()
+                    .copied()
                     .map(|(vk, down)| INPUT {
                         r#type: INPUT_KEYBOARD,
                         Anonymous: INPUT_0 {
@@ -3515,6 +3524,11 @@ impl Executor for WinExecutor {
                         "SendInput(capslock) 只发送 {sent}/{}",
                         inputs.len()
                     )));
+                }
+                for (vk, down) in plan {
+                    if down {
+                        kf_core::inject::note_injected(vk);
+                    }
                 }
                 Ok(())
             } // 8 个动作已全部覆盖，无需兜底分支。
@@ -3650,9 +3664,6 @@ const VK_CAPITAL: u16 = 0x14;
 
 /// `VK_LMENU` —— 左 Alt。
 const VK_LMENU: u16 = 0xA4;
-
-/// `VK_MENU` —— 通用 Alt（`GetKeyState` 用它查「Alt 是否按着」）。
-const VK_MENU: i32 = 0x12;
 
 /// 「切换 CapsLock 大小写」要发送的按键序列（纯逻辑，不碰 Win32）。
 ///
@@ -4239,12 +4250,22 @@ mod tests {
 
     #[test]
     fn stale_binding_is_cleared() {
-        // 绑定的窗口已不存在 → 清掉绑定，别让用户对着死键按。
+        // 绑定的窗口已不存在 → 非 dry-run 下清掉绑定，别让用户对着死键按。
         let mut e = WinExecutor::from_env();
+        e.dry_run = false;
         e.bind.bind("CapsLock:*t", 0xDEAD, "不存在的窗口标题");
         assert_eq!(e.bind.len(), 1);
         assert!(e.use_window_binding("CapsLock:*t").is_ok());
         assert_eq!(e.bind.len(), 0, "失效绑定必须被清掉");
+    }
+
+    #[test]
+    fn dry_run_does_not_clear_stale_binding() {
+        let mut e = WinExecutor::from_env();
+        assert!(e.dry_run);
+        e.bind.bind("CapsLock:*t", 0xDEAD, "不存在的窗口标题");
+        assert!(e.use_window_binding("CapsLock:*t").is_ok());
+        assert_eq!(e.bind.len(), 1, "dry-run 不修改持久绑定表");
     }
 
     // ---- from_env 的命令行开关 ----

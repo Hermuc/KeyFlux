@@ -135,6 +135,7 @@ mod imp {
 
     /// dxva2 的函数指针集合。
     struct Dxva2 {
+        hmodule: HMODULE,
         get_count: GetCountFn,
         get_monitors: GetMonitorsFn,
         get_brightness: GetBrightnessFn,
@@ -146,13 +147,26 @@ mod imp {
         fn load() -> Result<Self, String> {
             let h = kf_win::api::LoadLibraryW(w!("dxva2.dll"))
                 .map_err(|e| format!("加载 dxva2.dll 失败: {e}"))?;
-            Ok(Self {
-                get_count: sym(h, b"GetNumberOfPhysicalMonitorsFromHMONITOR\0")?,
-                get_monitors: sym(h, b"GetPhysicalMonitorsFromHMONITOR\0")?,
-                get_brightness: sym(h, b"GetMonitorBrightness\0")?,
-                set_brightness: sym(h, b"SetMonitorBrightness\0")?,
-                destroy: sym(h, b"DestroyPhysicalMonitors\0")?,
-            })
+            let loaded = (|| {
+                Ok(Self {
+                    hmodule: h,
+                    get_count: sym(h, b"GetNumberOfPhysicalMonitorsFromHMONITOR\0")?,
+                    get_monitors: sym(h, b"GetPhysicalMonitorsFromHMONITOR\0")?,
+                    get_brightness: sym(h, b"GetMonitorBrightness\0")?,
+                    set_brightness: sym(h, b"SetMonitorBrightness\0")?,
+                    destroy: sym(h, b"DestroyPhysicalMonitors\0")?,
+                })
+            })();
+            if loaded.is_err() {
+                let _ = kf_win::api::FreeLibrary(h);
+            }
+            loaded
+        }
+    }
+
+    impl Drop for Dxva2 {
+        fn drop(&mut self) {
+            let _ = kf_win::api::FreeLibrary(self.hmodule);
         }
     }
 
@@ -162,12 +176,14 @@ mod imp {
     /// 传不带 null 的字节串会让 GetProcAddress 读到后面的垃圾字节，
     /// 永远返回 NULL —— 实测踩过：5 个符号全部取不到。
     fn sym<T: Copy>(h: HMODULE, name: &[u8]) -> Result<T, String> {
-        kf_win::api::get_proc_address_as::<T>(h, PCSTR::from_raw(name.as_ptr())).ok_or_else(|| {
-            format!(
-                "dxva2 缺少符号: {}",
-                String::from_utf8_lossy(&name[..name.len() - 1])
-            )
-        })
+        // SAFETY: T 固定为 dxva2 五个导出函数之一的 ABI 签名，下面各调用点按该签名使用。
+        unsafe { kf_win::api::get_proc_address_as::<T>(h, PCSTR::from_raw(name.as_ptr())) }
+            .ok_or_else(|| {
+                format!(
+                    "dxva2 缺少符号: {}",
+                    String::from_utf8_lossy(&name[..name.len() - 1])
+                )
+            })
     }
 
     /// 枚举回调：把每个 HMONITOR 收进 Vec。
@@ -197,7 +213,9 @@ mod imp {
         }
 
         // 收集所有「支持 DDC/CI 的物理显示器」，顺序与 probe() 一致。
-        let mut targets: Vec<(*mut c_void, u32)> = Vec::new();
+        // 保留每块屏的 PhysicalMonitor 缓冲区，结束后统一 DestroyPhysicalMonitors。
+        let mut buffers: Vec<(u32, Vec<PhysicalMonitor>)> = Vec::new();
+        let mut targets: Vec<(usize, usize, u32)> = Vec::new();
         for mon in monitors.iter() {
             let mut count: u32 = 0;
             if !(api.get_count)(*mon, &mut count).as_bool() || count == 0 {
@@ -213,30 +231,39 @@ mod imp {
             if !(api.get_monitors)(*mon, count, buf.as_mut_ptr()).as_bool() {
                 continue;
             }
-            for pm in &buf {
+            let bi = buffers.len();
+            for (pi, pm) in buf.iter().enumerate() {
                 let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
                 if (api.get_brightness)(pm.handle, &mut min, &mut cur, &mut max).as_bool() {
-                    targets.push((pm.handle, max));
+                    targets.push((bi, pi, max));
                 }
             }
-            // 注意：这里**不能** DestroyPhysicalMonitors —— 句柄还要用。
-            // 泄漏的句柄在进程退出时由系统回收，且 set 是低频调用（每次按键一次）。
+            buffers.push((count, buf));
         }
 
-        let Some((handle, max)) = targets.get(index).copied() else {
-            return Err(format!(
+        let result = match targets.get(index).copied() {
+            Some((bi, pi, max)) => {
+                let handle = buffers[bi].1[pi].handle;
+                if max == 0 {
+                    Err("该屏 max 亮度为 0，无法归一化".to_string())
+                } else {
+                    let want = ((percent.clamp(0, 100) as u32) * max + 50) / 100;
+                    if (api.set_brightness)(handle, want).as_bool() {
+                        Ok(())
+                    } else {
+                        Err(format!("SetMonitorBrightness({want}) 失败"))
+                    }
+                }
+            }
+            None => Err(format!(
                 "没有第 {index} 块 DDC/CI 显示器（共 {} 块）",
                 targets.len()
-            ));
+            )),
         };
-        if max == 0 {
-            return Err("该屏 max 亮度为 0，无法归一化".into());
+        for (count, buf) in &mut buffers {
+            let _ = (api.destroy)(*count, buf.as_mut_ptr());
         }
-        let want = ((percent.clamp(0, 100) as u32) * max + 50) / 100;
-        if !(api.set_brightness)(handle, want).as_bool() {
-            return Err(format!("SetMonitorBrightness({want}) 失败"));
-        }
-        Ok(())
+        result
     }
 
     pub(super) fn probe() -> Result<Vec<MonitorBrightness>, String> {

@@ -394,9 +394,10 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                             None
                         },
                     };
-                    let mut p = st.place;
-                    p.w = w;
-                    p.h = h;
+                    // 保存实际客户区尺寸，供 hook_key/滚轮/键盘统一计算可见行数。
+                    st.place.w = w;
+                    st.place.h = h;
+                    let p = st.place;
                     if com_owns_body {
                         paint::paint_header_only(hwnd, p, &ctx);
                     } else {
@@ -599,12 +600,7 @@ pub fn hook_key(vk: u16, down: bool) -> bool {
         return false;
     }
     let total = item_count(&st.content);
-    let vis = layout::visible_lines(
-        st.place.h,
-        super::theme::METRICS.header_h,
-        super::theme::METRICS.pad,
-        super::theme::METRICS.line_h,
-    );
+    let vis = visible_lines_for(st);
     let next = match action {
         i32::MIN => 0usize,
         i32::MAX => total.saturating_sub(vis),

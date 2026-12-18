@@ -25,7 +25,8 @@
 use std::path::Path;
 
 use kf_win::api::{
-    waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutUnprepareHeader, waveOutWrite,
+    waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutReset, waveOutUnprepareHeader,
+    waveOutWrite,
 };
 use windows::Win32::Media::Audio::{
     HWAVEOUT, WAVEFORMATEX, WAVEHDR, WAVE_FORMAT_DIRECT, WAVE_FORMAT_PCM,
@@ -53,7 +54,8 @@ struct Buf {
     /// 删掉会让 `Vec` 被释放，`waveOutWrite` 读到的就是野指针。
     #[allow(dead_code)]
     pcm: Vec<u8>,
-    hdr: WAVEHDR,
+    /// WAVEHDR 必须在 prepare 后地址稳定；Box 存放避免随 Buf 移动。
+    hdr: Box<WAVEHDR>,
 }
 
 /// 一条音效的全部缓冲。
@@ -126,11 +128,11 @@ impl WaveOutDevice {
             };
             for _ in 0..BUFS_PER_CLIP {
                 let mut own = pcm.clone();
-                let mut hdr = WAVEHDR {
+                let mut hdr = Box::new(WAVEHDR {
                     lpData: windows::core::PSTR(own.as_mut_ptr()),
                     dwBufferLength: len,
                     ..Default::default()
-                };
+                });
                 if !dev.is_invalid() {
                     let rc =
                         waveOutPrepareHeader(dev, &mut hdr, std::mem::size_of::<WAVEHDR>() as u32);
@@ -226,6 +228,8 @@ impl Drop for WaveOutDevice {
         if self.dev.is_invalid() {
             return;
         }
+        // 先停止/清空播放队列，避免对仍在队列里的缓冲 unprepare 失败并释放内存。
+        let _ = waveOutReset(self.dev);
         for clip in self.clips.iter_mut() {
             for buf in clip.bufs.iter_mut() {
                 let _ = waveOutUnprepareHeader(

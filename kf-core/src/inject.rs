@@ -18,6 +18,7 @@
 //! 现在属于 `kf-core`（选中内容获取要用）。所以计数搬到这里，`kf-engine` 改为
 //! 引用它 —— 两份计数会各算各的，防护就失效了。
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
 
@@ -74,7 +75,7 @@ impl Drop for InjectGuard {
 /// 又远小于人手连击间隔（最快约 80ms），不会误伤真实按键。
 const INJECT_WINDOW_MS: u64 = 50;
 
-static LAST_INJECT: Mutex<Option<(u16, u64)>> = Mutex::new(None);
+static LAST_INJECT: Mutex<VecDeque<(u16, u64)>> = Mutex::new(VecDeque::new());
 
 /// 单调毫秒时刻（相对进程启动）。
 ///
@@ -116,7 +117,16 @@ fn mono_ms() -> u64 {
 pub fn note_injected(vk: u16) {
     let now = mono_ms();
     if let Ok(mut g) = LAST_INJECT.lock() {
-        *g = Some((vk, now));
+        while g
+            .front()
+            .is_some_and(|&(_, t)| now.saturating_sub(t) > INJECT_WINDOW_MS)
+        {
+            g.pop_front();
+        }
+        if g.len() >= 64 {
+            g.pop_front();
+        }
+        g.push_back((vk, now));
     }
 }
 
@@ -129,12 +139,17 @@ pub fn take_if_injected(vk: u16) -> bool {
         Ok(g) => g,
         Err(_) => return false,
     };
-    match *g {
-        Some((v, t)) if v == vk && now.saturating_sub(t) <= INJECT_WINDOW_MS => {
-            *g = None;
-            true
-        }
-        _ => false,
+    while g
+        .front()
+        .is_some_and(|&(_, t)| now.saturating_sub(t) > INJECT_WINDOW_MS)
+    {
+        g.pop_front();
+    }
+    if let Some(pos) = g.iter().position(|&(v, _)| v == vk) {
+        g.remove(pos);
+        true
+    } else {
+        false
     }
 }
 #[cfg(test)]
