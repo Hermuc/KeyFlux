@@ -168,7 +168,8 @@ impl Shell {
         self.page_view(context)
     }
 
-    /// 当前页面标题（keymap 页用配置里的 name/hotkey）。
+    /// 当前页面标题（keymap 页用侧栏条目 label，即 `services::keymap::display_name`：
+    /// 空名回退 hotkey，id=2 的默认 `Command` 在中文界面显示「命令」）。
     pub(in crate::app) fn current_title(&self) -> String {
         match self.nav.get(self.page_index) {
             Some(entry) => {

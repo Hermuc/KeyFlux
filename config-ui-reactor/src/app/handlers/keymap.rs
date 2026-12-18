@@ -111,6 +111,15 @@ impl Shell {
                 .keymaps
                 .iter()
                 .find(|km| km.name == name)
+                // 分组内条目的菜单文案取侧栏 label（`display_name`）：中文界面下
+                // id=2 的默认 `Command` 显示为「命令」；按显示名兜底反查，避免改 hotkey
+                // 把该方案放进分组后点删除无反应。
+                .or_else(|| {
+                    config
+                        .keymaps
+                        .iter()
+                        .find(|km| keymap::display_name(km) == name)
+                })
                 .map(|km| km.id)
         });
         if let Some(id) = target {

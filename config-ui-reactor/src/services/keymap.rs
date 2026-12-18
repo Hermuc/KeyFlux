@@ -317,13 +317,28 @@ pub fn change_hotkey(keymap: &mut Keymap, old_hotkey: &str, new_hotkey: &str) ->
     new_hotkey.to_string()
 }
 
-/// 页头标题（复刻 `HeaderTitle`）：keymap 有名字用名字，否则用触发键。
-pub fn header_title(keymap: &Keymap) -> String {
+/// 界面显示名（侧栏条目 / 页面顶部标题 / 上层信息 / 删除菜单）：
+/// 空名回退触发键；内置 `Command` 方案（id=2）在中文界面显示「命令」。
+///
+/// 只改显示、不改数据：`keymap.name` 会写回配置并参与生成，必须保持原值；
+/// 且仅在 name 仍是默认 `Command` 时本地化，用户自定义改名后原样显示。
+pub fn display_name(keymap: &Keymap) -> String {
+    display_name_in(keymap, i18n::language())
+}
+
+/// [`display_name`] 的语言显式版（测试可传语言，不依赖全局语言状态）。
+fn display_name_in(keymap: &Keymap, lang: i18n::Lang) -> String {
     if keymap.name.is_empty() {
-        keymap.hotkey.clone()
-    } else {
-        keymap.name.clone()
+        return keymap.hotkey.clone();
     }
+    if keymap.id == 2 && keymap.name == "Command" {
+        let (zh, en) = i18n::both("2636");
+        return match lang {
+            i18n::Lang::Zh => zh,
+            i18n::Lang::En => en,
+        };
+    }
+    keymap.name.clone()
 }
 
 /// 子模式信息（复刻 `ParentInfo`，label:503）：`parentId != 0` 时给出上层模式名。
@@ -335,13 +350,7 @@ pub fn parent_info(keymap: &Keymap, config: &Config) -> Option<String> {
         .keymaps
         .iter()
         .find(|candidate| candidate.id == keymap.parent_id)
-        .map(|parent| {
-            if parent.name.is_empty() {
-                parent.hotkey.clone()
-            } else {
-                parent.name.clone()
-            }
-        })
+        .map(display_name)
         .unwrap_or_default();
     Some(format!("{}: {name}", i18n::t("503")))
 }
@@ -493,11 +502,37 @@ mod tests {
     }
 
     #[test]
-    fn header_title_and_parent_info() {
+    fn display_name_localizes_command_in_zh_only() {
+        let command = keymap(2, "Command", "capslockAbbr", true);
+        assert_eq!(display_name_in(&command, i18n::Lang::Zh), "命令");
+        assert_eq!(display_name_in(&command, i18n::Lang::En), "Command");
+
+        let renamed = keymap(2, "我的命令", "capslockAbbr", true);
+        assert_eq!(
+            display_name_in(&renamed, i18n::Lang::Zh),
+            "我的命令",
+            "自定义名不覆盖"
+        );
+        let other = keymap(5, "Command", "capslockAbbr", true);
+        assert_eq!(
+            display_name_in(&other, i18n::Lang::Zh),
+            "Command",
+            "其它方案同名不动"
+        );
+        let empty = keymap(2, "", "capslockAbbr", true);
+        assert_eq!(
+            display_name_in(&empty, i18n::Lang::Zh),
+            "capslockAbbr",
+            "空名回退触发键"
+        );
+    }
+
+    #[test]
+    fn display_name_and_parent_info() {
         let mut child = keymap(5, "", "j", true);
-        assert_eq!(header_title(&child), "j", "无名字回退触发键");
+        assert_eq!(display_name(&child), "j", "无名字回退触发键");
         child.name = "我的模式".to_string();
-        assert_eq!(header_title(&child), "我的模式");
+        assert_eq!(display_name(&child), "我的模式");
 
         let config = Config {
             keymaps: vec![keymap(1, "", "F", true), child.clone()],

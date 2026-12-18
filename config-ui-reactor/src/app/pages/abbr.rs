@@ -40,7 +40,7 @@ impl Shell {
         );
 
         let header: View = keymap_view::page_header(
-            &keymap::header_title(keymap),
+            &keymap::display_name(keymap),
             keymap::parent_info(keymap, config).as_deref(),
         );
 

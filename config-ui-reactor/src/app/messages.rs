@@ -236,12 +236,11 @@ pub fn build_nav(keymaps: &[Keymap]) -> Vec<NavEntry> {
             // id=4（设置页入口）标题固定取 i18n：config 里的 name 是数据字段
             // （会被 generators.go 写进生成的 AHK），改它会连带 golden/oracle 与用户 live config。
             i18n::t("2581")
-        } else if keymap.name.is_empty() {
-            // TODO(Phase 3b): 移植 `NavBadge.EffectiveHotkey`（含窗口分组/修饰键推导），
-            // 当前退化用 keymap.hotkey。
-            keymap.hotkey.clone()
         } else {
-            keymap.name.clone()
+            // TODO(Phase 3b): 移植 `NavBadge.EffectiveHotkey`（含窗口分组/修饰键推导），
+            // 当前退化用 keymap.hotkey（见 `services::keymap::display_name` 的空名回退）。
+            // id=2 的默认 `Command` 在中文界面显示「命令」（只改显示、不改配置数据）。
+            crate::services::keymap::display_name(keymap)
         };
 
         let kind = match keymap.id {

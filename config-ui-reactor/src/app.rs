@@ -885,10 +885,9 @@ mod tests {
         );
         // 固定页与特殊方案留在顶层。
         assert_eq!(nav[0].group, None);
-        assert!(
-            nav.iter()
-                .any(|entry| entry.label == "Command" && entry.group.is_none())
-        );
+        assert!(nav.iter().any(
+            |entry| matches!(entry.label.as_str(), "命令" | "Command") && entry.group.is_none()
+        ));
     }
 
     /// 鼠标触发的方案（含禁用的）都进「鼠标模式」组；名字含「模式」的键盘方案留在「键盘模式」组。
@@ -921,10 +920,9 @@ mod tests {
                 .any(|entry| entry.label == "鼠标右键" && !entry.enabled),
             "禁用的鼠标模式仍留在鼠标模式组并灰显"
         );
-        assert!(
-            nav.iter()
-                .any(|entry| entry.label == "Command" && entry.group.is_none())
-        );
+        assert!(nav.iter().any(
+            |entry| matches!(entry.label.as_str(), "命令" | "Command") && entry.group.is_none()
+        ));
     }
 
     /// 新增/改名时的名称归一化：补「模式」后缀、空名兜底、重名加序号。

@@ -41,7 +41,7 @@ impl Shell {
         if can_delete {
             items.push(MenuItem::item(
                 format!("delete-scheme-{id}"),
-                format!("{}「{}」", i18n::t("1121"), keymap.name),
+                format!("{}「{}」", i18n::t("1121"), keymap::display_name(keymap)),
             ));
         } else {
             // 已启用：不提供删除项，但留一条禁用项说明原因（1012 的既有口径）。
@@ -120,7 +120,7 @@ impl Shell {
                     Border::new()
                         .grid_row(0)
                         .content(keymap_view::page_header_with(
-                            &keymap::header_title(keymap),
+                            &keymap::display_name(keymap),
                             keymap::parent_info(keymap, config).as_deref(),
                             StackPanel::new()
                                 .orientation(Orientation::Horizontal)
