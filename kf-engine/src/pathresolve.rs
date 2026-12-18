@@ -78,10 +78,9 @@ impl PathResolver for WinPathResolver {
 /// 认为该级未命中。这里**去掉首尾引号**再返回 —— 那是更合理的行为，
 /// 且不会让一个真实存在的程序被漏掉。
 fn read_app_path(name: &str) -> Option<String> {
+    use kf_win::api::{RegCloseKey, RegOpenKeyExW, RegQueryValueExW};
     use windows::core::PCWSTR;
-    use windows::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ,
-    };
+    use windows::Win32::System::Registry::{HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ};
 
     let sub = format!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{name}");
     let sub_w: Vec<u16> = sub.encode_utf16().chain(std::iter::once(0)).collect();
@@ -89,16 +88,14 @@ fn read_app_path(name: &str) -> Option<String> {
     let value_w: Vec<u16> = std::iter::once(0).collect();
 
     let mut hkey = HKEY::default();
-    // SAFETY: sub_w / value_w 以 NUL 结尾且在本函数存活；hkey 是本地变量。
-    let rc = unsafe {
-        RegOpenKeyExW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR(sub_w.as_ptr()),
-            Some(0),
-            KEY_READ,
-            &mut hkey,
-        )
-    };
+    // sub_w / value_w 以 NUL 结尾且在本函数存活；hkey 是本地变量。
+    let rc = RegOpenKeyExW(
+        HKEY_LOCAL_MACHINE,
+        PCWSTR(sub_w.as_ptr()),
+        Some(0),
+        KEY_READ,
+        &mut hkey,
+    );
     if rc.is_err() {
         return None;
     }
@@ -107,21 +104,17 @@ fn read_app_path(name: &str) -> Option<String> {
     let mut buf = vec![0u8; 32 * 1024];
     let mut size = buf.len() as u32;
     let mut ty = REG_SZ;
-    // SAFETY: buf 是本地 Vec，size 是其字节长度；hkey 已成功打开。
-    let rc = unsafe {
-        RegQueryValueExW(
-            hkey,
-            PCWSTR(value_w.as_ptr()),
-            None,
-            Some(&mut ty),
-            Some(buf.as_mut_ptr()),
-            Some(&mut size),
-        )
-    };
-    // SAFETY: hkey 由 RegOpenKeyExW 成功返回，必须关闭。
-    unsafe {
-        let _ = RegCloseKey(hkey);
-    }
+    // buf 是本地 Vec，size 是其字节长度；hkey 已成功打开。
+    let rc = RegQueryValueExW(
+        hkey,
+        PCWSTR(value_w.as_ptr()),
+        None,
+        Some(&mut ty),
+        Some(buf.as_mut_ptr()),
+        Some(&mut size),
+    );
+    // hkey 由 RegOpenKeyExW 成功返回，必须关闭。
+    let _ = RegCloseKey(hkey);
     if rc.is_err() || size < 2 {
         return None;
     }

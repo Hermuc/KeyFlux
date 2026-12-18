@@ -86,15 +86,15 @@ pub const APP_BADGE_HIDE: u32 = 0x040B;
 /// AHK 的 `CommandDisplay.ahk:181` 用 `WinWait(..., 0.5)` 等 500ms，
 /// 这里不等待：命令框要么在，要么不在，等它出现是调用方的事。
 pub fn find_command_box() -> Option<HWND> {
+    use kf_win::api::FindWindowW;
     use windows::core::PCWSTR;
-    use windows::Win32::UI::WindowsAndMessaging::FindWindowW;
 
     let class: Vec<u16> = WINDOW_CLASS
         .encode_utf16()
         .chain(std::iter::once(0))
         .collect();
-    // SAFETY: class 以 NUL 结尾；第二个参数为 None 表示不限定标题。
-    let hwnd = unsafe { FindWindowW(PCWSTR(class.as_ptr()), None) }.ok()?;
+    // class 以 NUL 结尾；第二个参数为 None 表示不限定标题。
+    let hwnd = FindWindowW(PCWSTR(class.as_ptr()), None).ok()?;
     if hwnd.0.is_null() {
         None
     } else {
@@ -122,18 +122,9 @@ pub fn find_command_box() -> Option<HWND> {
 /// 它是窗口创建期 `SetWindowPos` 存下的位置，隐藏不清零。
 /// 所以可以在**显示之前**就算好预览窗该放哪。
 pub fn command_box_rect() -> Option<kf_core::windowgeom::WindowRect> {
-    use windows::Win32::Foundation::RECT;
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-
     let hwnd = find_command_box()?;
-    let mut r = RECT::default();
-    // SAFETY: hwnd 来自 FindWindowW 且已校验非空；&mut r 是本栈帧局部值。
-    if unsafe { GetWindowRect(hwnd, &mut r) }.is_err() {
-        return None;
-    }
-    Some(kf_core::windowgeom::WindowRect::new(
-        r.left, r.top, r.right, r.bottom,
-    ))
+    let (l, t, r, b) = kf_win::window_rect(hwnd)?;
+    Some(kf_core::windowgeom::WindowRect::new(l, t, r, b))
 }
 
 /// 向命令框投递一条消息（不等待处理）。
@@ -143,11 +134,8 @@ pub fn command_box_rect() -> Option<kf_core::windowgeom::WindowRect> {
 /// 阻塞式 SendMessage 会让引擎在命令框处理期间卡住钩子线程 ——
 /// 而钩子线程绝不能阻塞。
 pub fn post(msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
-    use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
-
     let hwnd = find_command_box().ok_or_else(|| "命令框未运行".to_string())?;
-    // SAFETY: hwnd 由 FindWindowW 返回且已校验非空；PostMessage 不阻塞。
-    unsafe { PostMessageW(Some(hwnd), msg, WPARAM(wparam), LPARAM(lparam)) }
+    kf_win::api::PostMessageW(Some(hwnd), msg, WPARAM(wparam), LPARAM(lparam))
         .map_err(|e| format!("PostMessage(0x{msg:04X}) 失败: {e}"))
 }
 
@@ -191,9 +179,8 @@ pub fn activate_search() -> Result<(), String> {
 /// 返回 `true` 表示组合中 —— 此时回车应交给 IME 上屏，不能当作「确认」。
 /// 这是 `CONTRACTS.md` 里 0x405 存在的唯一理由。
 pub fn is_ime_composing() -> Result<bool, String> {
-    use windows::Win32::UI::WindowsAndMessaging::SendMessageW;
-
-    use windows::Win32::Foundation::{GetLastError, SetLastError, WIN32_ERROR};
+    use kf_win::api::{GetLastError, SendMessageW, SetLastError};
+    use windows::Win32::Foundation::WIN32_ERROR;
 
     let hwnd = find_command_box().ok_or_else(|| "命令框未运行".to_string())?;
 
@@ -201,14 +188,12 @@ pub fn is_ime_composing() -> Result<bool, String> {
     //    与「IME 未组合」的 0 无法区分。实测：普通权限进程向高权限的命令框
     //    发 0x405，得到的 0 是**假阳性**，消息根本没送达。
     //    所以必须先清 LastError、调用后检查它。
-    // SAFETY: SetLastError/GetLastError 无指针参数。
-    unsafe { SetLastError(WIN32_ERROR(0)) };
-    // SAFETY: hwnd 有效。这里**必须**用 SendMessage —— 要拿返回值。
+    SetLastError(WIN32_ERROR(0));
+    // hwnd 有效。这里**必须**用 SendMessage —— 要拿返回值。
     //    但只在命令框处理 0x405 时阻塞，该处理是读一个布尔量，实测极快。
     // 🔴 SendMessageW 的 wparam/lparam 是 Option<...>，与 PostMessageW 不同。
-    let r = unsafe { SendMessageW(hwnd, APP_SEARCH_STATE, Some(WPARAM(0)), Some(LPARAM(0))) };
-    // SAFETY: GetLastError 无参数。
-    let err = unsafe { GetLastError() };
+    let r = SendMessageW(hwnd, APP_SEARCH_STATE, Some(WPARAM(0)), Some(LPARAM(0)));
+    let err = GetLastError();
     if err.0 != 0 {
         return Err(format!(
             "SendMessage(0x405) 被拒绝 (0x{:08X}) —— 权限不足？命令框与引擎必须同权限运行",
@@ -239,10 +224,9 @@ pub fn is_ime_composing() -> Result<bool, String> {
 const POST_RESULTS_TIMEOUT_MS: u32 = 10;
 
 pub fn post_results(payload: &[u8]) -> Result<(), String> {
+    use kf_win::api::SendMessageTimeoutW;
     use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_COPYDATA,
-    };
+    use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, WM_COPYDATA};
 
     let hwnd = find_command_box().ok_or_else(|| "命令框未运行".to_string())?;
     let cds = COPYDATASTRUCT {
@@ -250,7 +234,7 @@ pub fn post_results(payload: &[u8]) -> Result<(), String> {
         cbData: payload.len() as u32,
         lpData: payload.as_ptr() as *mut _,
     };
-    // SAFETY: hwnd 有效；cds 与 payload 在本调用期间存活。
+    // hwnd 有效；cds 与 payload 在本调用期间存活。
     //    用 SendMessage 而非 Post：WM_COPYDATA 必须同步投递，
     //    系统会在接收方返回前保持 lpData 有效。
     // 🔴 ESE-12（2026-11-29 审计）：wParam 必须是**引擎自己的窗口句柄**。
@@ -265,17 +249,15 @@ pub fn post_results(payload: &[u8]) -> Result<(), String> {
     //    WM_COPYDATA 仍必须同步 —— 系统在接收方返回前保持 lpData 有效，
     //    但我们不再无限等它。
     let mut result: usize = 0;
-    let sent = unsafe {
-        SendMessageTimeoutW(
-            hwnd,
-            WM_COPYDATA,
-            WPARAM(target as usize),
-            LPARAM(&cds as *const _ as isize),
-            SMTO_ABORTIFHUNG,
-            POST_RESULTS_TIMEOUT_MS,
-            Some(&mut result as *mut usize),
-        )
-    };
+    let sent = SendMessageTimeoutW(
+        hwnd,
+        WM_COPYDATA,
+        WPARAM(target as usize),
+        LPARAM(&cds as *const _ as isize),
+        SMTO_ABORTIFHUNG,
+        POST_RESULTS_TIMEOUT_MS,
+        Some(&mut result as *mut usize),
+    );
     if sent.0 == 0 {
         return Err("命令框忙（推送超时）".to_string());
     }
@@ -289,9 +271,9 @@ pub fn post_results(payload: &[u8]) -> Result<(), String> {
 /// CapsLock 报命令框未运行且不再自愈」）。判断存在性请用 `find_command_box()`
 /// 或 `ensure_running()`。
 pub fn foreground_hwnd() -> Option<isize> {
-    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
-    // SAFETY: 无入参。
-    let h = unsafe { GetForegroundWindow() };
+    use kf_win::api::GetForegroundWindow;
+    // 无入参。
+    let h = GetForegroundWindow();
     if h.0.is_null() {
         None
     } else {
@@ -530,22 +512,19 @@ pub fn ensure_running_from(exe_path: Option<&str>) -> Result<EnsureOutcome, Stri
 /// `None` = 超时或失败，调用方应**跳过本轮**（下轮自然重试），
 /// 不要当成「文本变空了」—— 那会触发空查询、候选列表闪烁。
 pub fn read_box_text_timeout(box_hwnd: HWND, timeout_ms: u32) -> Option<String> {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_GETTEXT, WM_GETTEXTLENGTH,
-    };
+    use kf_win::api::SendMessageTimeoutW;
+    use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, WM_GETTEXT, WM_GETTEXTLENGTH};
 
     let mut len_out: usize = 0;
-    let ok = unsafe {
-        SendMessageTimeoutW(
-            box_hwnd,
-            WM_GETTEXTLENGTH,
-            WPARAM(0),
-            LPARAM(0),
-            SMTO_ABORTIFHUNG,
-            timeout_ms,
-            Some(&mut len_out as *mut usize),
-        )
-    };
+    let ok = SendMessageTimeoutW(
+        box_hwnd,
+        WM_GETTEXTLENGTH,
+        WPARAM(0),
+        LPARAM(0),
+        SMTO_ABORTIFHUNG,
+        timeout_ms,
+        Some(&mut len_out as *mut usize),
+    );
     // 0 = 超时 / 目标无响应 / 失败。
     if ok.0 == 0 {
         return None;
@@ -564,17 +543,15 @@ pub fn read_box_text_timeout(box_hwnd: HWND, timeout_ms: u32) -> Option<String> 
     }
     let mut buf = vec![0u16; n + 1];
     let mut copied: usize = 0;
-    let ok2 = unsafe {
-        SendMessageTimeoutW(
-            box_hwnd,
-            WM_GETTEXT,
-            WPARAM(buf.len()),
-            LPARAM(buf.as_mut_ptr() as isize),
-            SMTO_ABORTIFHUNG,
-            timeout_ms,
-            Some(&mut copied as *mut usize),
-        )
-    };
+    let ok2 = SendMessageTimeoutW(
+        box_hwnd,
+        WM_GETTEXT,
+        WPARAM(buf.len()),
+        LPARAM(buf.as_mut_ptr() as isize),
+        SMTO_ABORTIFHUNG,
+        timeout_ms,
+        Some(&mut copied as *mut usize),
+    );
     if ok2.0 == 0 {
         return None;
     }
@@ -583,10 +560,11 @@ pub fn read_box_text_timeout(box_hwnd: HWND, timeout_ms: u32) -> Option<String> 
 }
 
 pub fn read_box_text(box_hwnd: HWND) -> String {
-    use windows::Win32::UI::WindowsAndMessaging::{SendMessageW, WM_GETTEXT, WM_GETTEXTLENGTH};
+    use kf_win::api::SendMessageW;
+    use windows::Win32::UI::WindowsAndMessaging::{WM_GETTEXT, WM_GETTEXTLENGTH};
 
     // 先问长度，再分配。
-    let len = unsafe { SendMessageW(box_hwnd, WM_GETTEXTLENGTH, Some(WPARAM(0)), Some(LPARAM(0))) };
+    let len = SendMessageW(box_hwnd, WM_GETTEXTLENGTH, Some(WPARAM(0)), Some(LPARAM(0)));
     let n = len.0 as usize;
     if n == 0 {
         return String::new();
@@ -596,14 +574,12 @@ pub fn read_box_text(box_hwnd: HWND) -> String {
         return String::new();
     }
     let mut buf = vec![0u16; n + 1];
-    let copied = unsafe {
-        SendMessageW(
-            box_hwnd,
-            WM_GETTEXT,
-            Some(WPARAM(buf.len())),
-            Some(LPARAM(buf.as_mut_ptr() as isize)),
-        )
-    };
+    let copied = SendMessageW(
+        box_hwnd,
+        WM_GETTEXT,
+        Some(WPARAM(buf.len())),
+        Some(LPARAM(buf.as_mut_ptr() as isize)),
+    );
     let got = (copied.0.max(0) as usize).min(n);
     String::from_utf16_lossy(&buf[..got])
 }
@@ -629,22 +605,20 @@ pub fn read_box_text(box_hwnd: HWND) -> String {
 /// 命令框若卡住，系统会在超时后放弃，不会把钩子线程拖死。
 /// 0x404 的处理只有两次 API 调用，正常在微秒级。
 pub fn activate_search_sync() -> Result<(), String> {
-    use windows::Win32::UI::WindowsAndMessaging::SendMessageTimeoutW;
+    use kf_win::api::SendMessageTimeoutW;
     use windows::Win32::UI::WindowsAndMessaging::SMTO_ABORTIFHUNG;
 
     let hwnd = find_command_box().ok_or_else(|| "命令框未运行".to_string())?;
     let mut result: usize = 0;
-    let ok = unsafe {
-        SendMessageTimeoutW(
-            hwnd,
-            APP_SEARCH_ACTIVATE,
-            WPARAM(0),
-            LPARAM(0),
-            SMTO_ABORTIFHUNG,
-            300,
-            Some(&mut result),
-        )
-    };
+    let ok = SendMessageTimeoutW(
+        hwnd,
+        APP_SEARCH_ACTIVATE,
+        WPARAM(0),
+        LPARAM(0),
+        SMTO_ABORTIFHUNG,
+        300,
+        Some(&mut result),
+    );
     if ok.0 == 0 {
         return Err("0x404 同步发送失败或超时".to_string());
     }
@@ -675,14 +649,13 @@ pub fn activate_search_sync() -> Result<(), String> {
 ///
 /// 返回 `true` 表示焦点已确认在命令框。
 pub fn bring_to_foreground(box_hwnd: HWND) -> bool {
-    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
-    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, SetForegroundWindow};
+    use kf_win::api::{
+        AttachThreadInput, GetCurrentThreadId, GetWindowThreadProcessId, SetFocus,
+        SetForegroundWindow,
+    };
 
     // ── 第 1 层：SetForegroundWindow
-    unsafe {
-        let _ = SetForegroundWindow(box_hwnd);
-    }
+    let _ = SetForegroundWindow(box_hwnd);
     // 🔴 预算必须小：本函数在**钩子回调**里同步执行，
     //    而 `WH_KEYBOARD_LL` 回调跑在安装钩子的线程上 ——
     //    在这里阻塞 = 键盘卡住（`main.rs:1529` 的注释）。
@@ -700,20 +673,18 @@ pub fn bring_to_foreground(box_hwnd: HWND) -> bool {
     // 不受前台激活锁限制：把本线程的输入队列附加到命令框线程，
     // 此时 SetFocus 才允许跨线程设置焦点。用完立即 detach ——
     // 不 detach 会让两个线程共享输入队列，键鼠事件会串。
-    unsafe {
-        let mut pid = 0u32;
-        let target_tid = GetWindowThreadProcessId(box_hwnd, Some(&mut pid));
-        let cur_tid = GetCurrentThreadId();
-        if target_tid != 0 && target_tid != cur_tid {
-            let attached = AttachThreadInput(cur_tid, target_tid, true).as_bool();
-            if attached {
-                let _ = SetFocus(Some(box_hwnd));
-                let _ = AttachThreadInput(cur_tid, target_tid, false);
-            }
-        } else {
-            // 同线程（不该发生：命令框是独立进程），直接 SetFocus。
+    let mut pid = 0u32;
+    let target_tid = GetWindowThreadProcessId(box_hwnd, Some(&mut pid));
+    let cur_tid = GetCurrentThreadId();
+    if target_tid != 0 && target_tid != cur_tid {
+        let attached = AttachThreadInput(cur_tid, target_tid, true).as_bool();
+        if attached {
             let _ = SetFocus(Some(box_hwnd));
+            let _ = AttachThreadInput(cur_tid, target_tid, false);
         }
+    } else {
+        // 同线程（不该发生：命令框是独立进程），直接 SetFocus。
+        let _ = SetFocus(Some(box_hwnd));
     }
 
     wait_foreground(box_hwnd, 6, 10)
@@ -724,15 +695,15 @@ pub fn bring_to_foreground(box_hwnd: HWND) -> bool {
 /// `tries` 次 × `interval_ms` 毫秒。NOACTIVATE 窗口的激活可能慢一拍
 /// （`CommandDisplay.ahk:189` 的注释），所以要等而不是假设立即成功。
 fn wait_foreground(box_hwnd: HWND, tries: u32, interval_ms: u64) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+    use kf_win::api::GetForegroundWindow;
     for _ in 0..tries {
-        if unsafe { GetForegroundWindow() } == box_hwnd {
+        if GetForegroundWindow() == box_hwnd {
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(interval_ms));
     }
     // 最后一次回读：循环里已经 sleep 过，这里不再等。
-    let fg = unsafe { GetForegroundWindow() };
+    let fg = GetForegroundWindow();
     fg == box_hwnd
 }
 

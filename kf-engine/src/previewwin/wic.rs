@@ -17,86 +17,43 @@
 
 use std::path::Path;
 
-use windows::core::PCWSTR;
-use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_WICPixelFormat32bppBGRA, IWICImagingFactory,
-    WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
-};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-};
-
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
+use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
 
 /// 解码图片为 `(宽, 高, BGRA 像素)`。
 ///
 /// 像素按行紧密排列，每像素 4 字节（B,G,R,A）。
 pub fn decode_bgra(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
-    // SAFETY: COM 初始化幂等；不配对 CoUninitialize（进程级长生命周期，
-    //         配对会与其它模块的 COM 调用竞争）。
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    use kf_win::api::{
+        co_create_wic_factory, wic_copy_pixels, wic_create_decoder, wic_create_format_converter,
+        wic_get_frame, wic_get_size, wic_initialize_converter, CoInitializeEx,
+    };
+
+    // COM 初始化幂等；不配对 CoUninitialize（进程级长生命周期）。
+    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+
+    let factory = co_create_wic_factory().map_err(|e| format!("创建 WIC 工厂失败：{e}"))?;
+    let wpath = path.to_string_lossy();
+    let decoder = wic_create_decoder(&factory, &wpath).map_err(|e| format!("打开图片失败：{e}"))?;
+    let frame = wic_get_frame(&decoder, 0).map_err(|e| format!("取图片帧失败：{e}"))?;
+    let (w, h) = wic_get_size(&frame).map_err(|e| format!("取尺寸失败：{e}"))?;
+
+    if !kf_core::preview::image_within_limit(w, h) {
+        return Err(format!(
+            "图片过大（{w}x{h}），超过安全解码上限（{} 像素）",
+            kf_core::preview::IMAGE_MAX_PIXELS
+        ));
     }
 
-    // SAFETY: 所有 COM 对象由 windows crate 的智能指针管理，离开作用域自动 Release。
-    unsafe {
-        let factory: IWICImagingFactory =
-            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| format!("创建 WIC 工厂失败：{e}"))?;
+    // 转成 32bpp BGRA（GDI 能直接画）
+    let converter =
+        wic_create_format_converter(&factory).map_err(|e| format!("创建格式转换器失败：{e}"))?;
+    wic_initialize_converter(&converter, &frame).map_err(|e| format!("初始化转换器失败：{e}"))?;
 
-        let wpath = wide(&path.to_string_lossy());
-        let decoder = factory
-            .CreateDecoderFromFilename(
-                PCWSTR(wpath.as_ptr()),
-                None,
-                windows::Win32::Foundation::GENERIC_READ,
-                WICDecodeMetadataCacheOnDemand,
-            )
-            .map_err(|e| format!("打开图片失败：{e}"))?;
+    let stride = w * 4;
+    let mut buf = vec![0u8; (stride as usize) * (h as usize)];
+    wic_copy_pixels(&converter, stride, &mut buf).map_err(|e| format!("复制像素失败：{e}"))?;
 
-        let frame = decoder
-            .GetFrame(0)
-            .map_err(|e| format!("取图片帧失败：{e}"))?;
-
-        let mut w = 0u32;
-        let mut h = 0u32;
-        frame
-            .GetSize(&mut w, &mut h)
-            .map_err(|e| format!("取尺寸失败：{e}"))?;
-
-        if !kf_core::preview::image_within_limit(w, h) {
-            return Err(format!(
-                "图片过大（{w}x{h}），超过安全解码上限（{} 像素）",
-                kf_core::preview::IMAGE_MAX_PIXELS
-            ));
-        }
-
-        // 转成 32bpp BGRA（GDI 能直接画）
-        let target_format = GUID_WICPixelFormat32bppBGRA;
-        let converter = factory
-            .CreateFormatConverter()
-            .map_err(|e| format!("创建格式转换器失败：{e}"))?;
-        converter
-            .Initialize(
-                &frame,
-                &target_format,
-                WICBitmapDitherTypeNone,
-                None,
-                0.0,
-                WICBitmapPaletteTypeCustom,
-            )
-            .map_err(|e| format!("初始化转换器失败：{e}"))?;
-
-        let stride = w * 4;
-        let mut buf = vec![0u8; (stride as usize) * (h as usize)];
-        converter
-            .CopyPixels(std::ptr::null(), stride, &mut buf)
-            .map_err(|e| format!("复制像素失败：{e}"))?;
-
-        Ok((w, h, buf))
-    }
+    Ok((w, h, buf))
 }
 
 #[cfg(test)]

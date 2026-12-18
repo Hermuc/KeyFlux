@@ -8,7 +8,8 @@
 #   with a checked-in baseline so the unsafe surface can only go DOWN.
 #
 # SCOPE:
-#   kf-core, kf-engine, command-input, config-ui-reactor, launcher, devtools.
+#   kf-core, kf-engine, command-input, config-ui-reactor, kf-win, kf-log,
+#   kf-plugin-host, kf-plugin-protocol, kf-plugin-sdk, launcher, devtools.
 #   `vendor/` and `target/` are never scanned.
 #
 # WHAT IS COUNTED:
@@ -55,6 +56,11 @@ $crates = @(
   'kf-engine',
   'command-input',
   'config-ui-reactor',
+  'kf-win',
+  'kf-log',
+  'kf-plugin-host',
+  'kf-plugin-protocol',
+  'kf-plugin-sdk',
   'launcher',
   'devtools'
 )

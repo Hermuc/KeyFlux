@@ -25,8 +25,8 @@
 //! （`QuickSwitch.ahk:173` 「绝不在每 tick 重复」）在这里由
 //! `PollState::tick` 的状态机保证 —— 句柄没变就返回 `None`。
 
+use kf_win::api::{GetClassNameW, GetForegroundWindow};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
 
 use crate::dialoginspector;
 use crate::quickswitchui::{Foreground, PollAction, PollState};
@@ -136,8 +136,8 @@ impl PollScheduler {
 /// 🔴 这个「先判类名再枚举」的顺序是必须的：绝大多数时候前台不是对话框，
 ///    若先枚举再判类名，等于每 800ms 白枚举一次所有子窗口。
 pub fn sample_foreground() -> Foreground {
-    // SAFETY: GetForegroundWindow 无入参、无副作用；可能返回空句柄，下面显式处理。
-    let hwnd = unsafe { GetForegroundWindow() };
+    // GetForegroundWindow 无入参、无副作用；可能返回空句柄，下面显式处理。
+    let hwnd = GetForegroundWindow();
     if hwnd.0.is_null() {
         return Foreground {
             hwnd: 0,
@@ -167,8 +167,8 @@ pub fn sample_foreground() -> Foreground {
 /// 读窗口类名。失败返回空串（当作「不是我们要的窗口」）。
 fn class_of(hwnd: HWND) -> String {
     let mut buf = [0u16; 256];
-    // SAFETY: buf 是 256 个 u16 的本栈缓冲，长度如实传入。
-    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    // buf 是 256 个 u16 的本栈缓冲，长度如实传入。
+    let n = GetClassNameW(hwnd, &mut buf);
     if n <= 0 {
         return String::new();
     }

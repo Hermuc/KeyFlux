@@ -27,6 +27,7 @@ sha2 = "0.10"
 
 # Win32 只在 Windows 上编译；非 Windows 平台用 trait mock 测试纯逻辑。
 [target.'cfg(windows)'.dependencies]
+kf-win = { path = "../kf-win" }
 windows = { version = "=0.62.2", features = [
     "Win32_Foundation",
     "Win32_System_Com",

@@ -10,16 +10,15 @@
 //!    分层窗口上 ClearType 的亚像素色无法与背景正确混合，白底上会留
 //!    橙/蓝条纹，看起来就是「字体发虚」。
 
-use windows::Win32::Foundation::{COLORREF, HWND, RECT};
-use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateFontW, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, FillRgn,
-    SelectObject, SetBkMode, SetTextColor, ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS,
-    DT_LEFT, DT_SINGLELINE, DT_VCENTER, FF_DONTCARE, HDC, TRANSPARENT,
+use kf_win::api::{DeleteObject, GetClientRect, SelectObject};
+use kf_win::{
+    create_compatible_dc, draw_text, fill_rect, make_font as make_owned_font, round_rect,
+    select_font, set_transparent_mode, text_width as kw_text_width,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
-
-use crate::gdi::fill_rect;
+use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Gdi::{
+    DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER, HDC,
+};
 
 use super::model::ListModel;
 use super::theme;
@@ -27,7 +26,7 @@ use super::theme;
 /// 字体族。
 ///
 /// 用微软雅黑 UI：它在中英文混排下的字重与行高最接近参考图。
-const FONT_FACE: &str = "Microsoft YaHei UI";
+const FONT_FACE: &str = kf_win::FONT_FACE;
 
 /// 测量一段文字在指定字号/字重下的像素宽度。
 ///
@@ -36,131 +35,43 @@ const FONT_FACE: &str = "Microsoft YaHei UI";
 /// `window::hit_test` 要给页签算命中区间。命中必须与绘制用**同一字体**测量，
 /// 否则「看起来在哪」与「点得到哪」会分叉 —— 表现为点「文件」却切到「图像」。
 pub fn measure_text(text: &str, size: i32, weight: i32) -> i32 {
-    unsafe {
-        let dc = CreateCompatibleDC(None);
-        if dc.is_invalid() {
-            return 0;
-        }
-        let font = make_font(size, weight);
-        let old = SelectObject(dc, font.into());
-        let w = text_width(dc, text);
-        let _ = SelectObject(dc, old);
-        let _ = DeleteObject(font.into());
-        let _ = DeleteDC(dc);
-        w
-    }
+    let Some(dc) = create_compatible_dc() else {
+        return 0;
+    };
+    let font = make_owned_font(FONT_FACE, size, weight);
+    let old = select_font(dc.handle(), &font);
+    let w = kw_text_width(dc.handle(), text);
+    // 换回旧对象，让 font 的 Drop 才能正确删除。
+    let _ = SelectObject(dc.handle(), old);
+    w
 }
 
-/// 建一个字体。
+/// 建一个字体（旧 API 保留给本文件内仍调用 `SelectObject(hdc, font.into())` 的代码）。
 ///
 /// # 参数
 ///
 /// `size` 是**逻辑像素高度**（取负值给 `lfHeight`，表示字符高度而非单元格高度）。
 /// 调用方负责按 DPI 缩放。
-pub unsafe fn make_font(size: i32, weight: i32) -> windows::Win32::Graphics::Gdi::HFONT {
-    let face: Vec<u16> = FONT_FACE.encode_utf16().chain(std::iter::once(0)).collect();
-    CreateFontW(
-        -size,
-        0,
-        0,
-        0,
-        weight,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET,
-        windows::Win32::Graphics::Gdi::OUT_DEFAULT_PRECIS,
-        CLIP_DEFAULT_PRECIS,
-        // 🔴 见模块注释第 2 条：不能换 CLEARTYPE_QUALITY。
-        ANTIALIASED_QUALITY,
-        u32::from(DEFAULT_PITCH.0) | u32::from(FF_DONTCARE.0),
-        windows::core::PCWSTR(face.as_ptr()),
-    )
+pub fn make_font(size: i32, weight: i32) -> windows::Win32::Graphics::Gdi::HFONT {
+    // 不能写成 `make_owned_font(...).handle()`：返回临时值后 `OwnedFont` 的
+    // `Drop` 会立刻 `DeleteObject`，调用方拿到的就是已删除句柄（实测
+    // `measure_text_matches_screen_dc` 里「abc」宽度 26 vs 23 的根因）。
+    // 这里直接走 `kf_win::make_font_raw` 的裸句柄版本。
+    kf_win::make_font_raw(FONT_FACE, size, weight)
 }
 
-/// 画一段文本。
-#[expect(clippy::too_many_arguments, reason = "GDI helper：参数就是矩形与颜色")]
-unsafe fn text(
-    hdc: HDC,
-    s: &str,
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-    color: u32,
-    flags: DRAW_TEXT_FORMAT,
-) {
-    if s.is_empty() || w <= 0 {
-        return;
-    }
-    SetTextColor(hdc, COLORREF(color));
-    let mut wide: Vec<u16> = s.encode_utf16().collect();
-    let mut rc = RECT {
-        left: x,
-        top: y,
-        right: x + w,
-        bottom: y + h,
-    };
-    let _ = DrawTextW(hdc, &mut wide, &mut rc, flags);
-}
-
-/// 文本像素宽度（用于把徽章排在文字右侧）。
-///
-/// # 🔴 `DT_CALCRECT` 不能省
-///
-/// 没有它 `DrawTextW` 会**真的把字画出来**（用当前文字色），而且
-/// `rc` 不会被改写 —— 返回的宽度恒为 0。
-///
-/// 这个错误的表现很有迷惑性：所有「先算宽度再定位」的元素（徽章、
-/// 页签、胶囊）都会退化成几个像素的窄条，看起来像「文字没渲染」，
-/// 实际是宽度算成了 0。第一轮渲染就是这样：右上角只剩几个淡色小竖块。
-///
-/// 注意与 `DT_END_ELLIPSIS` 互斥（同用宽度无意义）。
-unsafe fn text_width(hdc: HDC, s: &str) -> i32 {
-    if s.is_empty() {
-        return 0;
-    }
-    let mut wide: Vec<u16> = s.encode_utf16().collect();
-    let mut rc = RECT {
-        left: 0,
-        top: 0,
-        right: 0,
-        bottom: 0,
-    };
-    let _ = DrawTextW(
-        hdc,
-        &mut wide,
-        &mut rc,
-        DT_SINGLELINE | DT_LEFT | DT_CALCRECT,
-    );
-    rc.right - rc.left
-}
-
-/// 画圆角矩形（外圈边框色 + 内圈填充色）。
-///
-/// 圆角矩形按 Region 实现（GDI 的 Region 是二值的，边缘会有锯齿，故配 AA 用 GDI+）。
-/// 复制 20 行比把它提升为跨模块公共 API 更划算 —— 后者要动已验证的剪贴板代码。
+/// 画一段文本（委托 `kf_win::draw_text`）。
 #[expect(
     clippy::too_many_arguments,
-    reason = "GDI 绘制 helper：参数就是坐标与颜色"
+    reason = "GDI 绘制 helper：参数就是矩形与颜色"
 )]
-unsafe fn round_rect(hdc: HDC, l: i32, t: i32, r: i32, b: i32, radius: i32, bg: u32, border: u32) {
-    use windows::Win32::Graphics::Gdi::CreateRoundRectRgn;
+fn text(hdc: HDC, s: &str, x: i32, y: i32, w: i32, h: i32, color: u32, flags: DRAW_TEXT_FORMAT) {
+    draw_text(hdc, s, x, y, w, h, color, flags);
+}
 
-    let outer = CreateRoundRectRgn(l, t, r + 1, b + 1, radius * 2, radius * 2);
-    if !outer.is_invalid() {
-        let brush = CreateSolidBrush(COLORREF(border));
-        let _ = FillRgn(hdc, outer, brush);
-        let _ = DeleteObject(brush.into());
-        let _ = DeleteObject(outer.into());
-    }
-    let inner = CreateRoundRectRgn(l + 1, t + 1, r, b, (radius - 1) * 2, (radius - 1) * 2);
-    if !inner.is_invalid() {
-        let brush = CreateSolidBrush(COLORREF(bg));
-        let _ = FillRgn(hdc, inner, brush);
-        let _ = DeleteObject(brush.into());
-        let _ = DeleteObject(inner.into());
-    }
+/// 文本像素宽度（委托 `kf_win::text_width`；`DT_CALCRECT` 语义见该函数文档）。
+fn text_width(hdc: HDC, s: &str) -> i32 {
+    kw_text_width(hdc, s)
 }
 
 /// 画一个类型图标。
@@ -172,7 +83,7 @@ unsafe fn round_rect(hdc: HDC, l: i32, t: i32, r: i32, b: i32, radius: i32, bg: 
 /// 参考图的图标本身就是扁平的彩色符号，不需要真实图标资源。
 ///
 /// 返回：占用宽度（图标 + 间距）。
-unsafe fn draw_type_icon(hdc: HDC, x: i32, y: i32, size: i32, kind: &str, dimmed: bool) -> i32 {
+fn draw_type_icon(hdc: HDC, x: i32, y: i32, size: i32, kind: &str, dimmed: bool) -> i32 {
     let (base, mark) = match kind {
         "audio" => (0x00B4_5AC8u32, "♪"), // 粉紫
         "video" => (0x0060_6060u32, "▶"), // 灰
@@ -225,7 +136,7 @@ unsafe fn draw_type_icon(hdc: HDC, x: i32, y: i32, size: i32, kind: &str, dimmed
 ///
 /// 参考图放大后是一个**蓝色圆角方框、内部两条横线**的小图标（像文档/剪贴板），
 /// 不是纯色块。这里用「圆角矩形描边 + 两条横线」还原。
-unsafe fn draw_caption_icon(hdc: HDC, x: i32, y: i32, w: i32, h: i32) {
+fn draw_caption_icon(hdc: HDC, x: i32, y: i32, w: i32, h: i32) {
     // 🔴 参考图放大 4 倍实测：图标是**竖长方形**（约 15×18，不是正方形），
     //    实心蓝底 + 顶部一条短横（剪贴板夹子）+ 内部两条长横线，都是白色。
     //    早先画成「白底蓝边正方形 + 两条线」，形状与重量都不对。
@@ -253,7 +164,7 @@ unsafe fn draw_caption_icon(hdc: HDC, x: i32, y: i32, w: i32, h: i32) {
 ///
 /// 与行的类型图标不同：页签图标是**线条风格**（参考图里是描边小图标），
 /// 所以只画字符，不铺色块。
-unsafe fn draw_tab_icon(hdc: HDC, x: i32, y: i32, kind: &str, color: u32) -> i32 {
+fn draw_tab_icon(hdc: HDC, x: i32, y: i32, kind: &str, color: u32) -> i32 {
     let mark = match kind {
         "text" => "▤",
         "image" => "▣",
@@ -300,7 +211,7 @@ unsafe fn draw_tab_icon(hdc: HDC, x: i32, y: i32, kind: &str, color: u32) -> i32
     clippy::too_many_arguments,
     reason = "GDI 绘制 helper：参数就是坐标、颜色与宽度上限"
 )]
-unsafe fn draw_chip(
+fn draw_chip(
     hdc: HDC,
     x: i32,
     y: i32,
@@ -342,20 +253,14 @@ unsafe fn draw_chip(
 }
 
 /// 画整窗。
-pub unsafe fn paint_all(
-    hdc: HDC,
-    hwnd: HWND,
-    model: &ListModel,
-    selected: Option<usize>,
-    scroll: i32,
-) {
+pub fn paint_all(hdc: HDC, hwnd: HWND, model: &ListModel, selected: Option<usize>, scroll: i32) {
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
     let win_w = rc.right;
     let win_h = rc.bottom;
 
     fill_rect(hdc, 0, 0, win_w, win_h, theme::BG);
-    SetBkMode(hdc, TRANSPARENT);
+    set_transparent_mode(hdc);
 
     // ── 顶部：外层页签胶囊 ──────────────────────────────
     //
@@ -871,7 +776,7 @@ mod tests {
     /// 实测现象：连跑 5 次里偶发 1 次失败，且每次失败的测试不同。
     /// 这把锁把「所有会创建 GDI 对象的测试」串起来，消除互扰。
     static GDI_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    use windows::Win32::Graphics::Gdi::{GetDC, ReleaseDC};
+    use kf_win::api::{DeleteObject, GetDC, ReleaseDC, SelectObject};
 
     /// 🔴 2026-12-05 自查第 6 轮：测量与绘制必须用同一把尺子。
     ///
@@ -883,7 +788,7 @@ mod tests {
     #[test]
     fn measure_text_matches_screen_dc() {
         let _guard = GDI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        unsafe {
+        {
             let screen = GetDC(None);
             assert!(!screen.is_invalid(), "GetDC 失败，无法比对");
             let font = make_font(theme::FONT_TAB, 400);
@@ -912,13 +817,12 @@ mod tests {
     fn paint_all_does_not_leak_gdi_objects() {
         let _guard = GDI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::uilist::model::{Row, Tab};
-        use windows::Win32::Graphics::Gdi::{
-            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetDC, ReleaseDC,
+        use kf_win::api::{
+            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetCurrentProcess, GetDC,
+            GetGuiResources, ReleaseDC,
         };
-        use windows::Win32::System::Threading::{
-            GetCurrentProcess, GetGuiResources, GR_GDIOBJECTS,
-        };
-        unsafe {
+        use windows::Win32::System::Threading::GR_GDIOBJECTS;
+        {
             // 🔴 必须画到**内存 DC**，不能用屏幕 DC：
             //    屏幕 DC 上每帧都会真的往显示器画，10 帧要 9 秒（实测），
             //    而且会污染用户正在看的画面。离屏位图快几个数量级。
@@ -991,10 +895,8 @@ mod tests {
     fn paint_all_fits_in_one_frame() {
         let _guard = GDI_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::uilist::model::{Row, Tab};
-        use windows::Win32::Graphics::Gdi::{
-            CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetDC, ReleaseDC,
-        };
-        unsafe {
+        use kf_win::api::{CreateCompatibleBitmap, CreateCompatibleDC, DeleteDC, GetDC, ReleaseDC};
+        {
             let screen = GetDC(None);
             let hdc = CreateCompatibleDC(Some(screen));
             let bmp = CreateCompatibleBitmap(screen, 800, 600);

@@ -40,10 +40,10 @@
 
 #![cfg(windows)]
 
-use windows::Win32::Foundation::{HANDLE, HWND};
+use kf_win::api::{MemoryMapping, SendMessageTimeoutW};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::System::Memory::{MapViewOfFile, OpenFileMappingW, FILE_MAP_READ};
-use windows::Win32::UI::WindowsAndMessaging::{SendMessageTimeoutW, SMTO_ABORTIFHUNG, WM_COPYDATA};
+use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, WM_COPYDATA};
 
 /// `'K','F','C','1'` 的小端 u32（与 `bridge.rs:29` 同值）。
 pub const QUERY_MAGIC: u32 = 0x3143_464B;
@@ -194,17 +194,15 @@ pub fn query(box_hwnd: HWND, caller: isize, req: &[u8]) -> Result<Vec<Hit>, Stri
     };
 
     let mut result: usize = 0;
-    let ok = unsafe {
-        SendMessageTimeoutW(
-            box_hwnd,
-            WM_COPYDATA,
-            windows::Win32::Foundation::WPARAM(caller as usize),
-            windows::Win32::Foundation::LPARAM(&mut cds as *mut _ as isize),
-            SMTO_ABORTIFHUNG,
-            SEND_TIMEOUT_MS,
-            Some(&mut result),
-        )
-    };
+    let ok = SendMessageTimeoutW(
+        box_hwnd,
+        WM_COPYDATA,
+        windows::Win32::Foundation::WPARAM(caller as usize),
+        windows::Win32::Foundation::LPARAM(&mut cds as *mut _ as isize),
+        SMTO_ABORTIFHUNG,
+        SEND_TIMEOUT_MS,
+        Some(&mut result),
+    );
 
     if ok.0 == 0 {
         return Err("0x40C 发送失败或超时（命令框未响应）".into());
@@ -219,35 +217,13 @@ pub fn query(box_hwnd: HWND, caller: isize, req: &[u8]) -> Result<Vec<Hit>, Stri
 
 /// 打开并读取共享内存镜像段。
 fn read_mirror() -> Result<Vec<Hit>, String> {
-    let name: Vec<u16> = MIRROR_NAME
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-
-    let handle: HANDLE =
-        unsafe { OpenFileMappingW(FILE_MAP_READ.0, false, windows::core::PCWSTR(name.as_ptr())) }
-            .map_err(|e| format!("打开镜像段失败: {e}"))?;
-
-    let view = unsafe { MapViewOfFile(handle, FILE_MAP_READ, 0, 0, 0) };
-    if view.Value.is_null() {
-        unsafe {
-            let _ = windows::Win32::Foundation::CloseHandle(handle);
-        }
-        return Err("映射镜像段失败".into());
-    }
-
-    // 镜像段的实际长度无法直接查（MapViewOfFile 不返回大小），
-    // 但协议规定上限 256 KiB（`bridge.rs:38` 的 MIRROR_CAP）。
-    // 读满上限再解析 —— 解析器按 count 与长度前缀自会停下，多余字节不影响。
+    // 镜像段的实际长度无法直接查，但协议规定上限 256 KiB（`bridge.rs:38` 的
+    // MIRROR_CAP）。按上限映射再解析 —— 解析器按 count 与长度前缀自会停下，
+    // 多余字节不影响。
     const MIRROR_CAP: usize = 256 * 1024;
-    let bytes = unsafe { std::slice::from_raw_parts(view.Value as *const u8, MIRROR_CAP) };
-    let hits = decode_mirror(bytes);
-
-    unsafe {
-        let _ = windows::Win32::System::Memory::UnmapViewOfFile(view);
-        let _ = windows::Win32::Foundation::CloseHandle(handle);
-    }
-    Ok(hits)
+    let mm =
+        MemoryMapping::open(MIRROR_NAME, MIRROR_CAP).ok_or_else(|| "打开镜像段失败".to_string())?;
+    Ok(decode_mirror(mm.as_slice()))
 }
 
 /// 把搜索结果转成命令框的 KFR3 载荷。

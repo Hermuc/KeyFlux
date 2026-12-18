@@ -24,8 +24,10 @@
 
 use std::path::Path;
 
-use windows::Win32::Media::Audio::{
+use kf_win::api::{
     waveOutClose, waveOutOpen, waveOutPrepareHeader, waveOutUnprepareHeader, waveOutWrite,
+};
+use windows::Win32::Media::Audio::{
     HWAVEOUT, WAVEFORMATEX, WAVEHDR, WAVE_FORMAT_DIRECT, WAVE_FORMAT_PCM,
 };
 
@@ -103,9 +105,7 @@ impl WaveOutDevice {
                 wBitsPerSample: *bits,
                 cbSize: 0,
             };
-            // SAFETY: wfx 在调用期间有效；dev 是有效出参。
-            let rc =
-                unsafe { waveOutOpen(Some(&mut dev), 0, &wfx, None, None, WAVE_FORMAT_DIRECT) };
+            let rc = waveOutOpen(Some(&mut dev), 0, &wfx, WAVE_FORMAT_DIRECT);
             if rc != 0 {
                 log_fail(&format!("waveOutOpen failed rc={rc}"));
                 dev = HWAVEOUT::default();
@@ -132,10 +132,8 @@ impl WaveOutDevice {
                     ..Default::default()
                 };
                 if !dev.is_invalid() {
-                    // SAFETY: dev 已成功打开；hdr 随 own 一起存进 clips，存活到 Drop。
-                    let rc = unsafe {
-                        waveOutPrepareHeader(dev, &mut hdr, std::mem::size_of::<WAVEHDR>() as u32)
-                    };
+                    let rc =
+                        waveOutPrepareHeader(dev, &mut hdr, std::mem::size_of::<WAVEHDR>() as u32);
                     if rc != 0 {
                         log_fail(&format!("prepare failed rc={rc} idx={i}"));
                     }
@@ -210,15 +208,11 @@ impl WaveOutDevice {
             return false;
         };
         let buf = &mut self.clips[slot].bufs[idx];
-        // SAFETY: dev 有效；hdr 已 Prepare 且 lpData 指向 buf.pcm（存活到 Drop）；
-        // buf.pcm 的容量在构造期定死，之后不再 push，指针稳定。
-        let rc = unsafe {
-            waveOutWrite(
-                self.dev,
-                &mut buf.hdr,
-                std::mem::size_of::<WAVEHDR>() as u32,
-            )
-        };
+        let rc = waveOutWrite(
+            self.dev,
+            &mut buf.hdr,
+            std::mem::size_of::<WAVEHDR>() as u32,
+        );
         if rc != 0 {
             log_fail(&format!("write failed rc={rc} slot={slot}"));
             return false;
@@ -234,19 +228,13 @@ impl Drop for WaveOutDevice {
         }
         for clip in self.clips.iter_mut() {
             for buf in clip.bufs.iter_mut() {
-                // SAFETY: dev 有效，hdr 由本结构持有。
-                unsafe {
-                    let _ = waveOutUnprepareHeader(
-                        self.dev,
-                        &mut buf.hdr,
-                        std::mem::size_of::<WAVEHDR>() as u32,
-                    );
-                }
+                let _ = waveOutUnprepareHeader(
+                    self.dev,
+                    &mut buf.hdr,
+                    std::mem::size_of::<WAVEHDR>() as u32,
+                );
             }
         }
-        // SAFETY: dev 由 waveOutOpen 成功打开，只关闭一次（Drop 只跑一次）。
-        unsafe {
-            let _ = waveOutClose(self.dev);
-        }
+        let _ = waveOutClose(self.dev);
     }
 }

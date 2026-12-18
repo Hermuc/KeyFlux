@@ -732,10 +732,10 @@ pub fn resolve_translation(settings: &std::path::Path) -> kf_core::translation::
 fn system_ui_is_chinese() -> bool {
     #[cfg(windows)]
     {
-        use windows::Win32::Globalization::GetUserDefaultUILanguage;
+        use kf_win::api::GetUserDefaultUILanguage;
         const LANG_CHINESE_ID: u16 = 0x04;
         const PRIMARY_MASK: u16 = 0x3FF;
-        let lang = unsafe { GetUserDefaultUILanguage() };
+        let lang = GetUserDefaultUILanguage();
         (lang & PRIMARY_MASK) == LANG_CHINESE_ID
     }
     #[cfg(not(windows))]
@@ -814,8 +814,8 @@ pub fn month_day(ts: i64) -> String {
 fn local_ymd(ts: i64) -> (i64, u32, u32) {
     #[cfg(windows)]
     {
+        use kf_win::api::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
         use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
-        use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
         // 先转成 UTC FILETIME，再转本地时区。
         let ticks = (ts as i128 + 11_644_473_600i128) * 10_000_000i128;
         if (0..=u64::MAX as i128).contains(&ticks) {
@@ -824,9 +824,9 @@ fn local_ymd(ts: i64) -> (i64, u32, u32) {
                 dwHighDateTime: (ticks >> 32) as u32,
             };
             let mut utc = SYSTEMTIME::default();
-            if unsafe { FileTimeToSystemTime(&ft, &mut utc) }.is_ok() {
+            if FileTimeToSystemTime(&ft, &mut utc).is_ok() {
                 let mut local = SYSTEMTIME::default();
-                if unsafe { SystemTimeToTzSpecificLocalTime(None, &utc, &mut local) }.is_ok() {
+                if SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).is_ok() {
                     return (local.wYear as i64, local.wMonth as u32, local.wDay as u32);
                 }
             }
@@ -867,17 +867,17 @@ fn local_ymd(ts: i64) -> (i64, u32, u32) {
 /// `classify_window` 做的是**签名控件**判别（`Edit id=1148` 等），
 /// 正是为了排除这类误判（见 `dialoginspector` 的模块文档）。
 pub fn current_file_dialog() -> Option<windows::Win32::Foundation::HWND> {
-    use windows::Win32::UI::WindowsAndMessaging::{GetClassNameW, GetForegroundWindow};
+    use kf_win::api::{GetClassNameW, GetForegroundWindow};
 
-    // SAFETY: GetForegroundWindow 无入参、无副作用。
-    let hwnd = unsafe { GetForegroundWindow() };
+    // GetForegroundWindow 无入参、无副作用。
+    let hwnd = GetForegroundWindow();
     if hwnd.0.is_null() {
         return None;
     }
 
     let mut buf = [0u16; 256];
-    // SAFETY: buf 是本栈的 256 个 u16，长度如实传入。
-    let n = unsafe { GetClassNameW(hwnd, &mut buf) };
+    // buf 是本栈的 256 个 u16，长度如实传入。
+    let n = GetClassNameW(hwnd, &mut buf);
     if n <= 0 {
         return None;
     }

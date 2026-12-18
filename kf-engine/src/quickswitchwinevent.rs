@@ -41,8 +41,9 @@ pub fn install() -> ForegroundHook {
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use kf_win::api::{SetWinEventHook, UnhookWinEvent};
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent, HWINEVENTHOOK};
+    use windows::Win32::UI::Accessibility::HWINEVENTHOOK;
     use windows::Win32::UI::WindowsAndMessaging::{EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT};
 
     // 钩子只由主循环线程安装/卸载，用 thread_local 存句柄（HWINEVENTHOOK 不是 Send）。
@@ -50,7 +51,7 @@ mod imp {
         static HOOK: std::cell::Cell<Option<HWINEVENTHOOK>> = const { std::cell::Cell::new(None) };
     }
 
-    unsafe extern "system" fn on_event(
+    extern "system" fn on_event(
         _hook: HWINEVENTHOOK,
         event: u32,
         _hwnd: HWND,
@@ -69,19 +70,17 @@ mod imp {
         if HOOK.with(|h| h.get().is_some()) {
             return true;
         }
-        // SAFETY: 回调是 'static 函数；OUTOFCONTEXT 不需要 DLL；
+        // 回调是 'static 函数；OUTOFCONTEXT 不需要 DLL；
         // 失败返回空句柄（钩子不可用，降级为轮询）。
-        let hook = unsafe {
-            SetWinEventHook(
-                EVENT_SYSTEM_FOREGROUND,
-                EVENT_SYSTEM_FOREGROUND,
-                None,
-                Some(on_event),
-                0,
-                0,
-                WINEVENT_OUTOFCONTEXT,
-            )
-        };
+        let hook = SetWinEventHook(
+            EVENT_SYSTEM_FOREGROUND,
+            EVENT_SYSTEM_FOREGROUND,
+            None,
+            Some(on_event),
+            0,
+            0,
+            WINEVENT_OUTOFCONTEXT,
+        );
         if hook.0.is_null() {
             return false;
         }
@@ -93,10 +92,8 @@ mod imp {
     pub fn uninstall() {
         let hook = HOOK.with(|h| h.replace(None));
         if let Some(hook) = hook {
-            // SAFETY: hook 来自 SetWinEventHook，且只在这里释放一次。
-            unsafe {
-                let _ = UnhookWinEvent(hook);
-            }
+            // hook 来自 SetWinEventHook，且只在这里释放一次。
+            let _ = UnhookWinEvent(hook);
         }
     }
 }

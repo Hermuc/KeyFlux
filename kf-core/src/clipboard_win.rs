@@ -33,14 +33,11 @@ use crate::clipboard::{ClipboardSnapshot, RestoreReport, SavedFormat};
 #[cfg(windows)]
 mod win {
     use super::*;
-    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL};
-    use windows::Win32::System::DataExchange::{
-        CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData, OpenClipboard,
-        SetClipboardData,
+    use kf_win::api::{
+        alloc_global_bytes, read_global_bytes, CloseClipboard, EmptyClipboard,
+        EnumClipboardFormats, GetClipboardData, GlobalFree, OpenClipboard, SetClipboardData,
     };
-    use windows::Win32::System::Memory::{
-        GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock, GMEM_MOVEABLE,
-    };
+    use windows::Win32::Foundation::{HANDLE, HGLOBAL};
 
     /// 打开剪贴板的尝试次数。
     ///
@@ -54,8 +51,7 @@ mod win {
 
     fn open_with_retry() -> bool {
         for _ in 0..OPEN_ATTEMPTS {
-            // SAFETY: 无入参。失败表示被别人占用。
-            if unsafe { OpenClipboard(None) }.is_ok() {
+            if OpenClipboard(None).is_ok() {
                 return true;
             }
             std::thread::sleep(std::time::Duration::from_millis(OPEN_RETRY_MS));
@@ -81,23 +77,10 @@ mod win {
             return None;
         }
 
-        // SAFETY: 调用方已 OpenClipboard；句柄在使用期间有效。
-        unsafe {
-            let h = GetClipboardData(format).ok()?;
-            let hglobal = HGLOBAL(h.0);
-            // 🔴 用 GlobalSize 而不是数 \0 —— 二进制格式必须拿准确字节数
-            let size = GlobalSize(hglobal);
-            if size == 0 {
-                return None;
-            }
-            let p = GlobalLock(hglobal);
-            if p.is_null() {
-                return None;
-            }
-            let bytes = std::slice::from_raw_parts(p as *const u8, size).to_vec();
-            let _ = GlobalUnlock(hglobal);
-            Some(bytes)
-        }
+        let h = GetClipboardData(format).ok()?;
+        let hglobal = HGLOBAL(h.0);
+        // 🔴 用 GlobalSize 而不是数 \0 —— 二进制格式必须拿准确字节数
+        read_global_bytes(hglobal)
     }
 
     pub fn snapshot() -> Option<ClipboardSnapshot> {
@@ -106,9 +89,7 @@ mod win {
         }
 
         let mut formats = Vec::new();
-        // SAFETY: 已 OpenClipboard。EnumClipboardFormats 从 0 开始迭代，
-        //         返回 0 表示结束（或出错，两者都是 0）。
-        unsafe {
+        {
             let mut fmt = EnumClipboardFormats(0);
             while fmt != 0 {
                 // ── 跳过系统合成格式
@@ -137,26 +118,15 @@ mod win {
 
     /// 把一份数据写回剪贴板的某个格式。
     fn write_format(format: u32, data: &[u8]) -> bool {
-        // SAFETY: 调用方已 OpenClipboard 且已 EmptyClipboard。
-        unsafe {
-            let Ok(h) = GlobalAlloc(GMEM_MOVEABLE, data.len()) else {
-                return false;
-            };
-            let p = GlobalLock(h);
-            if p.is_null() {
-                // 仍然拥有 h：GlobalLock 失败时 SetClipboardData 不会接管它。
-                let _ = GlobalFree(Some(h));
-                return false;
-            }
-            std::ptr::copy_nonoverlapping(data.as_ptr(), p as *mut u8, data.len());
-            let _ = GlobalUnlock(h);
-            // 成功后所有权归系统，不能再释放 h；失败则仍归我们，必须释放。
-            if SetClipboardData(format, Some(HANDLE(h.0))).is_ok() {
-                true
-            } else {
-                let _ = GlobalFree(Some(h));
-                false
-            }
+        let Some(h) = alloc_global_bytes(data) else {
+            return false;
+        };
+        // 成功后所有权归系统，不能再释放 h；失败则仍归我们，必须释放。
+        if SetClipboardData(format, Some(HANDLE(h.0))).is_ok() {
+            true
+        } else {
+            let _ = GlobalFree(Some(h));
+            false
         }
     }
 
@@ -166,8 +136,7 @@ mod win {
         }
 
         let mut report = RestoreReport::default();
-        // SAFETY: 已 OpenClipboard。
-        unsafe {
+        {
             let _ = EmptyClipboard();
             for f in &snap.formats {
                 match &f.data {

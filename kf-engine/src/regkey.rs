@@ -12,12 +12,12 @@
 //! 少写第一步，`Applets\Regedit` 这种「从未打开过注册表编辑器就不存在」的键
 //! 会让首次使用**必定失败**。
 
+use kf_win::api::{RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW, HKEY,
-    HKEY_CLASSES_ROOT, HKEY_CURRENT_CONFIG, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, HKEY_USERS,
-    KEY_READ, KEY_WRITE, REG_CREATE_KEY_DISPOSITION, REG_OPTION_NON_VOLATILE, REG_SZ,
+    HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_CONFIG, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
+    HKEY_USERS, KEY_READ, KEY_WRITE, REG_CREATE_KEY_DISPOSITION, REG_OPTION_NON_VOLATILE, REG_SZ,
     REG_VALUE_TYPE,
 };
 
@@ -108,8 +108,8 @@ pub fn read_string(key_path: &str, value_name: Option<&str>) -> Result<Option<St
     };
     let sub_w = wide(&sub);
     let mut hkey = HKEY::default();
-    // SAFETY: 宽字符串在调用期间存活；hkey 由系统写入。
-    let rc = unsafe { RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), None, KEY_READ, &mut hkey) };
+    // 宽字符串在调用期间存活；hkey 由系统写入。
+    let rc = RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), None, KEY_READ, &mut hkey);
     if rc != ERROR_SUCCESS {
         return Ok(None);
     }
@@ -120,31 +120,24 @@ pub fn read_string(key_path: &str, value_name: Option<&str>) -> Result<Option<St
     // 先查大小，再分配缓冲区 —— 固定大小会在长值上截断。
     let mut size: u32 = 0;
     let mut ty = REG_VALUE_TYPE::default();
-    // SAFETY: 同上；传 None 只查大小。
-    let rc =
-        unsafe { RegQueryValueExW(hkey, name_ptr, None, Some(&mut ty), None, Some(&mut size)) };
+    // 传 None 只查大小。
+    let rc = RegQueryValueExW(hkey, name_ptr, None, Some(&mut ty), None, Some(&mut size));
     if rc != ERROR_SUCCESS || size == 0 {
-        unsafe {
-            let _ = RegCloseKey(hkey);
-        }
+        let _ = RegCloseKey(hkey);
         return Ok(None);
     }
     let mut buf = vec![0u8; size as usize];
     let mut size2 = size;
-    // SAFETY: buf 有 size 字节；size2 传回实际写入量。
-    let rc = unsafe {
-        RegQueryValueExW(
-            hkey,
-            name_ptr,
-            None,
-            Some(&mut ty),
-            Some(buf.as_mut_ptr()),
-            Some(&mut size2),
-        )
-    };
-    unsafe {
-        let _ = RegCloseKey(hkey);
-    }
+    // buf 有 size 字节；size2 传回实际写入量。
+    let rc = RegQueryValueExW(
+        hkey,
+        name_ptr,
+        None,
+        Some(&mut ty),
+        Some(buf.as_mut_ptr()),
+        Some(&mut size2),
+    );
+    let _ = RegCloseKey(hkey);
     if rc != ERROR_SUCCESS {
         return Ok(None);
     }
@@ -175,20 +168,18 @@ pub fn write_string(key_path: &str, value_name: &str, value: &str) -> Result<(),
     let sub_w = wide(&sub);
     let mut hkey = HKEY::default();
     let mut disposition = REG_CREATE_KEY_DISPOSITION::default();
-    // SAFETY: 宽字符串存活；hkey 由系统写入。
-    let rc = unsafe {
-        RegCreateKeyExW(
-            root,
-            PCWSTR(sub_w.as_ptr()),
-            None,
-            PCWSTR::null(),
-            REG_OPTION_NON_VOLATILE,
-            KEY_WRITE,
-            None,
-            &mut hkey,
-            Some(&mut disposition),
-        )
-    };
+    // 宽字符串存活；hkey 由系统写入。
+    let rc = RegCreateKeyExW(
+        root,
+        PCWSTR(sub_w.as_ptr()),
+        None,
+        PCWSTR::null(),
+        REG_OPTION_NON_VOLATILE,
+        KEY_WRITE,
+        None,
+        &mut hkey,
+        Some(&mut disposition),
+    );
     if rc != ERROR_SUCCESS {
         return Err(format!("创建/打开键失败: {key_path} (code {})", rc.0));
     }
@@ -196,11 +187,9 @@ pub fn write_string(key_path: &str, value_name: &str, value: &str) -> Result<(),
     let data_w = wide(value);
     // REG_SZ 的字节数**包含**结尾 NUL。少算这一个字节，读回来会少一个字符。
     let bytes: Vec<u8> = data_w.iter().flat_map(|u| u.to_le_bytes()).collect();
-    // SAFETY: bytes 长度与传入的 cbData 一致。
-    let rc = unsafe { RegSetValueExW(hkey, PCWSTR(name_w.as_ptr()), None, REG_SZ, Some(&bytes)) };
-    unsafe {
-        let _ = RegCloseKey(hkey);
-    }
+    // bytes 长度与传入的 cbData 一致。
+    let rc = RegSetValueExW(hkey, PCWSTR(name_w.as_ptr()), None, REG_SZ, Some(&bytes));
+    let _ = RegCloseKey(hkey);
     if rc != ERROR_SUCCESS {
         return Err(format!(
             "写入值失败: {key_path}\\{value_name} (code {})",
@@ -217,7 +206,8 @@ pub fn write_string(key_path: &str, value_name: &str, value: &str) -> Result<(),
 /// 返回是否删除成功（键本就不存在时也算成功）。
 #[cfg(test)]
 fn delete_key(key_path: &str) -> Result<(), String> {
-    use windows::Win32::System::Registry::{RegDeleteTreeW, KEY_WRITE};
+    use kf_win::api::RegDeleteTreeW;
+    use windows::Win32::System::Registry::KEY_WRITE;
 
     let (root, sub) = match split_root(key_path) {
         Some(v) => v,
@@ -225,8 +215,7 @@ fn delete_key(key_path: &str) -> Result<(), String> {
     };
     let sub_w = wide(&sub);
     // RegDeleteTreeW 递归删子键 + 值，键本身留下 —— 再单独删一次空键。
-    // SAFETY: 宽字符串存活。
-    let rc = unsafe { RegDeleteTreeW(root, PCWSTR(sub_w.as_ptr())) };
+    let rc = RegDeleteTreeW(root, PCWSTR(sub_w.as_ptr()));
     if rc != ERROR_SUCCESS {
         // 键不存在也算成功（测试清理语义）
         return Ok(());

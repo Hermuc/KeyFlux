@@ -23,30 +23,32 @@ mod paint;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use kf_win::api::{
+    bind_window_state, call_wndproc_addr, get_wndproc, set_wndproc, with_lparam_mut,
+    with_window_user_data, AttachThreadInput, BeginPaint, BitBlt, CreateCompatibleBitmap,
+    CreateCompatibleDC, CreateSolidBrush, CreateWindowExW, DefWindowProcW, DeleteDC, DeleteObject,
+    DestroyWindow, DispatchMessageW, EndPaint, GetClientRect, GetCurrentThreadId, GetCursorPos,
+    GetDpiForSystem, GetForegroundWindow, GetKeyState, GetMessageW, GetParent,
+    GetThreadDpiAwarenessContext, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+    GetWindowThreadProcessId, InvalidateRect, KillTimer, LoadCursorW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SelectObject, SendMessageW, SetBkColor, SetFocus,
+    SetForegroundWindow, SetTextColor, SetThreadDpiAwarenessContext, SetTimer, SetWindowPos,
+    SetWindowTextW, ShowWindow, SystemParametersInfoW, TranslateMessage,
+};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DeleteDC,
-    DeleteObject, EndPaint, InvalidateRect, SelectObject, SetBkColor, SetTextColor, HBRUSH, HDC,
-    HFONT, PAINTSTRUCT, SRCCOPY,
-};
-use windows::Win32::UI::HiDpi::{
-    GetDpiForSystem, SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-};
+use windows::Win32::Graphics::Gdi::{HBRUSH, HDC, HFONT, PAINTSTRUCT, SRCCOPY};
+use windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, SetFocus, VK_A, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SHIFT,
+    VK_A, VK_CONTROL, VK_ESCAPE, VK_RETURN, VK_SHIFT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
-    GetClientRect, GetCursorPos, GetMessageW, GetParent, GetWindowLongPtrW, GetWindowRect,
-    GetWindowTextLengthW, GetWindowTextW, KillTimer, LoadCursorW, PostMessageW, PostQuitMessage,
-    RegisterClassW, SendMessageW, SetTimer, SetWindowLongPtrW, SetWindowPos, SetWindowTextW,
-    ShowWindow, TranslateMessage, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOVSCROLL,
-    ES_MULTILINE, GWLP_USERDATA, GWLP_WNDPROC, HTCAPTION, HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST,
-    IDC_ARROW, MINMAXINFO, MSG, SWP_NOMOVE, SWP_NOSIZE, SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT, WM_DESTROY, WM_GETMINMAXINFO, WM_IME_CHAR,
-    WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SETFONT,
-    WM_SYSCHAR, WM_TIMER, WNDCLASSW, WS_CHILD, WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
+    CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOVSCROLL, ES_MULTILINE, HTCAPTION,
+    HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MINMAXINFO, MSG, SWP_NOMOVE, SWP_NOSIZE,
+    SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
+    WM_DESTROY, WM_GETMINMAXINFO, WM_IME_CHAR, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
+    WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SETFONT, WM_SYSCHAR, WM_TIMER, WNDCLASSW, WS_CHILD,
+    WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
 use bridge::WM_RETRANSLATED;
@@ -78,7 +80,7 @@ const EM_SETSEL: u32 = 0x00B1;
 ///   `EM_SETSEL(0xFFFFFFFF, -1)` → 选区 (0, 0)   ← 错
 ///   `EM_SETSEL(len, len)`      → 选区 (3, 3)   ← 对
 /// 所以这里显式取文本长度。
-unsafe fn edit_set_caret_to_end(edit: HWND, select_all: bool) {
+fn edit_set_caret_to_end(edit: HWND, select_all: bool) {
     if select_all {
         // (0, -1) = 全选：EM_SETSEL 的 wParam/lParam 都是 32 位语义
         let _ = SendMessageW(edit, EM_SETSEL, Some(WPARAM(0)), Some(LPARAM(-1)));
@@ -99,15 +101,6 @@ pub type Retranslate = model::Retranslate;
 /// 目标语言变更回调（对外别名）。
 pub type LangChange = model::LangChange;
 
-/// 读取窗口上挂的 `Ui` 指针。
-///
-/// **只读指针值，不解引用** —— 函数本身无需 unsafe；解引用由调用点承担，
-/// 且必须保证窗口尚未走到 `WM_NCDESTROY`（那里会释放并清零）。
-fn ui_ptr(hwnd: HWND) -> *mut model::Ui {
-    // SAFETY: 仅读取本模块在创建窗口时写入的指针值，不解引用；无其他契约。
-    unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut model::Ui }
-}
-
 fn xy(lparam: LPARAM) -> (i32, i32) {
     let x = (lparam.0 & 0xFFFF) as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -118,7 +111,7 @@ fn xy(lparam: LPARAM) -> (i32, i32) {
 ///
 /// 旧实现无条件显示「已复制」——写剪贴板可能失败（被别的进程占用时
 /// `OpenClipboard` 会失败），那样用户会以为复制成功、粘贴出来是旧内容。
-unsafe fn copy_text(hwnd: HWND, ui: &mut model::Ui, text: &str) {
+fn copy_text(hwnd: HWND, ui: &mut model::Ui, text: &str) {
     let ok = crate::winexec::write_clipboard_text(text);
     ui.copied_ok = ok;
     ui.copied_until = Some(Instant::now() + Duration::from_millis(900));
@@ -139,7 +132,7 @@ unsafe fn copy_text(hwnd: HWND, ui: &mut model::Ui, text: &str) {
 /// 🔴 只能在**窗口线程**调用：`GetWindowTextW` 是同步发消息，而
 /// `SetWindowTextW` 跨线程只是**投递**消息 —— 后台线程读子控件拿到的是
 /// 旧值。所以提交时在窗口线程把文本同步进 `ui.original`，后台线程只用它。
-unsafe fn read_edit_text(ui: &model::Ui) -> String {
+fn read_edit_text(ui: &model::Ui) -> String {
     let edit = HWND(ui.edit_hwnd as *mut std::ffi::c_void);
     if edit.0.is_null() {
         return ui.original.clone();
@@ -157,7 +150,7 @@ unsafe fn read_edit_text(ui: &model::Ui) -> String {
 ///
 /// 🔴 会同步触发父窗口的 `EN_CHANGE`：调用方必须**先**更新 `ui.original`
 /// 再调用，否则 dirty 判断会把这次写入当成用户编辑。
-unsafe fn write_edit_text(ui: &model::Ui, text: &str) {
+fn write_edit_text(ui: &model::Ui, text: &str) {
     let edit = HWND(ui.edit_hwnd as *mut std::ffi::c_void);
     if edit.0.is_null() {
         return;
@@ -169,7 +162,7 @@ unsafe fn write_edit_text(ui: &model::Ui, text: &str) {
 /// 按当前主题重建编辑框背景画刷（旧画刷在这里释放）。
 ///
 /// 画刷由父窗口持有并交给 `WM_CTLCOLOREDIT`：每次新建不释放会泄漏 GDI 对象。
-unsafe fn rebuild_edit_brush(ui: &mut model::Ui) {
+fn rebuild_edit_brush(ui: &mut model::Ui) {
     if ui.edit_brush != 0 {
         let _ = DeleteObject(HBRUSH(ui.edit_brush as *mut std::ffi::c_void).into());
         ui.edit_brush = 0;
@@ -179,7 +172,7 @@ unsafe fn rebuild_edit_brush(ui: &mut model::Ui) {
 }
 
 /// 创建原文编辑框（EDIT 子控件）并子类化。
-unsafe fn create_src_edit(hwnd: HWND, ui: &mut model::Ui) {
+fn create_src_edit(hwnd: HWND, ui: &mut model::Ui) {
     let mut rc = RECT::default();
     let _ = GetClientRect(hwnd, &mut rc);
     crate::theme::set_dpi(ui.dpi);
@@ -234,69 +227,59 @@ unsafe fn create_src_edit(hwnd: HWND, ui: &mut model::Ui) {
     );
     rebuild_edit_brush(ui);
     // 子类化：保存原过程，转发时用。子窗口随父窗口销毁，无需恢复。
-    ui.edit_orig_proc = GetWindowLongPtrW(edit, GWLP_WNDPROC);
-    // 先转 `*const ()` 再转整数：clippy 不允许函数项直接转数字。
-    SetWindowLongPtrW(edit, GWLP_WNDPROC, edit_proc as *const () as isize);
+    ui.edit_orig_proc = get_wndproc(edit);
+    set_wndproc(edit, Some(edit_proc));
     ui.edit_hwnd = edit.0 as isize;
 }
 
 /// 编辑框的子类过程：只接管 回车 / Esc / Ctrl+A，其余原样转发。
-unsafe extern "system" fn edit_proc(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
+extern "system" fn edit_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let parent = GetParent(hwnd).unwrap_or_default();
-    let ptr = if parent.0.is_null() {
-        std::ptr::null_mut()
-    } else {
-        ui_ptr(parent)
-    };
-    if ptr.is_null() {
+    if parent.0.is_null() {
         return DefWindowProcW(hwnd, msg, wparam, lparam);
     }
-    let ui = &mut *ptr;
-    let orig: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT =
-        std::mem::transmute(ui.edit_orig_proc);
-    let forward = || CallWindowProcW(Some(orig), hwnd, msg, wparam, lparam);
-    let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-    let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-    match msg {
-        WM_KEYDOWN => {
-            let vk = wparam.0 as u32;
-            if vk == VK_RETURN.0 as u32 && !shift {
-                // 回车 = 以编辑框当前文本重新翻译
-                submit_from_edit(parent, ui);
-                return LRESULT(0);
+    with_window_user_data::<model::Ui, LRESULT>(parent, |ui| {
+        let orig = ui.edit_orig_proc;
+        let forward = || call_wndproc_addr(orig, hwnd, msg, wparam, lparam);
+        let shift = (GetKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
+        let ctrl = (GetKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
+        match msg {
+            WM_KEYDOWN => {
+                let vk = wparam.0 as u32;
+                if vk == VK_RETURN.0 as u32 && !shift {
+                    // 回车 = 以编辑框当前文本重新翻译
+                    submit_from_edit(parent, ui);
+                    return LRESULT(0);
+                }
+                if vk == VK_ESCAPE.0 as u32 {
+                    // 🔴 焦点在编辑框里时父窗口收不到 Esc —— 必须转发，
+                    //    否则「先收语言列表、再关窗」的两级 Esc 就废了。
+                    return SendMessageW(parent, WM_KEYDOWN, Some(wparam), Some(lparam));
+                }
+                if vk == VK_A.0 as u32 && ctrl {
+                    // 标准 EDIT 不支持 Ctrl+A 全选（常见抱怨），这里补上。
+                    edit_set_caret_to_end(hwnd, true);
+                    return LRESULT(0);
+                }
+                forward()
             }
-            if vk == VK_ESCAPE.0 as u32 {
-                // 🔴 焦点在编辑框里时父窗口收不到 Esc —— 必须转发，
-                //    否则「先收语言列表、再关窗」的两级 Esc 就废了。
-                return SendMessageW(parent, WM_KEYDOWN, Some(wparam), Some(lparam));
+            WM_CHAR => {
+                // 🔴 只拦 KEYDOWN 不够：`TranslateMessage` 已经生成了 WM_CHAR，
+                //    多行 EDIT 是在 WM_CHAR 里插入换行的。
+                //    Shift+回车（换行）放行，其余回车一律吞掉。
+                if wparam.0 as u32 == 13 && !shift {
+                    return LRESULT(0);
+                }
+                forward()
             }
-            if vk == VK_A.0 as u32 && ctrl {
-                // 标准 EDIT 不支持 Ctrl+A 全选（常见抱怨），这里补上。
-                edit_set_caret_to_end(hwnd, true);
-                return LRESULT(0);
-            }
-            forward()
+            _ => forward(),
         }
-        WM_CHAR => {
-            // 🔴 只拦 KEYDOWN 不够：`TranslateMessage` 已经生成了 WM_CHAR，
-            //    多行 EDIT 是在 WM_CHAR 里插入换行的。
-            //    Shift+回车（换行）放行，其余回车一律吞掉。
-            if wparam.0 as u32 == 13 && !shift {
-                return LRESULT(0);
-            }
-            forward()
-        }
-        _ => forward(),
-    }
+    })
+    .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
 }
 
 /// 把键盘焦点还给编辑框（点按钮之后调用）。
-unsafe fn refocus_edit(ui: &model::Ui) {
+fn refocus_edit(ui: &model::Ui) {
     if ui.edit_hwnd != 0 {
         let edit = HWND(ui.edit_hwnd as *mut std::ffi::c_void);
         let _ = SetFocus(Some(edit));
@@ -304,7 +287,7 @@ unsafe fn refocus_edit(ui: &model::Ui) {
 }
 
 /// 用户在编辑框按回车（或点「重新翻译」）：以编辑框**当前**文本重新翻译。
-unsafe fn submit_from_edit(hwnd: HWND, ui: &mut model::Ui) {
+fn submit_from_edit(hwnd: HWND, ui: &mut model::Ui) {
     let raw = read_edit_text(ui);
     let Some(text) = model::normalize_submit(&raw) else {
         // 空文本：不发请求、不清空原文（否则用户连「改回去」的机会都没有）
@@ -340,7 +323,7 @@ unsafe fn submit_from_edit(hwnd: HWND, ui: &mut model::Ui) {
     start_retranslate(hwnd, ui);
 }
 
-unsafe fn start_retranslate(hwnd: HWND, ui: &mut model::Ui) {
+fn start_retranslate(hwnd: HWND, ui: &mut model::Ui) {
     if !ui.can_retry() {
         return;
     }
@@ -379,7 +362,7 @@ unsafe fn start_retranslate(hwnd: HWND, ui: &mut model::Ui) {
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
 
-unsafe fn paint_window(hwnd: HWND, ui: &model::Ui) {
+fn paint_window(hwnd: HWND, ui: &model::Ui) {
     let mut ps = PAINTSTRUCT::default();
     let hdc = BeginPaint(hwnd, &mut ps);
     let mut rc = RECT::default();
@@ -395,13 +378,8 @@ unsafe fn paint_window(hwnd: HWND, ui: &model::Ui) {
     let _ = EndPaint(hwnd, &ps);
 }
 
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let ptr = ui_ptr(hwnd);
-    if ptr.is_null() {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    }
-    let ui = &mut *ptr;
-    match msg {
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    with_window_user_data::<model::Ui, LRESULT>(hwnd, |ui| match msg {
         WM_PAINT => {
             paint_window(hwnd, ui);
             LRESULT(0)
@@ -714,11 +692,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             LRESULT(HTCLIENT as isize)
         }
         WM_GETMINMAXINFO => {
-            let info = lparam.0 as *mut MINMAXINFO;
-            if !info.is_null() {
-                (*info).ptMinTrackSize.x = 480;
-                (*info).ptMinTrackSize.y = 420;
-            }
+            let _ = with_lparam_mut::<MINMAXINFO, _>(lparam, |info| {
+                info.ptMinTrackSize.x = 480;
+                info.ptMinTrackSize.y = 420;
+            });
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -739,19 +716,19 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let _ = DeleteObject(HBRUSH(ui.edit_brush as *mut std::ffi::c_void).into());
                 ui.edit_brush = 0;
             }
-            let _ = SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
-            drop(Box::from_raw(ptr));
+            bind_window_state(hwnd, std::ptr::null_mut());
             PostQuitMessage(0);
             LRESULT(0)
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
+    })
+    .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
 }
 
 fn register_class() {
     use std::sync::OnceLock;
     static REG: OnceLock<()> = OnceLock::new();
-    REG.get_or_init(|| unsafe {
+    REG.get_or_init(|| {
         let name: Vec<u16> = CLASS_NAME
             .encode_utf16()
             .chain(std::iter::once(0))
@@ -778,12 +755,7 @@ fn register_class() {
 /// 标准解法是 AttachThreadInput 把本线程挂到「当前前台窗口所属线程」的
 /// 输入队列上，此时系统认为我们是前台线程，SetForegroundWindow 才会生效；
 /// 设置完立刻 Detach，避免共享输入队列带来的副作用。
-unsafe fn force_foreground(hwnd: HWND) {
-    use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
-    use windows::Win32::UI::WindowsAndMessaging::{
-        GetForegroundWindow, GetWindowThreadProcessId, SetForegroundWindow as SetFg,
-    };
-
+fn force_foreground(hwnd: HWND) {
     let fg = GetForegroundWindow();
     let mut fg_pid = 0u32;
     let fg_tid = if fg.0.is_null() {
@@ -795,7 +767,7 @@ unsafe fn force_foreground(hwnd: HWND) {
 
     let attached =
         fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, true).as_bool();
-    let _ = SetFg(hwnd);
+    let _ = SetForegroundWindow(hwnd);
     let _ = SetFocus(Some(hwnd));
     if attached {
         let _ = AttachThreadInput(my_tid, fg_tid, false);
@@ -805,17 +777,15 @@ unsafe fn force_foreground(hwnd: HWND) {
 /// 把窗口放在鼠标附近，并夹紧到工作区。
 fn place_near(anchor: (i32, i32), w: i32, h: i32) -> (i32, i32) {
     use windows::Win32::UI::WindowsAndMessaging::{
-        SystemParametersInfoW, SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+        SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
     };
     let mut work = RECT::default();
-    unsafe {
-        let _ = SystemParametersInfoW(
-            SPI_GETWORKAREA,
-            0,
-            Some(&mut work as *mut _ as *mut std::ffi::c_void),
-            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-        );
-    }
+    let _ = SystemParametersInfoW(
+        SPI_GETWORKAREA,
+        0,
+        Some(&mut work as *mut _ as *mut std::ffi::c_void),
+        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+    );
     let (ax, ay) = anchor;
     let mut x = ax + 16;
     let mut y = ay + 16;
@@ -961,9 +931,19 @@ fn make_ui(
     })
 }
 
+/// RAII：线程退出/异常展开时先清掉窗口上的状态指针，再释放 `Box<Ui>`。
+struct StateBinding(HWND);
+
+impl Drop for StateBinding {
+    fn drop(&mut self) {
+        bind_window_state(self.0, std::ptr::null_mut());
+    }
+}
+
 /// 在独立线程里创建窗口并跑消息循环（立即返回）。
 fn spawn_window(ui: Box<model::Ui>) {
-    std::thread::spawn(move || unsafe {
+    std::thread::spawn(move || {
+        let mut ui = ui;
         // 🔴🔴 这一段是「文字发糊」的根因修复，改动前必读：
         //
         // 引擎进程**没有** DPI 感知声明（没有 manifest，也没调
@@ -987,7 +967,7 @@ fn spawn_window(ui: Box<model::Ui>) {
             module_path!(),
             format!(
                 "    · [translate] dpi={dpi} win={win_w}x{win_h} awareness={:?}",
-                windows::Win32::UI::HiDpi::GetThreadDpiAwarenessContext()
+                GetThreadDpiAwarenessContext()
             ),
         );
 
@@ -1003,7 +983,6 @@ fn spawn_window(ui: Box<model::Ui>) {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
         let (x, y) = place_near((pt.x, pt.y), win_w, win_h);
-        let raw = Box::into_raw(ui);
         let hwnd = CreateWindowExW(
             WS_EX_TOPMOST,
             PCWSTR(name.as_ptr()),
@@ -1019,17 +998,16 @@ fn spawn_window(ui: Box<model::Ui>) {
             None,
         );
         let Ok(hwnd) = hwnd else {
-            bridge::unregister((*raw).win_id);
-            drop(Box::from_raw(raw));
+            bridge::unregister(ui.win_id);
             return;
         };
         if hwnd.0.is_null() {
-            bridge::unregister((*raw).win_id);
-            drop(Box::from_raw(raw));
+            bridge::unregister(ui.win_id);
             return;
         }
-        SetWindowLongPtrW(hwnd, GWLP_USERDATA, raw as isize);
-        bridge::set_hwnd((*raw).win_id, hwnd.0 as isize);
+        bind_window_state(hwnd, (&mut *ui as *mut model::Ui).cast());
+        let _state_binding = StateBinding(hwnd);
+        bridge::set_hwnd(ui.win_id, hwnd.0 as isize);
         // 圆角交给 DWM（见 dwmround.rs：区域裁剪与分层窗口都在
         // 微软「永远不给圆角」的名单里）。
         crate::dwmround::apply_round_corners(hwnd);
@@ -1040,10 +1018,10 @@ fn spawn_window(ui: Box<model::Ui>) {
         // 这是 Windows 下唯一稳定可行的做法。
         force_foreground(hwnd);
         // 原文编辑框：窗口一出现就能直接改，光标停在末尾（接着打字 = 追加）。
-        create_src_edit(hwnd, &mut *raw);
-        refocus_edit(&*raw);
-        if (*raw).edit_hwnd != 0 {
-            let edit = HWND((*raw).edit_hwnd as *mut std::ffi::c_void);
+        create_src_edit(hwnd, &mut ui);
+        refocus_edit(&ui);
+        if ui.edit_hwnd != 0 {
+            let edit = HWND(ui.edit_hwnd as *mut std::ffi::c_void);
             // 光标停在末尾：打开就能接着打字（追加），不用先点一下
             edit_set_caret_to_end(edit, false);
         }

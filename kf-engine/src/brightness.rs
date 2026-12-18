@@ -114,8 +114,7 @@ mod imp {
     use std::ffi::c_void;
     use windows::core::{w, BOOL, PCSTR};
     use windows::Win32::Foundation::{HMODULE, LPARAM, RECT};
-    use windows::Win32::Graphics::Gdi::{EnumDisplayMonitors, HDC, HMONITOR};
-    use windows::Win32::System::LibraryLoader::{GetProcAddress, LoadLibraryW};
+    use windows::Win32::Graphics::Gdi::{HDC, HMONITOR};
 
     /// `PHYSICAL_MONITOR`（dxva2.h）。
     #[repr(C)]
@@ -128,12 +127,11 @@ mod imp {
     // 编译期断言：x64 下必须是 264 字节。布局错了这里先红。
     const _: () = assert!(std::mem::size_of::<PhysicalMonitor>() == 264);
 
-    type GetCountFn = unsafe extern "system" fn(HMONITOR, *mut u32) -> BOOL;
-    type GetMonitorsFn = unsafe extern "system" fn(HMONITOR, u32, *mut PhysicalMonitor) -> BOOL;
-    type GetBrightnessFn =
-        unsafe extern "system" fn(*mut c_void, *mut u32, *mut u32, *mut u32) -> BOOL;
-    type SetBrightnessFn = unsafe extern "system" fn(*mut c_void, u32) -> BOOL;
-    type DestroyFn = unsafe extern "system" fn(u32, *mut PhysicalMonitor) -> BOOL;
+    type GetCountFn = extern "system" fn(HMONITOR, *mut u32) -> BOOL;
+    type GetMonitorsFn = extern "system" fn(HMONITOR, u32, *mut PhysicalMonitor) -> BOOL;
+    type GetBrightnessFn = extern "system" fn(*mut c_void, *mut u32, *mut u32, *mut u32) -> BOOL;
+    type SetBrightnessFn = extern "system" fn(*mut c_void, u32) -> BOOL;
+    type DestroyFn = extern "system" fn(u32, *mut PhysicalMonitor) -> BOOL;
 
     /// dxva2 的函数指针集合。
     struct Dxva2 {
@@ -146,17 +144,15 @@ mod imp {
 
     impl Dxva2 {
         fn load() -> Result<Self, String> {
-            unsafe {
-                let h = LoadLibraryW(w!("dxva2.dll"))
-                    .map_err(|e| format!("加载 dxva2.dll 失败: {e}"))?;
-                Ok(Self {
-                    get_count: sym(h, b"GetNumberOfPhysicalMonitorsFromHMONITOR\0")?,
-                    get_monitors: sym(h, b"GetPhysicalMonitorsFromHMONITOR\0")?,
-                    get_brightness: sym(h, b"GetMonitorBrightness\0")?,
-                    set_brightness: sym(h, b"SetMonitorBrightness\0")?,
-                    destroy: sym(h, b"DestroyPhysicalMonitors\0")?,
-                })
-            }
+            let h = kf_win::api::LoadLibraryW(w!("dxva2.dll"))
+                .map_err(|e| format!("加载 dxva2.dll 失败: {e}"))?;
+            Ok(Self {
+                get_count: sym(h, b"GetNumberOfPhysicalMonitorsFromHMONITOR\0")?,
+                get_monitors: sym(h, b"GetPhysicalMonitorsFromHMONITOR\0")?,
+                get_brightness: sym(h, b"GetMonitorBrightness\0")?,
+                set_brightness: sym(h, b"SetMonitorBrightness\0")?,
+                destroy: sym(h, b"DestroyPhysicalMonitors\0")?,
+            })
         }
     }
 
@@ -165,31 +161,22 @@ mod imp {
     /// 🔴 `name` 必须**以 null 结尾**：`PCSTR` 不检查长度，直接按 C 字符串读。
     /// 传不带 null 的字节串会让 GetProcAddress 读到后面的垃圾字节，
     /// 永远返回 NULL —— 实测踩过：5 个符号全部取不到。
-    unsafe fn sym<T: Copy>(h: HMODULE, name: &[u8]) -> Result<T, String> {
-        let p = GetProcAddress(h, PCSTR(name.as_ptr())).ok_or_else(|| {
+    fn sym<T: Copy>(h: HMODULE, name: &[u8]) -> Result<T, String> {
+        kf_win::api::get_proc_address_as::<T>(h, PCSTR::from_raw(name.as_ptr())).ok_or_else(|| {
             format!(
                 "dxva2 缺少符号: {}",
                 String::from_utf8_lossy(&name[..name.len() - 1])
             )
-        })?;
-        debug_assert_eq!(
-            std::mem::size_of::<T>(),
-            std::mem::size_of::<usize>(),
-            "函数指针宽度与 usize 不同"
-        );
-        Ok(std::mem::transmute_copy(&p))
+        })
     }
 
     /// 枚举回调：把每个 HMONITOR 收进 Vec。
-    unsafe extern "system" fn collect(
-        mon: HMONITOR,
-        _hdc: HDC,
-        _rect: *mut RECT,
-        data: LPARAM,
-    ) -> BOOL {
-        let out = &mut *(data.0 as *mut Vec<HMONITOR>);
-        out.push(mon);
-        BOOL(1) // 继续枚举
+    extern "system" fn collect(mon: HMONITOR, _hdc: HDC, _rect: *mut RECT, data: LPARAM) -> BOOL {
+        kf_win::api::with_lparam_mut::<Vec<HMONITOR>, _>(data, |out| {
+            out.push(mon);
+            BOOL(1)
+        })
+        .unwrap_or(BOOL(0))
     }
 
     /// 设置第 `index` 块 DDC/CI 屏的亮度（百分比）。
@@ -198,113 +185,109 @@ mod imp {
     /// 本机实测不支持 DDC/CI，这条路径**无法在本机验证**（见模块文档）。
     pub(super) fn set(index: usize, percent: i32) -> Result<(), String> {
         let api = Dxva2::load()?;
-        unsafe {
-            let mut monitors: Vec<HMONITOR> = Vec::new();
-            let ok = EnumDisplayMonitors(
-                None,
-                None,
-                Some(collect),
-                LPARAM(&mut monitors as *mut _ as isize),
-            );
-            if !ok.as_bool() {
-                return Err("EnumDisplayMonitors 失败".into());
-            }
-
-            // 收集所有「支持 DDC/CI 的物理显示器」，顺序与 probe() 一致。
-            let mut targets: Vec<(*mut c_void, u32)> = Vec::new();
-            for mon in monitors.iter() {
-                let mut count: u32 = 0;
-                if !(api.get_count)(*mon, &mut count).as_bool() || count == 0 {
-                    continue;
-                }
-                let mut buf = vec![
-                    PhysicalMonitor {
-                        handle: std::ptr::null_mut(),
-                        description: [0; 128],
-                    };
-                    count as usize
-                ];
-                if !(api.get_monitors)(*mon, count, buf.as_mut_ptr()).as_bool() {
-                    continue;
-                }
-                for pm in &buf {
-                    let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
-                    if (api.get_brightness)(pm.handle, &mut min, &mut cur, &mut max).as_bool() {
-                        targets.push((pm.handle, max));
-                    }
-                }
-                // 注意：这里**不能** DestroyPhysicalMonitors —— 句柄还要用。
-                // 泄漏的句柄在进程退出时由系统回收，且 set 是低频调用（每次按键一次）。
-            }
-
-            let Some((handle, max)) = targets.get(index).copied() else {
-                return Err(format!(
-                    "没有第 {index} 块 DDC/CI 显示器（共 {} 块）",
-                    targets.len()
-                ));
-            };
-            if max == 0 {
-                return Err("该屏 max 亮度为 0，无法归一化".into());
-            }
-            let want = ((percent.clamp(0, 100) as u32) * max + 50) / 100;
-            if !(api.set_brightness)(handle, want).as_bool() {
-                return Err(format!("SetMonitorBrightness({want}) 失败"));
-            }
-            Ok(())
+        let mut monitors: Vec<HMONITOR> = Vec::new();
+        let ok = kf_win::api::EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM(&mut monitors as *mut _ as isize),
+        );
+        if !ok.as_bool() {
+            return Err("EnumDisplayMonitors 失败".into());
         }
+
+        // 收集所有「支持 DDC/CI 的物理显示器」，顺序与 probe() 一致。
+        let mut targets: Vec<(*mut c_void, u32)> = Vec::new();
+        for mon in monitors.iter() {
+            let mut count: u32 = 0;
+            if !(api.get_count)(*mon, &mut count).as_bool() || count == 0 {
+                continue;
+            }
+            let mut buf = vec![
+                PhysicalMonitor {
+                    handle: std::ptr::null_mut(),
+                    description: [0; 128],
+                };
+                count as usize
+            ];
+            if !(api.get_monitors)(*mon, count, buf.as_mut_ptr()).as_bool() {
+                continue;
+            }
+            for pm in &buf {
+                let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
+                if (api.get_brightness)(pm.handle, &mut min, &mut cur, &mut max).as_bool() {
+                    targets.push((pm.handle, max));
+                }
+            }
+            // 注意：这里**不能** DestroyPhysicalMonitors —— 句柄还要用。
+            // 泄漏的句柄在进程退出时由系统回收，且 set 是低频调用（每次按键一次）。
+        }
+
+        let Some((handle, max)) = targets.get(index).copied() else {
+            return Err(format!(
+                "没有第 {index} 块 DDC/CI 显示器（共 {} 块）",
+                targets.len()
+            ));
+        };
+        if max == 0 {
+            return Err("该屏 max 亮度为 0，无法归一化".into());
+        }
+        let want = ((percent.clamp(0, 100) as u32) * max + 50) / 100;
+        if !(api.set_brightness)(handle, want).as_bool() {
+            return Err(format!("SetMonitorBrightness({want}) 失败"));
+        }
+        Ok(())
     }
 
     pub(super) fn probe() -> Result<Vec<MonitorBrightness>, String> {
         let api = Dxva2::load()?;
-        unsafe {
-            let mut monitors: Vec<HMONITOR> = Vec::new();
-            let ok = EnumDisplayMonitors(
-                None,
-                None,
-                Some(collect),
-                LPARAM(&mut monitors as *mut _ as isize),
-            );
-            if !ok.as_bool() || monitors.is_empty() {
-                return Err("EnumDisplayMonitors 没拿到任何显示器".into());
-            }
-
-            let mut out = Vec::new();
-            for (idx, mon) in monitors.iter().enumerate() {
-                let mut count: u32 = 0;
-                if !(api.get_count)(*mon, &mut count).as_bool() || count == 0 {
-                    continue;
-                }
-                let mut buf = vec![
-                    PhysicalMonitor {
-                        handle: std::ptr::null_mut(),
-                        description: [0; 128],
-                    };
-                    count as usize
-                ];
-                if !(api.get_monitors)(*mon, count, buf.as_mut_ptr()).as_bool() {
-                    continue;
-                }
-                for pm in &buf {
-                    let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
-                    if !(api.get_brightness)(pm.handle, &mut min, &mut cur, &mut max).as_bool() {
-                        continue; // 这块屏不支持 DDC/CI
-                    }
-                    out.push(MonitorBrightness {
-                        // 「显示器序号 + 物理句柄」跨调用稳定
-                        id: format!("ddc:{idx}:{}", pm.handle as usize),
-                        current: cur as i32,
-                        max: max as i32,
-                    });
-                }
-                // 🔴 必须销毁：GetPhysicalMonitorsFromHMONITOR 会复制句柄
-                let _ = (api.destroy)(count, buf.as_mut_ptr());
-            }
-
-            if out.is_empty() {
-                return Err("没有支持 DDC/CI 的显示器".into());
-            }
-            Ok(out)
+        let mut monitors: Vec<HMONITOR> = Vec::new();
+        let ok = kf_win::api::EnumDisplayMonitors(
+            None,
+            None,
+            Some(collect),
+            LPARAM(&mut monitors as *mut _ as isize),
+        );
+        if !ok.as_bool() || monitors.is_empty() {
+            return Err("EnumDisplayMonitors 没拿到任何显示器".into());
         }
+
+        let mut out = Vec::new();
+        for (idx, mon) in monitors.iter().enumerate() {
+            let mut count: u32 = 0;
+            if !(api.get_count)(*mon, &mut count).as_bool() || count == 0 {
+                continue;
+            }
+            let mut buf = vec![
+                PhysicalMonitor {
+                    handle: std::ptr::null_mut(),
+                    description: [0; 128],
+                };
+                count as usize
+            ];
+            if !(api.get_monitors)(*mon, count, buf.as_mut_ptr()).as_bool() {
+                continue;
+            }
+            for pm in &buf {
+                let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
+                if !(api.get_brightness)(pm.handle, &mut min, &mut cur, &mut max).as_bool() {
+                    continue; // 这块屏不支持 DDC/CI
+                }
+                out.push(MonitorBrightness {
+                    // 「显示器序号 + 物理句柄」跨调用稳定
+                    id: format!("ddc:{idx}:{}", pm.handle as usize),
+                    current: cur as i32,
+                    max: max as i32,
+                });
+            }
+            // 🔴 必须销毁：GetPhysicalMonitorsFromHMONITOR 会复制句柄
+            let _ = (api.destroy)(count, buf.as_mut_ptr());
+        }
+
+        if out.is_empty() {
+            return Err("没有支持 DDC/CI 的显示器".into());
+        }
+        Ok(out)
     }
 }
 

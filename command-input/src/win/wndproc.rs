@@ -19,16 +19,17 @@
 //!   `geometry::list_extra_px`。列表结构变化 ⇒ `Command::Relayout` ⇒ SetWindowPos +
 //!   后端区域重建 (区域是窗口坐标, 变高后必须重建, 否则新增的下半部分被旧区域裁掉)。
 
+use kf_win::api::{
+    bind_window_state, copy_data, create_struct_lp, with_window_user_data, write_utf16_raw,
+    DefWindowProcW, GetCursorPos, GetKeyState, GetSystemMetrics, PeekMessageW, PostQuitMessage,
+    ScreenToClient, SetFocus, SetWindowPos,
+};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::InvalidateRect;
-use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus, VK_SHIFT};
+use windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT;
 use windows::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, GetSystemMetrics, GetWindowLongPtrW, PeekMessageW, PostMessageW,
-    PostQuitMessage, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    CREATESTRUCTW, GWLP_USERDATA, HWND_TOPMOST, MSG, PEEK_MESSAGE_REMOVE_TYPE, PM_REMOVE,
-    SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SW_HIDE, WM_CREATE, WM_DESTROY, WM_LBUTTONDOWN,
-    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCCREATE, WM_PAINT,
+    HWND_TOPMOST, MSG, PEEK_MESSAGE_REMOVE_TYPE, PM_REMOVE, SM_CXSCREEN, SM_CYSCREEN,
+    SWP_NOACTIVATE, SW_HIDE, WM_CREATE, WM_DESTROY, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
+    WM_NCCREATE, WM_PAINT,
 };
 
 use crate::config;
@@ -103,18 +104,15 @@ macro_rules! frame_state {
 /// `GetKeyState` 返回值 < 0 表示「按下」（最高位为 1），>= 0 表示抬起。
 /// 低位是 CapsLock/NumLock 那种「开关状态」，对 Shift 无意义。
 fn shift_is_down() -> bool {
-    // SAFETY: GetKeyState 只查询当前线程的按键状态，无指针参数、无副作用。
-    unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 }
+    GetKeyState(VK_SHIFT.0 as i32) < 0
 }
 
 /// WM_CREATE: R11 几何一次定案 (R12: 之后不再查询); 列表可视行数按屏幕收敛。
 fn on_create(hwnd: HWND, shell: &mut Shell) -> Result<(), String> {
     let (dx, dy) = dpi::monitor_dpi(hwnd)
         .map_err(|hr| format!("GetDpiForMonitor failed (HRESULT {hr:#X})"))?;
-    // SAFETY: GetSystemMetrics 仅查询系统度量, SM_CXSCREEN 是合法索引, 无指针参数与副作用。
-    let sw = unsafe { GetSystemMetrics(SM_CXSCREEN) };
-    // SAFETY: 同上, SM_CYSCREEN 是合法索引, 无指针参数与副作用。
-    let sh = unsafe { GetSystemMetrics(SM_CYSCREEN) };
+    let sw = GetSystemMetrics(SM_CXSCREEN);
+    let sh = GetSystemMetrics(SM_CYSCREEN);
     let geom = geometry::window_rect(dx, dy, sw, sh, &shell.skin);
     shell.dpi = (dx, dy);
     shell.geom = geom;
@@ -125,18 +123,15 @@ fn on_create(hwnd: HWND, shell: &mut Shell) -> Result<(), String> {
         .results
         .set_visible_max(geometry::max_list_rows(dx, sh, geom.y, geom.h));
     // R11: SetWindowPos(hwnd, 0, X, Y, W, H, 0x14 = NOZORDER|NOACTIVATE)
-    // SAFETY: hwnd 是本 wndproc 收到的有效窗口句柄; hwndInsertAfter=NULL 且 flags 含 SWP_NOZORDER, 该参数不被使用。
-    unsafe {
-        SetWindowPos(
-            hwnd,
-            Some(HWND::default()),
-            geom.x,
-            geom.y,
-            geom.w,
-            geom.h,
-            SWP_FLAGS_CREATE,
-        )
-    }
+    SetWindowPos(
+        hwnd,
+        Some(HWND::default()),
+        geom.x,
+        geom.y,
+        geom.w,
+        geom.h,
+        SWP_FLAGS_CREATE,
+    )
     .map_err(|e| format!("SetWindowPos failed: {e}"))?;
     Ok(())
 }
@@ -181,18 +176,15 @@ fn execute(shell: &mut Shell, hwnd: HWND, cmds: Vec<Command>) {
             Command::ShowWindow => {
                 // R14⑤: SetWindowPos(HWND_TOPMOST, 存值X/Y, cx=cy=0, 0x51) ——
                 // 重申置顶、显示、位置重设为创建期存值, 不改尺寸 (spec.md:176)
-                // SAFETY: hwnd 由消息循环传入且有效; HWND_TOPMOST 是预定义合法插入句柄。
-                unsafe {
-                    let _ = SetWindowPos(
-                        hwnd,
-                        Some(HWND_TOPMOST),
-                        shell.geom.x,
-                        shell.geom.y,
-                        0,
-                        0,
-                        SWP_FLAGS_SHOW,
-                    );
-                }
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_TOPMOST),
+                    shell.geom.x,
+                    shell.geom.y,
+                    0,
+                    0,
+                    SWP_FLAGS_SHOW,
+                );
             }
             Command::BeginFade { duration_secs } => {
                 // R15①: 阻塞式淡出 (窗口线程不取消息, 排队消息顺延 —— 原版同语义)
@@ -200,14 +192,10 @@ fn execute(shell: &mut Shell, hwnd: HWND, cmds: Vec<Command>) {
             }
             Command::HideWindow => {
                 // R15③/R16: ShowWindow(SW_HIDE); 随后 alpha 复原 (R10-5)
-                // SAFETY: hwnd 是当前有效窗口句柄; SW_HIDE 是合法命令, 返回值被忽略。
-                unsafe {
-                    let _ = ShowWindow(hwnd, SW_HIDE);
-                }
+                kf_win::show_window(hwnd, SW_HIDE.0);
                 shell.backend.on_hidden();
             }
-            // SAFETY: PostQuitMessage 只接受整型退出码, 无指针/线程前置条件。
-            Command::Quit => unsafe { PostQuitMessage(0) }, // R18
+            Command::Quit => PostQuitMessage(0), // R18
         }
     }
 }
@@ -218,18 +206,15 @@ fn relayout(shell: &mut Shell, hwnd: HWND) -> Result<(), BackendError> {
     let h = shell.geom.h + geometry::list_extra_px(shell.state.results.visible_rows(), shell.dpi.0);
     if h != shell.cur_h {
         shell.cur_h = h;
-        // SAFETY: hwnd 有效; 句柄 HWND_TOPMOST 合法; flags 含 SWP_NOACTIVATE 不激活窗口。
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                shell.geom.x,
-                shell.geom.y,
-                shell.geom.w,
-                h,
-                SWP_FLAGS_RESIZE,
-            );
-        }
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            shell.geom.x,
+            shell.geom.y,
+            shell.geom.w,
+            h,
+            SWP_FLAGS_RESIZE,
+        );
         if shell.inited {
             let st = frame_state!(shell);
             shell.backend.resize(&st)?;
@@ -240,10 +225,7 @@ fn relayout(shell: &mut Shell, hwnd: HWND) -> Result<(), BackendError> {
         shell.backend.pre_show(&st)?;
     }
     // R8: 区域失效 → 下一绘制周期再全量重绘一次 (保险)
-    // SAFETY: hwnd 有效; 矩形传 None 表示整个客户区, 无越界写。
-    unsafe {
-        let _ = InvalidateRect(Some(hwnd), None, false);
-    }
+    kf_win::invalidate_rect(hwnd, false);
     Ok(())
 }
 
@@ -258,10 +240,7 @@ fn redraw(shell: &mut Shell, hwnd: HWND, pre_show: bool) -> Result<(), BackendEr
     }
     // R14④/R17: InvalidateRect(hwnd, NULL, FALSE) —— 下一绘制周期呈现 (R8);
     // 对预绘路径也是保险 (区域失效 → 显示后 WM_PAINT 再全量重绘一次)
-    // SAFETY: 同上: hwnd 有效, 矩形 None 表示整客户区, 无越界写。
-    unsafe {
-        let _ = InvalidateRect(Some(hwnd), None, false);
-    }
+    kf_win::invalidate_rect(hwnd, false);
     Ok(())
 }
 
@@ -342,15 +321,12 @@ fn notify_engine(shell: &Shell, row_1based: usize, kind: i32) {
     if shell.notify_target.0.is_null() {
         return;
     }
-    // SAFETY: shell.notify_target 已在上方判非空, 是 0x406 发送方 (引擎脚本) 的窗口句柄。
-    unsafe {
-        let _ = PostMessageW(
-            Some(shell.notify_target),
-            config::APP_RESULTS_NOTIFY,
-            WPARAM(row_1based),
-            LPARAM(kind as isize),
-        );
-    }
+    kf_win::post_message(
+        shell.notify_target,
+        config::APP_RESULTS_NOTIFY,
+        row_1based,
+        kind as isize,
+    );
 }
 
 /// 高亮移动 (悬停/滚轮共用): 本地立即重绘 + 回推引擎同步其 index。
@@ -373,19 +349,16 @@ fn move_selection(shell: &mut Shell, hwnd: HWND, row: usize) {
 fn coalesce_mousemove(hwnd: HWND, lparam: LPARAM) -> LPARAM {
     let mut last = lparam;
     let mut msg = MSG::default();
-    // SAFETY: &mut msg 是本地栈变量, 生命周期覆盖整个循环; hwnd 有效; 过滤器常量合法。
-    unsafe {
-        while PeekMessageW(
-            &mut msg,
-            Some(hwnd),
-            WM_MOUSEMOVE,
-            WM_MOUSEMOVE,
-            PEEK_MESSAGE_REMOVE_TYPE(PM_REMOVE.0),
-        )
-        .as_bool()
-        {
-            last = msg.lParam;
-        }
+    while PeekMessageW(
+        &mut msg,
+        Some(hwnd),
+        WM_MOUSEMOVE,
+        WM_MOUSEMOVE,
+        PEEK_MESSAGE_REMOVE_TYPE(PM_REMOVE.0),
+    )
+    .as_bool()
+    {
+        last = msg.lParam;
     }
     last
 }
@@ -403,52 +376,34 @@ fn dispatch_event(shell: &mut Shell, hwnd: HWND, event: AppEvent) -> LRESULT {
 ///   区域 → 42px 透明边带瞬间全部可见 (用户报障闪现)。MSDN: NOACTIVATE 仅阻止鼠标点击
 ///   激活, 程序化 SetForegroundWindow 不受影响。
 fn activate_for_search(hwnd: HWND) -> LRESULT {
-    // SAFETY: hwnd 为当前有效窗口; SetFocus 要求窗口与调用线程同属一个消息队列,
-    // 本进程单窗口单线程满足。
-    unsafe {
-        let _ = SetForegroundWindow(hwnd);
-        let _ = SetFocus(Some(hwnd));
-    }
+    kf_win::set_foreground_window(hwnd);
+    let _ = SetFocus(Some(hwnd));
     LRESULT(0)
 }
 
 /// 读回通道: 文本缓冲按 UTF-16 写入调用方缓冲 (系统跨进程编组), 返回拷贝码元数 (不含 NUL)。
 fn copy_text_out(shell: &Shell, cap: usize, lparam: LPARAM) -> usize {
     let units = shell.state.text.units();
-    let n = units.len().min(cap.saturating_sub(1));
-    if n > 0 {
-        let dst = lparam.0 as *mut u16;
-        for (i, u) in units.iter().take(n).enumerate() {
-            // SAFETY: dst 是 WM_GETTEXT 调用方提供的缓冲; 循环上限 n ≤ cap-1, 写入落在容量内。
-            unsafe { *dst.add(i) = *u };
-        }
-        // SAFETY: n ≤ cap-1, dst.add(n) 仍在调用方缓冲容量内, 用于写入终止 NUL。
-        unsafe { *dst.add(n) = 0 };
-    }
-    n
+    write_utf16_raw(lparam.0 as *mut u16, cap, units)
 }
 
 /// 0x406 = WM_COPYDATA: dwData 必须等于载荷魔数 (自定义 tag; 拒收他方数据),
 /// lParam = 系统已编组到本进程的 COPYDATASTRUCT。
-fn on_results_data(shell: &mut Shell, hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let ptr = lparam.0 as *const COPYDATASTRUCT;
-    if ptr.is_null() {
-        return LRESULT(0);
-    }
-    // SAFETY: ptr 已判非空; lParam 是系统为 WM_COPYDATA 编组的 COPYDATASTRUCT, 在消息处理期间有效。
-    let cds = unsafe { &*ptr };
-    let size = cds.cbData as usize;
+fn on_results_data(
+    shell: &mut Shell,
+    hwnd: HWND,
+    wparam: WPARAM,
+    cds: &kf_win::api::CopyData,
+) -> LRESULT {
+    let size = cds.cb_data;
     // 魔数即版本号: 收 KFR3 (带 style) 与 KFR2 (everything_search 插件仍在发)。
-    let magic = cds.dwData as u32;
+    let magic = cds.dw_data as u32;
     if (magic != results::PAYLOAD_MAGIC && magic != results::PAYLOAD_MAGIC_V2)
-        || cds.lpData.is_null()
         || size > results::MAX_PAYLOAD_BYTES
     {
         return LRESULT(0);
     }
-    // SAFETY: cds.lpData 已判非空, size = cds.cbData 且 ≤ MAX_PAYLOAD_BYTES, 缓冲在 0x406 消息存活期内有效。
-    let bytes = unsafe { core::slice::from_raw_parts(cds.lpData as *const u8, size) };
-    let Some((items, selected, style)) = results::decode_payload(bytes) else {
+    let Some((items, selected, style)) = results::decode_payload(&cds.bytes) else {
         return LRESULT(0); // 结构非法 → 忽略 (对端错误不得带崩命令框)
     };
     // 回推目标 = wParam (发送方窗口 = 引擎脚本窗口); 鼠标点选/悬停要发回它
@@ -474,16 +429,13 @@ fn on_results_data(shell: &mut Shell, hwnd: HWND, wparam: WPARAM, lparam: LPARAM
 /// WM_COPYDATA 分流: dwData = 'KFC1' → 0x40C 查询桥; 其余交 0x406 流程
 /// (内部再验 'KFR2', 不符即拒收)。
 fn on_copydata(shell: &mut Shell, hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let ptr = lparam.0 as *const COPYDATASTRUCT;
-    if ptr.is_null() {
+    let Some(cds) = copy_data(lparam, results::MAX_PAYLOAD_BYTES) else {
         return LRESULT(0);
+    };
+    if (cds.dw_data as u32) == crate::search::bridge::QUERY_MAGIC {
+        return on_ipc_query(shell, hwnd, wparam, &cds);
     }
-    // SAFETY: ptr 已判非空; lParam 是系统为 WM_COPYDATA 编组的 COPYDATASTRUCT, 在消息处理期间有效。
-    let cds = unsafe { &*ptr };
-    if (cds.dwData as u32) == crate::search::bridge::QUERY_MAGIC {
-        return on_ipc_query(shell, hwnd, wparam, lparam);
-    }
-    on_results_data(shell, hwnd, wparam, lparam)
+    on_results_data(shell, hwnd, wparam, &cds)
 }
 
 /// 0x40C = WM_COPYDATA (dwData='KFC1', T0'): 引擎把查询交给本进程执行。
@@ -491,31 +443,21 @@ fn on_copydata(shell: &mut Shell, hwnd: HWND, wparam: WPARAM, lparam: LPARAM) ->
 /// 成功路径: Everything 管道查询 → 写共享内存镜像 (引擎读回 items 供打开/导航) →
 /// 本体渲染 (`AppEvent::SetResults`) → 返回 1。任何失败返回 0 —— 引擎侧据此
 /// **自动回落 es.exe 旧通道** (旧版命令框 exe 不认识 'KFC1', 混布亦兼容)。
-fn on_ipc_query(shell: &mut Shell, hwnd: HWND, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    let ptr = lparam.0 as *const COPYDATASTRUCT;
-    if ptr.is_null() {
-        return LRESULT(0);
-    }
-    // SAFETY: 同 on_copydata。
-    let cds = unsafe { &*ptr };
-    let size = cds.cbData as usize;
-    if (cds.dwData as u32) != crate::search::bridge::QUERY_MAGIC
-        || cds.lpData.is_null()
-        || size > 64 * 1024
-    {
+fn on_ipc_query(
+    shell: &mut Shell,
+    hwnd: HWND,
+    wparam: WPARAM,
+    cds: &kf_win::api::CopyData,
+) -> LRESULT {
+    let size = cds.cb_data;
+    if (cds.dw_data as u32) != crate::search::bridge::QUERY_MAGIC || size > 64 * 1024 {
         note_channel(
             "down",
-            &format!(
-                "precheck: dwData={:#x} lpDataNull={} cbData={size}",
-                cds.dwData,
-                cds.lpData.is_null()
-            ),
+            &format!("precheck: dwData={:#x} cbData={size}", cds.dw_data),
         );
         return LRESULT(0);
     }
-    // SAFETY: cds.lpData 已判非空, size = cds.cbData 且 ≤ 64KiB, 缓冲在消息存活期内有效。
-    let bytes = unsafe { core::slice::from_raw_parts(cds.lpData as *const u8, size) };
-    let Some(req) = crate::search::bridge::decode_query(bytes) else {
+    let Some(req) = crate::search::bridge::decode_query(&cds.bytes) else {
         note_channel("down", &format!("decode_query 失败: cbData={size}"));
         return LRESULT(0); // 结构非法 → 忽略 (对端错误不得带崩命令框)
     };
@@ -615,26 +557,17 @@ const WHEEL_STEP: i32 = 3;
 /// 统一走 `GetCursorPos` + `ScreenToClient`，避免两种坐标系混淆。
 fn cursor_row_of(shell: &Shell, hwnd: HWND) -> Option<usize> {
     use windows::Win32::Foundation::POINT;
-    // 🔴 `ScreenToClient` 在 Graphics::Gdi 下（不在 WindowsAndMessaging）。
-    use windows::Win32::Graphics::Gdi::ScreenToClient;
-    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
     let mut pt = POINT::default();
-    // SAFETY: &mut pt 是本地栈变量，生命周期覆盖调用。
-    unsafe {
-        if GetCursorPos(&mut pt).is_err() {
-            return None;
-        }
-        let _ = ScreenToClient(hwnd, &mut pt);
+    if GetCursorPos(&mut pt).is_err() {
+        return None;
     }
+    let _ = ScreenToClient(hwnd, &mut pt);
     hit_row(shell, pt.x, pt.y)
 }
 
 /// 窗口过程 (R3: 类注册的 lpfnWndProc)。
-// SAFETY: 本函数注册为窗口类 lpfnWndProc, 仅由系统消息派发以合法 HWND/消息参数调用;
-// 其内将 GWLP_USERDATA 解引用为 *mut Shell, 故调用方须保证该槽要么为 NUL 要么指向
-// WM_NCCREATE 存入的、生命周期覆盖消息处理的 Shell。
-pub(crate) unsafe extern "system" fn wndproc(
+pub(crate) extern "system" fn wndproc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
@@ -643,22 +576,13 @@ pub(crate) unsafe extern "system" fn wndproc(
     // WM_NCCREATE: 对象指针存入 GWLP_USERDATA (R3 注「自选等价机制」; 若未来提供
     // §K 读回通道 R32, 此锚点即该通道强制形态)
     if msg == WM_NCCREATE {
-        let cs = lparam.0 as *const CREATESTRUCTW;
-        if !cs.is_null() {
-            let params: *mut core::ffi::c_void = (*cs).lpCreateParams;
-            if !params.is_null() {
-                SetWindowLongPtrW(hwnd, GWLP_USERDATA, params as isize);
-            }
+        if let Some(params) = create_struct_lp(lparam) {
+            bind_window_state(hwnd, params);
         }
         return DefWindowProcW(hwnd, msg, wparam, lparam); // 必须继续默认流程完成创建
     }
 
-    let shell_ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut Shell;
-    let Some(shell) = shell_ptr.as_mut() else {
-        return DefWindowProcW(hwnd, msg, wparam, lparam);
-    };
-
-    match msg {
+    with_window_user_data(hwnd, |shell: &mut Shell| match msg {
         WM_CREATE => match on_create(hwnd, shell) {
             Ok(()) => LRESULT(0),
             // R11 失败路径: 弹错误详情后进程立即终止, 绝不以错误几何继续运行
@@ -789,5 +713,6 @@ pub(crate) unsafe extern "system" fn wndproc(
 
         // R19 阴性面: 其余一切消息交 DefWindowProcW (WM_CLOSE 由此默认销毁, R18)
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),
-    }
+    })
+    .unwrap_or_else(|| DefWindowProcW(hwnd, msg, wparam, lparam))
 }

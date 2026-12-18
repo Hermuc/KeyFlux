@@ -1,34 +1,69 @@
 {
   "_metric": "unsafe_sites = unsafe_blocks + unsafe_fn + unsafe_impl + unsafe_extern",
-  "_total_sites": 663,
+  "_total_sites": 72,
   "crates": {
     "kf-core": {
-      "blocks": 9,
+      "blocks": 0,
       "fn": 0,
       "impl": 0,
       "extern": 0,
-      "sites": 9
+      "sites": 0
     },
     "kf-engine": {
-      "blocks": 421,
-      "fn": 52,
+      "blocks": 0,
+      "fn": 0,
       "impl": 0,
-      "extern": 36,
-      "sites": 509
+      "extern": 0,
+      "sites": 0
     },
     "command-input": {
-      "blocks": 92,
-      "fn": 9,
+      "blocks": 0,
+      "fn": 0,
       "impl": 0,
-      "extern": 1,
-      "sites": 102
+      "extern": 0,
+      "sites": 0
     },
     "config-ui-reactor": {
-      "blocks": 32,
+      "blocks": 43,
       "fn": 6,
       "impl": 0,
-      "extern": 5,
-      "sites": 43
+      "extern": 6,
+      "sites": 55
+    },
+    "kf-win": {
+      "blocks": 17,
+      "fn": 0,
+      "impl": 0,
+      "extern": 0,
+      "sites": 17
+    },
+    "kf-log": {
+      "blocks": 0,
+      "fn": 0,
+      "impl": 0,
+      "extern": 0,
+      "sites": 0
+    },
+    "kf-plugin-host": {
+      "blocks": 0,
+      "fn": 0,
+      "impl": 0,
+      "extern": 0,
+      "sites": 0
+    },
+    "kf-plugin-protocol": {
+      "blocks": 0,
+      "fn": 0,
+      "impl": 0,
+      "extern": 0,
+      "sites": 0
+    },
+    "kf-plugin-sdk": {
+      "blocks": 0,
+      "fn": 0,
+      "impl": 0,
+      "extern": 0,
+      "sites": 0
     },
     "launcher": {
       "blocks": 0,

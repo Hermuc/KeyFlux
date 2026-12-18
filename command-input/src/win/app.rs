@@ -8,15 +8,15 @@
 //!   2026-12-15 起有意扩展：新增本地文件日志（`logs/command-input.log`，目录可用
 //!   `KF_LOG_DIR` 覆盖，轮转与级别由 kf-log 管理）。
 
+use kf_win::api::{
+    CoInitializeEx, CreateWindowExW, DispatchMessageW, GetMessageW, GetModuleHandleW, LoadCursorW,
+    RegisterClassW, TranslateMessage,
+};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{HINSTANCE, HMODULE, HWND};
 use windows::Win32::Graphics::Gdi::HBRUSH;
-use windows::Win32::System::Com::{
-    CoInitializeEx, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
-};
-use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DispatchMessageW, GetMessageW, LoadCursorW, RegisterClassW, TranslateMessage,
     CS_HREDRAW, CS_VREDRAW, CW_USEDEFAULT, HCURSOR, HICON, IDC_ARROW, MSG, WINDOW_EX_STYLE,
     WNDCLASSW, WS_POPUP,
 };
@@ -68,13 +68,9 @@ pub fn run() -> i32 {
     dpi::make_process_dpi_aware();
 
     // ② R2: CoInitializeEx(NULL, 6) = APARTMENTTHREADED | DISABLE_OLE1DDE; 失败不建窗
-    // SAFETY: CoInitializeEx 无指针入参，None = 默认并发模型（本线程初始化 STA）；
-    // 返回 HRESULT 已显式判错并走 R29 致命路径。
-    unsafe {
-        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-        if hr.is_err() {
-            error::fatal(file!(), line!(), "CoInitializeEx failed", hr.0 as u32);
-        }
+    let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+    if hr.is_err() {
+        error::fatal(file!(), line!(), "CoInitializeEx failed", hr.0 as u32);
     }
 
     // ③ R25/R27: 皮肤构造期读一次; 缺失 / 损坏 → "" → DEFAULT (fail-safe, 不阻断)
@@ -105,8 +101,7 @@ pub fn run() -> i32 {
         ipc: crate::search::bridge::Bridge::new(), // 0x40C 查询桥 (T0')
     });
 
-    // SAFETY: GetModuleHandleW(None) 取本进程主模块句柄，无指针入参；失败返回 Err 已处理。
-    let hmodule: HMODULE = match unsafe { GetModuleHandleW(None) } {
+    let hmodule: HMODULE = match GetModuleHandleW(None) {
         Ok(m) => m,
         Err(e) => error::fatal(
             file!(),
@@ -130,9 +125,7 @@ pub fn run() -> i32 {
         lpszMenuName: PCWSTR::null(),
         lpszClassName: PCWSTR::from_raw(class_name.as_ptr()),
     };
-    // SAFETY: `wc` 的指针字段（lpszClassName / lpfnWndProc / hCursor）都指向本函数内、
-    // 调用期间存活的实体；RegisterClassW 只读 `wc`，返回 0 已判为失败。
-    let atom = unsafe { RegisterClassW(&wc) };
+    let atom = RegisterClassW(&wc);
     if atom == 0 {
         error::fatal(file!(), line!(), "RegisterClassW failed", 0);
     }
@@ -141,25 +134,20 @@ pub fn run() -> i32 {
     //    标题 = " "; CW_USEDEFAULT×4 (创建后 WM_CREATE 一次定位, R11); 初始隐藏
     let title = wide(config::WINDOW_TITLE);
     let ex_style = WINDOW_EX_STYLE(config::WS_EX_BASE | shell.backend.ex_style_additions());
-    // SAFETY: 类名 / 标题都是存活于本函数的 NUL 结尾宽字符串；lpParam 传入指向 `shell`
-    // 的裸指针，随后立即 `mem::forget(shell)` 使该分配与窗口同生命周期（进程常驻），
-    // WM_NCCREATE 依约取回同一指针 ⇒ 不存在悬垂。
-    let hwnd = unsafe {
-        CreateWindowExW(
-            ex_style,
-            PCWSTR::from_raw(class_name.as_ptr()),
-            PCWSTR::from_raw(title.as_ptr()),
-            WS_POPUP,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            CW_USEDEFAULT,
-            None,
-            None,
-            Some(HINSTANCE(hmodule.0)),
-            Some(&*shell as *const Shell as *const core::ffi::c_void), // → WM_NCCREATE 锚点
-        )
-    };
+    let hwnd = CreateWindowExW(
+        ex_style,
+        PCWSTR::from_raw(class_name.as_ptr()),
+        PCWSTR::from_raw(title.as_ptr()),
+        WS_POPUP,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        None,
+        None,
+        Some(HINSTANCE(hmodule.0)),
+        Some(&*shell as *const Shell as *const core::ffi::c_void), // → WM_NCCREATE 锚点
+    );
     if hwnd.is_err() {
         error::fatal(
             file!(),
@@ -179,26 +167,22 @@ pub fn run() -> i32 {
     //     返回 0 (WM_QUIT) 退出; -1 (错误) 视为致命退出防死循环
     let mut msg = MSG::default();
     loop {
-        // SAFETY: `msg` 是本函数持有的可写 MSG，生命周期覆盖循环；hwnd=None + 过滤
-        // (0,0) = 取本线程全部消息。返回 0 表示 WM_QUIT（退出），非 0 即有效消息。
-        let r = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        let r = GetMessageW(&mut msg, None, 0, 0);
+        if r.0 == -1 {
+            error::fatal(file!(), line!(), "GetMessageW failed", 0);
+        }
         if !r.as_bool() {
             break;
         }
-        // SAFETY: `msg` 已由上面的 GetMessageW 成功填充；两者只读它，不改所有权。
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
     msg.wParam.0 as i32
 }
 
 /// R3: hCursor = 标准 IDC_ARROW。加载失败回落 NULL 光标 (不阻断建窗)。
 fn load_arrow_cursor() -> HCURSOR {
-    // SAFETY: LoadCursorW(None, IDC_ARROW) 取系统标准箭头光标，无指针入参；失败返回 Err，
-    // 已用 unwrap_or_default 回落到空句柄（不阻断建窗）。
-    unsafe { LoadCursorW(None, IDC_ARROW).unwrap_or_default() }
+    LoadCursorW(None, IDC_ARROW).unwrap_or_default()
 }
 
 /// 渲染后端选择点 (design C §2.7): `CMDINPUT_BACKEND=gdi|dcomp`。

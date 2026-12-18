@@ -21,26 +21,23 @@
 //! 要求 Windows Build 22000+（本机 26300）。更早的系统上调用返回错误，
 //! 这里**忽略失败** —— 圆角是纯外观，拿不到就退回直角，不影响功能。
 
+use kf_win::api::DwmSetWindowAttribute;
 use windows::Win32::Foundation::HWND;
-use windows::Win32::Graphics::Dwm::{
-    DwmSetWindowAttribute, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND,
-};
+use windows::Win32::Graphics::Dwm::{DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND};
 
 /// 给窗口加系统圆角（DWM 绘制，抗锯齿）。
 ///
 /// 失败时静默返回 false —— 见模块注释：圆角不是功能依赖。
 pub fn apply_round_corners(hwnd: HWND) -> bool {
     let pref = DWMWCP_ROUND;
-    // SAFETY: 句柄由调用方保证有效；pvattribute 指向栈上的枚举，
-    //         cbattribute 与类型大小一致（DWM 要求传 sizeof 对应的 DWORD）。
-    let ok = unsafe {
-        DwmSetWindowAttribute(
-            hwnd,
-            DWMWA_WINDOW_CORNER_PREFERENCE,
-            &pref as *const _ as *const core::ffi::c_void,
-            std::mem::size_of::<i32>() as u32,
-        )
-    };
+    // 句柄由调用方保证有效；pvattribute 指向栈上的枚举，
+    // cbattribute 与类型大小一致（DWM 要求传 sizeof 对应的 DWORD）。
+    let ok = DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_WINDOW_CORNER_PREFERENCE,
+        &pref as *const _ as *const core::ffi::c_void,
+        std::mem::size_of::<i32>() as u32,
+    );
     ok.is_ok()
 }
 

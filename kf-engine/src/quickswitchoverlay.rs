@@ -25,20 +25,26 @@
 
 use std::sync::OnceLock;
 
+use kf_win::api::{
+    BeginPaint, CreateFontW, CreateWindowExW, DefWindowProcW, DestroyWindow, DrawTextW, EndPaint,
+    GetClientRect, GetDC, GetMonitorInfoW, GetPixel, GetWindowLongW, LoadCursorW,
+    MonitorFromWindow, RegisterClassW, ReleaseDC, SelectObject, SetBkMode, SetCursor, SetTextColor,
+    SetWindowPos, ShowWindow,
+};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, DrawTextW, EndPaint, SelectObject, SetBkMode, SetTextColor,
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT,
-    FF_DONTCARE, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
+    FF_DONTCARE, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, RegisterClassW, SetWindowPos,
-    ShowWindow, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE,
-    WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 
+use crate::gdi::fill_rect;
 use crate::quickswitchui::{anchor_rect, hit_test, HitResult, LayoutSpec, PanelRect, Rect};
+use crate::theme::card_rect_px;
 
 const CLASS_NAME: &str = "KeyFlux_QuickSwitchOverlay";
 
@@ -77,7 +83,7 @@ fn theme_dark() -> bool {
 static FONT_CACHE: std::sync::Mutex<Option<(isize, isize, isize)>> = std::sync::Mutex::new(None);
 
 /// 取缓存的三个字体句柄：常规行、小字（父路径/面包屑）、标题。
-unsafe fn cached_fonts() -> (HFONT, HFONT, HFONT) {
+fn cached_fonts() -> (HFONT, HFONT, HFONT) {
     let mut g = FONT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
     if let Some((a, b, c)) = *g {
         return (
@@ -128,17 +134,12 @@ static CLICKED: std::sync::Mutex<Option<Option<usize>>> = std::sync::Mutex::new(
 /// 失败返回 `None`（窗口已销毁等）。调用方据此放弃显示浮层 ——
 /// 拿不到对话框位置就没有锚点，硬猜会画到屏幕中央挡住别的东西。
 pub fn window_rect(hwnd: HWND) -> Option<Rect> {
-    use windows::Win32::Foundation::RECT as WRECT;
-    use windows::Win32::UI::WindowsAndMessaging::GetWindowRect;
-
-    let mut r = WRECT::default();
-    // SAFETY: hwnd 由调用方保证有效；r 是本栈结构。
-    unsafe { GetWindowRect(hwnd, &mut r) }.ok()?;
+    let (l, t, r, b) = kf_win::window_rect(hwnd)?;
     Some(Rect {
-        x: r.left,
-        y: r.top,
-        w: r.right - r.left,
-        h: r.bottom - r.top,
+        x: l,
+        y: t,
+        w: r - l,
+        h: b - t,
     })
 }
 
@@ -152,12 +153,10 @@ pub fn window_rect(hwnd: HWND) -> Option<Rect> {
 /// `MonitorFromWindow` + `GetMonitorInfoW` 拿的是**该窗口所在**显示器的
 /// 工作区，这才是正确的锚点参考系。
 pub fn work_area(hwnd: HWND) -> Option<Rect> {
-    use windows::Win32::Graphics::Gdi::{
-        GetMonitorInfoW, MonitorFromWindow, MONITORINFO, MONITOR_DEFAULTTONEAREST,
-    };
+    use windows::Win32::Graphics::Gdi::{MONITORINFO, MONITOR_DEFAULTTONEAREST};
 
-    // SAFETY: hwnd 由调用方保证有效；MONITORINFO 按文档先设 cbSize。
-    let mon = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
+    // hwnd 由调用方保证有效；MONITORINFO 按文档先设 cbSize。
+    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
     if mon.0.is_null() {
         return None;
     }
@@ -165,7 +164,7 @@ pub fn work_area(hwnd: HWND) -> Option<Rect> {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
     };
-    if !unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool() {
+    if !GetMonitorInfoW(mon, &mut mi).as_bool() {
         return None;
     }
     let r = mi.rcWork;
@@ -204,18 +203,13 @@ impl OverlayWindow {
                 lpfnWndProc: Some(wndproc),
                 // 标准箭头光标：类没设 hCursor 时系统会沿用上一个窗口的光标，
                 // 悬停时短暂显示忙碌/旧光标（用户实测「圆圈几秒」）。
-                hCursor: unsafe {
-                    windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
-                        None,
-                        windows::Win32::UI::WindowsAndMessaging::IDC_ARROW,
-                    )
-                }
-                .unwrap_or_default(),
+                hCursor: LoadCursorW(None, windows::Win32::UI::WindowsAndMessaging::IDC_ARROW)
+                    .unwrap_or_default(),
                 lpszClassName: PCWSTR(name.as_ptr()),
                 ..Default::default()
             };
-            // SAFETY: wc 是本栈结构，name 在 wc 存活期间一直有效（上面的 Vec）。
-            unsafe { RegisterClassW(&wc) };
+            // wc 是本栈结构，name 在 wc 存活期间一直有效（上面的 Vec）。
+            RegisterClassW(&wc);
         });
     }
 
@@ -253,9 +247,7 @@ impl OverlayWindow {
         if let Ok(mut h) = HOVER.lock() {
             if *h != row {
                 *h = row;
-                let _ = unsafe {
-                    windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false)
-                };
+                let _ = kf_win::api::InvalidateRect(Some(hwnd), None, false);
             }
         }
     }
@@ -321,7 +313,7 @@ impl OverlayWindow {
         //    WS_EX_NOACTIVATE 是「不抢对话框焦点」的硬要求。
         let ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
 
-        let hwnd = self.hwnd.unwrap_or_else(|| unsafe {
+        let hwnd = self.hwnd.unwrap_or_else(|| {
             CreateWindowExW(
                 ex_style,
                 PCWSTR(name.as_ptr()),
@@ -346,20 +338,18 @@ impl OverlayWindow {
         // 外框圆角交给 DWM（与翻译窗 / Tip 窗一致）。
         let _ = crate::dwmround::apply_round_corners(hwnd);
 
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                panel.x,
-                panel.y,
-                panel.w,
-                panel.h,
-                SWP_NOACTIVATE,
-            );
-            // 🔴 SW_SHOWNOACTIVATE 而不是 SW_SHOW：后者会把焦点抢过来。
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, true);
-        }
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            panel.x,
+            panel.y,
+            panel.w,
+            panel.h,
+            SWP_NOACTIVATE,
+        );
+        // 🔴 SW_SHOWNOACTIVATE 而不是 SW_SHOW：后者会把焦点抢过来。
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        let _ = kf_win::api::InvalidateRect(Some(hwnd), None, true);
 
         Some(panel)
     }
@@ -367,9 +357,7 @@ impl OverlayWindow {
     /// 隐藏浮层（不销毁窗口，下次复用）。
     pub fn hide(&mut self) {
         if let Some(hwnd) = self.hwnd {
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
+            let _ = ShowWindow(hwnd, SW_HIDE);
         }
         if let Ok(mut h) = HOVER.lock() {
             *h = None;
@@ -428,15 +416,13 @@ impl OverlayWindow {
     /// 这不是「截图给人看」的替代品（那仍需外部抓屏），
     /// 而是「证明真的画了东西」的机器可判定证据。
     pub fn read_back_pixels(&self) -> Option<std::collections::HashMap<u32, usize>> {
-        use windows::Win32::Graphics::Gdi::{GetDC, GetPixel, ReleaseDC};
-
         let hwnd = self.hwnd?;
         let (w, h) = self.client_size()?;
         if w <= 0 || h <= 0 {
             return None;
         }
-        // SAFETY: hwnd 有效；ReleaseDC 与 GetDC 成对。
-        let hdc = unsafe { GetDC(Some(hwnd)) };
+        // hwnd 有效；ReleaseDC 与 GetDC 成对。
+        let hdc = GetDC(Some(hwnd));
         if hdc.is_invalid() {
             return None;
         }
@@ -444,7 +430,7 @@ impl OverlayWindow {
         // 每 3px 采一个点，够用且快。
         for y in (0..h).step_by(3) {
             for x in (0..w).step_by(3) {
-                let c = unsafe { GetPixel(hdc, x, y) };
+                let c = GetPixel(hdc, x, y);
                 // CLR_INVALID = 0xFFFFFFFF
                 if c.0 == 0xFFFF_FFFF {
                     continue;
@@ -452,9 +438,7 @@ impl OverlayWindow {
                 *hist.entry(c.0).or_insert(0) += 1;
             }
         }
-        unsafe {
-            let _ = ReleaseDC(Some(hwnd), hdc);
-        }
+        let _ = ReleaseDC(Some(hwnd), hdc);
         Some(hist)
     }
 
@@ -469,17 +453,12 @@ impl OverlayWindow {
     ///
     /// 自检用。抓屏抓到别的窗口时，必须先分清「没显示」还是「显示了但在别处」。
     pub fn debug_state(&self) -> Option<(bool, Rect, bool)> {
-        use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
         let hwnd = self.hwnd?;
-        let visible = unsafe { IsWindowVisible(hwnd) }.as_bool();
+        let visible = kf_win::window_visible(hwnd);
         let r = window_rect(hwnd)?;
         // 是否真的「在屏幕上层」：检查窗口样式是否带 WS_VISIBLE。
-        let has_style = unsafe {
-            windows::Win32::UI::WindowsAndMessaging::GetWindowLongW(
-                hwnd,
-                windows::Win32::UI::WindowsAndMessaging::GWL_STYLE,
-            )
-        } as u32;
+        let has_style =
+            GetWindowLongW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWL_STYLE) as u32;
         let ws_visible = has_style & 0x1000_0000 != 0;
         Some((visible, r, ws_visible))
     }
@@ -488,8 +467,8 @@ impl OverlayWindow {
     pub fn client_size(&self) -> Option<(i32, i32)> {
         let hwnd = self.hwnd?;
         let mut r = RECT::default();
-        // SAFETY: hwnd 非空，r 是本栈结构。
-        unsafe { GetClientRect(hwnd, &mut r) }.ok()?;
+        // hwnd 非空，r 是本栈结构。
+        GetClientRect(hwnd, &mut r).ok()?;
         Some((r.right - r.left, r.bottom - r.top))
     }
 }
@@ -504,9 +483,7 @@ impl Drop for OverlayWindow {
     fn drop(&mut self) {
         // 🔴 必须显式销毁：CreateWindowExW 创建的窗口不会随进程退出自动释放资源。
         if let Some(h) = self.hwnd.take() {
-            unsafe {
-                let _ = DestroyWindow(h);
-            }
+            let _ = DestroyWindow(h);
         }
     }
 }
@@ -517,7 +494,7 @@ impl Drop for OverlayWindow {
 ///
 /// 缺了 `BeginPaint`，窗口的更新区域永远不被清空 ⇒ `WM_PAINT` 无限重发 ⇒
 /// 引擎主循环卡死（表现为整个程序假挂）。`tipwin` 里记着同一条。
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::WM_PAINT;
 
     use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONUP, WM_MOUSEMOVE};
@@ -525,31 +502,24 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
     // 显式设标准箭头光标：类 hCursor 缺失时系统会沿用上一个窗口的光标，
     // 悬停时短暂显示忙碌/旧光标（用户实测「圆圈几秒」）。
     if msg == windows::Win32::UI::WindowsAndMessaging::WM_SETCURSOR {
-        unsafe {
-            if let Ok(cur) = windows::Win32::UI::WindowsAndMessaging::LoadCursorW(
-                None,
-                windows::Win32::UI::WindowsAndMessaging::IDC_ARROW,
-            ) {
-                windows::Win32::UI::WindowsAndMessaging::SetCursor(Some(cur));
-            }
+        if let Ok(cur) = LoadCursorW(None, windows::Win32::UI::WindowsAndMessaging::IDC_ARROW) {
+            SetCursor(Some(cur));
         }
         return LRESULT(1);
     }
 
     if msg == WM_PAINT {
-        unsafe {
-            let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            if !hdc.is_invalid() {
-                let (w, h) = PANEL
-                    .lock()
-                    .ok()
-                    .and_then(|p| *p)
-                    .map(|p| (p.w, p.h))
-                    .unwrap_or((400, 220));
-                paint(hdc, w, h);
-                let _ = EndPaint(hwnd, &ps);
-            }
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if !hdc.is_invalid() {
+            let (w, h) = PANEL
+                .lock()
+                .ok()
+                .and_then(|p| *p)
+                .map(|p| (p.w, p.h))
+                .unwrap_or((400, 220));
+            paint(hdc, w, h);
+            let _ = EndPaint(hwnd, &ps);
         }
         return LRESULT(0);
     }
@@ -569,7 +539,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             if *h != row {
                 *h = row;
                 // 只重绘，不改变可见性。
-                let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, false);
+                let _ = kf_win::api::InvalidateRect(Some(hwnd), None, false);
             }
         }
         return LRESULT(0);
@@ -586,7 +556,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
         return LRESULT(0);
     }
 
-    unsafe { DefWindowProcW(hwnd, msg, w, l) }
+    DefWindowProcW(hwnd, msg, w, l)
 }
 
 /// 窗口内坐标 → 行号（wndproc 用，拿不到 `&self`）。
@@ -637,8 +607,8 @@ fn split_name_parent(path: &str) -> (String, String) {
     clippy::too_many_arguments,
     reason = "GDI 绘制 helper：参数就是坐标与颜色"
 )]
-unsafe fn draw_text(
-    hdc: windows::Win32::Graphics::Gdi::HDC,
+fn draw_text(
+    hdc: HDC,
     text: &str,
     left: i32,
     top: i32,
@@ -662,7 +632,7 @@ unsafe fn draw_text(
 }
 
 /// 实际绘制：Listary V7 风格卡片（搜索栏标题 + 图标行 + 底部面包屑）。
-unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, panel_w: i32, panel_h: i32) {
+fn paint(hdc: HDC, panel_w: i32, panel_h: i32) {
     let spec = SPEC.lock().ok().and_then(|s| *s).unwrap_or_default();
     let rows = ROWS.lock().map(|r| r.clone()).unwrap_or_default();
     let hover = HOVER.lock().ok().and_then(|h| *h);
@@ -673,8 +643,8 @@ unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, panel_w: i32, panel_h: 
     let th = crate::theme::of(theme_dark());
 
     // ① 卡片：整窗先铺卡片底色（圆角外沿由 DWM 裁掉），再画 1px 边框。
-    crate::gdi::fill_rect(hdc, 0, 0, panel_w, panel_h, th.card);
-    crate::theme::card_rect_px(
+    fill_rect(hdc, 0, 0, panel_w, panel_h, th.card);
+    card_rect_px(
         hdc,
         0,
         0,
@@ -695,7 +665,7 @@ unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, panel_w: i32, panel_h: 
     let bar_t = 8;
     let bar_r = panel_w - 8;
     let bar_b = spec.chrome_h - 8;
-    crate::theme::card_rect_px(
+    card_rect_px(
         hdc,
         bar_l,
         bar_t,
@@ -758,7 +728,7 @@ unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, panel_w: i32, panel_h: 
         }
         let y = spec.chrome_h + i as i32 * spec.row_h;
         if hover == Some(i) {
-            crate::theme::card_rect_px(
+            card_rect_px(
                 hdc,
                 4,
                 y + 1,
@@ -833,7 +803,7 @@ unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, panel_w: i32, panel_h: 
     // ⑤ 底部面包屑：分隔线 + 当前目录路径。
     if !footer.is_empty() && spec.footer_h > 0 {
         let fy = panel_h - spec.footer_h;
-        crate::gdi::fill_rect(hdc, 1, fy, panel_w - 1, fy + 1, th.border);
+        fill_rect(hdc, 1, fy, panel_w - 1, fy + 1, th.border);
         SelectObject(hdc, small_font.into());
         draw_text(
             hdc,

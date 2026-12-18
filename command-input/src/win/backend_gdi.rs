@@ -35,27 +35,25 @@
 
 use std::time::{Duration, Instant};
 
+use kf_win::api::{
+    AddFontResourceExW, CharUpperW, CreateFontW, CreateRoundRectRgn, CreateSolidBrush,
+    DeleteObject, DibSection, DrawIconEx, DrawTextW, DwmExtendFrameIntoClientArea,
+    DwmIsCompositionEnabled, DwmSetWindowAttribute, FillRect, SelectClipRgn, SelectObject,
+    SetBkMode, SetTextColor, SetWindowRgn, Sleep, UpdateLayeredWindow, ValidateRect,
+};
 use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Dwm::{
-    DwmExtendFrameIntoClientArea, DwmIsCompositionEnabled, DwmSetWindowAttribute,
     DWMNCRENDERINGPOLICY, DWMNCRP_ENABLED, DWMWA_NCRENDERING_POLICY,
 };
 use windows::Win32::Graphics::Gdi::{
-    AddFontResourceExW, CreateCompatibleDC, CreateDIBSection, CreateFontW, CreateRoundRectRgn,
-    CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, FillRect, GdiFlush, GetDC, ReleaseDC,
-    SelectClipRgn, SelectObject, SetBkMode, SetTextColor, SetWindowRgn, ValidateRect, AC_SRC_ALPHA,
-    AC_SRC_OVER, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER,
-    FR_PRIVATE, FW_BOLD, HBITMAP, HBRUSH, HDC, HFONT, HGDIOBJ, HRGN, OUT_DEFAULT_PRECIS, RGBQUAD,
-    TRANSPARENT,
+    AC_SRC_ALPHA, AC_SRC_OVER, ANTIALIASED_QUALITY, BLENDFUNCTION, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_PATH_ELLIPSIS, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, FR_PRIVATE, FW_BOLD,
+    HBRUSH, HDC, HFONT, HGDIOBJ, HRGN, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
-use windows::Win32::System::Threading::Sleep;
 use windows::Win32::UI::Controls::MARGINS;
-use windows::Win32::UI::WindowsAndMessaging::{
-    CharUpperW, DrawIconEx, GetWindowRect, UpdateLayeredWindow, DI_NORMAL, ULW_ALPHA,
-};
+use windows::Win32::UI::WindowsAndMessaging::{DI_NORMAL, ULW_ALPHA};
 
 use super::shell_icon::IconCache;
 use crate::compose;
@@ -112,107 +110,9 @@ impl Default for GdiBackend {
     }
 }
 
-/// 32bpp 顶层 DIB (自合成面): 位即 UpdateLayeredWindow 的源。
-struct Dib {
-    dc: HDC,
-    bmp: HBITMAP,
-    old: HGDIOBJ,
-    bits: *mut u8,
-    len: usize,
-}
-
-impl Dib {
-    fn new(w: i32, h: i32) -> Result<Dib, BackendError> {
-        // 屏幕 DC 只作创建参数 (格式/色板用), 用完立即释放 (否则每次 resize 漏一个 DC)
-        // SAFETY: GetDC(None) 请求整个屏幕的 DC, 无窗口句柄前置条件。
-        let screen = unsafe { GetDC(None) };
-        // SAFETY: screen 是上一行取得且尚未释放的合法屏幕 DC。
-        let dc = unsafe { CreateCompatibleDC(Some(screen)) };
-        if dc.0.is_null() {
-            // SAFETY: screen 与 GetDC(None) 配对 (NULL 窗口); 此处提前释放避免泄漏。
-            unsafe {
-                let _ = ReleaseDC(None, screen);
-            }
-            return Err(BackendError::new("CreateCompatibleDC failed"));
-        }
-        let hdr = BITMAPINFOHEADER {
-            biSize: core::mem::size_of::<BITMAPINFOHEADER>() as u32,
-            biWidth: w,
-            biHeight: -h, // 负 = top-down (行序与 x/y 索引一致)
-            biPlanes: 1,
-            biBitCount: 32,
-            biCompression: BI_RGB.0,
-            biSizeImage: 0,
-            biXPelsPerMeter: 0,
-            biYPelsPerMeter: 0,
-            biClrUsed: 0,
-            biClrImportant: 0,
-        };
-        let info = BITMAPINFO {
-            bmiHeader: hdr,
-            bmiColors: [RGBQUAD::default(); 1],
-        };
-        let mut bits: *mut core::ffi::c_void = core::ptr::null_mut();
-        let bmp =
-            // SAFETY: screen 有效; &info/&mut bits 均为本地变量, 生命周期覆盖调用; DIB_RGB_COLORS 与 32bpp 匹配。
-            unsafe { CreateDIBSection(Some(screen), &info, DIB_RGB_COLORS, &mut bits, None, 0) }
-                .map_err(|e| {
-                    BackendError::with_hresult("CreateDIBSection failed", e.code().0 as u32)
-                })?;
-        // SAFETY: screen 与 GetDC(None) 配对, 此处用完最后释放一次。
-        unsafe {
-            let _ = ReleaseDC(None, screen);
-        }
-        if bits.is_null() {
-            // SAFETY: dc 由本次 CreateCompatibleDC 成功创建且非空, 只在此销毁一次。
-            unsafe {
-                let _ = DeleteDC(dc);
-            }
-            return Err(BackendError::new("CreateDIBSection returned null bits"));
-        }
-        // SAFETY: dc 与 bmp 均为本函数新建的有效 GDI 对象; 返回值是被替换的旧位图对象。
-        let old = unsafe { SelectObject(dc, HGDIOBJ(bmp.0)) };
-        Ok(Dib {
-            dc,
-            bmp,
-            old,
-            bits: bits as *mut u8,
-            len: (w as usize) * (h as usize) * 4,
-        })
-    }
-
-    /// 供合成器读写的字节切片 (调用前必须先 `flush`, GDI 批次未必已落到位内存)。
-    fn bytes_mut(&mut self) -> &mut [u8] {
-        // SAFETY: bits 指向 CreateDIBSection 分配的面, len = w*h*4 即其字节数; &mut self 保证独占。
-        unsafe { core::slice::from_raw_parts_mut(self.bits, self.len) }
-    }
-
-    /// 只读字节切片 (合成器从内容面读、写呈现面时用; 同样先 `flush`)。
-    fn bytes(&self) -> &[u8] {
-        // SAFETY: 同 bytes_mut: bits 指向存活的内容面, len 为其实际字节数; &self 不改写。
-        unsafe { core::slice::from_raw_parts(self.bits, self.len) }
-    }
-
-    fn flush(&self) {
-        // SAFETY: GdiFlush 无参数, 刷新当前线程 GDI 批次, 无前置条件。
-        unsafe {
-            let _ = GdiFlush();
-        }
-    }
-}
-
-impl Drop for Dib {
-    fn drop(&mut self) {
-        // SAFETY: dc/bmp 由构造保证有效且本结构独占; old 是创建时被替换的原始对象; 三者仅在此释放一次。
-        unsafe {
-            SelectObject(self.dc, self.old);
-            let _ = DeleteObject(HGDIOBJ(self.bmp.0));
-            let _ = DeleteDC(self.dc);
-        }
-    }
-}
-
 /// 懒创建的 GDI 资源 (R23: 首次 WM_PAINT 才创建) + 自合成面与合成计划。
+///
+/// DIB 自合成的像素面由 `kf_win::api::DibSection` 统一管理（RAII + 借用绑定切片）。
 struct Resources {
     font: HFONT,
     /// 搜索模式下的查询区字体 (2026-10-30): 同一 TTF 的小字号, **不新增字体文件**。
@@ -234,33 +134,30 @@ struct Resources {
     accent_brush: HBRUSH, // 选中行左侧强调条 (skin::list_accent_color)
     scroll_brush: HBRUSH, // 滚动条滑块 (skin::list_scroll_color)
     clip: HRGN,           // 白框圆角区域 (GDI 绘制裁剪; 与窗口区域分开, 见 hit_region)
-    content: Dib,         // 内容面 (GDI 画原始内容色; 持久保留, 不被合成破坏)
-    layer: Dib,           // 呈现面 (合成后的预乘帧 = UpdateLayeredWindow 源)
+    content: DibSection,  // 内容面 (GDI 画原始内容色; 持久保留, 不被合成破坏)
+    layer: DibSection,    // 呈现面 (合成后的预乘帧 = UpdateLayeredWindow 源)
     plan: compose::Plan,  // 逐像素合成计划 (几何决定, 尺寸/皮肤变化时重建)
 }
 
 impl Drop for Resources {
     fn drop(&mut self) {
-        // SAFETY: 列表中全部句柄由 create_resources 创建并被本结构独占, 仅在此 delete 一次。
-        unsafe {
-            for h in [
-                HGDIOBJ(self.font.0),
-                HGDIOBJ(self.search_font.0),
-                HGDIOBJ(self.list_title_font.0),
-                HGDIOBJ(self.list_sub_font.0),
-                HGDIOBJ(self.list_inline_title_font.0),
-                HGDIOBJ(self.list_inline_note_font.0),
-                HGDIOBJ(self.bg_brush.0),
-                HGDIOBJ(self.grid_brush.0),
-                HGDIOBJ(self.shadow_brush.0),
-                HGDIOBJ(self.select_brush.0),
-                HGDIOBJ(self.sep_brush.0),
-                HGDIOBJ(self.accent_brush.0),
-                HGDIOBJ(self.scroll_brush.0),
-                HGDIOBJ(self.clip.0),
-            ] {
-                let _ = DeleteObject(h);
-            }
+        for h in [
+            HGDIOBJ(self.font.0),
+            HGDIOBJ(self.search_font.0),
+            HGDIOBJ(self.list_title_font.0),
+            HGDIOBJ(self.list_sub_font.0),
+            HGDIOBJ(self.list_inline_title_font.0),
+            HGDIOBJ(self.list_inline_note_font.0),
+            HGDIOBJ(self.bg_brush.0),
+            HGDIOBJ(self.grid_brush.0),
+            HGDIOBJ(self.shadow_brush.0),
+            HGDIOBJ(self.select_brush.0),
+            HGDIOBJ(self.sep_brush.0),
+            HGDIOBJ(self.accent_brush.0),
+            HGDIOBJ(self.scroll_brush.0),
+            HGDIOBJ(self.clip.0),
+        ] {
+            let _ = DeleteObject(h);
         }
     }
 }
@@ -312,24 +209,20 @@ impl GdiBackend {
     /// 白框圆角区域 (窗口坐标; GDI 绘制裁剪用 —— 框外带留给阴影)。
     fn frame_region(w: i32, h: i32, inset: i32, radius: f64) -> HRGN {
         let rr = (radius.round() as i32).max(0);
-        // SAFETY: CreateRoundRectRgn 只接受坐标/半径整型参数, 返回的新区域由调用方接管。
-        unsafe { CreateRoundRectRgn(inset, inset, w - inset, h - inset, 2 * rr, 2 * rr) }
+        CreateRoundRectRgn(inset, inset, w - inset, h - inset, 2 * rr, 2 * rr)
     }
 
     /// 命中测试区域 = 白框 + 框外阴影带 (区域同时约束合成与命中: 不扩展就把阴影裁掉)。
     fn hit_region(w: i32, h: i32, inset: i32, radius: f64, ext: i32) -> HRGN {
         let rr = (radius.round() as i32).max(0) + ext;
-        // SAFETY: 同上; 坐标已 clamp 到非负, 半径 rr ≥ 0, 无非法参数。
-        unsafe {
-            CreateRoundRectRgn(
-                (inset - ext).max(0),
-                (inset - ext).max(0),
-                w - inset + ext,
-                h - inset + ext,
-                2 * rr,
-                2 * rr,
-            )
-        }
+        CreateRoundRectRgn(
+            (inset - ext).max(0),
+            (inset - ext).max(0),
+            w - inset + ext,
+            h - inset + ext,
+            2 * rr,
+            2 * rr,
+        )
     }
 
     /// 逐像素合成计划 (几何 + 皮肤 → 解析式 alpha/RGB)。
@@ -386,9 +279,7 @@ impl GdiBackend {
         // 字体 (R23/R25): FR_PRIVATE = 仅本进程可见, 直接 CreateFontW 按族名解析可用
         let font_ttf = resources::font_file(&exe_dir);
         let path_w = super::wide(&font_ttf.display().to_string());
-        let loaded =
-            // SAFETY: path_w 是 super::wide 生成的 NUL 结尾 UTF-16 且存活至调用结束; FR_PRIVATE 仅本进程可见。
-            unsafe { AddFontResourceExW(PCWSTR::from_raw(path_w.as_ptr()), FR_PRIVATE, None) };
+        let loaded = AddFontResourceExW(PCWSTR::from_raw(path_w.as_ptr()), FR_PRIVATE, None);
         if loaded == 0 {
             // R29: 字体缺失 = 渲染初始化失败 → 弹窗终止 (不静默错渲染; 音效/皮肤才降级)
             return Err(BackendError::with_hresult(
@@ -398,30 +289,26 @@ impl GdiBackend {
         }
         let bold_ttf = resources::font_bold_file(&exe_dir);
         let bold_w = super::wide(&bold_ttf.display().to_string());
-        // SAFETY: bold_w 同上为 NUL 结尾 UTF-16 且在本语句内存活; 失败仅降级为无粗体面。
-        unsafe { AddFontResourceExW(PCWSTR::from_raw(bold_w.as_ptr()), FR_PRIVATE, None) }; // 真粗体面 best effort
+        let _ = AddFontResourceExW(PCWSTR::from_raw(bold_w.as_ptr()), FR_PRIVATE, None); // 真粗体面 best effort
 
         let face = super::wide(config::FONT_FAMILY);
         let make_font = |height_px: i32, weight: i32| -> Result<HFONT, BackendError> {
-            // SAFETY: face 是 NUL 结尾 UTF-16 (闭包捕获, 生命周期覆盖调用); 其余参数均为整型字面量。
-            let f = unsafe {
-                CreateFontW(
-                    -height_px,
-                    0,
-                    0,
-                    0,
-                    weight,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET,
-                    OUT_DEFAULT_PRECIS,
-                    CLIP_DEFAULT_PRECIS,
-                    ANTIALIASED_QUALITY,
-                    0, // DEFAULT_PITCH | FF_DONTCARE
-                    PCWSTR::from_raw(face.as_ptr()),
-                )
-            };
+            let f = CreateFontW(
+                -height_px,
+                0,
+                0,
+                0,
+                weight,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                ANTIALIASED_QUALITY,
+                0, // DEFAULT_PITCH | FF_DONTCARE
+                PCWSTR::from_raw(face.as_ptr()),
+            );
             if f.0.is_null() {
                 Err(BackendError::new("CreateFontW failed"))
             } else {
@@ -447,8 +334,7 @@ impl GdiBackend {
         let grid = skin::grid_content_color(s);
 
         let brush = |c: Rgb| -> Result<HBRUSH, BackendError> {
-            // SAFETY: CreateSolidBrush 只接受 COLORREF 值, 无指针前置条件。
-            let b = unsafe { CreateSolidBrush(COLORREF(c.as_colorref())) };
+            let b = CreateSolidBrush(COLORREF(c.as_colorref()));
             if b.0.is_null() {
                 Err(BackendError::new("CreateSolidBrush failed"))
             } else {
@@ -466,8 +352,12 @@ impl GdiBackend {
         let scroll_brush = brush(skin::list_scroll_color(s))?;
 
         // 自合成面 + 计划
-        let content = Dib::new(state.width_px, state.height_px)?;
-        let layer = Dib::new(state.width_px, state.height_px)?;
+        let content = DibSection::new(state.width_px, state.height_px).map_err(|e| {
+            BackendError::with_hresult("CreateDIBSection failed", e.code().0 as u32)
+        })?;
+        let layer = DibSection::new(state.width_px, state.height_px).map_err(|e| {
+            BackendError::with_hresult("CreateDIBSection failed", e.code().0 as u32)
+        })?;
         let plan = Self::build_plan(state);
         let clip = Self::frame_region(
             state.width_px,
@@ -514,33 +404,23 @@ impl GdiBackend {
         };
         // 显式给出目标矩形 (与窗口当前矩形同值): 实测 NULL/NULL 组合在本机不产生可见像素,
         // 与隔离探针 (ulw_probe.py, pptdst/psize 都显式传) 的唯一差别就是这里。
-        let mut wr = RECT::default();
-        // SAFETY: self.hwnd 由 init 存入的合法窗口句柄; &mut wr 是本地 RECT, 生命周期覆盖调用。
-        unsafe {
-            let _ = GetWindowRect(self.hwnd, &mut wr);
-        }
-        let dst = POINT {
-            x: wr.left,
-            y: wr.top,
-        };
+        let (left, top, right, bottom) = kf_win::window_rect(self.hwnd).unwrap_or_default();
+        let dst = POINT { x: left, y: top };
         let size = SIZE {
-            cx: wr.right - wr.left,
-            cy: wr.bottom - wr.top,
+            cx: right - left,
+            cy: bottom - top,
         };
-        // SAFETY: self.hwnd 有效且已置 WS_EX_LAYERED; dst/size/pptSrc/blend 均指向本地值且存活至调用; res.layer.dc 是有效的 DIB 呈现面。
-        let r = unsafe {
-            UpdateLayeredWindow(
-                self.hwnd,
-                None,
-                Some(&dst),
-                Some(&size),
-                Some(res.layer.dc),
-                Some(&POINT { x: 0, y: 0 }), // pptSrc: 层的原点
-                COLORREF(0),
-                Some(&blend),
-                ULW_ALPHA,
-            )
-        };
+        let r = UpdateLayeredWindow(
+            self.hwnd,
+            None,
+            Some(&dst),
+            Some(&size),
+            Some(res.layer.dc()),
+            Some(&POINT { x: 0, y: 0 }), // pptSrc: 层的原点
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
         r.map_err(|e| BackendError::with_hresult("UpdateLayeredWindow failed", e.code().0 as u32))
     }
 
@@ -584,7 +464,7 @@ impl GdiBackend {
         let Some(res) = self.res.as_ref() else {
             return Err(BackendError::new("GDI backend not initialized"));
         };
-        let hdc = res.content.dc;
+        let hdc = res.content.dc();
         // 白框矩形 = 后续各步骤共用的几何基准
         let frame = RECT {
             left: inset,
@@ -593,36 +473,32 @@ impl GdiBackend {
             bottom: (state.height_px - inset).max(inset),
         };
 
-        // SAFETY: hdc 取自 res.content.dc (有效的 DIB 兼容 DC, 由 Dib 独占); 刷/区域/字体均
-        // 来自同一 res 且生命周期覆盖; RECT 局部构造。
-        unsafe {
-            self.fill_frame(hdc, state, res, &frame); // 1)+2) 阴影底 → 裁剪 → 白框底
-            self.draw_grid(hdc, res, &frame, query_bottom, dpi); // 4) 查询区网格 (R28)
+        self.fill_frame(hdc, state, res, &frame); // 1)+2) 阴影底 → 裁剪 → 白框底
+        self.draw_grid(hdc, res, &frame, query_bottom, dpi); // 4) 查询区网格 (R28)
 
-            // 5) 查询文字 (R23 + 原版排版活体定案): 显示层大写化 + 逐字形固定步距布局。
-            let query_rect = RECT {
+        // 5) 查询文字 (R23 + 原版排版活体定案): 显示层大写化 + 逐字形固定步距布局。
+        let query_rect = RECT {
+            left: frame.left,
+            top: frame.top,
+            right: frame.right,
+            bottom: query_bottom.max(frame.top),
+        };
+        self.draw_query_text(hdc, state, res, &query_rect);
+
+        // 6) 结果列表面板 (0x406 推进来的行; 空表时整段不绘制 ⇒ 无列表 = 基准观感)
+        if !state.results.is_empty() {
+            let sep = geometry::list_separator_px(dpi);
+            let line = RECT {
                 left: frame.left,
-                top: frame.top,
+                top: query_bottom,
                 right: frame.right,
-                bottom: query_bottom.max(frame.top),
+                bottom: query_bottom + sep,
             };
-            self.draw_query_text(hdc, state, res, &query_rect);
-
-            // 6) 结果列表面板 (0x406 推进来的行; 空表时整段不绘制 ⇒ 无列表 = 基准观感)
-            if !state.results.is_empty() {
-                let sep = geometry::list_separator_px(dpi);
-                let line = RECT {
-                    left: frame.left,
-                    top: query_bottom,
-                    right: frame.right,
-                    bottom: query_bottom + sep,
-                };
-                FillRect(hdc, &line, res.sep_brush);
-                self.draw_results(hdc, state, res, inset, query_bottom + sep);
-            }
-
-            SelectClipRgn(hdc, None);
+            let _ = FillRect(hdc, &line, res.sep_brush);
+            self.draw_results(hdc, state, res, inset, query_bottom + sep);
         }
+
+        let _ = SelectClipRgn(hdc, None);
 
         // 7) 逐像素合成 (alpha 掩码 + 预乘) → 呈现
         self.compose_and_present()?;
@@ -630,10 +506,7 @@ impl GdiBackend {
         self.content_valid = true;
 
         if validate {
-            // SAFETY: self.hwnd 有效; 矩形 None 表示整客户区, 无指针参数。
-            unsafe {
-                let _ = ValidateRect(Some(self.hwnd), None); // R23: 处理尾 ValidateRect
-            }
+            let _ = ValidateRect(Some(self.hwnd), None); // R23: 处理尾 ValidateRect
         }
         Ok(())
     }
@@ -644,18 +517,15 @@ impl GdiBackend {
     /// 注: 白边**不**在此画 —— 它必须是**不透明**色带 (borderOpacity), 而 GDI 画不出逐像素
     /// alpha, 由 compose 按几何解析式生成 (含 AA 内外沿)。
     fn fill_frame(&self, hdc: HDC, state: &FrameState, res: &Resources, frame: &RECT) {
-        // SAFETY: hdc 是调用方保证有效的 DIB DC; 刷/区域来自 res 且在调用期间存活; whole 局部构造。
-        unsafe {
-            let whole = RECT {
-                left: 0,
-                top: 0,
-                right: state.width_px,
-                bottom: state.height_px,
-            };
-            FillRect(hdc, &whole, res.shadow_brush);
-            SelectClipRgn(hdc, Some(res.clip));
-            FillRect(hdc, frame, res.bg_brush);
-        }
+        let whole = RECT {
+            left: 0,
+            top: 0,
+            right: state.width_px,
+            bottom: state.height_px,
+        };
+        let _ = FillRect(hdc, &whole, res.shadow_brush);
+        let _ = SelectClipRgn(hdc, Some(res.clip));
+        let _ = FillRect(hdc, frame, res.bg_brush);
     }
 
     /// 步骤 4 (R28): 查询区网格 —— 横竖双向 1px, 首线偏移 = 间距−1, 只覆盖查询区。
@@ -664,30 +534,27 @@ impl GdiBackend {
         let qh = (query_bottom - frame.top).max(0);
         let step = geometry::grid_step_px(dpi);
         let off = geometry::grid_first_offset(step);
-        // SAFETY: hdc 有效; res.grid_brush 来自 res 且存活; line 逐次局部构造。
-        unsafe {
-            let mut x = off;
-            while x < fw - 2 {
-                let line = RECT {
-                    left: frame.left + x,
-                    top: frame.top + 2,
-                    right: frame.left + x + 1,
-                    bottom: frame.top + 2 + (qh - 4).max(0),
-                };
-                FillRect(hdc, &line, res.grid_brush);
-                x += step;
-            }
-            let mut y = off;
-            while y < qh - 2 {
-                let line = RECT {
-                    left: frame.left + 2,
-                    top: frame.top + y,
-                    right: frame.left + 2 + (fw - 4),
-                    bottom: frame.top + y + 1,
-                };
-                FillRect(hdc, &line, res.grid_brush);
-                y += step;
-            }
+        let mut x = off;
+        while x < fw - 2 {
+            let line = RECT {
+                left: frame.left + x,
+                top: frame.top + 2,
+                right: frame.left + x + 1,
+                bottom: frame.top + 2 + (qh - 4).max(0),
+            };
+            let _ = FillRect(hdc, &line, res.grid_brush);
+            x += step;
+        }
+        let mut y = off;
+        while y < qh - 2 {
+            let line = RECT {
+                left: frame.left + 2,
+                top: frame.top + y,
+                right: frame.left + 2 + (fw - 4),
+                bottom: frame.top + y + 1,
+            };
+            let _ = FillRect(hdc, &line, res.grid_brush);
+            y += step;
         }
     }
 
@@ -721,45 +588,42 @@ impl GdiBackend {
                 geometry::text_pitch_px(state.dpi),
             )
         };
-        // SAFETY: hdc 为调用方传入的有效 DIB DC; font 有效 (常态/搜索态二选一); units 为本地 Vec, 仅在大写化分支内 push(0) 保证 NUL 结尾且独占可变; 退出前还原字体。
-        unsafe {
-            let old = SelectObject(hdc, HGDIOBJ(font.0));
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, color);
-            // 显示层大写化 (原版观感 'abc'→'A B C', CharUpperW 同源; NUL 结尾就地变换)。
-            // 搜索模式关闭: 归一化后的大小写必须看得见, 否则默认小写与 Shift 大写同为大写。
-            if crate::inputcase::display_force_upper(state.search_mode) {
-                units.push(0);
-                CharUpperW(PWSTR(units.as_mut_ptr()));
-                units.pop();
-            }
-            // 码元 → 字形单元 (代理对两码元并作一格)
-            let mut cells: Vec<(usize, usize)> = Vec::new(); // (start, len)
-            let mut i = 0usize;
-            while i < units.len() {
-                let len = if (0xD800..0xDC00).contains(&units[i])
-                    && i + 1 < units.len()
-                    && (0xDC00..0xE000).contains(&units[i + 1])
-                {
-                    2
-                } else {
-                    1
-                };
-                cells.push((i, len));
-                i += len;
-            }
-            // 🔴 文字可用右边界：有徽标时截止到徽标左缘之前（2026-12-05 用户反馈
-            //    「搜索模式输入过多会覆盖徽标」）。裁剪只到白框边缘，文字一长就会
-            //    画到徽标底下。无徽标时原样用 `rect.right`，行为不变。
-            let text_right =
-                geometry::query_text_right_px(rect.right, state.badge.is_some(), state.dpi);
-            if state.search_mode {
-                Self::draw_query_cells_by_width(hdc, &units, &cells, rect, text_right, state.dpi);
-            } else {
-                Self::draw_query_cells_by_pitch(hdc, &units, &cells, rect, text_right, pitch);
-            }
-            SelectObject(hdc, old);
+        let old = SelectObject(hdc, HGDIOBJ(font.0));
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, color);
+        // 显示层大写化 (原版观感 'abc'→'A B C', CharUpperW 同源; NUL 结尾就地变换)。
+        // 搜索模式关闭: 归一化后的大小写必须看得见, 否则默认小写与 Shift 大写同为大写。
+        if crate::inputcase::display_force_upper(state.search_mode) {
+            units.push(0);
+            let _ = CharUpperW(PWSTR::from_raw(units.as_mut_ptr()));
+            units.pop();
         }
+        // 码元 → 字形单元 (代理对两码元并作一格)
+        let mut cells: Vec<(usize, usize)> = Vec::new(); // (start, len)
+        let mut i = 0usize;
+        while i < units.len() {
+            let len = if (0xD800..0xDC00).contains(&units[i])
+                && i + 1 < units.len()
+                && (0xDC00..0xE000).contains(&units[i + 1])
+            {
+                2
+            } else {
+                1
+            };
+            cells.push((i, len));
+            i += len;
+        }
+        // 🔴 文字可用右边界：有徽标时截止到徽标左缘之前（2026-12-05 用户反馈
+        //    「搜索模式输入过多会覆盖徽标」）。裁剪只到白框边缘，文字一长就会
+        //    画到徽标底下。无徽标时原样用 `rect.right`，行为不变。
+        let text_right =
+            geometry::query_text_right_px(rect.right, state.badge.is_some(), state.dpi);
+        if state.search_mode {
+            Self::draw_query_cells_by_width(hdc, &units, &cells, rect, text_right, state.dpi);
+        } else {
+            Self::draw_query_cells_by_pitch(hdc, &units, &cells, rect, text_right, pitch);
+        }
+        SelectObject(hdc, old);
     }
 
     /// 搜索模式：按**实际字宽**累加 + 固定小间隙（2026-12-05 用户反馈）。
@@ -786,7 +650,7 @@ impl GdiBackend {
     /// # Safety
     ///
     /// 调用方必须已选入搜索态字体并设好 `SetBkMode` / `SetTextColor`。
-    unsafe fn draw_query_cells_by_width(
+    fn draw_query_cells_by_width(
         hdc: HDC,
         units: &[u16],
         cells: &[(usize, usize)],
@@ -858,7 +722,7 @@ impl GdiBackend {
     /// # Safety
     ///
     /// 调用方必须已选入常态字体并设好 `SetBkMode` / `SetTextColor`。
-    unsafe fn draw_query_cells_by_pitch(
+    fn draw_query_cells_by_pitch(
         hdc: HDC,
         units: &[u16],
         cells: &[(usize, usize)],
@@ -906,19 +770,16 @@ impl GdiBackend {
         list_top: i32,
     ) {
         let lay = ListLayout::of(state, inset, list_top);
-        // SAFETY: hdc/res 由调用方保证有效; 字体在块内选入并在退出前还原; 被调的 paint_result_row 前置同已满足。
-        unsafe {
-            let old_font = SelectObject(hdc, HGDIOBJ(res.list_title_font.0));
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, self.list_text_color);
-            let (start, end) = state.results.window();
-            for (i, ri) in (start..end).enumerate() {
-                let top = list_top + i as i32 * lay.row_h;
-                self.paint_result_row(hdc, state, res, &lay, ri, top);
-            }
-            SelectObject(hdc, old_font);
-            self.draw_scrollbar(hdc, state, res, &lay);
+        let old_font = SelectObject(hdc, HGDIOBJ(res.list_title_font.0));
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, self.list_text_color);
+        let (start, end) = state.results.window();
+        for (i, ri) in (start..end).enumerate() {
+            let top = list_top + i as i32 * lay.row_h;
+            self.paint_result_row(hdc, state, res, &lay, ri, top);
         }
+        SelectObject(hdc, old_font);
+        self.draw_scrollbar(hdc, state, res, &lay);
     }
 
     /// 增量行重绘 (2026-10-06 悬停卡顿第二轮): 只重画 `rows` 里的结果行 + 滚动条,
@@ -947,41 +808,38 @@ impl GdiBackend {
         let (start, end) = state.results.window();
         // 条带几何 (窗口坐标): 行条带 + 滚动条列 (行重画会擦掉与行重叠的滑块段)
         let mut strips: Vec<(i32, i32, i32, i32)> = Vec::with_capacity(rows.len() + 1);
-        // SAFETY: res.content.dc 是有效的 DIB DC 且由 Dib 独占; 刷/字体取自 res; RECT 局部构造; 退出前还原字体。
-        unsafe {
-            let hdc = res.content.dc;
-            let old_font = SelectObject(hdc, HGDIOBJ(res.list_title_font.0));
-            SetBkMode(hdc, TRANSPARENT);
-            SetTextColor(hdc, self.list_text_color);
-            for &row in rows {
-                if (row as i32) < start as i32 || row >= end {
-                    continue; // 不可见 (理论不可达; 兜底)
-                }
-                let top = list_top + (row - start) as i32 * lay.row_h;
-                // 行条带整体回铺框底色 (旧行的选中底/强调条一并擦除), 再按新状态画行
-                let strip = RECT {
-                    left: lay.inner_l,
-                    top,
-                    right: lay.inner_r.max(lay.inner_l),
-                    bottom: top + lay.row_h,
-                };
-                FillRect(hdc, &strip, res.bg_brush);
-                self.paint_result_row(hdc, state, res, &lay, row, top);
-                strips.push((strip.left, strip.top, strip.right, strip.bottom));
+        let hdc = res.content.dc();
+        let old_font = SelectObject(hdc, HGDIOBJ(res.list_title_font.0));
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, self.list_text_color);
+        for &row in rows {
+            if (row as i32) < start as i32 || row >= end {
+                continue; // 不可见 (理论不可达; 兜底)
             }
-            SelectObject(hdc, old_font);
-            // 滑块与行条带同列: 行内区域被擦过 ⇒ 无条件整列重画 + 整列入合成清单
-            if lay.has_bar {
-                self.draw_scrollbar(hdc, state, res, &lay);
-                let track_top = list_top + 4;
-                let track_bot = (state.height_px - inset - 4).max(track_top + 1);
-                strips.push((
-                    (lay.inner_r - lay.sb_m - lay.sb_w - 2).max(lay.inner_l),
-                    track_top,
-                    lay.inner_r,
-                    track_bot,
-                ));
-            }
+            let top = list_top + (row - start) as i32 * lay.row_h;
+            // 行条带整体回铺框底色 (旧行的选中底/强调条一并擦除), 再按新状态画行
+            let strip = RECT {
+                left: lay.inner_l,
+                top,
+                right: lay.inner_r.max(lay.inner_l),
+                bottom: top + lay.row_h,
+            };
+            let _ = FillRect(hdc, &strip, res.bg_brush);
+            self.paint_result_row(hdc, state, res, &lay, row, top);
+            strips.push((strip.left, strip.top, strip.right, strip.bottom));
+        }
+        SelectObject(hdc, old_font);
+        // 滑块与行条带同列: 行内区域被擦过 ⇒ 无条件整列重画 + 整列入合成清单
+        if lay.has_bar {
+            self.draw_scrollbar(hdc, state, res, &lay);
+            let track_top = list_top + 4;
+            let track_bot = (state.height_px - inset - 4).max(track_top + 1);
+            strips.push((
+                (lay.inner_r - lay.sb_m - lay.sb_w - 2).max(lay.inner_l),
+                track_top,
+                lay.inner_r,
+                track_bot,
+            ));
         }
         res.content.flush();
         // 条带合成: 内容面 → 呈现面 (条带互不重叠, 逐段处理)
@@ -1012,25 +870,22 @@ impl GdiBackend {
         }
         let total = state.results.len();
         let vis = state.results.visible_rows();
-        // SAFETY: hdc 由调用方传入有效; bar 为本地 RECT; res.scroll_brush 有效。
-        unsafe {
-            let track_top = lay.list_top + 4;
-            let track_bot = (state.height_px - lay.inset - 4).max(track_top + 1);
-            let track_h = track_bot - track_top;
-            let thumb_h = (((track_h as f64) * (vis as f64) / (total as f64)).round() as i32)
-                .clamp(16, track_h);
-            let denom = (total - vis).max(1) as f64;
-            let off = (((track_h - thumb_h) as f64) * (state.results.scroll() as f64 / denom))
-                .round() as i32;
-            let right = lay.inner_r - lay.sb_m;
-            let bar = RECT {
-                left: (right - lay.sb_w).max(lay.inner_l),
-                top: track_top + off,
-                right: right.max(lay.inner_l + 1),
-                bottom: track_top + off + thumb_h,
-            };
-            FillRect(hdc, &bar, res.scroll_brush);
-        }
+        let track_top = lay.list_top + 4;
+        let track_bot = (state.height_px - lay.inset - 4).max(track_top + 1);
+        let track_h = track_bot - track_top;
+        let thumb_h =
+            (((track_h as f64) * (vis as f64) / (total as f64)).round() as i32).clamp(16, track_h);
+        let denom = (total - vis).max(1) as f64;
+        let off =
+            (((track_h - thumb_h) as f64) * (state.results.scroll() as f64 / denom)).round() as i32;
+        let right = lay.inner_r - lay.sb_m;
+        let bar = RECT {
+            left: (right - lay.sb_w).max(lay.inner_l),
+            top: track_top + off,
+            right: right.max(lay.inner_l + 1),
+            bottom: track_top + off + thumb_h,
+        };
+        let _ = FillRect(hdc, &bar, res.scroll_brush);
     }
 
     /// 画标题, 并把**命中检索词**的片段用高亮色。
@@ -1045,13 +900,7 @@ impl GdiBackend {
     /// 字距(kerning)会让「分段和」与「整串宽」有几个像素差, 正常不可见;
     /// 但口径若真错(格式位不同/字体异常), 累加会把文字推出右缘、与下一段重叠。
     /// 所以偏差超过 2px 就**静默回退整串绘制** —— 宁可没有高亮, 也不能让标题糊掉。
-    unsafe fn paint_title_highlighted(
-        &self,
-        hdc: HDC,
-        state: &FrameState,
-        item: &Item,
-        rect: RECT,
-    ) {
+    fn paint_title_highlighted(&self, hdc: HDC, state: &FrameState, item: &Item, rect: RECT) {
         // 🔴 优先用桥的实际查询词（0x40C 路径下可能被 Lua 插件改写），
         //   回退到用户输入（0x406 引擎推送路径）。
         let query = String::from_utf16_lossy(state.highlight_query.unwrap_or(state.text));
@@ -1143,7 +992,7 @@ impl GdiBackend {
     }
 
     /// 只量一段的像素宽度(不绘制)。自由函数: 不读 self, 便于单测。
-    unsafe fn measure_segment(hdc: HDC, chars: &[char], box_: RECT) -> i32 {
+    fn measure_segment(hdc: HDC, chars: &[char], box_: RECT) -> i32 {
         if chars.is_empty() {
             return 0;
         }
@@ -1160,14 +1009,7 @@ impl GdiBackend {
     }
 
     /// 画一段文字, 返回它占用的像素宽度。
-    unsafe fn paint_segment(
-        &self,
-        hdc: HDC,
-        chars: &[char],
-        x: i32,
-        box_: RECT,
-        color: COLORREF,
-    ) -> i32 {
+    fn paint_segment(&self, hdc: HDC, chars: &[char], x: i32, box_: RECT, color: COLORREF) -> i32 {
         if chars.is_empty() {
             return 0;
         }
@@ -1197,8 +1039,7 @@ impl GdiBackend {
 
     /// 单行内容 (draw_results / repaint_rows 共用): 选中底 + 强调条 + 图标 +
     /// 标题/副标题双行 (或无路径时的单行提示)。调用方保证字体/文字色已选入。
-    // SAFETY: 调用方须传入有效的 DIB DC (hdc) 与有效的 res 资源集合, 且已按契约选入标题/副标题字体与文字色; 本函数只绘制, 不获取/释放句柄。
-    unsafe fn paint_result_row(
+    fn paint_result_row(
         &self,
         hdc: HDC,
         state: &FrameState,
@@ -1313,8 +1154,7 @@ impl GdiBackend {
     /// 布局策略 (对端先例: Clink 的 right_justify 档 / Neovim 的 extra 列):
     ///   备注贴右缘 ⇒ 所有行构成**一列**, 扫读时眼睛不用左右追; 放不下则从候选词右侧起
     ///   省略; 余量小于 `LIST_NOTE_MIN_DIP` 整条不画 (只剩省略号的备注比没有更糟)。
-    // SAFETY: 调用方须传入有效的 DIB DC 与已选入标题字体/主文字色的 res 集合; 本函数只绘制。
-    unsafe fn paint_inline_row(
+    fn paint_inline_row(
         &self,
         hdc: HDC,
         state: &FrameState,
@@ -1478,26 +1318,23 @@ impl RenderBackend for GdiBackend {
 
         // 🔴 不再调用 SetLayeredWindowAttributes: 一旦用过它, UpdateLayeredWindow 会失效
         //    (两者互斥), 而逐像素 alpha 正是本次样式还原的机制前提。
-        // SAFETY: self.hwnd 为刚存入的有效窗口句柄; policy/margins 为本地值, 指针与长度取自同一结构。
-        unsafe {
-            // DWM 阴影钩子 (R28, 参考实现同款; 逐像素自合成窗上大概率无效, 零成本保留)
-            if let Ok(enabled) = DwmIsCompositionEnabled() {
-                if enabled.as_bool() {
-                    let policy = DWMNCRP_ENABLED;
-                    let _ = DwmSetWindowAttribute(
-                        self.hwnd,
-                        DWMWA_NCRENDERING_POLICY,
-                        &policy as *const _ as *const core::ffi::c_void,
-                        core::mem::size_of::<DWMNCRENDERINGPOLICY>() as u32,
-                    );
-                    let margins = MARGINS {
-                        cxLeftWidth: 1,
-                        cxRightWidth: 1,
-                        cyTopHeight: 1,
-                        cyBottomHeight: 1,
-                    };
-                    let _ = DwmExtendFrameIntoClientArea(self.hwnd, &margins);
-                }
+        // DWM 阴影钩子 (R28, 参考实现同款; 逐像素自合成窗上大概率无效, 零成本保留)
+        if let Ok(enabled) = DwmIsCompositionEnabled() {
+            if enabled.as_bool() {
+                let policy = DWMNCRP_ENABLED;
+                let _ = DwmSetWindowAttribute(
+                    self.hwnd,
+                    DWMWA_NCRENDERING_POLICY,
+                    &policy as *const _ as *const core::ffi::c_void,
+                    core::mem::size_of::<DWMNCRENDERINGPOLICY>() as u32,
+                );
+                let margins = MARGINS {
+                    cxLeftWidth: 1,
+                    cxRightWidth: 1,
+                    cyTopHeight: 1,
+                    cyBottomHeight: 1,
+                };
+                let _ = DwmExtendFrameIntoClientArea(self.hwnd, &margins);
             }
         }
 
@@ -1536,9 +1373,13 @@ impl RenderBackend for GdiBackend {
         let s = state.skin;
         let plan = Self::build_plan(state);
         if let Some(res) = self.res.as_mut() {
-            // 新面 (旧 Dib 在赋值时 Drop: 解绑 + 删对象)
-            res.content = Dib::new(state.width_px, state.height_px)?;
-            res.layer = Dib::new(state.width_px, state.height_px)?;
+            // 新面 (旧 DibSection 在赋值时 Drop: 解绑 + 删对象)
+            res.content = DibSection::new(state.width_px, state.height_px).map_err(|e| {
+                BackendError::with_hresult("CreateDIBSection failed", e.code().0 as u32)
+            })?;
+            res.layer = DibSection::new(state.width_px, state.height_px).map_err(|e| {
+                BackendError::with_hresult("CreateDIBSection failed", e.code().0 as u32)
+            })?;
             self.content_valid = false;
             res.plan = plan.clone();
             let old = res.clip;
@@ -1550,10 +1391,7 @@ impl RenderBackend for GdiBackend {
             );
             if !new.0.is_null() {
                 if !old.0.is_null() {
-                    // SAFETY: old 是本结构持有的旧区域句柄, 已被 new 取代, 只在此删除一次。
-                    unsafe {
-                        let _ = DeleteObject(HGDIOBJ(old.0));
-                    }
+                    let _ = DeleteObject(HGDIOBJ(old.0));
                 }
                 res.clip = new;
             }
@@ -1593,10 +1431,7 @@ impl RenderBackend for GdiBackend {
                 }
                 let g = from * (1.0 - accelerate_decelerate(t));
                 self.blit_gain(g);
-                // SAFETY: Sleep 只接受毫秒整型, 无线程/指针前置条件。
-                unsafe {
-                    Sleep(16);
-                }
+                Sleep(16);
             }
         }
         self.blit_gain(0.0);
@@ -1614,7 +1449,7 @@ impl GdiBackend {
         let Some(res) = self.res.as_mut() else {
             return;
         };
-        if self.frame_full.len() != res.layer.len {
+        if self.frame_full.len() != res.layer.byte_len() {
             return;
         }
         let full = self.frame_full.clone();
@@ -1630,10 +1465,7 @@ impl GdiBackend {
         let inset = plan.frame.l.round() as i32;
         let rgn = Self::hit_region(plan.w, plan.h, inset, plan.frame.radius, ext);
         if !rgn.0.is_null() {
-            // SAFETY: self.hwnd 有效; rgn 由 hit_region 新建且已判非空, 所有权移交系统。
-            unsafe {
-                let _ = SetWindowRgn(self.hwnd, Some(rgn), true);
-            }
+            let _ = SetWindowRgn(self.hwnd, Some(rgn), true);
         }
     }
 }
@@ -1641,6 +1473,7 @@ impl GdiBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use kf_win::api::{CreateCompatibleDC, DeleteDC, GdiFlush, GetDC, ReleaseDC};
 
     /// 🔴 超长查询文本**不得画进徽标区域**（2026-12-05 用户反馈）。
     ///
@@ -1660,11 +1493,10 @@ mod tests {
     fn long_query_text_never_paints_into_badge_area() {
         use crate::badge::BadgePaint;
         use crate::geometry;
-        use windows::Win32::Graphics::Gdi::{
-            CreateCompatibleBitmap, GetDIBits, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
-        };
+        use kf_win::api::{CreateCompatibleBitmap, GetDIBits};
+        use windows::Win32::Graphics::Gdi::{BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS};
 
-        unsafe {
+        {
             let screen = GetDC(None);
             assert!(!screen.0.is_null(), "GetDC 失败");
             let dc = CreateCompatibleDC(Some(screen));
@@ -1792,7 +1624,7 @@ mod tests {
     #[test]
     #[cfg(windows)]
     fn segmented_width_matches_whole() {
-        unsafe {
+        {
             let screen = GetDC(None);
             assert!(!screen.0.is_null(), "GetDC 失败");
             let dc = CreateCompatibleDC(Some(screen));
@@ -1840,7 +1672,7 @@ mod tests {
     }
 
     /// 量整串(与 `measure_segment` 同格式位, 保证对比公平)。
-    unsafe fn measure_whole(dc: HDC, chars: &[char], box_: RECT) -> i32 {
+    fn measure_whole(dc: HDC, chars: &[char], box_: RECT) -> i32 {
         let s: String = chars.iter().collect();
         let mut u: Vec<u16> = s.encode_utf16().collect();
         let mut m = RECT {
@@ -1854,9 +1686,9 @@ mod tests {
     }
 
     /// 造一个测试字体 (系统已装的字体都行, 只要量宽自洽)。
-    unsafe fn create_test_font(height: i32) -> HFONT {
+    fn create_test_font(height: i32) -> HFONT {
         use windows::Win32::Graphics::Gdi::{
-            CreateFontW, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, FF_DONTCARE,
+            CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, FF_DONTCARE,
             OUT_DEFAULT_PRECIS,
         };
         CreateFontW(

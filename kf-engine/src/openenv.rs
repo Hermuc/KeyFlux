@@ -86,37 +86,21 @@ fn file_name_lower(path: &str) -> Option<String> {
 /// COM 未初始化、不是合法链接、目标是 `%windir%` 变量、目标为空 ——
 /// 全部返回 `None`，由调用方退化为「直接启动」。
 fn shortcut_target_exe(path: &str) -> Option<String> {
-    use windows::core::{Interface, PCWSTR};
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, IPersistFile, CLSCTX_INPROC_SERVER,
-        COINIT_APARTMENTTHREADED, STGM_READ,
-    };
-    use windows::Win32::UI::Shell::{IShellLinkW, ShellLink};
+    use kf_win::api::{co_create_shell_link, shell_link_get_path, shell_link_load, CoInitializeEx};
+    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
 
-    // SAFETY: 全部是 COM 标准调用；缓冲区在栈上且长度足够；
-    // `wide` 以 NUL 结尾，满足 PCWSTR 契约。
-    unsafe {
-        // 🔴 引擎线程可能已由别的模块初始化过 COM：
-        //    * 同模式重复初始化 → 返回 S_FALSE（无害）
-        //    * 不同模式已初始化 → RPC_E_CHANGED_MODE，但已有 apartment 仍可用
-        //    两种都不能 panic（健壮性要求），所以忽略返回值。
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    // 🔴 引擎线程可能已由别的模块初始化过 COM：
+    //    * 同模式重复初始化 → 返回 S_FALSE（无害）
+    //    * 不同模式已初始化 → RPC_E_CHANGED_MODE，但已有 apartment 仍可用
+    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
-        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER).ok()?;
-        let file: IPersistFile = link.cast().ok()?;
-
-        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-        file.Load(PCWSTR(wide.as_ptr()), STGM_READ).ok()?;
-
-        let mut buf = [0u16; 1024];
-        link.GetPath(&mut buf, std::ptr::null_mut(), 0).ok()?;
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        let target = String::from_utf16_lossy(&buf[..end]);
-        if target.trim().is_empty() {
-            return None;
-        }
-        file_name_lower(&target)
+    let link = co_create_shell_link().ok()?;
+    shell_link_load(&link, path).ok()?;
+    let target = shell_link_get_path(&link).ok()?;
+    if target.trim().is_empty() {
+        return None;
     }
+    file_name_lower(&target)
 }
 
 #[cfg(test)]

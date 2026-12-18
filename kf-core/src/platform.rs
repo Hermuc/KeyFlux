@@ -46,11 +46,8 @@ pub struct WinFolderResolver;
 #[cfg(windows)]
 impl FolderResolver for WinFolderResolver {
     fn resolve(&self, folder: KnownFolder) -> Option<PathBuf> {
-        use windows::Win32::System::Com::CoTaskMemFree;
-        use windows::Win32::UI::Shell::{
-            FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Pictures, SHGetKnownFolderPath,
-            KF_FLAG_DEFAULT,
-        };
+        use kf_win::api::known_folder_path_string;
+        use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Pictures};
 
         let id = match folder {
             KnownFolder::Desktop => &FOLDERID_Desktop,
@@ -58,18 +55,8 @@ impl FolderResolver for WinFolderResolver {
             KnownFolder::Pictures => &FOLDERID_Pictures,
         };
 
-        // SAFETY: `id` 是 'static 的 GUID 引用；KF_FLAG_DEFAULT=0 表示取当前用户实际路径。
-        // 返回的 PWSTR 由 COM 分配，**无论后续转换是否成功都必须释放**。
-        //
-        // ⚠️ 曾有的 bug：写成 `let s = pw.to_string().ok()?;` 会让 `?` 在转换失败时
-        //    提前返回，跳过 CoTaskMemFree ⇒ 内存泄漏。必须先把释放做完再传播错误。
-        unsafe {
-            let pw = SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None).ok()?;
-            let converted = pw.to_string(); // 先转换，不提前返回
-            CoTaskMemFree(Some(pw.0 as *const _)); // 无论如何都释放
-            let s = converted.ok()?; // 再传播转换错误
-            Some(PathBuf::from(s))
-        }
+        let s = known_folder_path_string(id)?;
+        Some(PathBuf::from(s))
     }
 }
 

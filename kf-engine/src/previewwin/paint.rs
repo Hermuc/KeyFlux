@@ -11,12 +11,14 @@
 //! 命令框有自己的字体（`font/font.ttf`），预览窗用系统等宽即可，
 //! 两个窗口的字体策略**故意不同**：命令框要中英对齐，预览窗只要代码对齐。
 
+use kf_win::api::{
+    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject,
+    DrawTextW, GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor, StretchDIBits, TextOutW,
+};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::{COLORREF, RECT};
 use windows::Win32::Graphics::Gdi::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject,
-    DrawTextW, GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor, StretchDIBits, TextOutW,
     BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_QUALITY,
     DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, FF_MODERN,
     FIXED_PITCH, FW_BOLD, FW_NORMAL, HDC, HFONT, SRCCOPY, TRANSPARENT,
@@ -48,8 +50,7 @@ fn wide(s: &str) -> Vec<u16> {
 
 /// 画一帧到窗口。
 pub fn paint(hwnd: HWND, place: Placement, ctx: &DrawCtx) {
-    // SAFETY: 以下全部在同一个 GDI 上下文生命周期内，成对创建/释放。
-    unsafe {
+    {
         let hdc_win = GetDC(Some(hwnd));
         if hdc_win.is_invalid() {
             return;
@@ -123,8 +124,7 @@ pub fn paint(hwnd: HWND, place: Placement, ctx: &DrawCtx) {
 /// `IPreviewHandler` 直接把内容画到窗口 DC 上。如果我们也画正文，
 /// 会和它抢像素 —— 表现为闪烁或内容被覆盖。
 pub fn paint_header_only(hwnd: HWND, place: Placement, ctx: &DrawCtx) {
-    // SAFETY: 同 paint()，成对创建/释放 GDI 资源。
-    unsafe {
+    {
         let hdc_win = GetDC(Some(hwnd));
         if hdc_win.is_invalid() {
             return;
@@ -175,8 +175,8 @@ pub fn paint_header_only(hwnd: HWND, place: Placement, ctx: &DrawCtx) {
 /// 换行会让路径栏高度不定，正文跟着跳 —— 悬停时内容跳动很难受。
 /// 超长用 `DT_PATH_ELLIPSIS`（保留盘符和文件名，省略中间目录），
 /// 这正是资源管理器地址栏的做法。
-unsafe fn paint_path_bar(hdc: HDC, w: i32, path: &str, ctx: &DrawCtx) {
-    unsafe {
+fn paint_path_bar(hdc: HDC, w: i32, path: &str, ctx: &DrawCtx) {
+    {
         let t = ctx.theme;
         let top = METRICS.header_h + 1;
         let bottom = top + METRICS.path_bar_h;
@@ -212,8 +212,8 @@ unsafe fn paint_path_bar(hdc: HDC, w: i32, path: &str, ctx: &DrawCtx) {
     }
 }
 
-unsafe fn paint_header(hdc: HDC, w: i32, ctx: &DrawCtx) {
-    unsafe {
+fn paint_header(hdc: HDC, w: i32, ctx: &DrawCtx) {
+    {
         let t = ctx.theme;
         crate::gdi::fill_rect(hdc, 0, 0, w, METRICS.header_h, t.card);
 
@@ -264,7 +264,7 @@ unsafe fn paint_header(hdc: HDC, w: i32, ctx: &DrawCtx) {
     }
 }
 
-unsafe fn paint_text(
+fn paint_text(
     hdc: HDC,
     place: Placement,
     body_top: i32,
@@ -272,7 +272,7 @@ unsafe fn paint_text(
     truncated: bool,
     ctx: &DrawCtx,
 ) {
-    unsafe {
+    {
         let t = ctx.theme;
         let font = make_font(13, FW_NORMAL);
         let old = SelectObject(hdc, font.into());
@@ -341,7 +341,7 @@ unsafe fn paint_text(
     }
 }
 
-unsafe fn paint_image(
+fn paint_image(
     hdc: HDC,
     place: Placement,
     body_top: i32,
@@ -350,7 +350,7 @@ unsafe fn paint_image(
     bgra: &[u8],
     ctx: &DrawCtx,
 ) {
-    unsafe {
+    {
         if w == 0 || h == 0 || bgra.is_empty() {
             return;
         }
@@ -416,14 +416,14 @@ unsafe fn paint_image(
     }
 }
 
-unsafe fn paint_folder(
+fn paint_folder(
     hdc: HDC,
     place: Placement,
     body_top: i32,
     entries: &[super::model::FolderEntry],
     ctx: &DrawCtx,
 ) {
-    unsafe {
+    {
         let t = ctx.theme;
         let font = make_font(13, FW_NORMAL);
         let old = SelectObject(hdc, font.into());
@@ -475,8 +475,8 @@ unsafe fn paint_folder(
     }
 }
 
-unsafe fn paint_placeholder(hdc: HDC, place: Placement, body_top: i32, text: &str, ctx: &DrawCtx) {
-    unsafe {
+fn paint_placeholder(hdc: HDC, place: Placement, body_top: i32, text: &str, ctx: &DrawCtx) {
+    {
         let t = ctx.theme;
         let font = make_font(13, FW_NORMAL);
         let old = SelectObject(hdc, font.into());
@@ -500,8 +500,8 @@ unsafe fn paint_placeholder(hdc: HDC, place: Placement, body_top: i32, text: &st
     }
 }
 
-unsafe fn paint_message(hdc: HDC, place: Placement, body_top: i32, text: &str, ctx: &DrawCtx) {
-    unsafe {
+fn paint_message(hdc: HDC, place: Placement, body_top: i32, text: &str, ctx: &DrawCtx) {
+    {
         let t = ctx.theme;
         let font = make_font(13, FW_NORMAL);
         let old = SelectObject(hdc, font.into());
@@ -520,9 +520,9 @@ unsafe fn paint_message(hdc: HDC, place: Placement, body_top: i32, text: &str, c
     }
 }
 
-unsafe fn make_font(size: i32, weight: windows::Win32::Graphics::Gdi::FONT_WEIGHT) -> HFONT {
+fn make_font(size: i32, weight: windows::Win32::Graphics::Gdi::FONT_WEIGHT) -> HFONT {
     let face = wide("Consolas");
-    unsafe {
+    {
         CreateFontW(
             -size,
             0,

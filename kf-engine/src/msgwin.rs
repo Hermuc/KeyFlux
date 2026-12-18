@@ -83,25 +83,25 @@ fn record(row: usize, kind: i32) {
 /// 而窗口晚几毫秒就绪对 `post_results` 没有影响（那时还没搜索结果）。
 pub fn spawn() {
     std::thread::spawn(|| {
-        // SAFETY: 全部是 Win32 调用；窗口类与窗口由本线程创建并在本线程泵消息。
-        unsafe {
-            run_window_thread();
-        }
+        // 窗口类与窗口由本线程创建并在本线程泵消息。
+        run_window_thread();
     });
 }
 
 /// 建窗口并泵消息。永不返回（线程随进程结束）。
 ///
-/// # SAFETY
+/// # 线程约束
 ///
 /// 必须在**创建窗口的那个线程**上调用 —— Win32 的窗口消息是线程亲和的。
-unsafe fn run_window_thread() {
+fn run_window_thread() {
+    use kf_win::api::{
+        CreateWindowExW, DispatchMessageW, GetMessageW, GetModuleHandleW, RegisterClassW,
+        TranslateMessage,
+    };
     use windows::core::PCWSTR;
     use windows::Win32::Foundation::HWND;
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DispatchMessageW, GetMessageW, RegisterClassW, TranslateMessage, MSG,
-        WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+        MSG, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
     };
 
     let hinstance = match GetModuleHandleW(None) {
@@ -156,10 +156,8 @@ unsafe fn run_window_thread() {
 
 /// 窗口过程：只处理 `0x409`，其余交默认。
 ///
-/// # SAFETY
-///
 /// 由系统在消息泵线程上调用；参数由系统保证有效。
-unsafe extern "system" fn wndproc(
+extern "system" fn wndproc(
     hwnd: windows::Win32::Foundation::HWND,
     msg: u32,
     wp: windows::Win32::Foundation::WPARAM,
@@ -182,5 +180,5 @@ unsafe extern "system" fn wndproc(
         // 剪贴板历史已移除（2026-12-12）：原此处标记历史脏以触发重读。
         return windows::Win32::Foundation::LRESULT(0);
     }
-    unsafe { windows::Win32::UI::WindowsAndMessaging::DefWindowProcW(hwnd, msg, wp, lp) }
+    kf_win::api::DefWindowProcW(hwnd, msg, wp, lp)
 }

@@ -12,12 +12,13 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 
+use kf_win::api::{DestroyIcon, SHGetFileInfoW};
 use windows::core::PCWSTR;
 use windows::Win32::Storage::FileSystem::{FILE_ATTRIBUTE_NORMAL, FILE_FLAGS_AND_ATTRIBUTES};
 use windows::Win32::UI::Shell::{
-    SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES,
+    SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON, SHGFI_USEFILEATTRIBUTES,
 };
-use windows::Win32::UI::WindowsAndMessaging::{DestroyIcon, HICON};
+use windows::Win32::UI::WindowsAndMessaging::HICON;
 
 /// 缓存容量上限 (每次会话结果 ≤ 数十行; 超限 = 整体清空重来, 简单且正确)。
 const CACHE_CAP: usize = 512;
@@ -51,11 +52,7 @@ impl IconCache {
         if map.len() >= CACHE_CAP {
             // 先清空 (归还全部旧图标) 再插入 —— 新图标尚未入表, 不受影响
             for (_, old) in map.drain() {
-                // SAFETY: `old` 来自本缓存（extract 成功返回的 HICON），drain 已把所有权
-                // 移出 map ⇒ 每个图标只在此销毁一次，不会双重释放。
-                unsafe {
-                    let _ = DestroyIcon(old);
-                }
+                let _ = DestroyIcon(old);
             }
         }
         map.insert(path.to_string(), h);
@@ -65,10 +62,7 @@ impl IconCache {
     /// 清空缓存并归还全部图标。
     pub fn clear(&self) {
         for (_, h) in self.map.borrow_mut().drain() {
-            // SAFETY: 同 get：drain 把所有权移出 map，每个 HICON 只销毁一次。
-            unsafe {
-                let _ = DestroyIcon(h);
-            }
+            let _ = DestroyIcon(h);
         }
     }
 
@@ -78,35 +72,30 @@ impl IconCache {
         }
         // NUL 结尾 UTF-16 (SHGetFileInfoW 不接受长度参数)
         let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
-        // SAFETY: `wide` 是 NUL 结尾 UTF-16 缓冲且在本调用期间存活；两个 SHFILEINFOW 均为
-        // 本地零初始化结构、大小按 size_of 如实传入；SHGetFileInfoW 只写它们，成功时返回
-        // 的 HICON 交由调用方 DestroyIcon（本模块的归还纪律）。
-        unsafe {
-            let mut fi = SHFILEINFOW::default();
-            let ok = SHGetFileInfoW(
-                PCWSTR(wide.as_ptr()),
-                FILE_FLAGS_AND_ATTRIBUTES(0),
-                Some(&mut fi),
-                std::mem::size_of::<SHFILEINFOW>() as u32,
-                SHGFI_ICON | SHGFI_LARGEICON,
-            );
-            if ok != 0 && !fi.hIcon.is_invalid() {
-                return Some(fi.hIcon);
-            }
-            // 文件可能不在盘上 (Everything 索引态/已删除): 按扩展名兜底取关联图标
-            let mut fi2 = SHFILEINFOW::default();
-            let ok2 = SHGetFileInfoW(
-                PCWSTR(wide.as_ptr()),
-                FILE_ATTRIBUTE_NORMAL,
-                Some(&mut fi2),
-                std::mem::size_of::<SHFILEINFOW>() as u32,
-                SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
-            );
-            if ok2 != 0 && !fi2.hIcon.is_invalid() {
-                return Some(fi2.hIcon);
-            }
-            None
+        let mut fi = SHFILEINFOW::default();
+        let ok = SHGetFileInfoW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            FILE_FLAGS_AND_ATTRIBUTES(0),
+            Some(&mut fi),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON,
+        );
+        if ok != 0 && !fi.hIcon.is_invalid() {
+            return Some(fi.hIcon);
         }
+        // 文件可能不在盘上 (Everything 索引态/已删除): 按扩展名兜底取关联图标
+        let mut fi2 = SHFILEINFOW::default();
+        let ok2 = SHGetFileInfoW(
+            PCWSTR::from_raw(wide.as_ptr()),
+            FILE_ATTRIBUTE_NORMAL,
+            Some(&mut fi2),
+            std::mem::size_of::<SHFILEINFOW>() as u32,
+            SHGFI_ICON | SHGFI_LARGEICON | SHGFI_USEFILEATTRIBUTES,
+        );
+        if ok2 != 0 && !fi2.hIcon.is_invalid() {
+            return Some(fi2.hIcon);
+        }
+        None
     }
 }
 

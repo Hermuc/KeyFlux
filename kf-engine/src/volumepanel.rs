@@ -77,19 +77,20 @@ pub fn close() {}
 #[cfg(windows)]
 mod imp {
     use super::PANEL_HWND;
+    use kf_win::api::{
+        BeginPaint, CreateWindowExW, DefWindowProcW, DestroyWindow, EndPaint, FillRect,
+        GetModuleHandleW, GetStockObject, GetSystemMetrics, InvalidateRect, RegisterClassW,
+        SelectObject, SetBkMode, SetTextColor, ShowWindow, TextOutW,
+    };
     use std::sync::atomic::Ordering;
     use windows::core::w;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, EndPaint, GetStockObject, SelectObject, SetBkMode, SetTextColor, TextOutW,
         BLACK_BRUSH, DEFAULT_GUI_FONT, HBRUSH, PAINTSTRUCT, TRANSPARENT,
     };
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, RegisterClassW,
-        ShowWindow, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, WM_DESTROY, WM_LBUTTONDBLCLK,
-        WM_LBUTTONDOWN, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_POPUP,
+        SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
+        WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
 
     /// 窗口类名。必须唯一，撞名会让 `RegisterClassW` 失败。
@@ -123,8 +124,8 @@ mod imp {
             return;
         }
 
-        // SAFETY: 无参调用；失败返回 NULL 由下面判。
-        let hinst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
+        // 无参调用；失败返回 NULL 由下面判。
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
 
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
@@ -132,35 +133,30 @@ mod imp {
             lpszClassName: CLASS,
             ..Default::default()
         };
-        // SAFETY: wc 在调用期间有效。重复注册返回 0，但类已存在时仍可建窗。
-        unsafe {
-            RegisterClassW(&wc);
-        }
+        // wc 在调用期间有效。重复注册返回 0，但类已存在时仍可建窗。
+        RegisterClassW(&wc);
 
         // 定位到屏幕右下角（系统音量面板的位置），留 24px 边距。
-        // SAFETY: 两个 GetSystemMetrics 无参。
-        let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        // 两个 GetSystemMetrics 无参。
+        let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         let x = sw - PANEL_W - 24;
         let y = sh - PANEL_H - 80;
 
-        // SAFETY: 所有参数在本调用内有效。
         // 本版本的 `CreateWindowExW` 返回 `Result<HWND>`，失败即 `Err`。
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-                CLASS,
-                w!("音量"),
-                WS_POPUP,
-                x,
-                y,
-                PANEL_W,
-                PANEL_H,
-                None,
-                None,
-                Some(hinst.into()),
-                None,
-            )
-        };
+        let hwnd = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            CLASS,
+            w!("音量"),
+            WS_POPUP,
+            x,
+            y,
+            PANEL_W,
+            PANEL_H,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        );
 
         let Ok(hwnd) = hwnd else {
             return;
@@ -170,10 +166,8 @@ mod imp {
         }
         PANEL_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
 
-        // SAFETY: hwnd 有效。`SW_SHOWNOACTIVATE` 显示但不激活。
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
+        // hwnd 有效。`SW_SHOWNOACTIVATE` 显示但不激活。
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
 
     pub fn close() {
@@ -182,13 +176,11 @@ mod imp {
             return;
         }
         let hwnd = HWND(raw as *mut _);
-        // SAFETY: hwnd 来自本模块的 CreateWindowExW。
-        unsafe {
-            let _ = DestroyWindow(hwnd);
-        }
+        // hwnd 来自本模块的 CreateWindowExW。
+        let _ = DestroyWindow(hwnd);
     }
 
-    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             WM_PAINT => {
                 paint(hwnd);
@@ -211,7 +203,7 @@ mod imp {
                 PANEL_HWND.store(0, Ordering::SeqCst);
                 LRESULT(0)
             }
-            _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
 
@@ -262,11 +254,8 @@ mod imp {
         if raw == 0 {
             return;
         }
-        use windows::Win32::Graphics::Gdi::InvalidateRect;
-        // SAFETY: hwnd 有效；NULL rect = 整个客户区。
-        unsafe {
-            let _ = InvalidateRect(Some(HWND(raw as *mut _)), None, true);
-        }
+        // hwnd 有效；NULL rect = 整个客户区。
+        let _ = InvalidateRect(Some(HWND(raw as *mut _)), None, true);
     }
 
     /// 绘制面板内容。
@@ -277,96 +266,92 @@ mod imp {
     /// 面板卡死。这是 Win32 的固定要求。
     fn paint(hwnd: HWND) {
         let mut ps = PAINTSTRUCT::default();
-        // SAFETY: ps 可写；hwnd 有效。
-        let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+        // ps 可写；hwnd 有效。
+        let hdc = BeginPaint(hwnd, &mut ps);
         if hdc.is_invalid() {
             return;
         }
 
-        // SAFETY: hdc 来自 BeginPaint，在 EndPaint 前有效。
-        unsafe {
-            let _ = SetBkMode(hdc, TRANSPARENT);
-            let _ = SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x00FF_FFFF));
-            let brush = HBRUSH(GetStockObject(BLACK_BRUSH).0);
-            let _ = windows::Win32::Graphics::Gdi::FillRect(
-                hdc,
-                &windows::Win32::Foundation::RECT {
-                    left: 0,
-                    top: 0,
-                    right: PANEL_W,
-                    bottom: PANEL_H,
-                },
-                brush,
-            );
-            let font = GetStockObject(DEFAULT_GUI_FONT);
-            let _ = SelectObject(hdc, font);
+        // hdc 来自 BeginPaint，在 EndPaint 前有效。
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x00FF_FFFF));
+        let brush = HBRUSH(GetStockObject(BLACK_BRUSH).0);
+        let _ = FillRect(
+            hdc,
+            &windows::Win32::Foundation::RECT {
+                left: 0,
+                top: 0,
+                right: PANEL_W,
+                bottom: PANEL_H,
+            },
+            brush,
+        );
+        let font = GetStockObject(DEFAULT_GUI_FONT);
+        let _ = SelectObject(hdc, font);
 
-            // 标题
-            let title: Vec<u16> = "音量".encode_utf16().chain(std::iter::once(0)).collect();
-            let _ = TextOutW(hdc, 20, 14, &title[..title.len() - 1]);
+        // 标题
+        let title: Vec<u16> = "音量".encode_utf16().chain(std::iter::once(0)).collect();
+        let _ = TextOutW(hdc, 20, 14, &title[..title.len() - 1]);
 
-            // 会话列表
-            match super::super::audio::enumerate_sessions() {
-                Ok(list) => {
-                    for (row, s) in kf_core::audiosession::order_for_panel(&list)
-                        .iter()
-                        .take(MAX_ROWS)
-                        .enumerate()
-                    {
-                        let y = ROW_TOP + row as i32 * ROW_H;
-                        let name = if s.is_system() {
-                            "系统声音".to_string()
+        // 会话列表
+        match super::super::audio::enumerate_sessions() {
+            Ok(list) => {
+                for (row, s) in kf_core::audiosession::order_for_panel(&list)
+                    .iter()
+                    .take(MAX_ROWS)
+                    .enumerate()
+                {
+                    let y = ROW_TOP + row as i32 * ROW_H;
+                    let name = if s.is_system() {
+                        "系统声音".to_string()
+                    } else {
+                        let n = super::super::audio::process_name_of(s.pid);
+                        if n.is_empty() {
+                            format!("pid {}", s.pid)
                         } else {
-                            let n = super::super::audio::process_name_of(s.pid);
-                            if n.is_empty() {
-                                format!("pid {}", s.pid)
-                            } else {
-                                n
-                            }
-                        };
-                        let mute = if s.muted { " [静音]" } else { "" };
-                        let line = format!("{name}  {}%{mute}", s.volume_percent());
-                        let w: Vec<u16> = line.encode_utf16().chain(std::iter::once(0)).collect();
-                        let _ = TextOutW(hdc, SLIDER_LEFT, y, &w[..w.len() - 1]);
-
-                        // 滑块：底槽 + 填充。用 `SliderGeom` 算宽度，
-                        // 与 `on_click` 的命中判定共用同一份几何。
-                        let g = slider_geom(row);
-                        let track = windows::Win32::Foundation::RECT {
-                            left: g.x,
-                            top: g.y - 4,
-                            right: g.x + g.width,
-                            bottom: g.y + 4,
-                        };
-                        let _ = windows::Win32::Graphics::Gdi::FillRect(
-                            hdc,
-                            &track,
-                            HBRUSH(GetStockObject(windows::Win32::Graphics::Gdi::DKGRAY_BRUSH).0),
-                        );
-                        let filled = windows::Win32::Foundation::RECT {
-                            left: g.x,
-                            top: g.y - 4,
-                            right: g.x + g.fill_width(s.volume),
-                            bottom: g.y + 4,
-                        };
-                        let _ = windows::Win32::Graphics::Gdi::FillRect(
-                            hdc,
-                            &filled,
-                            HBRUSH(GetStockObject(windows::Win32::Graphics::Gdi::LTGRAY_BRUSH).0),
-                        );
-                    }
-                }
-                Err(e) => {
-                    let line = format!("读取音频会话失败: {e}");
+                            n
+                        }
+                    };
+                    let mute = if s.muted { " [静音]" } else { "" };
+                    let line = format!("{name}  {}%{mute}", s.volume_percent());
                     let w: Vec<u16> = line.encode_utf16().chain(std::iter::once(0)).collect();
-                    let _ = TextOutW(hdc, SLIDER_LEFT, ROW_TOP, &w[..w.len() - 1]);
+                    let _ = TextOutW(hdc, SLIDER_LEFT, y, &w[..w.len() - 1]);
+
+                    // 滑块：底槽 + 填充。用 `SliderGeom` 算宽度，
+                    // 与 `on_click` 的命中判定共用同一份几何。
+                    let g = slider_geom(row);
+                    let track = windows::Win32::Foundation::RECT {
+                        left: g.x,
+                        top: g.y - 4,
+                        right: g.x + g.width,
+                        bottom: g.y + 4,
+                    };
+                    let _ = FillRect(
+                        hdc,
+                        &track,
+                        HBRUSH(GetStockObject(windows::Win32::Graphics::Gdi::DKGRAY_BRUSH).0),
+                    );
+                    let filled = windows::Win32::Foundation::RECT {
+                        left: g.x,
+                        top: g.y - 4,
+                        right: g.x + g.fill_width(s.volume),
+                        bottom: g.y + 4,
+                    };
+                    let _ = FillRect(
+                        hdc,
+                        &filled,
+                        HBRUSH(GetStockObject(windows::Win32::Graphics::Gdi::LTGRAY_BRUSH).0),
+                    );
                 }
+            }
+            Err(e) => {
+                let line = format!("读取音频会话失败: {e}");
+                let w: Vec<u16> = line.encode_utf16().chain(std::iter::once(0)).collect();
+                let _ = TextOutW(hdc, SLIDER_LEFT, ROW_TOP, &w[..w.len() - 1]);
             }
         }
 
-        // SAFETY: 与 BeginPaint 配对。
-        unsafe {
-            let _ = EndPaint(hwnd, &ps);
-        }
+        // 与 BeginPaint 配对。
+        let _ = EndPaint(hwnd, &ps);
     }
 }

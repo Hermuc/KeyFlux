@@ -36,21 +36,21 @@
 
 use std::sync::{Mutex, OnceLock};
 
+use kf_win::api::{
+    AddClipboardFormatListener, BeginPaint, CreateFontW, CreateSolidBrush, CreateWindowExW,
+    DefWindowProcW, DeleteObject, DestroyWindow, DispatchMessageW, DrawTextW, EndPaint, FillRect,
+    GetMessageW, InvalidateRect, PostQuitMessage, RegisterClassW, RemoveClipboardFormatListener,
+    SelectObject, SetBkMode, SetTextColor, SetWindowTextW, ShowWindow, TranslateMessage,
+};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect,
-    InvalidateRect, SelectObject, SetBkMode, SetTextColor, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DRAW_TEXT_FORMAT, FF_DONTCARE, OUT_DEFAULT_PRECIS, PAINTSTRUCT, PROOF_QUALITY,
-    TRANSPARENT,
-};
-use windows::Win32::System::DataExchange::{
-    AddClipboardFormatListener, RemoveClipboardFormatListener,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT, FF_DONTCARE, HDC,
+    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PROOF_QUALITY, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, RegisterClassW,
-    SetWindowTextW, ShowWindow, TranslateMessage, CS_HREDRAW, CS_VREDRAW, MSG, SW_SHOW,
-    WM_CLIPBOARDUPDATE, WM_KEYDOWN, WNDCLASSW, WS_EX_TOPMOST, WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CS_HREDRAW, CS_VREDRAW, MSG, SW_SHOW, WM_CLIPBOARDUPDATE, WM_KEYDOWN, WNDCLASSW, WS_EX_TOPMOST,
+    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
 };
 
 const CLASS_NAME: &str = "KeyFlux_CollectText";
@@ -134,18 +134,16 @@ fn join_lines(lines: &[String]) -> String {
 }
 
 /// 收集器的窗口过程。
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     use windows::Win32::UI::WindowsAndMessaging::{WM_DESTROY, WM_PAINT};
 
     match msg {
         WM_PAINT => {
-            unsafe {
-                let mut ps = PAINTSTRUCT::default();
-                let hdc = BeginPaint(hwnd, &mut ps);
-                if !hdc.is_invalid() {
-                    paint(hdc, &ps);
-                    let _ = EndPaint(hwnd, &ps);
-                }
+            let mut ps = PAINTSTRUCT::default();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            if !hdc.is_invalid() {
+                paint(hdc, &ps);
+                let _ = EndPaint(hwnd, &ps);
             }
             LRESULT(0)
         }
@@ -164,10 +162,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) ->
             //    在循环之后无条件执行 —— 那个标志从未参与任何判断，
             //    是纯粹的死代码。留着会让下一个读代码的人以为「退出时还有
             //    依赖它的分支没写」。
-            unsafe { windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0) };
+            PostQuitMessage(0);
             LRESULT(0)
         }
-        _ => unsafe { DefWindowProcW(hwnd, msg, w, l) },
+        _ => DefWindowProcW(hwnd, msg, w, l),
     }
 }
 
@@ -190,9 +188,7 @@ fn on_clipboard_update(hwnd: HWND) {
     if let Ok(mut lines) = LINES.lock() {
         lines.push(text);
     }
-    unsafe {
-        let _ = InvalidateRect(Some(hwnd), None, true);
-    }
+    let _ = InvalidateRect(Some(hwnd), None, true);
 }
 
 /// 按键：空格/C 合并写回并清空，Esc 退出。
@@ -206,14 +202,12 @@ fn on_key_down(hwnd: HWND, vk: u32) {
             join_and_restart(hwnd);
             // `C` 额外退出（AHK 的 `case "c"` 两条都做）。
             if vk == VK_C {
-                unsafe {
-                    let _ = DestroyWindow(hwnd);
-                }
+                let _ = DestroyWindow(hwnd);
             }
         }
-        VK_ESCAPE => unsafe {
+        VK_ESCAPE => {
             let _ = DestroyWindow(hwnd);
-        },
+        }
         _ => {}
     }
 }
@@ -270,14 +264,12 @@ fn join_and_restart(hwnd: HWND) {
         format!("{TITLE_DONE_PREFIX} 剪贴板被占用，{count} 行未写入（请重试）")
     };
     let wide: Vec<u16> = done.encode_utf16().chain(std::iter::once(0)).collect();
-    unsafe {
-        let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
-        let _ = InvalidateRect(Some(hwnd), None, true);
-    }
+    let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
+    let _ = InvalidateRect(Some(hwnd), None, true);
 }
 
 /// 绘制：米白底 + 顶部提示 + 每行文本。
-unsafe fn paint(hdc: windows::Win32::Graphics::Gdi::HDC, ps: &PAINTSTRUCT) {
+fn paint(hdc: HDC, ps: &PAINTSTRUCT) {
     let lines = LINES.lock().map(|l| l.clone()).unwrap_or_default();
 
     let bg = CreateSolidBrush(COLORREF(BG));
@@ -361,7 +353,7 @@ pub fn run() -> Result<(), String> {
             lpszClassName: PCWSTR(name.as_ptr()),
             ..Default::default()
         };
-        unsafe { RegisterClassW(&wc) };
+        RegisterClassW(&wc);
     });
 
     let name: Vec<u16> = CLASS_NAME
@@ -373,50 +365,42 @@ pub fn run() -> Result<(), String> {
         .chain(std::iter::once(0))
         .collect();
 
-    let hwnd = unsafe {
-        CreateWindowExW(
-            WS_EX_TOPMOST,
-            PCWSTR(name.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-            100,
-            100,
-            WIN_W,
-            WIN_H,
-            None,
-            None,
-            None,
-            None,
-        )
-    }
+    let hwnd = CreateWindowExW(
+        WS_EX_TOPMOST,
+        PCWSTR(name.as_ptr()),
+        PCWSTR(title.as_ptr()),
+        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        100,
+        100,
+        WIN_W,
+        WIN_H,
+        None,
+        None,
+        None,
+        None,
+    )
     .map_err(|e| format!("创建窗口失败: {e}"))?;
 
     if hwnd.0.is_null() {
         return Err("创建窗口失败：句柄为空".to_string());
     }
 
-    unsafe {
-        let _ = AddClipboardFormatListener(hwnd);
-        let _ = ShowWindow(hwnd, SW_SHOW);
-    }
+    let _ = AddClipboardFormatListener(hwnd);
+    let _ = ShowWindow(hwnd, SW_SHOW);
 
     // 消息循环。
     let mut msg = MSG::default();
     loop {
-        let ret = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+        let ret = GetMessageW(&mut msg, None, 0, 0);
         if ret.0 <= 0 {
             break;
         }
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
 
-    unsafe {
-        let _ = RemoveClipboardFormatListener(hwnd);
-        let _ = DestroyWindow(hwnd);
-    }
+    let _ = RemoveClipboardFormatListener(hwnd);
+    let _ = DestroyWindow(hwnd);
     Ok(())
 }
 

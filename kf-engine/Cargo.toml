@@ -12,6 +12,7 @@ publish = false
 [dependencies]
 kf-core = { path = "../kf-core" }
 kf-log = { path = "../kf-log" }
+kf-win = { path = "../kf-win" }
 kf-plugin-protocol = { path = "../kf-plugin-protocol" }
 kf-plugin-host = { path = "../kf-plugin-host" }
 serde_json = "1.0"

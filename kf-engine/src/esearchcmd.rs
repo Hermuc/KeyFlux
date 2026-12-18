@@ -970,13 +970,13 @@ pub(crate) fn esearch_run_query(box_hwnd: HWND, query: &str) -> Vec<crate::searc
             /// 的提示是给开发者看的错误信息，英文更通用。
             #[cfg(windows)]
             fn ui_language_is_chinese() -> bool {
-                use windows::Win32::Globalization::GetUserDefaultUILanguage;
+                use kf_win::api::GetUserDefaultUILanguage;
                 /// `LANG_CHINESE`（`winnt.h` 的宏，`windows` crate 未导出常量）。
                 const LANG_CHINESE_ID: u16 = 0x04;
                 /// `PRIMARYLANGID` 掩码（`winnt.h`）。
                 const PRIMARY_MASK: u16 = 0x3FF;
-                // SAFETY: 无参。返回值低 10 位是 PRIMARYLANGID。
-                let lang = unsafe { GetUserDefaultUILanguage() };
+                // 返回值低 10 位是 PRIMARYLANGID。
+                let lang = GetUserDefaultUILanguage();
                 (lang & PRIMARY_MASK) == LANG_CHINESE_ID
             }
 

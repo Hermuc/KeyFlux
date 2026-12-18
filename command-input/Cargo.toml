@@ -21,6 +21,7 @@ path = "src/main.rs"
 [dependencies]
 # 本地零依赖日志底座；windows crate 仍是唯一第三方依赖。
 kf-log = { path = "../kf-log" }
+kf-win = { path = "../kf-win" }
 # windows crate (design-C §3): 唯一第三方依赖; 0.62.2 为本机缓存实测可用版本。
 windows = { version = "=0.62.2", features = [
     "Win32_Foundation",

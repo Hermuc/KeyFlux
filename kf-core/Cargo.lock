@@ -67,6 +67,7 @@ name = "kf-core"
 version = "0.1.0"
 dependencies = [
  "kf-log",
+ "kf-win",
  "md-5",
  "serde",
  "serde_json",
@@ -77,6 +78,13 @@ dependencies = [
 [[package]]
 name = "kf-log"
 version = "0.1.0"
+
+[[package]]
+name = "kf-win"
+version = "0.1.0"
+dependencies = [
+ "windows",
+]
 
 [[package]]
 name = "libc"

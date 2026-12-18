@@ -5,9 +5,10 @@
 //!
 //! 🔴 颜色是 **COLORREF（0x00BBGGRR）**，不是 RGB。见 `gdi/mod.rs` 的说明。
 
+use kf_win::api::RegGetValueW;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::WIN32_ERROR;
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
 /// 一套完整配色。
 #[derive(Clone, Copy)]
@@ -85,18 +86,15 @@ pub fn system_is_dark() -> bool {
         .collect();
     let mut data = 1u32;
     let mut size = std::mem::size_of::<u32>() as u32;
-    // SAFETY: key/val 以 NUL 结尾；data 是本栈帧局部值，size 与之匹配。
-    let rc = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            PCWSTR(key.as_ptr()),
-            PCWSTR(val.as_ptr()),
-            RRF_RT_REG_DWORD,
-            None,
-            Some(&mut data as *mut u32 as *mut std::ffi::c_void),
-            Some(&mut size),
-        )
-    };
+    let rc = RegGetValueW(
+        HKEY_CURRENT_USER,
+        PCWSTR(key.as_ptr()),
+        PCWSTR(val.as_ptr()),
+        RRF_RT_REG_DWORD,
+        None,
+        Some(&mut data as *mut u32 as *mut std::ffi::c_void),
+        Some(&mut size),
+    );
     if rc == WIN32_ERROR(0) {
         data == 0
     } else {

@@ -1,0 +1,54 @@
+# kf-win —— KeyFlux 的 Win32 安全封装层。
+#
+# 设计：所有非设置面板代码禁止直接写 unsafe；全部 Win32 调用集中在本 crate。
+# 各 api 子模块以 LazyLock 安全函数指针表承载 FFI，少量泛型/裸指针辅助
+# 也收敛在 kf-win 内；上层只调用安全函数。
+
+[package]
+name = "kf-win"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.98"
+description = "KeyFlux safe Win32 wrappers: UTF-16 helpers, window/message facts, handle RAII, GDI primitives"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_GdiPlus",
+    "Win32_Graphics_Imaging",
+    "Win32_Media",
+    "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_Shutdown",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }

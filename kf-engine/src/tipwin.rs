@@ -37,20 +37,25 @@
 
 use kf_core::inputtip::{TipPosition, TipRenderer};
 
+use crate::gdi::fill_rect;
+use crate::theme::card_rect_px;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use kf_win::api::{
+    BeginPaint, CreateFontW, CreateWindowExW, DefWindowProcW, DeleteObject, DestroyWindow,
+    DrawTextW, EndPaint, GetClientRect, GetCursorPos, GetSystemMetrics, InvalidateRect,
+    RegisterClassW, SelectObject, SetBkMode, SetTextColor, SetWindowPos, ShowWindow,
+};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateFontW, DeleteObject, DrawTextW, SelectObject, SetBkMode, SetTextColor, CLEARTYPE_QUALITY,
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_NOPREFIX, DT_VCENTER,
-    DT_WORDBREAK, FF_DONTCARE, FW_NORMAL, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_NOPREFIX,
+    DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, FW_NORMAL, OUT_DEFAULT_PRECIS, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, GetSystemMetrics,
-    RegisterClassW, SetWindowPos, ShowWindow, CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, SM_CXSCREEN,
-    SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE, WM_PAINT, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER,
+    SW_HIDE, SW_SHOWNOACTIVATE, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_POPUP,
 };
 
 /// 窗口类名。**必须唯一** —— 与其他窗口类撞名会让 `RegisterClassW` 失败。
@@ -139,7 +144,7 @@ impl WinTipRenderer {
         };
         // 重复注册返回 0 且 GetLastError = ERROR_CLASS_ALREADY_EXISTS，
         // 对我们是成功（另一个实例已注册）。故不检查返回值。
-        unsafe { RegisterClassW(&wc) };
+        RegisterClassW(&wc);
         self.registered = true;
         true
     }
@@ -160,23 +165,21 @@ impl WinTipRenderer {
         //    WS_EX_TOOLWINDOW：不出现在 Alt+Tab 与任务栏。
         //    WS_EX_TOPMOST：置顶。
         let ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let hwnd = unsafe {
-            CreateWindowExW(
-                ex_style,
-                PCWSTR(name.as_ptr()),
-                PCWSTR(name.as_ptr()),
-                // WS_POPUP 无边框；初始 WS_VISIBLE 关掉，由 show 控制。
-                WS_POPUP,
-                0,
-                0,
-                100,
-                30,
-                None,
-                None,
-                None,
-                None,
-            )
-        };
+        let hwnd = CreateWindowExW(
+            ex_style,
+            PCWSTR(name.as_ptr()),
+            PCWSTR(name.as_ptr()),
+            // WS_POPUP 无边框；初始 WS_VISIBLE 关掉，由 show 控制。
+            WS_POPUP,
+            0,
+            0,
+            100,
+            30,
+            None,
+            None,
+            None,
+            None,
+        );
 
         match hwnd {
             Ok(h) if !h.is_invalid() => {
@@ -203,20 +206,18 @@ impl TipRenderer for WinTipRenderer {
         };
         // 🔴 SW_SHOWNOACTIVATE 而不是 SW_SHOW：后者会把焦点抢过来。
         //    AHK 的 Show("AutoSize Center NoActivate ...") 里 NoActivate 就是这个作用。
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                pos.x,
-                pos.y,
-                pos.w as i32,
-                pos.h as i32,
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            );
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            // 文本重绘由 WM_PAINT 处理；这里只需触发一次重绘。
-            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, true);
-        }
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            pos.x,
+            pos.y,
+            pos.w as i32,
+            pos.h as i32,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        );
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        // 文本重绘由 WM_PAINT 处理；这里只需触发一次重绘。
+        let _ = InvalidateRect(Some(hwnd), None, true);
         // 写入待绘制文本，再触发重绘。顺序不能反：先 InvalidateRect 后写文本，
         // WM_PAINT 可能在文本写入前就到达，画出来是上一次的内容。
         if let Ok(mut slot) = CURRENT_TEXT.lock() {
@@ -231,9 +232,7 @@ impl TipRenderer for WinTipRenderer {
                 .unwrap_or_else(crate::theme::system_prefers_dark),
             Ordering::Relaxed,
         );
-        unsafe {
-            let _ = windows::Win32::Graphics::Gdi::InvalidateRect(Some(hwnd), None, true);
-        }
+        let _ = InvalidateRect(Some(hwnd), None, true);
     }
 
     fn reposition(&mut self, pos: TipPosition) {
@@ -241,24 +240,20 @@ impl TipRenderer for WinTipRenderer {
             return;
         };
         // 隐藏状态下重定位不显示（与 TipState::reposition 的语义一致）。
-        unsafe {
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                pos.x,
-                pos.y,
-                pos.w as i32,
-                pos.h as i32,
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            );
-        }
+        let _ = SetWindowPos(
+            hwnd,
+            None,
+            pos.x,
+            pos.y,
+            pos.w as i32,
+            pos.h as i32,
+            SWP_NOACTIVATE | SWP_NOZORDER,
+        );
     }
 
     fn hide(&mut self) {
         if let Some(hwnd) = self.hwnd {
-            unsafe {
-                let _ = ShowWindow(hwnd, SW_HIDE);
-            }
+            let _ = ShowWindow(hwnd, SW_HIDE);
         }
     }
 }
@@ -266,10 +261,8 @@ impl TipRenderer for WinTipRenderer {
 impl Drop for WinTipRenderer {
     fn drop(&mut self) {
         // 🔴 必须显式销毁：CreateWindowExW 创建的窗口不会随进程退出自动释放资源。
-        unsafe {
-            if let Some(h) = self.hwnd.take() {
-                let _ = DestroyWindow(h);
-            }
+        if let Some(h) = self.hwnd.take() {
+            let _ = DestroyWindow(h);
         }
     }
 }
@@ -278,12 +271,10 @@ impl Drop for WinTipRenderer {
 ///
 /// 对应 AHK 的 `A_ScreenWidth` / `A_ScreenHeight`。
 pub fn screen_size() -> kf_core::inputtip::Size {
-    unsafe {
-        kf_core::inputtip::Size::new(
-            GetSystemMetrics(SM_CXSCREEN) as u32,
-            GetSystemMetrics(SM_CYSCREEN) as u32,
-        )
-    }
+    kf_core::inputtip::Size::new(
+        GetSystemMetrics(SM_CXSCREEN) as u32,
+        GetSystemMetrics(SM_CYSCREEN) as u32,
+    )
 }
 
 /// 当前鼠标屏幕坐标。
@@ -291,11 +282,8 @@ pub fn screen_size() -> kf_core::inputtip::Size {
 /// 对应 `InputTipWindow.ahk:43` 的 `GetPosRelativeScreen(&xpos, &ypos, "Mouse")`。
 pub fn mouse_pos() -> kf_core::inputtip::Point {
     use windows::Win32::Foundation::POINT;
-    use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
     let mut p = POINT::default();
-    unsafe {
-        let _ = GetCursorPos(&mut p);
-    }
+    let _ = GetCursorPos(&mut p);
     kf_core::inputtip::Point::new(p.x, p.y)
 }
 
@@ -306,7 +294,7 @@ pub fn mouse_pos() -> kf_core::inputtip::Point {
 /// # 绘制流程（卡片外观复用 `crate::theme`）
 ///
 /// 1. `BeginPaint` 取设备上下文
-/// 2. 铺卡片底 + 1px 边框（`crate::theme::card_rect_px`，素笺原语，与翻译窗 / 菜单 / QuickSwitch 浮层共用）
+/// 2. 铺卡片底 + 1px 边框（`card_rect_px`，素笺原语，与翻译窗 / 菜单 / QuickSwitch 浮层共用）
 /// 3. 建字体（每次绘制新建 + 删除）
 /// 4. `SetBkMode(TRANSPARENT)` + `Theme::text` 作字色
 /// 5. `DrawTextW` 居中绘制
@@ -315,81 +303,79 @@ pub fn mouse_pos() -> kf_core::inputtip::Point {
 /// 🔴 **必须调 `BeginPaint`/`EndPaint`**，不能只用 `GetDC`。
 ///    缺了 `BeginPaint`，窗口的更新区域永远不被清空 ⇒ `WM_PAINT` 无限重发 ⇒
 ///    引擎主循环卡死（表现为整个程序假挂）。
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, PAINTSTRUCT};
+extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    use windows::Win32::Graphics::Gdi::PAINTSTRUCT;
 
     if msg == WM_PAINT {
-        unsafe {
-            let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            if !hdc.is_invalid() {
-                let th = crate::theme::of(CURRENT_DARK.load(Ordering::Relaxed));
-                let mut rc = RECT::default();
-                let _ = GetClientRect(hwnd, &mut rc);
-                let (w, h) = (rc.right.max(1), rc.bottom.max(1));
-                // 整窗先铺卡片底色：圆角外沿由 DWM 裁掉，不留未绘制区域。
-                crate::gdi::fill_rect(hdc, 0, 0, w, h, th.card);
-                // 卡片底 + 1px 边框：素笺 · Sujian 共享绘制原语（与翻译窗 / 菜单 / QuickSwitch 浮层共用，改卡片只改 theme）。
-                crate::theme::card_rect_px(
+        let mut ps = PAINTSTRUCT::default();
+        let hdc = BeginPaint(hwnd, &mut ps);
+        if !hdc.is_invalid() {
+            let th = crate::theme::of(CURRENT_DARK.load(Ordering::Relaxed));
+            let mut rc = RECT::default();
+            let _ = GetClientRect(hwnd, &mut rc);
+            let (w, h) = (rc.right.max(1), rc.bottom.max(1));
+            // 整窗先铺卡片底色：圆角外沿由 DWM 裁掉，不留未绘制区域。
+            fill_rect(hdc, 0, 0, w, h, th.card);
+            // 卡片底 + 1px 边框：素笺 · Sujian 共享绘制原语（与翻译窗 / 菜单 / QuickSwitch 浮层共用，改卡片只改 theme）。
+            card_rect_px(
+                hdc,
+                0,
+                0,
+                w,
+                h,
+                crate::theme::CARD_RADIUS,
+                th.card,
+                th.border,
+            );
+
+            // 文字。字号 12pt ≈ 16px（96 DPI 下 1pt = 4/3 px）。
+            let name: Vec<u16> = crate::theme::FONT_FAMILY
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let font_px = CURRENT_FONT_PX.lock().map(|f| *f).unwrap_or(16) as i32;
+            let font = CreateFontW(
+                -font_px, // 负值 = 字符高度（正值是单元格高度，会让行距异常）
+                0,
+                0,
+                0,
+                FW_NORMAL.0 as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET,
+                OUT_DEFAULT_PRECIS,
+                CLIP_DEFAULT_PRECIS,
+                CLEARTYPE_QUALITY,
+                // 两个都是 newtype(u8)，要先取底层值才能按位或（FF_ 高 4 位 | PITCH_ 低 4 位）。
+                u32::from(FF_DONTCARE.0 | DEFAULT_PITCH.0),
+                PCWSTR(name.as_ptr()),
+            );
+            let old_font = SelectObject(hdc, font.into());
+
+            // 🔴 TRANSPARENT：不设它文字背景会盖住卡片底色
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, COLORREF(th.text));
+
+            let text = CURRENT_TEXT.lock().map(|s| s.clone()).unwrap_or_default();
+            if !text.is_empty() {
+                let mut wide: Vec<u16> = text.encode_utf16().collect();
+                let mut rect = rc;
+                DrawTextW(
                     hdc,
-                    0,
-                    0,
-                    w,
-                    h,
-                    crate::theme::CARD_RADIUS,
-                    th.card,
-                    th.border,
+                    &mut wide,
+                    &mut rect,
+                    DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX,
                 );
-
-                // 文字。字号 12pt ≈ 16px（96 DPI 下 1pt = 4/3 px）。
-                let name: Vec<u16> = crate::theme::FONT_FAMILY
-                    .encode_utf16()
-                    .chain(std::iter::once(0))
-                    .collect();
-                let font_px = CURRENT_FONT_PX.lock().map(|f| *f).unwrap_or(16) as i32;
-                let font = CreateFontW(
-                    -font_px, // 负值 = 字符高度（正值是单元格高度，会让行距异常）
-                    0,
-                    0,
-                    0,
-                    FW_NORMAL.0 as i32,
-                    0,
-                    0,
-                    0,
-                    DEFAULT_CHARSET,
-                    OUT_DEFAULT_PRECIS,
-                    CLIP_DEFAULT_PRECIS,
-                    CLEARTYPE_QUALITY,
-                    // 两个都是 newtype(u8)，要先取底层值才能按位或（FF_ 高 4 位 | PITCH_ 低 4 位）。
-                    u32::from(FF_DONTCARE.0 | DEFAULT_PITCH.0),
-                    PCWSTR(name.as_ptr()),
-                );
-                let old_font = SelectObject(hdc, font.into());
-
-                // 🔴 TRANSPARENT：不设它文字背景会盖住卡片底色
-                SetBkMode(hdc, TRANSPARENT);
-                SetTextColor(hdc, COLORREF(th.text));
-
-                let text = CURRENT_TEXT.lock().map(|s| s.clone()).unwrap_or_default();
-                if !text.is_empty() {
-                    let mut wide: Vec<u16> = text.encode_utf16().collect();
-                    let mut rect = rc;
-                    DrawTextW(
-                        hdc,
-                        &mut wide,
-                        &mut rect,
-                        DT_CENTER | DT_VCENTER | DT_WORDBREAK | DT_NOPREFIX,
-                    );
-                }
-
-                SelectObject(hdc, old_font);
-                let _ = DeleteObject(font.into());
             }
-            let _ = EndPaint(hwnd, &ps);
+
+            SelectObject(hdc, old_font);
+            let _ = DeleteObject(font.into());
         }
+        let _ = EndPaint(hwnd, &ps);
         return LRESULT(0);
     }
-    unsafe { DefWindowProcW(hwnd, msg, w, l) }
+    DefWindowProcW(hwnd, msg, w, l)
 }
 
 #[cfg(test)]

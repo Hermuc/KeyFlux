@@ -25,13 +25,10 @@
 
 use std::path::Path;
 
-use windows::core::{Interface, GUID, PCWSTR};
+use windows::core::{GUID, PCWSTR};
 use windows::Win32::Foundation::{HWND, RECT};
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED,
-};
+use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
 use windows::Win32::UI::Shell::IPreviewHandler;
-use windows::Win32::UI::Shell::PropertiesSystem::IInitializeWithFile;
 
 /// 预览处理器的注册表 GUID（`ShellEx` 下的固定键名）。
 pub const HANDLER_CATALOG_GUID: &str = "{8895b1c6-b41f-4c1c-a562-0d564250836f}";
@@ -44,7 +41,7 @@ fn wide(s: &str) -> Vec<u16> {
 ///
 /// 返回 `None` = 没有注册，或注册了但 CLSID 键不存在（卸载残留）。
 pub fn clsid_for_ext(ext: &str) -> Option<GUID> {
-    use windows::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
+    use windows::Win32::System::Registry::{HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ};
 
     let ext = if ext.starts_with('.') {
         ext.to_string()
@@ -56,18 +53,15 @@ pub fn clsid_for_ext(ext: &str) -> Option<GUID> {
 
     let mut buf = [0u16; 128];
     let mut size = (buf.len() * 2) as u32;
-    // SAFETY: sub_w 以 NUL 结尾；buf 是本栈帧局部数组，size 与之匹配。
-    let rc = unsafe {
-        RegGetValueW(
-            HKEY_LOCAL_MACHINE,
-            PCWSTR(sub_w.as_ptr()),
-            PCWSTR::null(),
-            RRF_RT_REG_SZ,
-            None,
-            Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
-            Some(&mut size),
-        )
-    };
+    let rc = kf_win::api::RegGetValueW(
+        HKEY_LOCAL_MACHINE,
+        PCWSTR::from_raw(sub_w.as_ptr()),
+        PCWSTR::null(),
+        RRF_RT_REG_SZ,
+        None,
+        Some(buf.as_mut_ptr() as *mut std::ffi::c_void),
+        Some(&mut size),
+    );
     if rc.is_err() {
         return None;
     }
@@ -138,40 +132,27 @@ impl ActiveHandler {
         let clsid = clsid_for_ext(&ext)
             .ok_or_else(|| format!("系统未注册 .{ext} 的预览处理器（本机可能没装对应的阅读器）"))?;
 
-        // SAFETY: COM 初始化幂等；不配对 CoUninitialize（进程级长生命周期）。
-        unsafe {
-            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        let _ = kf_win::api::CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
-            let handler: IPreviewHandler = CoCreateInstance(&clsid, None, CLSCTX_INPROC_SERVER)
-                .map_err(|e| format!("创建预览处理器失败（CLSID 可能已失效）：{e}"))?;
+        let handler = kf_win::api::co_create_preview_handler(&clsid)
+            .map_err(|e| format!("创建预览处理器失败（CLSID 可能已失效）：{e}"))?;
 
-            let init: IInitializeWithFile = handler
-                .cast()
-                .map_err(|e| format!("该处理器不支持按文件初始化：{e}"))?;
+        let path_str = path.to_string_lossy();
+        kf_win::api::preview_init_file(&handler, &path_str)
+            .map_err(|e| format!("该处理器不支持按文件初始化：{e}"))?;
 
-            let wpath = wide(&path.to_string_lossy());
-            init.Initialize(PCWSTR(wpath.as_ptr()), 0u32)
-                .map_err(|e| format!("初始化预览处理器失败：{e}"))?;
+        kf_win::api::preview_set_window(&handler, hwnd, rect)
+            .map_err(|e| format!("绑定窗口失败：{e}"))?;
+        kf_win::api::preview_set_rect(&handler, rect).map_err(|e| format!("设置矩形失败：{e}"))?;
+        kf_win::api::preview_do_preview(&handler).map_err(|e| format!("渲染失败：{e}"))?;
 
-            handler
-                .SetWindow(hwnd, rect)
-                .map_err(|e| format!("绑定窗口失败：{e}"))?;
-            handler
-                .SetRect(rect)
-                .map_err(|e| format!("设置矩形失败：{e}"))?;
-            handler.DoPreview().map_err(|e| format!("渲染失败：{e}"))?;
-
-            Ok(Self { inner: handler })
-        }
+        Ok(Self { inner: handler })
     }
 }
 
 impl Drop for ActiveHandler {
     fn drop(&mut self) {
-        // SAFETY: 释放 COM 资源；失败不影响后续（对象马上销毁）。
-        unsafe {
-            let _ = self.inner.Unload();
-        }
+        let _ = kf_win::api::preview_unload(&self.inner);
     }
 }
 

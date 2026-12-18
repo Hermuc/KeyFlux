@@ -13,6 +13,7 @@ name = "kf-plugin-host"
 version = "0.1.0"
 dependencies = [
  "kf-plugin-protocol",
+ "kf-win",
  "serde_json",
  "windows",
 ]
@@ -23,6 +24,13 @@ version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
+]
+
+[[package]]
+name = "kf-win"
+version = "0.1.0"
+dependencies = [
+ "windows",
 ]
 
 [[package]]

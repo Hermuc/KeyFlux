@@ -3,69 +3,46 @@
 //! 只负责画：背景、顶部图标、原文卡、语言栏、译文卡、滚动条。
 //! 不处理消息、不持有窗口句柄。
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::RECT;
-use windows::Win32::Graphics::Gdi::{
-    CreateFontW, DeleteObject, DrawTextW, IntersectClipRect, RestoreDC, SaveDC, SelectObject,
-    SetBkMode, SetTextColor, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, HDC, HFONT, OUT_DEFAULT_PRECIS,
-    TRANSPARENT,
-};
-
-use crate::gdi::fill_rect;
 use crate::theme::{sc, Theme, CARD_RADIUS, FONT_FAMILY};
 use crate::translatewin::layout::{
     lang_options_for, lang_picker_rects, max_scroll, rects, text_view_height,
 };
 use crate::translatewin::model::Ui;
-
-fn rgb(color: u32) -> windows::Win32::Foundation::COLORREF {
-    windows::Win32::Foundation::COLORREF(color)
-}
+use kf_win::api::{DeleteObject, SelectObject};
+use kf_win::{
+    draw_text as kw_draw_text, fill_rect, intersect_clip_rect as kw_intersect_clip_rect,
+    make_font_cleartype_raw, restore_dc as kw_restore_dc, save_dc as kw_save_dc,
+    set_transparent_mode,
+};
+use windows::Win32::Foundation::RECT;
+use windows::Win32::Graphics::Gdi::{
+    DRAW_TEXT_FORMAT, DT_CALCRECT, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT, DT_SINGLELINE, DT_VCENTER,
+    DT_WORDBREAK, HDC, HFONT,
+};
 
 #[expect(
     clippy::too_many_arguments,
     reason = "GDI 绘制 helper：参数就是坐标与颜色"
 )]
-unsafe fn round_rect(hdc: HDC, l: i32, t: i32, r: i32, b: i32, radius: i32, bg: u32, border: u32) {
+fn round_rect(hdc: HDC, l: i32, t: i32, r: i32, b: i32, radius: i32, bg: u32, border: u32) {
     // 「素笺 · Sujian」共享原语在 crate::theme::card_rect_px；这里只补翻译窗自己的 DPI 缩放。
     crate::theme::card_rect_px(hdc, l, t, r, b, sc(radius), bg, border);
 }
 
-pub(crate) unsafe fn make_font(size: i32, weight: i32, face: &str) -> HFONT {
-    let name: Vec<u16> = face.encode_utf16().chain(std::iter::once(0)).collect();
+pub(crate) fn make_font(size: i32, weight: i32, face: &str) -> HFONT {
     // 🔴 `size` 是 96-DPI 设计值，必须缩放成物理像素再传给 GDI。
     //    漏了这一步，PMv2 下 125% 的字会明显偏小（虽然不再糊）。
     //    这里是**唯一**的字体创建入口，缩放放在这里就不会漏。
-    CreateFontW(
-        -sc(size),
-        0,
-        0,
-        0,
-        weight,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS,
-        CLIP_DEFAULT_PRECIS,
-        // 🔴 必须是 CLEARTYPE_QUALITY，不能是 PROOF_QUALITY。
-        //    PROOF_QUALITY 关掉抗锯齿（它优先「字形保真」而非屏幕清晰度），
-        //    中文小字号下笔画会显得毛糙、和 pluginpanel 窗口（CLEARTYPE_QUALITY）
-        //    一眼看出不是同一套字体 —— 用户实测反馈「字体不一致」。
-        //    与 pluginpanel.rs:92 保持一致。
-        CLEARTYPE_QUALITY,
-        u32::from(DEFAULT_PITCH.0) | u32::from(FF_DONTCARE.0),
-        PCWSTR(name.as_ptr()),
-    )
+    // 🔴 必须是 CLEARTYPE_QUALITY，不能是 PROOF_QUALITY：
+    //    中文小字号下 PROOF_QUALITY 笔画发毛糙，与 pluginpanel 字体不一致。
+    make_font_cleartype_raw(face, sc(size), weight)
 }
 
 #[expect(
     clippy::too_many_arguments,
     reason = "GDI 绘制 helper：参数就是坐标与颜色"
 )]
-unsafe fn draw_text(
+fn draw_text(
     hdc: HDC,
     text: &str,
     x: i32,
@@ -75,18 +52,10 @@ unsafe fn draw_text(
     color: u32,
     flags: DRAW_TEXT_FORMAT,
 ) {
-    SetTextColor(hdc, rgb(color));
-    let mut wide: Vec<u16> = text.encode_utf16().collect();
-    let mut rc = RECT {
-        left: x,
-        top: y,
-        right: x + w,
-        bottom: y + h,
-    };
-    let _ = DrawTextW(hdc, &mut wide, &mut rc, flags);
+    kw_draw_text(hdc, text, x, y, w, h, color, flags);
 }
 
-unsafe fn icon(hdc: HDC, ch: &str, r: &RECT, color: u32, size: i32, hovered: bool, th: &Theme) {
+fn icon(hdc: HDC, ch: &str, r: &RECT, color: u32, size: i32, hovered: bool, th: &Theme) {
     if hovered {
         round_rect(hdc, r.left, r.top, r.right, r.bottom, 8, th.hover, th.hover);
     }
@@ -157,14 +126,14 @@ pub fn hint_label(ui: &Ui) -> &'static str {
 }
 
 /// 绘制整个窗口。
-pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
+pub fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
     // 每次绘制前把全局 DPI 恢复成本窗口的 —— 多窗口不同缩放时否则会串
     crate::theme::set_dpi(ui.dpi);
     let th = crate::theme::of(ui.dark);
     let r = rects(w, h);
 
     fill_rect(hdc, 0, 0, w, h, th.bg);
-    SetBkMode(hdc, TRANSPARENT);
+    set_transparent_mode(hdc);
 
     // 顶部：图钉 / 主题 / 关闭
     icon(
@@ -450,23 +419,15 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
     let text_w = w - 2 * r.dst_card.left - sc(32);
     let f_tr = make_font(19, 400, FONT_FAMILY);
     let old_tr = SelectObject(hdc, f_tr.into());
-    let mut measure: Vec<u16> = body_text.encode_utf16().collect();
-    let mut mr = RECT {
-        left: 0,
-        top: 0,
-        right: text_w,
-        bottom: 0,
-    };
-    let _ = DrawTextW(hdc, &mut measure, &mut mr, DT_CALCRECT | DT_WORDBREAK);
-    let text_h = mr.bottom - mr.top;
+    let text_h = kf_win::measure_text_height(hdc, &body_text, text_w, DT_CALCRECT | DT_WORDBREAK);
     let view_h = text_view_height(&r);
     let max = max_scroll(text_h, view_h);
     // 回写给滚轮处理用（滚轮时算不出文本高度，只能沿用这次绘制的上界）。
     ui.last_max_scroll.set(max);
     let scroll = ui.scroll.clamp(0, max);
 
-    let saved = SaveDC(hdc);
-    let _ = IntersectClipRect(
+    let saved = kw_save_dc(hdc);
+    let _ = kw_intersect_clip_rect(
         hdc,
         r.dst_card.left + sc(12),
         r.dst_card.top + sc(40),
@@ -487,7 +448,7 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
         },
         DT_LEFT | DT_WORDBREAK,
     );
-    let _ = RestoreDC(hdc, saved);
+    let _ = kw_restore_dc(hdc, saved);
 
     if max > 0 {
         let track_top = r.dst_card.top + sc(44);
@@ -564,7 +525,7 @@ pub unsafe fn paint(hdc: HDC, ui: &Ui, w: i32, h: i32) {
         }
         for (i, rc) in &items {
             if ui.lang_picker_hover == Some(*i) {
-                crate::gdi::fill_rect(hdc, rc.left + 1, rc.top, rc.right - 1, rc.bottom, th.hover);
+                kf_win::fill_rect(hdc, rc.left + 1, rc.top, rc.right - 1, rc.bottom, th.hover);
             }
             let current = options[*i] == ui.target_lang;
             draw_text(

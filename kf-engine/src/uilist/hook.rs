@@ -9,14 +9,15 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
+use kf_win::api::{
+    hook_key as api_hook_key, CallNextHookEx, GetAsyncKeyState, SetWindowsHookExW,
+    UnhookWindowsHookEx,
+};
 use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_UP,
 };
-use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, SetWindowsHookExW, UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, WH_KEYBOARD_LL,
-    WM_KEYDOWN, WM_SYSKEYDOWN,
-};
+use windows::Win32::UI::WindowsAndMessaging::{HHOOK, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN};
 
 /// 钩子捕获的按键编码（0 = 无）。
 ///
@@ -135,8 +136,7 @@ pub struct ListHook {
 impl ListHook {
     pub fn install() -> Option<Self> {
         reset();
-        // SAFETY: 钩子过程只写原子量 + 返回，不阻塞、不分配、不调 Lua。
-        let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc_hook), None, 0) };
+        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc_hook), None, 0);
         match hook {
             Ok(h) => Some(Self { hook: h }),
             Err(e) => {
@@ -153,9 +153,7 @@ impl ListHook {
 
 impl Drop for ListHook {
     fn drop(&mut self) {
-        unsafe {
-            let _ = UnhookWindowsHookEx(self.hook);
-        }
+        let _ = UnhookWindowsHookEx(self.hook);
     }
 }
 
@@ -271,7 +269,7 @@ fn vk_to_char(vk: u32, shift: bool) -> Option<char> {
     Some(c)
 }
 
-unsafe extern "system" fn proc_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+extern "system" fn proc_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code < 0 {
         return CallNextHookEx(None, code, wparam, lparam);
     }
@@ -281,15 +279,10 @@ unsafe extern "system" fn proc_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -
         return CallNextHookEx(None, code, wparam, lparam);
     }
 
-    let kb = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-    let vk = kb.vkCode;
+    let vk = api_hook_key(lparam).vk_code;
 
     // Ctrl+数字 → 直接选中
-    let ctrl = unsafe {
-        (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(VK_CONTROL.0 as i32) as u16)
-            & 0x8000
-            != 0
-    };
+    let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000 != 0;
     if ctrl && (0x30..=0x39).contains(&vk) {
         push_key(HK_DIGIT_BASE + (vk - 0x30));
         return LRESULT(1); // 吞掉，不让数字漏进下面的窗口
@@ -309,11 +302,7 @@ unsafe extern "system" fn proc_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -
     }
 
     // Shift 状态决定上档符号（Shift+2 = '@'）
-    let shift = unsafe {
-        (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(VK_SHIFT.0 as i32) as u16)
-            & 0x8000
-            != 0
-    };
+    let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16) & 0x8000 != 0;
 
     // 可打印字符：存起来供搜索框用，但**不吞掉**（用户可能只是想打字）
     if let Some(c) = vk_to_char(vk, shift) {

@@ -94,8 +94,7 @@ pub fn collect_explorer_dirs() -> Vec<String> {
 /// 对应 `HistNoteForegroundExplorer` 里 `win.HWND = fg` 的匹配。
 pub fn foreground_explorer_dir() -> Option<String> {
     // 直接取前台句柄：`WindowInfo` 只有 title/class/exe，不含 hwnd。
-    // SAFETY: GetForegroundWindow 无入参、无副作用；可能返回空句柄，下面显式处理。
-    let h = unsafe { windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow() };
+    let h = kf_win::api::GetForegroundWindow();
     if h.0.is_null() {
         return None;
     }
@@ -118,41 +117,25 @@ pub fn foreground_explorer_dir() -> Option<String> {
 /// 权限不足 —— 都是常态，不该让调用方处理。
 #[cfg(windows)]
 fn enumerate_explorer_windows() -> Vec<(isize, String)> {
-    use windows::core::Interface;
-    use windows::Win32::System::Com::{
-        CoCreateInstance, CoInitializeEx, IDispatch, CLSCTX_ALL, COINIT_APARTMENTTHREADED,
+    use kf_win::api::{
+        co_create_shell_windows, shell_windows_count, shell_windows_item_disp, CoInitializeEx,
     };
-    use windows::Win32::System::Variant::VARIANT;
-    use windows::Win32::UI::Shell::{IShellWindows, ShellWindows};
+    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
 
     let mut out = Vec::new();
 
-    // SAFETY: CoInitializeEx 无指针参数。重复初始化返回 S_FALSE 也算成功；
-    //         失败（例如别的线程已用 MTA 初始化）时下面的 CoCreateInstance 也会失败，
-    //         统一走空返回。
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-    }
+    // 重复初始化返回 S_FALSE 也算成功；失败时后面的 CoCreateInstance 也会失败。
+    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
 
-    // SAFETY: ShellWindows 是 CLSID，无入参；失败时返回 Err 走空返回。
-    let Ok(shell) =
-        (unsafe { CoCreateInstance::<_, IShellWindows>(&ShellWindows, None, CLSCTX_ALL) })
-    else {
+    let Ok(shell) = co_create_shell_windows() else {
         return out;
     };
-
-    // SAFETY: shell 是刚创建的有效接口。
-    let Ok(count) = (unsafe { shell.Count() }) else {
+    let Ok(count) = shell_windows_count(&shell) else {
         return out;
     };
 
     for i in 0..count {
-        // SAFETY: i 在 [0, Count()) 内，是合法下标。
-        let Ok(item) = (unsafe { shell.Item(&VARIANT::from(i)) }) else {
-            continue;
-        };
-        // SAFETY: item 来自 Item()，有效。
-        let Ok(disp) = item.cast::<IDispatch>() else {
+        let Ok(disp) = shell_windows_item_disp(&shell, i) else {
             continue;
         };
         let Some((hwnd, path)) = read_window_dir(&disp) else {
@@ -187,72 +170,18 @@ fn enumerate_explorer_windows() -> Vec<(isize, String)> {
 /// 的虚拟文件夹）在这条链上会断，那是正常的。
 #[cfg(windows)]
 fn read_window_dir(disp: &windows::Win32::System::Com::IDispatch) -> Option<(isize, String)> {
+    use kf_win::api::dispatch_get_property;
+
     // HWND 是整数属性。
-    let hwnd = disp_get(disp, "HWND")?;
-    let hwnd = unsafe { hwnd.Anonymous.Anonymous.Anonymous.lVal } as isize;
+    let hwnd = dispatch_get_property(disp, "HWND")?.as_i4()? as isize;
 
     // 属性链：Document → Folder → Self → Path
-    let doc = disp_get(disp, "Document")?;
-    let doc = unsafe { doc.Anonymous.Anonymous.Anonymous.pdispVal.as_ref() }?;
-    let folder = disp_get(doc, "Folder")?;
-    let folder = unsafe { folder.Anonymous.Anonymous.Anonymous.pdispVal.as_ref() }?;
-    let self_ = disp_get(folder, "Self")?;
-    let self_ = unsafe { self_.Anonymous.Anonymous.Anonymous.pdispVal.as_ref() }?;
-    let path = disp_get(self_, "Path")?;
-    let path = unsafe { path.Anonymous.Anonymous.Anonymous.bstrVal.to_string() };
+    let doc = dispatch_get_property(disp, "Document")?.as_dispatch()?;
+    let folder = dispatch_get_property(&doc, "Folder")?.as_dispatch()?;
+    let self_ = dispatch_get_property(&folder, "Self")?.as_dispatch()?;
+    let path = dispatch_get_property(&self_, "Path")?.as_bstr()?;
 
     Some((hwnd, path))
-}
-
-/// 读一个 IDispatch 属性（无参），返回 `VARIANT`。
-///
-/// # SAFETY 约定
-///
-/// 返回的 `VARIANT` 可能持有 `IDispatch`/`BSTR` 引用，调用方负责在使用后
-/// 释放。这里**不**自动 `VariantClear` —— 因为调用方要取出里面的指针继续
-/// 走下一环，提前释放会让指针悬空。
-///
-/// 属性不存在或调用失败返回 `None`。
-#[cfg(windows)]
-fn disp_get(
-    disp: &windows::Win32::System::Com::IDispatch,
-    name: &str,
-) -> Option<windows::Win32::System::Variant::VARIANT> {
-    use windows::core::PCWSTR;
-    use windows::Win32::System::Com::{DISPATCH_PROPERTYGET, DISPPARAMS};
-    use windows::Win32::System::Variant::VARIANT;
-
-    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-    let mut dispid = 0i32;
-    // SAFETY: wide 以 NUL 结尾且在本调用期间存活；dispid 是本地变量。
-    unsafe {
-        disp.GetIDsOfNames(
-            &windows::core::GUID::default(),
-            &PCWSTR(wide.as_ptr()),
-            1,
-            windows::Win32::Globalization::GetUserDefaultUILanguage() as u32,
-            &mut dispid,
-        )
-        .ok()?;
-    }
-
-    let mut result = VARIANT::default();
-    let params = DISPPARAMS::default();
-    // SAFETY: dispid 来自 GetIDsOfNames；result/params 都是本地变量。
-    unsafe {
-        disp.Invoke(
-            dispid,
-            &windows::core::GUID::default(),
-            windows::Win32::Globalization::GetUserDefaultUILanguage() as u32,
-            DISPATCH_PROPERTYGET,
-            &params,
-            Some(&mut result),
-            None,
-            None,
-        )
-        .ok()?;
-    }
-    Some(result)
 }
 
 /// 非 Windows 构建：没有资源管理器。

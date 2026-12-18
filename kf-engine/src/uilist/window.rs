@@ -17,16 +17,16 @@
 
 use std::sync::Mutex;
 
+use kf_win::api::{
+    BeginPaint, CreateRoundRectRgn, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, EndPaint, GetClientRect, GetCursorPos, GetMonitorInfoW, InvalidateRect,
+    MonitorFromPoint, PeekMessageW, RegisterClassW, SetLayeredWindowAttributes, SetWindowPos,
+    SetWindowRgn, ShowWindow, TranslateMessage, UpdateWindow,
+};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::UpdateWindow;
-use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateRoundRectRgn, EndPaint, GetMonitorInfoW, InvalidateRect, MonitorFromPoint,
-    SetWindowRgn, MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT,
-};
+use windows::Win32::Graphics::Gdi::{MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetClientRect, PeekMessageW,
-    RegisterClassW, SetLayeredWindowAttributes, SetWindowPos, ShowWindow, TranslateMessage,
     CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, LWA_ALPHA, MSG, PM_REMOVE, SWP_NOACTIVATE,
     SW_SHOWNOACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
     WM_MOUSEWHEEL, WM_PAINT, WM_SYSKEYDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
@@ -129,9 +129,7 @@ impl ListWindow {
                 lpszClassName: PCWSTR(name.as_ptr()),
                 ..Default::default()
             };
-            unsafe {
-                let _ = RegisterClassW(&wc);
-            }
+            let _ = RegisterClassW(&wc);
         });
     }
 
@@ -166,16 +164,14 @@ impl ListWindow {
     /// 返回实际使用的 (x, y)。
     fn place_near(anchor: (i32, i32), w: i32, h: i32) -> (i32, i32) {
         let mut pt = POINT::default();
-        unsafe {
-            let _ = windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt);
-        }
+        let _ = GetCursorPos(&mut pt);
         let _ = anchor;
-        let mon = unsafe { MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST) };
+        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
             cbSize: std::mem::size_of::<MONITORINFO>() as u32,
             ..Default::default()
         };
-        let ok = unsafe { GetMonitorInfoW(mon, &mut mi) }.as_bool();
+        let ok = GetMonitorInfoW(mon, &mut mi).as_bool();
         let (l, t, r, b) = if ok {
             (
                 mi.rcWork.left,
@@ -219,7 +215,7 @@ impl ListWindow {
             .chain(std::iter::once(0))
             .collect();
         let ex_style = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let hwnd = self.hwnd.unwrap_or_else(|| unsafe {
+        let hwnd = self.hwnd.unwrap_or_else(|| {
             CreateWindowExW(
                 ex_style,
                 PCWSTR(name.as_ptr()),
@@ -234,7 +230,7 @@ impl ListWindow {
                 None,
                 None,
             )
-            .unwrap_or(HWND(std::ptr::null_mut()))
+            .unwrap_or_default()
         });
         if hwnd.0.is_null() {
             return None;
@@ -263,7 +259,7 @@ impl ListWindow {
         // 每次显示都重置空闲计时 —— 否则第二次打开会继承上一次的时间戳而立刻超时。
         reset_activity();
 
-        unsafe {
+        {
             let rgn = CreateRoundRectRgn(0, 0, theme::WIN_W + 1, h + 1, 16, 16);
             let _ = SetWindowRgn(hwnd, Some(rgn), true);
             let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
@@ -302,7 +298,7 @@ impl ListWindow {
             return false;
         }
 
-        unsafe {
+        {
             let mut rc = RECT::default();
             let _ = GetClientRect(hwnd, &mut rc);
             let (mut x, mut y, w) = (0, 0, rc.right);
@@ -462,9 +458,7 @@ impl ListWindow {
                 st.scroll = (st.scroll - dy).clamp(0, max);
             });
             if let Some(h) = hwnd {
-                unsafe {
-                    let _ = InvalidateRect(Some(h), None, false);
-                }
+                let _ = InvalidateRect(Some(h), None, false);
             }
         }
 
@@ -480,9 +474,7 @@ impl ListWindow {
         // 先卸钩子：窗口还没消失时钩子继续吞键会「吃掉」用户的正常输入
         self.hook = None;
         if let Some(hwnd) = self.hwnd {
-            unsafe {
-                let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
-            }
+            let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
         }
         if let Ok(mut g) = STATE.lock() {
             *g = None;
@@ -492,9 +484,7 @@ impl ListWindow {
     /// 销毁窗口（进程退出前调用）。
     pub fn destroy(&mut self) {
         if let Some(hwnd) = self.hwnd.take() {
-            unsafe {
-                let _ = DestroyWindow(hwnd);
-            }
+            let _ = DestroyWindow(hwnd);
         }
         if let Ok(mut g) = STATE.lock() {
             *g = None;
@@ -605,12 +595,10 @@ fn shown_too_long() -> bool {
 }
 
 fn pump_messages() {
-    unsafe {
-        let mut msg = MSG::default();
-        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+    let mut msg = MSG::default();
+    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
 }
 
@@ -801,7 +789,7 @@ enum Hit {
     None,
 }
 
-unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_PAINT => {
             let mut ps = PAINTSTRUCT::default();

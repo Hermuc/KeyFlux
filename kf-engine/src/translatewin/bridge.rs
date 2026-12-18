@@ -23,8 +23,9 @@ use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
+use kf_win::api::PostMessageW;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::WM_APP;
 
 /// 译文回填完成：窗口线程收到后从 pending 槽取结果。
 ///
@@ -139,7 +140,7 @@ pub fn deliver(id: u64, result: Result<String, String>) -> bool {
         return true;
     }
     let target = HWND(h.hwnd as *mut std::ffi::c_void);
-    let _ = unsafe { PostMessageW(Some(target), WM_RETRANSLATED, WPARAM(0), LPARAM(0)) };
+    let _ = PostMessageW(Some(target), WM_RETRANSLATED, WPARAM(0), LPARAM(0));
     true
 }
 

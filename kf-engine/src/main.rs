@@ -152,19 +152,20 @@ static LAST_HOLD_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 mod win_impl {
     use super::*;
+    use kf_win::api::{
+        hook_key, hook_mouse, CallNextHookEx, DispatchMessageW, GetModuleHandleW, GetTickCount64,
+        PeekMessageW, SetConsoleCtrlHandler, SetWindowsHookExW, TranslateMessage,
+        UnhookWindowsHookEx,
+    };
     use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
-    use windows::Win32::System::Console::{SetConsoleCtrlHandler, CTRL_C_EVENT};
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::System::SystemInformation::GetTickCount64;
+    use windows::Win32::System::Console::CTRL_C_EVENT;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        CallNextHookEx, DispatchMessageW, PeekMessageW, SetWindowsHookExW, TranslateMessage,
-        UnhookWindowsHookEx, HHOOK, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, PM_REMOVE,
-        WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
-        WM_XBUTTONDOWN,
+        HHOOK, MSG, PM_REMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
+        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
+        WM_SYSKEYUP, WM_XBUTTONDOWN,
     };
 
     /// 🔴 拦截判定器。钩子回调里同步访问，所以必须是全局的。
@@ -172,10 +173,35 @@ mod win_impl {
     /// 为什么不用 channel：拦截决定必须**当场**做出（返回 1 还是 CallNextHookEx），
     /// 不能「先放行、事后再补」。
     ///
-    /// 为什么不用 Mutex：低级钩子回调里加锁 = 可能卡死全系统键盘。
-    /// 这里改用「回调线程独占」的约定：GATE 只被钩子回调线程访问。
-    /// 主线程只读 `GATE_ACTIVE` 这个原子量。
-    static mut GATE: Option<Gate> = None;
+    /// 以前这里是 `static mut Option<Gate>`，主线程与钩子线程并发访问是未定义行为。
+    /// 现在收进 [`GateCell`]（`Mutex<Option<Gate>>`）：锁只在内存状态更新期间短暂持有
+    /// （`note_down`/`decide`/`on_tick`/`note_up`），窗口操作、日志与 COM 调用都在锁外。
+    static GATE: GateCell = GateCell::new();
+
+    /// 跨线程 GATE 句柄。
+    ///
+    /// - 钩子回调 `kb_proc` / `ms_proc`：只在访问 `Gate` 状态时短持锁。
+    /// - 钩子线程 1ms 循环：`gate_on_tick()` 锁内推进。
+    /// - 主线程：`gate_exit_mode` / `gate_depth` / `gate_current_mode_index`
+    ///   同样通过这把锁同步访问，不再有数据竞争，也无需延迟快照。
+    struct GateCell {
+        cell: std::sync::Mutex<Option<Gate>>,
+    }
+
+    impl GateCell {
+        const fn new() -> Self {
+            Self {
+                cell: std::sync::Mutex::new(None),
+            }
+        }
+
+        /// 锁内访问 GATE。`f` 返回前必须退出锁；不要在 `f` 里再调用本模块的
+        /// `with`（Mutex 不可重入）。
+        fn with<R>(&self, f: impl FnOnce(&mut Gate) -> R) -> Option<R> {
+            let mut guard = self.cell.lock().unwrap_or_else(|e| e.into_inner());
+            guard.as_mut().map(f)
+        }
+    }
 
     /// 每个虚拟键码当前是否按着（256 个 vk / 64 = 4 个 u64）。
     ///
@@ -210,46 +236,6 @@ mod win_impl {
         AtomicU64::new(0),
         AtomicU64::new(0),
     ];
-
-    /// 安装钩子的线程 ID。
-    ///
-    /// # 为什么需要它
-    ///
-    /// `WH_KEYBOARD_LL` 的回调在**安装钩子的线程**上执行（该线程必须有
-    /// 消息泵，`pump_once` 就是）。`GATE` 的独占约定依赖这一点。
-    ///
-    /// 热重载要在运行期替换 `GATE` —— 那会与回调线程并发访问同一个
-    /// `static mut`。如果两者真的同线程，替换是安全的（主循环与回调
-    /// 不会同时跑）；如果不是，就是数据竞争。
-    ///
-    /// 🔴 所以替换前比对线程 ID：不一致就**拒绝重载**。
-    ///    宁可不能热重载，也不能 UB。
-    static HOOK_THREAD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
-
-    /// 记录当前线程为钩子线程（安装钩子时调用）。
-    pub fn record_hook_thread() {
-        use windows::Win32::System::Threading::GetCurrentThreadId;
-        // SAFETY: GetCurrentThreadId 无参数、无副作用。
-        let tid = unsafe { GetCurrentThreadId() };
-        HOOK_THREAD.store(tid, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    /// 注意：当前生产路径不调用它 —— AHK 行为改为重启后，不再需要检查钩子线程。
-    /// 保留是为了将来的热重载需求。
-    #[allow(dead_code)]
-    /// 当前线程是否就是钩子线程。
-    ///
-    /// 用于热重载的安全断言：只有同线程才能安全替换 `GATE`。
-    pub fn on_hook_thread() -> bool {
-        use windows::Win32::System::Threading::GetCurrentThreadId;
-        let recorded = HOOK_THREAD.load(std::sync::atomic::Ordering::SeqCst);
-        if recorded == 0 {
-            // 还没装钩子 —— 没有并发访问，安全。
-            return true;
-        }
-        // SAFETY: GetCurrentThreadId 无参数、无副作用。
-        unsafe { GetCurrentThreadId() == recorded }
-    }
 
     /// 是否启用拦截。默认 **false** —— 阶段 3 的门禁。
     ///
@@ -321,7 +307,7 @@ mod win_impl {
     pub static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
     /// Ctrl+C 处理器：只置标志，不做清理（清理在主循环退出后做）。
-    unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> windows::core::BOOL {
+    extern "system" fn ctrl_handler(_ctrl_type: u32) -> windows::core::BOOL {
         use std::sync::atomic::Ordering;
         RUNNING.store(false, Ordering::SeqCst);
         let _ = CTRL_C_EVENT; // 保留常量导入，说明只处理 Ctrl+C 语义
@@ -330,9 +316,7 @@ mod win_impl {
 
     /// 注册 Ctrl+C 处理器。
     pub fn install_ctrl_handler() {
-        unsafe {
-            let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
-        }
+        let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
     }
 
     /// 是否仍在运行。
@@ -345,534 +329,532 @@ mod win_impl {
     /// 🔴 三条铁律：
     ///   1. **绝不阻塞** —— 只做一次 channel send（unbounded/无锁）
     ///   2. **绝不吞键** —— 无条件 `CallNextHookEx`
-    ///   3. **绝不 panic** —— 任何 `unsafe` 读取都在 ncode>=0 守卫内
-    unsafe extern "system" fn kb_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        unsafe {
-            if ncode >= 0 {
-                // 🔴 回环防护：Rust 的 SendInput 不会卸载钩子，我们自己发出的键
-                //    会被这里收到。不拦就会「注入 → 判定 → 再注入」无限循环。
-                if super::winexec::is_injecting() {
-                    return CallNextHookEx(None, ncode, wparam, lparam);
-                }
-                let data = &*(lparam.0 as *const KBDLLHOOKSTRUCT);
-                // 🔴 第二道回环防护：`keybd_event` 异步入队，`InjectGuard` 早在本
-                //    函数之前就 Drop 了。补发的键到这里时 `is_injecting()` 已是 false，
-                //    单靠上面那道拦不住 ⇒ 补发的 f 被当成真实按键 ⇒ 再走 delay
-                //    ⇒ 再补发 ⇒ 用户看到「有时卡有时不卡」。
+    ///   3. **绝不 panic** —— 任何钩子数据读取都在 ncode>=0 守卫内
+    extern "system" fn kb_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if ncode >= 0 {
+            // 🔴 回环防护：Rust 的 SendInput 不会卸载钩子，我们自己发出的键
+            //    会被这里收到。不拦就会「注入 → 判定 → 再注入」无限循环。
+            if super::winexec::is_injecting() {
+                return CallNextHookEx(None, ncode, wparam, lparam);
+            }
+            let data = hook_key(lparam);
+            // 🔴 第二道回环防护：`keybd_event` 异步入队，`InjectGuard` 早在本
+            //    函数之前就 Drop 了。补发的键到这里时 `is_injecting()` 已是 false，
+            //    单靠上面那道拦不住 ⇒ 补发的 f 被当成真实按键 ⇒ 再走 delay
+            //    ⇒ 再补发 ⇒ 用户看到「有时卡有时不卡」。
+            //
+            //    判据是「同 vk + 50ms 窗口」，见 `note_injected` 的文档。
+            if super::winexec::take_if_injected(data.vk_code as u16) {
+                return CallNextHookEx(None, ncode, wparam, lparam);
+            }
+            let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let is_up = matches!(wparam.0 as u32, WM_KEYUP | WM_SYSKEYUP);
+            if down || is_up {
+                let vk = data.vk_code as u16;
+                let at = data.time as u64;
+                // 🔴 维护按键状态位图：这是 `is_key_down` 的唯一数据源。
+                //    钩子回调一定收到每个键的 Down/Up，比系统查询可靠 ——
+                //    见 `is_key_down` 的文档（`GetAsyncKeyState` 实测恒为 false）。
+                set_key_down(vk, down);
+
+                // ── 预览窗按键转发（2026-12-06）
                 //
-                //    判据是「同 vk + 50ms 窗口」，见 `note_injected` 的文档。
-                if super::winexec::take_if_injected(data.vkCode as u16) {
-                    return CallNextHookEx(None, ncode, wparam, lparam);
+                // 预览窗是 WS_EX_NOACTIVATE，永远不是前台，它的 WM_KEYDOWN
+                // 永不触发（实测前台窗口 != 预览窗）。所以翻页键只能在这里接。
+                //
+                // 放在看门狗**之前**：PageUp/PageDown 与 Esc 无冲突，
+                // 而 Esc 不在这里消费（hook_key 对它返回 false）。
+                if super::previewwin::hook_key(vk, down) {
+                    return LRESULT(1); // 吞掉，不传给系统
                 }
-                let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-                let is_up = matches!(wparam.0 as u32, WM_KEYUP | WM_SYSKEYUP);
-                if down || is_up {
-                    let vk = data.vkCode as u16;
-                    let at = data.time as u64;
-                    // 🔴 维护按键状态位图：这是 `is_key_down` 的唯一数据源。
-                    //    钩子回调一定收到每个键的 Down/Up，比系统查询可靠 ——
-                    //    见 `is_key_down` 的文档（`GetAsyncKeyState` 实测恒为 false）。
-                    set_key_down(vk, down);
 
-                    // ── 预览窗按键转发（2026-12-06）
-                    //
-                    // 预览窗是 WS_EX_NOACTIVATE，永远不是前台，它的 WM_KEYDOWN
-                    // 永不触发（实测前台窗口 != 预览窗）。所以翻页键只能在这里接。
-                    //
-                    // 放在看门狗**之前**：PageUp/PageDown 与 Esc 无冲突，
-                    // 而 Esc 不在这里消费（hook_key 对它返回 false）。
-                    if super::previewwin::hook_key(vk, down) {
-                        return LRESULT(1); // 吞掉，不传给系统
-                    }
-
-                    // ── 看门狗：Esc 按住超过阈值 → 直接退出进程（系统自动卸载钩子）
-                    //
-                    // 🔴 这是「键盘被自己的钩子锁死」的唯一逃生通道。
-                    //    用 GetTickCount 而非 KBDLLHOOKSTRUCT.time：后者是事件时间戳，
-                    //    在长按重复时会被系统按重复间隔刷新，不能反映「按住多久」。
-                    if vk == 0x1B {
-                        if down {
-                            let now = GetTickCount64();
-                            let since = ESC_DOWN_SINCE.load(Ordering::Relaxed);
-                            if since == 0 {
-                                ESC_DOWN_SINCE.store(now, Ordering::Relaxed);
-                            } else if now.saturating_sub(since) >= PANIC_ESC_MS {
-                                // 逃生：立刻结束进程，钩子由系统回收
-                                std::process::exit(9);
-                            }
-                        } else {
-                            ESC_DOWN_SINCE.store(0, Ordering::Relaxed);
+                // ── 看门狗：Esc 按住超过阈值 → 直接退出进程（系统自动卸载钩子）
+                //
+                // 🔴 这是「键盘被自己的钩子锁死」的唯一逃生通道。
+                //    用 GetTickCount 而非 KBDLLHOOKSTRUCT.time：后者是事件时间戳，
+                //    在长按重复时会被系统按重复间隔刷新，不能反映「按住多久」。
+                if vk == 0x1B {
+                    if down {
+                        let now = GetTickCount64();
+                        let since = ESC_DOWN_SINCE.load(Ordering::Relaxed);
+                        if since == 0 {
+                            ESC_DOWN_SINCE.store(now, Ordering::Relaxed);
+                        } else if now.saturating_sub(since) >= PANIC_ESC_MS {
+                            // 逃生：立刻结束进程，钩子由系统回收
+                            std::process::exit(9);
                         }
+                    } else {
+                        ESC_DOWN_SINCE.store(0, Ordering::Relaxed);
                     }
+                }
 
-                    if let Some(tx) = TX.get() {
-                        // send 失败（主线程已退出）也无所谓，忽略即可
-                        let _ = tx.send(RawEvent {
-                            vk,
-                            down,
-                            time_ms: at,
-                        });
-                    }
+                if let Some(tx) = TX.get() {
+                    // send 失败（主线程已退出）也无所谓，忽略即可
+                    let _ = tx.send(RawEvent {
+                        vk,
+                        down,
+                        time_ms: at,
+                    });
+                }
 
-                    // ── 拦截判定（仅 --intercept 时）
-                    if INTERCEPT.load(Ordering::Relaxed) {
-                        if let Some(gate) =
-                            (&raw mut win_impl::GATE).as_mut().and_then(|g| g.as_mut())
-                        {
-                            let ev = if down {
-                                kf_core::hotkey::KeyEvent::Down { vk, at_ms: at }
-                            } else {
-                                kf_core::hotkey::KeyEvent::Up { vk, at_ms: at }
-                            };
-                            // ── 按键时长记账
-                            //
-                            // 🔴 在 decide 之前记按下：decide 可能返回 Swallow 提前
-                            //    返回，但按下时刻仍必须记下，否则 Up 时算不出时长。
-                            //
-                            //    顺序不能反 —— 先 decide 再 note_down 会让
-                            //    「吞掉的键」永远没有按下记录，BindWindow 就永远
-                            //    只走短按分支。
-                            if down {
-                                gate.note_down(vk, at);
+                // ── 拦截判定（仅 --intercept 时）
+                //
+                // 🔴 GATE 装在 `GateCell(Mutex<Option<Gate>>)` 里，但只在需要读写
+                //    Gate 状态时短暂持锁；窗口操作/日志/COM 调用都在锁外，避免拖慢
+                //    低级钩子回调。
+                if INTERCEPT.load(Ordering::Relaxed) && GATE.with(|_| ()).is_some() {
+                    {
+                        let ev = if down {
+                            kf_core::hotkey::KeyEvent::Down { vk, at_ms: at }
+                        } else {
+                            kf_core::hotkey::KeyEvent::Up { vk, at_ms: at }
+                        };
+                        // ── 按键时长记账
+                        //
+                        // 🔴 在 decide 之前记按下：decide 可能返回 Swallow 提前
+                        //    返回，但按下时刻仍必须记下，否则 Up 时算不出时长。
+                        //
+                        //    顺序不能反 —— 先 decide 再 note_down 会让
+                        //    「吞掉的键」永远没有按下记录，BindWindow 就永远
+                        //    只走短按分支。
+                        if down {
+                            let _ = GATE.with(|gate| gate.note_down(vk, at));
+                        }
+                        // 🔴 菜单激活期间：吞掉所有按键并投给菜单线程。
+                        //
+                        //    对应 AHK 的 `Suspend(true)` + `DisableHotkey(waitKey)`
+                        //    （`Menu.ahk:36-41`）。不拦的话用户按 `1` 会被主循环
+                        //    当成热键处理 —— 菜单永远收不到输入。
+                        //
+                        //    必须在 `decide` **之前**：decide 会把数字键判成
+                        //    「模式内未命中 ⇒ Pass」，那个键就漏进前台程序了。
+                        if MENU_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
+                            push_menu_key(vk, down);
+                            return LRESULT(1);
+                        }
+
+                        // 🔴 Everything 搜索模式下**放行物理键**。
+                        //
+                        //    AHK 版靠 `EverythingHost.UnlockForSearch(ih)` 让物理键
+                        //    透传到命令框（`EverythingSession.ahk:188`），框内文本是
+                        //    检索词唯一真源，引擎靠 WM_GETTEXT 轮询读回。
+                        //
+                        //    Rust 版若不在这里放行，钩子会把字符吞掉，命令框一个字符
+                        //    都收不到 —— 检索词永远是空的，搜索结果永远是空的。
+                        //
+                        //    只放行**字符键**：↑↓/回车/Esc 由搜索会话自己处理
+                        //    （`esearchcmd::handle_esearch_key`），它们不能落到命令框里，
+                        //    否则命令框会把它当输入。
+                        // 🔴 命令框会话期间必须独占输入（AHK 的 InputHook 效果）。
+                        //
+                        //    AHK 的 `EnterCapslockAbbr` 在 `InputHook.Wait()` 里阻塞，
+                        //    会话期间所有按键都由 InputHook 接走，绝不会触发模式子热键。
+                        //
+                        //    Rust 版只在 `ESEARCH_ACTIVE` 时放行字符 —— 普通 CapsLock
+                        //    缩写会话没有这层保护，按 `s` 会漏到 `gate.decide`，命中
+                        //    CapsLock 模式的 `*s` 子热键（`CenterAndResizeWindow`），
+                        //    浏览器窗口当场被缩小（用户实测 2026-11-29）。
+                        let abbr_box = abbrbox::ABBR.is_visible();
+                        // 🔴 命令框刚弹出时，**在钩子回调里**夺焦点（对齐 AHK）。
+                        //
+                        //    `CommandDisplay.ActivateCommandWindow` 跑在 AHK 的热键线程上 ——
+                        //    也就是钩子回调上下文。那一刻本进程刚收到用户按键，
+                        //    `SetForegroundWindow` 的前台锁**对我们是豁免的**。
+                        //
+                        //    之前在**主循环**里做同样的调用：主循环晚了几毫秒、也没有输入事件，
+                        //    前台锁不豁免 ⇒ `SetForegroundWindow` 静默失败，
+                        //    焦点留在用户原来的输入框 ⇒ 命令框和它同时收字符（用户实测复发）。
+                        //
+                        //    另外主循环里每次重试要阻塞最多 180ms，40 次就是 7 秒 ——
+                        //    会把整个主循环拖死，所以那版也撑不住。
+                        if abbrbox::ABBR.needs_focus() && abbrbox::ABBR.is_visible() {
+                            const MAX_FOCUS_TRIES: u32 = 6;
+                            let n = abbrbox::ABBR.next_focus_try();
+                            match commandbox::find_command_box() {
+                                Some(hwnd) => {
+                                    if commandbox::bring_to_foreground(hwnd) {
+                                        abbrbox::ABBR.clear_focus();
+                                        kf_log::try_log_lazy!(
+                                            kf_log::Level::Info,
+                                            module_path!(),
+                                            "    [focus] 钩子内第 {n} 次成功"
+                                        );
+                                    } else if n >= MAX_FOCUS_TRIES {
+                                        abbrbox::ABBR.clear_focus();
+                                        kf_log::try_log_lazy!(
+                                            kf_log::Level::Info,
+                                            module_path!(),
+                                            "    [focus] 钩子内第 {n} 次失败，放弃"
+                                        );
+                                    }
+                                }
+                                None => {
+                                    if n >= MAX_FOCUS_TRIES {
+                                        abbrbox::ABBR.clear_focus();
+                                        kf_log::try_log_lazy!(
+                                            kf_log::Level::Info,
+                                            module_path!(),
+                                            "    [focus] 钩子内 {n} 次找不到窗口"
+                                        );
+                                    }
+                                }
                             }
-                            // 🔴 菜单激活期间：吞掉所有按键并投给菜单线程。
+                        }
+
+                        if esearchcmd::ESEARCH_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+                            || abbr_box
+                        {
+                            // 🔴 抢前台必须在**放行之前**做，且必须在钩子回调里。
                             //
-                            //    对应 AHK 的 `Suspend(true)` + `DisableHotkey(waitKey)`
-                            //    （`Menu.ahk:36-41`）。不拦的话用户按 `1` 会被主循环
-                            //    当成热键处理 —— 菜单永远收不到输入。
+                            //    两个理由叠在一起：
+                            //      1. `SetForegroundWindow` 有前台锁 —— 只有**当前前台进程**调用
+                            //         才生效。钩子回调正是那个时刻（刚收到用户按键）；主循环晚
+                            //         了几毫秒，锁已失效，调用静默失败。
+                            //      2. 字符键下面会 `return CallNextHookEx` **立即放行** ——
+                            //         抢前台若写在那之后，字符键永远走不到。
                             //
-                            //    必须在 `decide` **之前**：decide 会把数字键判成
-                            //    「模式内未命中 ⇒ Pass」，那个键就漏进前台程序了。
-                            if MENU_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
-                                push_menu_key(vk, down);
+                            //    实测证据：命令框 `IsWindowVisible=True` 但没有焦点，放行的字符
+                            //    落到了别的前台窗口。AHK 版也在钩子里调 `SetForegroundWindow`
+                            //    （`EverythingHost.ahk:448-451`）。
+                            //
+                            //    只做一次：`swap(false)` 语义保证。
+                            if esearchcmd::ESEARCH_NEEDS_FOCUS
+                                .swap(false, std::sync::atomic::Ordering::SeqCst)
+                            {
+                                // 🔴 抢前台必须由**引擎**做，不能让命令框自己做。
+                                //
+                                //    `SetForegroundWindow` 的前台锁只豁免「持有最近输入事件的进程」
+                                //    = 引擎（它的钩子刚收到按键）。命令框进程从未收到输入，它自己调
+                                //    必然被拒 —— 这与同步/异步无关，是**调用者用错了进程**。
+                                //    AHK 版的注释记录了这次真机实测（`EverythingHost.ahk:440-445`）。
+                                //
+                                //    顺序：先让命令框进搜索模式（摘 NOACTIVATE），
+                                //    再由引擎抢前台 + 回读确认。
+                                let r1 = crate::commandbox::activate_search_sync();
+                                kf_log::try_log_lazy!(
+                                    kf_log::Level::Info,
+                                    module_path!(),
+                                    "    [focus] 0x404 同步 -> {r1:?}"
+                                );
+                                match crate::commandbox::find_command_box() {
+                                    Some(box_hwnd) => {
+                                        let ok = crate::commandbox::bring_to_foreground(box_hwnd);
+                                        kf_log::try_log_lazy!(
+                                            kf_log::Level::Info,
+                                            module_path!(),
+                                            "    [focus] bring_to_foreground -> {ok}"
+                                        );
+                                        if !ok {
+                                            // 诊断：谁还在前台 —— 据此判断是前台锁、窗口站隔离，还是别的。
+                                            if let Some(fg) = crate::commandbox::foreground_hwnd() {
+                                                kf_log::try_log_lazy!(
+                                                    kf_log::Level::Info,
+                                                    module_path!(),
+                                                    "    [focus] 前台仍是 hwnd={fg:#x}"
+                                                );
+                                            }
+                                            // 🔴 失败要**重新置位**，下一次按键再试（2026-12-12 修）。
+                                            //
+                                            // 前台锁的授予是概率性的：日志实测 228 成功 / 40 失败。
+                                            // 原来这个标志是**一次性**的（swap 消费掉就没了），
+                                            // 抢失败后引擎再也不重试 —— 命令框始终没焦点，
+                                            // 放行的字符全落到别的前台窗口，用户看到的就是
+                                            // 「搜索模式无法输入」。
+                                            //
+                                            // 曾被掩盖：旧代码在 seed_from_selection() 结尾
+                                            // 还会调一次 activate_search_sync()，等于给了第二次机会。
+                                            // 2026-12-12 移除自动取词时一并删掉，这个缺口才暴露。
+                                            esearchcmd::ESEARCH_NEEDS_FOCUS
+                                                .store(true, std::sync::atomic::Ordering::SeqCst);
+                                        }
+                                    }
+                                    None => kf_log::try_log_lazy!(
+                                        kf_log::Level::Info,
+                                        module_path!(),
+                                        "    [focus] find_command_box -> None"
+                                    ),
+                                }
+                            }
+                            // 🔴 只放行**会产生字符**的键（字母/数字/符号/空格）。
+                            //
+                            //    不能用「排除几个导航键」的黑名单写法 —— Round 93 就是这么写的，
+                            //    is_nav 漏了 CapsLock，结果**搜索模式下按 CapsLock 关不掉命令框**
+                            //    （用户实际踩到）。黑名单天然会漏，白名单才是对的。
+                            //
+                            //    交给引擎的键：
+                            //      · CapsLock —— 再次按下 = 关闭命令框（ABBR_BOX_VISIBLE 分支）
+                            //      · Esc / 回车 / ↑↓ / 退格 —— 搜索会话自己处理（esearchcmd::handle_esearch_key）
+                            //      · 修饰键 / F 键 / 其它 —— 引擎原有语义
+                            // 🔴 **只有搜索模式**放行字符键。
+                            //
+                            //    搜索需要物理键真正进命令框（IME 原生组合、中文上屏），所以放行。
+                            //    缩写会话相反：`Deliver` 形态下必须**吞掉**字符键、靠引擎投递 DOM_CHAR 显示，
+                            //    否则物理键会打进用户原来的输入框（2026-11-29 实测：两个窗口同时输入）。
+                            //
+                            //    ⚠️ 这个 `return` 必须在 `if abbr_box` 分支**外面**且**限定搜索模式** ——
+                            //    写成无条件放行就会让上面的吞键逻辑永远执行不到。
+                            if esearchcmd::ESEARCH_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
+                                && keychar::vk_to_char(vk).is_some()
+                            {
+                                return CallNextHookEx(None, ncode, wparam, lparam);
+                            }
+
+                            // 🔴 Esc 关闭命令框（AHK 的 `{Esc}` EndKey 语义）。
+                            //
+                            //    Esc 不产生字符（`vk_to_char` 返回 None），走不到上面的放行，
+                            //    必须单独处理；否则它会落到 `gate.decide` 被当成普通键吞掉，
+                            //    命令框永远关不上（用户实测 2026-11-29「按 esc 无法关闭」）。
+                            if abbr_box && down && vk == 0x1B {
+                                abbrbox::ABBR.mark_hidden();
+                                abbrbox::ABBR.clear_focus();
+                                abbrbox::ABBR.request_cancel();
                                 return LRESULT(1);
                             }
 
-                            // 🔴 Everything 搜索模式下**放行物理键**。
+                            // 🔴 会话期间其余按键一律放行，**绝不进 `gate.decide`**。
                             //
-                            //    AHK 版靠 `EverythingHost.UnlockForSearch(ih)` 让物理键
-                            //    透传到命令框（`EverythingSession.ahk:188`），框内文本是
-                            //    检索词唯一真源，引擎靠 WM_GETTEXT 轮询读回。
-                            //
-                            //    Rust 版若不在这里放行，钩子会把字符吞掉，命令框一个字符
-                            //    都收不到 —— 检索词永远是空的，搜索结果永远是空的。
-                            //
-                            //    只放行**字符键**：↑↓/回车/Esc 由搜索会话自己处理
-                            //    （`esearchcmd::handle_esearch_key`），它们不能落到命令框里，
-                            //    否则命令框会把它当输入。
-                            // 🔴 命令框会话期间必须独占输入（AHK 的 InputHook 效果）。
-                            //
-                            //    AHK 的 `EnterCapslockAbbr` 在 `InputHook.Wait()` 里阻塞，
-                            //    会话期间所有按键都由 InputHook 接走，绝不会触发模式子热键。
-                            //
-                            //    Rust 版只在 `ESEARCH_ACTIVE` 时放行字符 —— 普通 CapsLock
-                            //    缩写会话没有这层保护，按 `s` 会漏到 `gate.decide`，命中
-                            //    CapsLock 模式的 `*s` 子热键（`CenterAndResizeWindow`），
-                            //    浏览器窗口当场被缩小（用户实测 2026-11-29）。
-                            let abbr_box = abbrbox::ABBR.is_visible();
-                            // 🔴 命令框刚弹出时，**在钩子回调里**夺焦点（对齐 AHK）。
-                            //
-                            //    `CommandDisplay.ActivateCommandWindow` 跑在 AHK 的热键线程上 ——
-                            //    也就是钩子回调上下文。那一刻本进程刚收到用户按键，
-                            //    `SetForegroundWindow` 的前台锁**对我们是豁免的**。
-                            //
-                            //    之前在**主循环**里做同样的调用：主循环晚了几毫秒、也没有输入事件，
-                            //    前台锁不豁免 ⇒ `SetForegroundWindow` 静默失败，
-                            //    焦点留在用户原来的输入框 ⇒ 命令框和它同时收字符（用户实测复发）。
-                            //
-                            //    另外主循环里每次重试要阻塞最多 180ms，40 次就是 7 秒 ——
-                            //    会把整个主循环拖死，所以那版也撑不住。
-                            if abbrbox::ABBR.needs_focus() && abbrbox::ABBR.is_visible() {
-                                const MAX_FOCUS_TRIES: u32 = 6;
-                                let n = abbrbox::ABBR.next_focus_try();
-                                match commandbox::find_command_box() {
-                                    Some(hwnd) => {
-                                        if commandbox::bring_to_foreground(hwnd) {
-                                            abbrbox::ABBR.clear_focus();
-                                            kf_log::try_log_lazy!(
-                                                kf_log::Level::Info,
-                                                module_path!(),
-                                                "    [focus] 钩子内第 {n} 次成功"
-                                            );
-                                        } else if n >= MAX_FOCUS_TRIES {
-                                            abbrbox::ABBR.clear_focus();
-                                            kf_log::try_log_lazy!(
-                                                kf_log::Level::Info,
-                                                module_path!(),
-                                                "    [focus] 钩子内第 {n} 次失败，放弃"
-                                            );
-                                        }
-                                    }
-                                    None => {
-                                        if n >= MAX_FOCUS_TRIES {
-                                            abbrbox::ABBR.clear_focus();
-                                            kf_log::try_log_lazy!(
-                                                kf_log::Level::Info,
-                                                module_path!(),
-                                                "    [focus] 钩子内 {n} 次找不到窗口"
-                                            );
-                                        }
-                                    }
-                                }
-                            }
-
-                            if esearchcmd::ESEARCH_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
-                                || abbr_box
-                            {
-                                // 🔴 抢前台必须在**放行之前**做，且必须在钩子回调里。
+                            //    AHK 的 InputHook 独占输入，模式子热键在会话期间根本不可达。
+                            //    这里若继续往下走，`*s`/`*q`/`*x` 这些子热键会在用户打字时
+                            //    执行窗口动作 —— 正是用户实测的「输入 s 浏览器窗口变小」。
+                            if abbr_box {
+                                // 🔴 `Deliver` 形态：字符键必须**吞掉**。
                                 //
-                                //    两个理由叠在一起：
-                                //      1. `SetForegroundWindow` 有前台锁 —— 只有**当前前台进程**调用
-                                //         才生效。钩子回调正是那个时刻（刚收到用户按键）；主循环晚
-                                //         了几毫秒，锁已失效，调用静默失败。
-                                //      2. 字符键下面会 `return CallNextHookEx` **立即放行** ——
-                                //         抢前台若写在那之后，字符键永远走不到。
+                                //    AHK `CommandImeGuard` 在非搜索会话把 `SuppressKeycap` 置 false，
+                                //    即「历史形态 = 吞键 + 投递」：InputHook("") 吞掉文本键，
+                                //    显示完全由引擎 `EchoChar` 投递 `WM_CHAR` 承担。
                                 //
-                                //    实测证据：命令框 `IsWindowVisible=True` 但没有焦点，放行的字符
-                                //    落到了别的前台窗口。AHK 版也在钩子里调 `SetForegroundWindow`
-                                //    （`EverythingHost.ahk:448-451`）。
+                                //    这里若照旧放行，物理键会打进用户**原来的输入框**，
+                                //    而引擎同时又往命令框投一份 ⇒ 两个窗口同时在输入。
                                 //
-                                //    只做一次：`swap(false)` 语义保证。
-                                if esearchcmd::ESEARCH_NEEDS_FOCUS
-                                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                                //    注意 `raw` 事件在上面已经 `tx.send` 过了 —— 吞键不影响主循环收到它，
+                                //    所以投递链路照常工作。
+                                if abbrbox::ABBR.echo_deliver() && keychar::vk_to_char(vk).is_some()
                                 {
-                                    // 🔴 抢前台必须由**引擎**做，不能让命令框自己做。
-                                    //
-                                    //    `SetForegroundWindow` 的前台锁只豁免「持有最近输入事件的进程」
-                                    //    = 引擎（它的钩子刚收到按键）。命令框进程从未收到输入，它自己调
-                                    //    必然被拒 —— 这与同步/异步无关，是**调用者用错了进程**。
-                                    //    AHK 版的注释记录了这次真机实测（`EverythingHost.ahk:440-445`）。
-                                    //
-                                    //    顺序：先让命令框进搜索模式（摘 NOACTIVATE），
-                                    //    再由引擎抢前台 + 回读确认。
-                                    let r1 = crate::commandbox::activate_search_sync();
-                                    kf_log::try_log_lazy!(
-                                        kf_log::Level::Info,
-                                        module_path!(),
-                                        "    [focus] 0x404 同步 -> {r1:?}"
-                                    );
-                                    match crate::commandbox::find_command_box() {
-                                        Some(box_hwnd) => {
-                                            let ok =
-                                                crate::commandbox::bring_to_foreground(box_hwnd);
-                                            kf_log::try_log_lazy!(
-                                                kf_log::Level::Info,
-                                                module_path!(),
-                                                "    [focus] bring_to_foreground -> {ok}"
-                                            );
-                                            if !ok {
-                                                // 诊断：谁还在前台 —— 据此判断是前台锁、窗口站隔离，还是别的。
-                                                if let Some(fg) =
-                                                    crate::commandbox::foreground_hwnd()
-                                                {
-                                                    kf_log::try_log_lazy!(
-                                                        kf_log::Level::Info,
-                                                        module_path!(),
-                                                        "    [focus] 前台仍是 hwnd={fg:#x}"
-                                                    );
-                                                }
-                                                // 🔴 失败要**重新置位**，下一次按键再试（2026-12-12 修）。
-                                                //
-                                                // 前台锁的授予是概率性的：日志实测 228 成功 / 40 失败。
-                                                // 原来这个标志是**一次性**的（swap 消费掉就没了），
-                                                // 抢失败后引擎再也不重试 —— 命令框始终没焦点，
-                                                // 放行的字符全落到别的前台窗口，用户看到的就是
-                                                // 「搜索模式无法输入」。
-                                                //
-                                                // 曾被掩盖：旧代码在 seed_from_selection() 结尾
-                                                // 还会调一次 activate_search_sync()，等于给了第二次机会。
-                                                // 2026-12-12 移除自动取词时一并删掉，这个缺口才暴露。
-                                                esearchcmd::ESEARCH_NEEDS_FOCUS.store(
-                                                    true,
-                                                    std::sync::atomic::Ordering::SeqCst,
-                                                );
-                                            }
-                                        }
-                                        None => kf_log::try_log_lazy!(
-                                            kf_log::Level::Info,
-                                            module_path!(),
-                                            "    [focus] find_command_box -> None"
-                                        ),
-                                    }
-                                }
-                                // 🔴 只放行**会产生字符**的键（字母/数字/符号/空格）。
-                                //
-                                //    不能用「排除几个导航键」的黑名单写法 —— Round 93 就是这么写的，
-                                //    is_nav 漏了 CapsLock，结果**搜索模式下按 CapsLock 关不掉命令框**
-                                //    （用户实际踩到）。黑名单天然会漏，白名单才是对的。
-                                //
-                                //    交给引擎的键：
-                                //      · CapsLock —— 再次按下 = 关闭命令框（ABBR_BOX_VISIBLE 分支）
-                                //      · Esc / 回车 / ↑↓ / 退格 —— 搜索会话自己处理（esearchcmd::handle_esearch_key）
-                                //      · 修饰键 / F 键 / 其它 —— 引擎原有语义
-                                // 🔴 **只有搜索模式**放行字符键。
-                                //
-                                //    搜索需要物理键真正进命令框（IME 原生组合、中文上屏），所以放行。
-                                //    缩写会话相反：`Deliver` 形态下必须**吞掉**字符键、靠引擎投递 DOM_CHAR 显示，
-                                //    否则物理键会打进用户原来的输入框（2026-11-29 实测：两个窗口同时输入）。
-                                //
-                                //    ⚠️ 这个 `return` 必须在 `if abbr_box` 分支**外面**且**限定搜索模式** ——
-                                //    写成无条件放行就会让上面的吞键逻辑永远执行不到。
-                                if esearchcmd::ESEARCH_ACTIVE
-                                    .load(std::sync::atomic::Ordering::SeqCst)
-                                    && keychar::vk_to_char(vk).is_some()
-                                {
-                                    return CallNextHookEx(None, ncode, wparam, lparam);
+                                    return LRESULT(1);
                                 }
 
-                                // 🔴 Esc 关闭命令框（AHK 的 `{Esc}` EndKey 语义）。
+                                // 🔴 CapsLock 再按 = 关闭命令框（AHK 的 `{CapsLock}` EndKey 语义）。
                                 //
-                                //    Esc 不产生字符（`vk_to_char` 返回 None），走不到上面的放行，
-                                //    必须单独处理；否则它会落到 `gate.decide` 被当成普通键吞掉，
-                                //    命令框永远关不上（用户实测 2026-11-29「按 esc 无法关闭」）。
-                                if abbr_box && down && vk == 0x1B {
+                                //    ⚠️ 必须放在下面的「全放行」**之前**：放行是把键还给前台，
+                                //    永远走不到后面的判定。上一版把特判写在 `gate.decide` 前面、
+                                //    却在全放行之后 —— CapsLock 被直接放行，用户实测「关不掉」。
+                                //
+                                //    吞掉这个键：CapsLock 若透传会切换大写状态，用户下次打字全是大写。
+                                if down && vk == 0x14 {
                                     abbrbox::ABBR.mark_hidden();
                                     abbrbox::ABBR.clear_focus();
                                     abbrbox::ABBR.request_cancel();
                                     return LRESULT(1);
                                 }
 
-                                // 🔴 会话期间其余按键一律放行，**绝不进 `gate.decide`**。
-                                //
-                                //    AHK 的 InputHook 独占输入，模式子热键在会话期间根本不可达。
-                                //    这里若继续往下走，`*s`/`*q`/`*x` 这些子热键会在用户打字时
-                                //    执行窗口动作 —— 正是用户实测的「输入 s 浏览器窗口变小」。
-                                if abbr_box {
-                                    // 🔴 `Deliver` 形态：字符键必须**吞掉**。
-                                    //
-                                    //    AHK `CommandImeGuard` 在非搜索会话把 `SuppressKeycap` 置 false，
-                                    //    即「历史形态 = 吞键 + 投递」：InputHook("") 吞掉文本键，
-                                    //    显示完全由引擎 `EchoChar` 投递 `WM_CHAR` 承担。
-                                    //
-                                    //    这里若照旧放行，物理键会打进用户**原来的输入框**，
-                                    //    而引擎同时又往命令框投一份 ⇒ 两个窗口同时在输入。
-                                    //
-                                    //    注意 `raw` 事件在上面已经 `tx.send` 过了 —— 吞键不影响主循环收到它，
-                                    //    所以投递链路照常工作。
-                                    if abbrbox::ABBR.echo_deliver()
-                                        && keychar::vk_to_char(vk).is_some()
-                                    {
-                                        return LRESULT(1);
-                                    }
-
-                                    // 🔴 CapsLock 再按 = 关闭命令框（AHK 的 `{CapsLock}` EndKey 语义）。
-                                    //
-                                    //    ⚠️ 必须放在下面的「全放行」**之前**：放行是把键还给前台，
-                                    //    永远走不到后面的判定。上一版把特判写在 `gate.decide` 前面、
-                                    //    却在全放行之后 —— CapsLock 被直接放行，用户实测「关不掉」。
-                                    //
-                                    //    吞掉这个键：CapsLock 若透传会切换大写状态，用户下次打字全是大写。
-                                    if down && vk == 0x14 {
-                                        abbrbox::ABBR.mark_hidden();
-                                        abbrbox::ABBR.clear_focus();
-                                        abbrbox::ABBR.request_cancel();
-                                        return LRESULT(1);
-                                    }
-
-                                    return CallNextHookEx(None, ncode, wparam, lparam);
-                                }
-                            }
-
-                            // 🔴 HK-07：带窗口守卫判定。
-                            //
-                            // 窗口信息由主循环每 250ms 采集一次写进 `hosts::CURRENT_WINDOW`，
-                            // 这里只做一次 RwLock 读 —— 钩子回调里不能现采集（4 次系统调用
-                            // 会逼近 LowLevelHooksTimeout，超时后系统卸载钩子）。
-                            //
-                            // 生产配置 248 条绑定里带守卫的是 0 条，所以这条读路径
-                            // 当前**根本不会执行**（`HotkeyGuard::allows` 在无守卫时直接返回）。
-                            let win = hosts::current_window();
-                            let d = gate.decide_with_window(ev, current_mods(), win.as_ref());
-
-                            // ── 推进 delay 窗口（**必须在 decide 之后**）
-                            //
-                            // # 为什么顺序不能反（2026-11-30 用户实测「误进 f 模式」）
-                            //
-                            // 这个键刚被 `decide` 处理完：若它是引导键且配了 delay，
-                            // `decide` 会把状态置成 `AwaitRelease{pending_until: now+100}`
-                            // 并吞掉这个键（不进模式）。
-                            //
-                            // 此时再调 `on_tick`：`now < pending_until`，什么也不做 —— 正确。
-                            //
-                            // 🔴 若反过来（先 tick 后 decide），后果是：
-                            //    `on_tick` 看到的是**上一个键**留下的 pending，
-                            //    一旦它已到期就 `EnterMode`；紧接着 `decide` 处理当前键时
-                            //    状态已是「在模式里」，于是这个普通字符被当成模式内按键。
-                            //    用户看到「正常打字时误进 f 模式」。
-                            //
-                            // 钩子侧推进的**唯一价值**是「按键密集时及时进模式」；
-                            // 用户松手不动的那种情况由钩子线程的 1ms 循环兜底（见下方 spawn）。
-                            let _ = gate.on_tick(win_impl::now_ms());
-                            // 🔴 音效/缩写会话排查用的判定诊断（`KF_DEBUG_DECIDE=1` 才生效）。
-                            //
-                            // 为什么需要：CapsLock 单击要产出 `CapsLock:singlePress` 才会
-                            // 触发 `EnterCapslockAbbr` → 打开命令框 → 有音效。这条链上任一环
-                            // 断掉，用户看到的现象都是「按 CapsLock 没声音」，而日志里
-                            // 只有「进入模式」—— 分不清是没判定、判错了、还是判对但没执行。
-                            //
-                            // 只打 Decision 的**变体名**（不含动作 id，避免字符串分配）：
-                            // 钩子回调里分配堆内存会推高耗时，逼近 LowLevelHooksTimeout。
-                            // 诊断开关：`KF_DEBUG_DECIDE=1` 时打印每次判定的结果。
-                            //
-                            // 留着不是偷懒 —— 钩子路径的问题（模式不退出、动作不触发）
-                            // 光看「进入模式」日志分不清是「没判定」还是「判错了」。
-                            // 这次就是靠它看出第二次按下被判成 EnterMode 而非 ExitMode。
-                            // 🔴 钩子回调里不打印、不读环境变量：
-                            //    `std::env::var` 取环境锁并分配内存，`println!` 同步写控制台，
-                            //    两者都会推高回调耗时。超过 LowLevelHooksTimeout 后系统跳过钩子，
-                            //    表现为「按键延迟几秒」。诊断开关已改到启动时读（DEBUG_DECIDE），
-                            //    判定结果交主循环输出（此处不留 println）。
-                            // 这里先把数据采集接通，动作层接线时直接用。
-                            //
-                            // 🔴 Up 事件本来就不吞键（decide 对 Up 返回 Pass），
-                            //    所以这段不影响任何现有拦截行为。
-                            if !down {
-                                if let Some(hold) = gate.note_up(vk, at) {
-                                    // 交给动作执行处：`BindWindow` 靠它区分短按/长按。
-                                    LAST_HOLD_MS.store(hold, Ordering::SeqCst);
-                                }
-                            }
-                            // ── HK-06：排除组里的窗口不响应任何热键
-                            //
-                            // 对应 AHK `KeymapManager.GlobalKeymap.DisabledAt`
-                            // （`KeyFlux.ahk:145` → `KeymapManager.ahk:27-32` →
-                            //  `conditionType 3` = `!WinActive(winTitle)`）。
-                            //
-                            // 生产配置的排除组是 `id == -1`（🚫 Exclude），内容是
-                            // 星露谷与符文工房两个游戏 —— 游戏里全局热键会干扰操作。
-                            //
-                            // 🔴 这里**没有免疫集合**，与挂起不同：挂起是用户主动按的、
-                            //    必须留一个键能恢复；排除是被动的窗口匹配，用户切走窗口
-                            //    就自动恢复，不需要逃生键。
-                            //
-                            // 🔴 必须在 `gate.decide` **之前**判定：`decide` 会推进
-                            //    leader 状态机与 delay 窗口，被排除时不该推进任何状态
-                            //    （否则用户从游戏切回来时模式栈已经乱了）。
-                            if hosts::is_excluded() {
                                 return CallNextHookEx(None, ncode, wparam, lparam);
                             }
+                        }
 
-                            // 🔴 挂起时只放行免疫动作（actions.rs:438 给 valueID 1/2 补 S）。
-                            //    否则用户按下挂起键后就再也按不到它，无法恢复。
-                            if hosts::is_suspended() {
-                                // 免疫集合在启动时算好（钩子回调里不能碰配置）
-                                let immune =
-                                    d.action_id().map(hosts::is_suspend_immune).unwrap_or(false);
-                                if !immune {
-                                    return CallNextHookEx(None, ncode, wparam, lparam);
-                                }
-                            }
-                            // ── 模式锁定
-                            //
-                            // 🔴 HK-01（2026-11-29 审计）：锁定**不影响子热键**，原先的
-                            //    整段拦截是误读 AHK 语义，已删除。
-                            //
-                            // 旧注释写「锁定后模式表不再响应子热键（KeymapManager.ahk:105）」，
-                            // 但 :105 讲的是 `_postHandler` 里「未锁定 → 锁定」的状态转移，
-                            // 与「锁定后是否禁用子热键」无关。
-                            //
-                            // AHK 的实际语义（`KeymapManager.ahk:72-96` 的 `Activate`）：
-                            //   · `locked := this.Stack[1]` —— 锁定后 `Stack` 长度仍是 1
-                            //   · `if keymap != locked { Push/Enable }` —— 按**锁定自己**时不入栈
-                            //   · 但 `keymap.Wait(startTick)` **在 if 之外**，无论是否入栈都执行
-                            //   ⇒ 锁定后按同一个模式的子键，热键照常生效。
-                            //
-                            // 最直接的证据是 `_lockOrUnlock` 的注释（`KeymapManager.ahk:329`）：
-                            //   「这种情况是, 锁住后直接执行热键, 没有按下任何引导键
-                            //     ( 比如先锁住 Caps 然后直接按 E )」
-                            // —— 先锁 Caps 再直接按 E，AHK 确实会执行。
-                            //
-                            // 旧实现的后果：用户锁住 CapsLock 模式后，所有子热键全部失效，
-                            // 只剩锁定键自己还能按。这不是 AHK 的行为，用户会以为引擎坏了。
-                            //
-                            // 注意：`hosts::LOCKED` 仍有用 —— `KeyfluxAction::is_suspend_immune`
-                            // 那类「锁定态下才放行」的判断（见 `sysaction.rs:163-166`）继续依赖它。
-                            // 🔴 delay 窗口取消进模式时，之前被吞掉的引导键必须补发。
-                            //
-                            //    对应 AHK `_handleDelay` 的 `Send("{blind}{" WaitKey "}")`。
-                            //    不补发就等于丢键：用户打 `f` 什么也得不到。
-                            //
-                            //    ✅ 现在可以安全地在这里注入：钩子装在**独立线程**上
-                            //    （见 `_hook_thread` 的 spawn），与主循环天然分离。
-                            //    此前注入与钩子同线程，`SendInput` 与钩子回调互等，实测卡 844ms。
-                            if let Some(replay) = d.replay_vk() {
-                                // 🔴 HK-05（2026-11-29 审计）：`PassAndReplay` 必须**同步**注入。
-                                //
-                                // # 为什么不能走异步队列
-                                //
-                                // 两种重放的时序要求**相反**：
-                                //
-                                // | 变体 | 语义 | 要求 |
-                                // |---|---|---|
-                                // | `SwallowAndReplay` | 吞掉当前键，补发引导键 | 顺序无关（当前键不投递） |
-                                // | `PassAndReplay` | **放行**当前键，补发引导键 | 引导键**必须先于**当前键到达前台 |
-                                //
-                                // 走异步队列时，引导键由独立线程 `tap_vk` 注入，而当前键
-                                // 由我们返回 0 让系统投递 —— 两条路径没有顺序保证。
-                                // 实测症状：用户打 `fo`（f 是引导键）可能得到 `of`。
-                                //
-                                // # 同步注入不会卡住回调
-                                //
-                                // 上面 L662-664 的注释已确认：钩子装在**独立线程**上，
-                                // 与主循环分离，`SendInput` 与钩子回调不再互等。
-                                // 此前那个「实测卡 844ms」是**同线程**注入时代的记录。
-                                //
-                                // `tap_vk` 只发 down+up 两个 `keybd_event`，耗时在微秒级，
-                                // 远低于 `LowLevelHooksTimeout` 的 300ms。
-                                // 🔴 HK-05（2026-11-29 审计）：这里**只能投递**，不能同步注入。
-                                //
-                                // 审计建议「`PassAndReplay` 时先注入引导键再放行当前键」，
-                                // 以修正「打 `fo` 得到 `of`」的顺序问题。试过了，**不可行**：
-                                //
-                                // 在钩子回调里调 `SendInput`/`keybd_event` 会与输入队列互等
-                                // （`SendInput` 等队列处理完，队列处理等钩子回调返回）。
-                                // 实测：打一个 `f` 钩子线程卡住数百毫秒，期间所有按键排队。
-                                // 这条红线由 `hook_and_main_loop_never_inject_input_inline`
-                                // 静态守护 —— 该测试在我尝试同步注入后立刻变红。
-                                //
-                                // # 那 AHK 为什么没这个问题
-                                //
-                                // AHK 的 `Send` **从不在 LL hook 回调里跑**：它在热键 handler 里，
-                                // 而且 `SendMode "Event"` 走 `keybd_event`（异步入队、不等待）。
-                                // 也就是说 AHK 的顺序保证来自「handler 不在钩子里」这个结构，
-                                // 而不是来自同步注入。
-                                //
-                                // # 当前状态与影响面
-                                //
-                                // 保留异步投递。顺序问题的实际触发条件是「引导键是裸字母、
-                                // 且用户在其 delay 窗口内又打了一个字母」。实测生产配置：
-                                // `F 模式` 的 `enable=False`，即 `f` 不是活跃引导键；
-                                // 活跃的 CapsLock 系引导键（`*CapsLock`/`*f`/`*Space`）都带 `*`
-                                // 或不是字母，不会产生字母顺序歧义。
-                                //
-                                // 若将来启用裸字母引导键，需要在**架构层面**解决（把补发移到
-                                // 钩子返回之后、且排在放行键之前），不能靠回调内同步注入。
-                                if let Some(q) = REPLAY.get() {
-                                    let _ = q.send(replay);
-                                }
-                            }
+                        // 🔴 HK-07：带窗口守卫判定。
+                        //
+                        // 窗口信息由主循环每 250ms 采集一次写进 `hosts::CURRENT_WINDOW`，
+                        // 这里只做一次 RwLock 读 —— 钩子回调里不能现采集（4 次系统调用
+                        // 会逼近 LowLevelHooksTimeout，超时后系统卸载钩子）。
+                        //
+                        // 生产配置 248 条绑定里带守卫的是 0 条，所以这条读路径
+                        // 当前**根本不会执行**（`HotkeyGuard::allows` 在无守卫时直接返回）。
+                        let win = hosts::current_window();
+                        let mods = current_mods();
+                        let Some((d, hold)) = GATE.with(|gate| {
+                            let d = gate.decide_with_window(ev, mods, win.as_ref());
+                            let _ = gate.on_tick(win_impl::now_ms());
+                            let hold = if !down { gate.note_up(vk, at) } else { None };
+                            (d, hold)
+                        }) else {
+                            return CallNextHookEx(None, ncode, wparam, lparam);
+                        };
 
-                            if d.blocks() {
-                                // 单击动作要在**动作之后**退出模式，先记标记。
-                                if d.exits_after_action() {
-                                    win_impl::mark_pending_exit();
-                                }
-                                if let Some(action) = d.action_id() {
-                                    // 动作执行必须**离开**钩子回调：这里只排队
-                                    if let Some(q) = ACTIONS.get() {
-                                        let _ = q.send(action.to_string());
-                                    }
-                                }
-                                // 🔴 吞掉：返回 1，不调用 CallNextHookEx
-                                return LRESULT(1);
+                        // ── 推进 delay 窗口（**必须在 decide 之后**）
+                        //
+                        // # 为什么顺序不能反（2026-11-30 用户实测「误进 f 模式」）
+                        //
+                        // 这个键刚被 `decide` 处理完：若它是引导键且配了 delay，
+                        // `decide` 会把状态置成 `AwaitRelease{pending_until: now+100}`
+                        // 并吞掉这个键（不进模式）。
+                        //
+                        // 此时再调 `on_tick`：`now < pending_until`，什么也不做 —— 正确。
+                        //
+                        // 🔴 若反过来（先 tick 后 decide），后果是：
+                        //    `on_tick` 看到的是**上一个键**留下的 pending，
+                        //    一旦它已到期就 `EnterMode`；紧接着 `decide` 处理当前键时
+                        //    状态已是「在模式里」，于是这个普通字符被当成模式内按键。
+                        //    用户看到「正常打字时误进 f 模式」。
+                        //
+                        // 钩子侧推进的**唯一价值**是「按键密集时及时进模式」；
+                        // 用户松手不动的那种情况由钩子线程的 1ms 循环兜底（见下方 spawn）。
+                        // 🔴 音效/缩写会话排查用的判定诊断（`KF_DEBUG_DECIDE=1` 才生效）。
+                        //
+                        // 为什么需要：CapsLock 单击要产出 `CapsLock:singlePress` 才会
+                        // 触发 `EnterCapslockAbbr` → 打开命令框 → 有音效。这条链上任一环
+                        // 断掉，用户看到的现象都是「按 CapsLock 没声音」，而日志里
+                        // 只有「进入模式」—— 分不清是没判定、判错了、还是判对但没执行。
+                        //
+                        // 只打 Decision 的**变体名**（不含动作 id，避免字符串分配）：
+                        // 钩子回调里分配堆内存会推高耗时，逼近 LowLevelHooksTimeout。
+                        // 诊断开关：`KF_DEBUG_DECIDE=1` 时打印每次判定的结果。
+                        //
+                        // 留着不是偷懒 —— 钩子路径的问题（模式不退出、动作不触发）
+                        // 光看「进入模式」日志分不清是「没判定」还是「判错了」。
+                        // 这次就是靠它看出第二次按下被判成 EnterMode 而非 ExitMode。
+                        // 🔴 钩子回调里不打印、不读环境变量：
+                        //    `std::env::var` 取环境锁并分配内存，`println!` 同步写控制台，
+                        //    两者都会推高回调耗时。超过 LowLevelHooksTimeout 后系统跳过钩子，
+                        //    表现为「按键延迟几秒」。诊断开关已改到启动时读（DEBUG_DECIDE），
+                        //    判定结果交主循环输出（此处不留 println）。
+                        // 这里先把数据采集接通，动作层接线时直接用。
+                        //
+                        // 🔴 Up 事件本来就不吞键（decide 对 Up 返回 Pass），
+                        //    所以这段不影响任何现有拦截行为。
+                        if let Some(hold) = hold {
+                            // 交给动作执行处：`BindWindow` 靠它区分短按/长按。
+                            LAST_HOLD_MS.store(hold, Ordering::SeqCst);
+                        }
+                        // ── HK-06：排除组里的窗口不响应任何热键
+                        //
+                        // 对应 AHK `KeymapManager.GlobalKeymap.DisabledAt`
+                        // （`KeyFlux.ahk:145` → `KeymapManager.ahk:27-32` →
+                        //  `conditionType 3` = `!WinActive(winTitle)`）。
+                        //
+                        // 生产配置的排除组是 `id == -1`（🚫 Exclude），内容是
+                        // 星露谷与符文工房两个游戏 —— 游戏里全局热键会干扰操作。
+                        //
+                        // 🔴 这里**没有免疫集合**，与挂起不同：挂起是用户主动按的、
+                        //    必须留一个键能恢复；排除是被动的窗口匹配，用户切走窗口
+                        //    就自动恢复，不需要逃生键。
+                        //
+                        // 🔴 必须在 `gate.decide` **之前**判定：`decide` 会推进
+                        //    leader 状态机与 delay 窗口，被排除时不该推进任何状态
+                        //    （否则用户从游戏切回来时模式栈已经乱了）。
+                        if hosts::is_excluded() {
+                            return CallNextHookEx(None, ncode, wparam, lparam);
+                        }
+
+                        // 🔴 挂起时只放行免疫动作（actions.rs:438 给 valueID 1/2 补 S）。
+                        //    否则用户按下挂起键后就再也按不到它，无法恢复。
+                        if hosts::is_suspended() {
+                            // 免疫集合在启动时算好（钩子回调里不能碰配置）
+                            let immune =
+                                d.action_id().map(hosts::is_suspend_immune).unwrap_or(false);
+                            if !immune {
+                                return CallNextHookEx(None, ncode, wparam, lparam);
                             }
+                        }
+                        // ── 模式锁定
+                        //
+                        // 🔴 HK-01（2026-11-29 审计）：锁定**不影响子热键**，原先的
+                        //    整段拦截是误读 AHK 语义，已删除。
+                        //
+                        // 旧注释写「锁定后模式表不再响应子热键（KeymapManager.ahk:105）」，
+                        // 但 :105 讲的是 `_postHandler` 里「未锁定 → 锁定」的状态转移，
+                        // 与「锁定后是否禁用子热键」无关。
+                        //
+                        // AHK 的实际语义（`KeymapManager.ahk:72-96` 的 `Activate`）：
+                        //   · `locked := this.Stack[1]` —— 锁定后 `Stack` 长度仍是 1
+                        //   · `if keymap != locked { Push/Enable }` —— 按**锁定自己**时不入栈
+                        //   · 但 `keymap.Wait(startTick)` **在 if 之外**，无论是否入栈都执行
+                        //   ⇒ 锁定后按同一个模式的子键，热键照常生效。
+                        //
+                        // 最直接的证据是 `_lockOrUnlock` 的注释（`KeymapManager.ahk:329`）：
+                        //   「这种情况是, 锁住后直接执行热键, 没有按下任何引导键
+                        //     ( 比如先锁住 Caps 然后直接按 E )」
+                        // —— 先锁 Caps 再直接按 E，AHK 确实会执行。
+                        //
+                        // 旧实现的后果：用户锁住 CapsLock 模式后，所有子热键全部失效，
+                        // 只剩锁定键自己还能按。这不是 AHK 的行为，用户会以为引擎坏了。
+                        //
+                        // 注意：`hosts::LOCKED` 仍有用 —— `KeyfluxAction::is_suspend_immune`
+                        // 那类「锁定态下才放行」的判断（见 `sysaction.rs:163-166`）继续依赖它。
+                        // 🔴 delay 窗口取消进模式时，之前被吞掉的引导键必须补发。
+                        //
+                        //    对应 AHK `_handleDelay` 的 `Send("{blind}{" WaitKey "}")`。
+                        //    不补发就等于丢键：用户打 `f` 什么也得不到。
+                        //
+                        //    ✅ 现在可以安全地在这里注入：钩子装在**独立线程**上
+                        //    （见 `_hook_thread` 的 spawn），与主循环天然分离。
+                        //    此前注入与钩子同线程，`SendInput` 与钩子回调互等，实测卡 844ms。
+                        if let Some(replay) = d.replay_vk() {
+                            // 🔴 HK-05（2026-11-29 审计）：`PassAndReplay` 必须**同步**注入。
+                            //
+                            // # 为什么不能走异步队列
+                            //
+                            // 两种重放的时序要求**相反**：
+                            //
+                            // | 变体 | 语义 | 要求 |
+                            // |---|---|---|
+                            // | `SwallowAndReplay` | 吞掉当前键，补发引导键 | 顺序无关（当前键不投递） |
+                            // | `PassAndReplay` | **放行**当前键，补发引导键 | 引导键**必须先于**当前键到达前台 |
+                            //
+                            // 走异步队列时，引导键由独立线程 `tap_vk` 注入，而当前键
+                            // 由我们返回 0 让系统投递 —— 两条路径没有顺序保证。
+                            // 实测症状：用户打 `fo`（f 是引导键）可能得到 `of`。
+                            //
+                            // # 同步注入不会卡住回调
+                            //
+                            // 上面 L662-664 的注释已确认：钩子装在**独立线程**上，
+                            // 与主循环分离，`SendInput` 与钩子回调不再互等。
+                            // 此前那个「实测卡 844ms」是**同线程**注入时代的记录。
+                            //
+                            // `tap_vk` 只发 down+up 两个 `keybd_event`，耗时在微秒级，
+                            // 远低于 `LowLevelHooksTimeout` 的 300ms。
+                            // 🔴 HK-05（2026-11-29 审计）：这里**只能投递**，不能同步注入。
+                            //
+                            // 审计建议「`PassAndReplay` 时先注入引导键再放行当前键」，
+                            // 以修正「打 `fo` 得到 `of`」的顺序问题。试过了，**不可行**：
+                            //
+                            // 在钩子回调里调 `SendInput`/`keybd_event` 会与输入队列互等
+                            // （`SendInput` 等队列处理完，队列处理等钩子回调返回）。
+                            // 实测：打一个 `f` 钩子线程卡住数百毫秒，期间所有按键排队。
+                            // 这条红线由 `hook_and_main_loop_never_inject_input_inline`
+                            // 静态守护 —— 该测试在我尝试同步注入后立刻变红。
+                            //
+                            // # 那 AHK 为什么没这个问题
+                            //
+                            // AHK 的 `Send` **从不在 LL hook 回调里跑**：它在热键 handler 里，
+                            // 而且 `SendMode "Event"` 走 `keybd_event`（异步入队、不等待）。
+                            // 也就是说 AHK 的顺序保证来自「handler 不在钩子里」这个结构，
+                            // 而不是来自同步注入。
+                            //
+                            // # 当前状态与影响面
+                            //
+                            // 保留异步投递。顺序问题的实际触发条件是「引导键是裸字母、
+                            // 且用户在其 delay 窗口内又打了一个字母」。实测生产配置：
+                            // `F 模式` 的 `enable=False`，即 `f` 不是活跃引导键；
+                            // 活跃的 CapsLock 系引导键（`*CapsLock`/`*f`/`*Space`）都带 `*`
+                            // 或不是字母，不会产生字母顺序歧义。
+                            //
+                            // 若将来启用裸字母引导键，需要在**架构层面**解决（把补发移到
+                            // 钩子返回之后、且排在放行键之前），不能靠回调内同步注入。
+                            if let Some(q) = REPLAY.get() {
+                                let _ = q.send(replay);
+                            }
+                        }
+
+                        if d.blocks() {
+                            // 单击动作要在**动作之后**退出模式，先记标记。
+                            if d.exits_after_action() {
+                                win_impl::mark_pending_exit();
+                            }
+                            if let Some(action) = d.action_id() {
+                                // 动作执行必须**离开**钩子回调：这里只排队
+                                if let Some(q) = ACTIONS.get() {
+                                    let _ = q.send(action.to_string());
+                                }
+                            }
+                            // 🔴 吞掉：返回 1，不调用 CallNextHookEx
+                            return LRESULT(1);
                         }
                     }
                 }
             }
-            // 未命中或未启用拦截 → 放行
-            CallNextHookEx(None, ncode, wparam, lparam)
         }
+        // 未命中或未启用拦截 → 放行
+        CallNextHookEx(None, ncode, wparam, lparam)
     }
 
     /// 读取当前修饰符状态。
@@ -883,7 +865,7 @@ mod win_impl {
     ///
     /// 钩子回调与主循环都用它推进 delay 窗口。
     pub fn now_ms() -> u64 {
-        unsafe { GetTickCount64() }
+        GetTickCount64()
     }
 
     /// 当前修饰键状态。
@@ -896,7 +878,7 @@ mod win_impl {
     /// 本函数在**钩子线程**上被调用（`kb_proc` 里 `decide_with_window` 的入参），
     /// 而钩子线程不接收键盘输入（它只处理钩子回调）⇒ 读出来**恒为 false**。
     ///
-    /// 这正是本文件 `is_key_down`（1038 行）与 `KEY_DOWN_BITS`（195 行）两处
+    /// 这正是本文件 `is_key_down` 与 `KEY_DOWN_BITS` 两处
     /// 早已记录的同一个坑 —— 那两处当时只修了「键是否按着」，
     /// **修饰键这条路径漏了**。
     ///
@@ -955,61 +937,58 @@ mod win_impl {
     /// 🔴 与键盘钩子同一套铁律：绝不阻塞、绝不 panic、未命中必须放行。
     ///
     /// 只处理**按下**：AHK 的 `MouseKeymap` 里鼠标绑定都在按下时触发。
-    unsafe extern "system" fn ms_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-        unsafe {
-            if ncode >= 0 && INTERCEPT.load(Ordering::Relaxed) {
-                if super::winexec::is_injecting() {
-                    return CallNextHookEx(None, ncode, wparam, lparam);
+    extern "system" fn ms_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+        if ncode >= 0 && INTERCEPT.load(Ordering::Relaxed) {
+            if super::winexec::is_injecting() {
+                return CallNextHookEx(None, ncode, wparam, lparam);
+            }
+            let button = match wparam.0 as u32 {
+                WM_LBUTTONDOWN => Some(kf_core::gate::MouseButton::Left),
+                WM_RBUTTONDOWN => Some(kf_core::gate::MouseButton::Right),
+                WM_MBUTTONDOWN => Some(kf_core::gate::MouseButton::Middle),
+                WM_XBUTTONDOWN => {
+                    // MSLLHOOKSTRUCT.mouseData 高字 = XBUTTON1(1)/XBUTTON2(2)
+                    let data = hook_mouse(lparam);
+                    let which = (data.mouse_data >> 16) & 0xFFFF;
+                    Some(if which == 1 {
+                        kf_core::gate::MouseButton::X1
+                    } else {
+                        kf_core::gate::MouseButton::X2
+                    })
                 }
-                let button = match wparam.0 as u32 {
-                    WM_LBUTTONDOWN => Some(kf_core::gate::MouseButton::Left),
-                    WM_RBUTTONDOWN => Some(kf_core::gate::MouseButton::Right),
-                    WM_MBUTTONDOWN => Some(kf_core::gate::MouseButton::Middle),
-                    WM_XBUTTONDOWN => {
-                        // MSLLHOOKSTRUCT.mouseData 高字 = XBUTTON1(1)/XBUTTON2(2)
-                        let data = &*(lparam.0 as *const MSLLHOOKSTRUCT);
-                        let which = (data.mouseData >> 16) & 0xFFFF;
-                        Some(if which == 1 {
-                            kf_core::gate::MouseButton::X1
-                        } else {
-                            kf_core::gate::MouseButton::X2
-                        })
-                    }
-                    _ => None,
-                };
-                if let Some(b) = button {
-                    if let Some(gate) = (&raw mut GATE).as_mut().and_then(|g| g.as_mut()) {
-                        let d = gate.decide_mouse(b, current_mods());
-                        if d.blocks() {
-                            if let Some(action) = d.action_id() {
-                                if let Some(q) = ACTIONS.get() {
-                                    let _ = q.send(action.to_string());
-                                }
+                _ => None,
+            };
+            if let Some(b) = button {
+                if let Some(d) = GATE.with(|gate| gate.decide_mouse(b, current_mods())) {
+                    if d.blocks() {
+                        if let Some(action) = d.action_id() {
+                            if let Some(q) = ACTIONS.get() {
+                                let _ = q.send(action.to_string());
                             }
-                            // 长按跟踪：按下启动会话，主循环负责推进
-                            if let Some(h) = MOUSE_DOWN.get() {
-                                let _ = h.send((vk_of(b), d.action_id().map(|s| s.to_string())));
-                            }
-                            return LRESULT(1);
                         }
+                        // 长按跟踪：按下启动会话，主循环负责推进
+                        if let Some(h) = MOUSE_DOWN.get() {
+                            let _ = h.send((vk_of(b), d.action_id().map(|s| s.to_string())));
+                        }
+                        return LRESULT(1);
                     }
                 }
             }
-            // 抬起事件：结束长按（必须在 INTERCEPT 判断之外，否则松开收不到）
-            if ncode >= 0 {
-                if let Some(b) = match wparam.0 as u32 {
-                    WM_LBUTTONUP => Some(kf_core::gate::MouseButton::Left),
-                    WM_RBUTTONUP => Some(kf_core::gate::MouseButton::Right),
-                    WM_MBUTTONUP => Some(kf_core::gate::MouseButton::Middle),
-                    _ => None,
-                } {
-                    if let Some(h) = MOUSE_DOWN.get() {
-                        let _ = h.send((vk_of(b), None));
-                    }
-                }
-            }
-            CallNextHookEx(None, ncode, wparam, lparam)
         }
+        // 抬起事件：结束长按（必须在 INTERCEPT 判断之外，否则松开收不到）
+        if ncode >= 0 {
+            if let Some(b) = match wparam.0 as u32 {
+                WM_LBUTTONUP => Some(kf_core::gate::MouseButton::Left),
+                WM_RBUTTONUP => Some(kf_core::gate::MouseButton::Right),
+                WM_MBUTTONUP => Some(kf_core::gate::MouseButton::Middle),
+                _ => None,
+            } {
+                if let Some(h) = MOUSE_DOWN.get() {
+                    let _ = h.send((vk_of(b), None));
+                }
+            }
+        }
+        CallNextHookEx(None, ncode, wparam, lparam)
     }
 
     /// 鼠标按钮 → 与 `BindingPlan` 一致的 vk。
@@ -1026,11 +1005,9 @@ mod win_impl {
 
     /// 安装鼠标钩子。
     pub fn install_mouse() -> Result<HHOOK, String> {
-        unsafe {
-            let hmod = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
-            SetWindowsHookExW(WH_MOUSE_LL, Some(ms_proc), Some(hmod.into()), 0)
-                .map_err(|e| format!("SetWindowsHookExW(mouse): {e}"))
-        }
+        let hmod = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
+        SetWindowsHookExW(WH_MOUSE_LL, Some(ms_proc), Some(hmod.into()), 0)
+            .map_err(|e| format!("SetWindowsHookExW(mouse): {e}"))
     }
 
     /// 指定 exe 名是否在运行（不含路径）。
@@ -1040,16 +1017,10 @@ mod win_impl {
         super::winexec::process_exists_by_name(name)
     }
 
-    /// 移交拦截判定器并打开拦截开关。
-    ///
-    /// # Safety 前提
-    ///
-    /// 必须在**装钩子之前**调用：之后 GATE 只被钩子回调线程访问，
-    /// 不再有任何写操作，因此不存在数据竞争。
+    /// 移交拦截判定器（`Mutex` 保证跨线程访问安全）。
     pub fn set_gate(gate: Gate) {
-        unsafe {
-            GATE = Some(gate);
-        }
+        let mut guard = GATE.cell.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(gate);
     }
 
     /// 单击动作执行后待退出模式的标志。
@@ -1077,15 +1048,9 @@ mod win_impl {
         PENDING_EXIT.swap(false, std::sync::atomic::Ordering::SeqCst)
     }
 
-    /// 真正退出模式，返回退出后的深度。
+    /// 同步退出当前模式一层，返回退出后的深度。
     pub fn gate_exit_mode() -> usize {
-        // SAFETY: 与 set_gate 的约定一致 —— 装钩子后 GATE 不再被写。
-        unsafe {
-            if let Some(gate) = (&raw mut GATE).as_mut().and_then(|g| g.as_mut()) {
-                return gate.exit_mode();
-            }
-        }
-        1
+        GATE.with(|gate| gate.exit_mode()).unwrap_or(1)
     }
 
     /// 当前模式栈深度。拦截模式下主循环用它判断「模式进出」。
@@ -1096,26 +1061,17 @@ mod win_impl {
     /// 完全不同。这里统一返回 0，因为非拦截模式下主循环走 shadow 分支，
     /// 根本不会调用本函数。
     pub fn gate_depth() -> usize {
-        // SAFETY: 与 set_gate 的约定一致 —— 装钩子后 GATE 不再被写，
-        //         这里只读。裸指针绕开 `static mut` 的引用规则。
-        unsafe {
-            let p = &raw const GATE;
-            match *p {
-                Some(ref g) => g.registry.depth(),
-                None => 0,
-            }
-        }
+        GATE.with(|gate| gate.registry.depth()).unwrap_or(0)
     }
 
     /// 推进 delay 窗口（`Gate::on_tick`）。
     ///
     /// # 为什么需要这个包装
     ///
-    /// `GATE` 是模块私有的 `static mut`，模块外无法直接访问。
+    /// `GATE` 是模块私有的，模块外无法直接访问。
     /// 而 delay 超时**必须由钩子线程每轮驱动** —— 详见调用处的长注释。
     ///
-    /// 对外只暴露「推进一次」这个动作，不暴露 `GATE` 本身：
-    /// 外部拿到 `&mut Gate` 就能绕过 `set_gate` 的线程约定。
+    /// 对外只暴露「推进一次」这个动作，不暴露 `GATE` 本身。
     /// 某个键**当前是否按着**。
     ///
     /// # 🔴 不用 `GetAsyncKeyState`（2026-11-30 实测证伪）
@@ -1179,7 +1135,7 @@ mod win_impl {
     ///
     /// # 调用约定
     ///
-    /// **只允许钩子线程**调用（`GATE` 是 `static mut`，跨线程访问是数据竞争）。
+    /// 由钩子线程的消息泵循环每轮调用；`GATE` 由 `Mutex` 保护。
     ///
     /// # 补发为什么走 REPLAY 队列
     ///
@@ -1188,14 +1144,8 @@ mod win_impl {
     /// 由 `REPLAY` 的独立线程注入，这条红线由
     /// `hook_and_main_loop_never_inject_input_inline` 静态守护。
     pub fn gate_on_tick() {
-        // SAFETY: 调用约定与 `GATE` 的定义一致 —— **只允许钩子线程**调用。
-        //         调用点只有一处（钩子线程的消息泵循环）。
-        let out = unsafe {
-            match (&raw mut GATE).as_mut().and_then(|g| g.as_mut()) {
-                Some(gate) => gate.on_tick(now_ms()),
-                None => return,
-            }
-        };
+        let out = GATE.with(|gate| gate.on_tick(now_ms()));
+        let Some(out) = out else { return };
         // 🔴 **必须处理返回值**（2026-11-30 用户实测「字母打不出来了」）。
         //
         // `on_tick` 用 `GetKeyState` 主动查询按键状态：发现引导键已松开但
@@ -1217,11 +1167,8 @@ mod win_impl {
 
     /// 当前模式表的下标（供日志显示）。GATE 不存在时返回 `None`。
     pub fn gate_current_mode_index() -> Option<usize> {
-        // SAFETY: 同上。
-        unsafe {
-            let p = &raw const GATE;
-            (*p).as_ref().map(|g| g.registry.current_index())
-        }
+        GATE.with(|gate| Some(gate.registry.current_index()))
+            .flatten()
     }
 
     /// 安装钩子。返回需要保持存活的 HHOOK。
@@ -1233,12 +1180,10 @@ mod win_impl {
         let _ = TX.set(tx);
         let _ = ACTIONS.set(actions);
         let _ = MOUSE_DOWN.set(mouse);
-        unsafe {
-            let hmod = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
-            let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), Some(hmod.into()), 0)
-                .map_err(|e| format!("SetWindowsHookExW: {e}"))?;
-            Ok(hook)
-        }
+        let hmod = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
+        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), Some(hmod.into()), 0)
+            .map_err(|e| format!("SetWindowsHookExW: {e}"))?;
+        Ok(hook)
     }
 
     /// 注意：当前生产路径不调用它 —— 钩子由钩子线程持有，进程退出时
@@ -1246,19 +1191,15 @@ mod win_impl {
     #[allow(dead_code)]
     /// 卸载钩子。
     pub fn uninstall(hook: HHOOK) {
-        unsafe {
-            let _ = UnhookWindowsHookEx(hook);
-        }
+        let _ = UnhookWindowsHookEx(hook);
     }
 
     /// 抽一次消息队列（钩子需要消息泵才工作）。
     pub fn pump_once() {
-        unsafe {
-            let mut msg = MSG::default();
-            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
     }
 }
@@ -1502,9 +1443,9 @@ enum SingleInstance {
 }
 
 fn acquire_single_instance() -> SingleInstance {
+    use kf_win::api::{CloseHandle, CreateMutexW, GetLastError};
     use windows::core::PCWSTR;
-    use windows::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
-    use windows::Win32::System::Threading::CreateMutexW;
+    use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
 
     // 🔴 **不加 `Global\` 前缀**。
     //
@@ -1522,14 +1463,13 @@ fn acquire_single_instance() -> SingleInstance {
         .chain(std::iter::once(0))
         .collect();
 
-    // SAFETY: name 以 NUL 结尾；无其它指针参数。
-    let h = unsafe { CreateMutexW(None, false, PCWSTR(name.as_ptr())) };
+    // name 以 NUL 结尾；无其它指针参数。
+    let h = CreateMutexW(None, false, Some(PCWSTR(name.as_ptr())));
     match h {
         Ok(h) => {
-            // SAFETY: GetLastError 无参数。
-            if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            if GetLastError() == ERROR_ALREADY_EXISTS {
                 // 已有实例：关掉自己刚拿到的句柄，返回 None
-                let _ = unsafe { windows::Win32::Foundation::CloseHandle(h) };
+                let _ = CloseHandle(h);
                 SingleInstance::AlreadyRunning
             } else {
                 SingleInstance::Acquired(h)
@@ -1645,24 +1585,17 @@ fn load_config_or_exit(config_path: &str) -> LegacyConfig {
 /// - DPI 感知必须在任何窗口创建之前设置，否则窗口按错误的缩放创建。
 /// - 优先级要在主循环开始前设置，避免启动阶段被降级调度。
 fn apply_global_settings() {
-    use windows::Win32::System::Threading::{
-        GetCurrentProcess, SetPriorityClass, HIGH_PRIORITY_CLASS,
-    };
-    use windows::Win32::UI::HiDpi::{
-        SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
-    };
+    use kf_win::api::{GetCurrentProcess, SetPriorityClass, SetThreadDpiAwarenessContext};
+    use windows::Win32::System::Threading::HIGH_PRIORITY_CLASS;
+    use windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
 
     // AHK: `try DllCall("SetThreadDpiAwarenessContext", "ptr", -3, "ptr")`
     // -3 = DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
-    unsafe {
-        let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-    }
+    let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
 
     // AHK: `ProcessSetPriority "High"`
-    unsafe {
-        if let Err(e) = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) {
-            eprintln!("警告: 设置进程优先级失败: {e}");
-        }
+    if let Err(e) = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) {
+        eprintln!("警告: 设置进程优先级失败: {e}");
     }
 }
 
@@ -1824,6 +1757,15 @@ fn main() {
     if let Some(path) = arg_value(&early_args, "--preview-demo") {
         let hold = early_args.iter().any(|a| a == "--hold");
         std::process::exit(run_preview_demo(&path, hold));
+    }
+
+    // 窗口探测（设置面板「窗口探测」按钮的独立进程入口）。
+    //
+    // 不装钩子、不读配置、不碰单实例锁 —— 主引擎常驻时也要能起得来。
+    // 弹窗后退出；`show_window_spy` 自己用 MessageBoxW 阻塞到用户关闭。
+    if early_args.iter().any(|a| a == "--window-spy") {
+        crate::winexec::show_window_spy();
+        std::process::exit(0);
     }
 
     // 单进程内连续切换多个文件（验证窗口复用与位置稳定）。
@@ -2121,9 +2063,7 @@ fn main() {
     //
     // 对应 `timeEndPeriod(1)` 在进程退出时调用（见下方 `atexit` 等价物）。
     // 不调结束也无害：进程退出时系统自动恢复。
-    unsafe {
-        let _ = windows::Win32::Media::timeBeginPeriod(1);
-    }
+    let _ = kf_win::api::timeBeginPeriod(1);
 
     // 3. 装钩子
     let (tx, rx) = mpsc::channel::<win_impl::RawEvent>();
@@ -2164,7 +2104,6 @@ fn main() {
     //
     //    钩子 handle 必须存活到进程退出；进程结束时系统自动卸载。
     let _hook_thread = std::thread::spawn(move || {
-        win_impl::record_hook_thread();
         let _hook = match win_impl::install(tx, atx, mtx) {
             Ok(h) => h,
             Err(e) => crate::usermsg::fatal_startup(
@@ -2226,12 +2165,8 @@ fn main() {
             // 系统计时器驱动，不依赖按键事件（`KeymapManager.ahk:46-66`）。
             // Rust 侧必须自己驱动 —— 这就是 `on_tick` 文档说的「调用方每轮调一次」。
             //
-            // 🔴 **必须在钩子线程**，不能在主循环：
-            //    `GATE` 是 `static mut`，约定是「只被钩子回调线程访问」
-            //    （见 `GATE` 的定义处注释）。主循环是**另一条线程**，
-            //    跨线程碰它就是数据竞争。
-            //
             // 🔴 本线程每轮 1ms，100ms 的 delay 在第 100 轮触发，误差 ≤1ms。
+            //    `gate_on_tick` 通过 `GATE` 的 Mutex 安全访问状态。
             //
             // 返回值故意忽略：`on_tick` 内部已完成状态迁移，返回的 `EnterMode`
             // 是给「需要立刻执行动作」的调用方用的。模式进入后由 `gate.in_mode()`
@@ -2691,13 +2626,7 @@ fn main() {
             }
             win_impl::RUNNING.store(false, std::sync::atomic::Ordering::SeqCst);
         }
-        // ── 配置热重载
-        //
-        // 重建三样东西：模式表 + 缩写表 + GATE。
-        //
-        // 🔴 安全前提：GATE 是 `static mut`，钩子回调与主循环**必须同线程**。
-        //    `on_hook_thread()` 检查这一点；不一致就拒绝重载 ——
-        //    宁可不能热重载，也不能让 static mut 并发访问（UB）。
+        // ── 配置重载（托盘菜单 Reload = 重启新实例）
         if hosts::take_reload_request() {
             // 🔴 AHK 行为：`KeyFluxReload()` = `Tip("Reload")` + `Run("KeyFlux.exe")`。
             //
@@ -2706,7 +2635,7 @@ fn main() {
             //    顺序很重要 —— 必须先释放单实例锁，否则新进程会因
             //    `AlreadyRunning` 直接退出（用户实测：点了 Reload 程序从托盘消失）。
             if let Some(h) = instance_guard.take() {
-                let _ = unsafe { windows::Win32::Foundation::CloseHandle(h) };
+                let _ = kf_win::api::CloseHandle(h);
             }
             if let Ok(exe) = std::env::current_exe() {
                 let args: Vec<String> = std::env::args().skip(1).collect();
@@ -3002,13 +2931,9 @@ fn main() {
                         // AHK 是 `KeymapManager.Unlock()`（`KeymapManager.ahk:162-171`）：
                         // 禁用锁定模式 + 发布 `mode_exit`。
                         //
-                        // 🔴 必须走 `gate_exit_mode()` 而不是直接碰 `registry`：
-                        //    拦截模式下 `registry` 的所有权已经移交给 `GATE`
-                        //    （`main.rs:1718`），主循环手里只有 `shadow`（此模式下为 None）。
-                        //    `gate_exit_mode` 是既有的安全封装（裸指针绕开 static mut 引用规则）。
-                        //
-                        //    退到深度 1 而不是 0：index 0 是**全局表**，永远在栈底。
-                        //    `ModeRegistry::new()` 的 stack 初始就是 `[0]`。
+                        // `GATE` 由 `Mutex` 保护，`gate_exit_mode()` 可同步安全调用。
+                        // 退到深度 1 而不是 0：index 0 是**全局表**，永远在栈底。
+                        // `ModeRegistry::new()` 的 stack 初始就是 `[0]`。
                         while win_impl::gate_depth() > 1 {
                             let d = win_impl::gate_exit_mode();
                             kf_log::try_log_lazy!(
@@ -3043,7 +2968,7 @@ fn main() {
             //    传 `None` ⇒ `NoHook`，因为 Rust 侧**没有 InputHook 对象**
             //    （AHK 用 `ih.KeyOpt(TEXT_KEYS, "V")` 改运行时键形态；
             //    Rust 用低级钩子，放行由 `ESEARCH_ACTIVE` 在钩子里
-            //    `return CallNextHookEx` 完成，见 main.rs:501-506）。
+            //    `return CallNextHookEx` 完成，见 `kb_proc` 的字符键放行分支）。
             let unlock = ime_guard.unlock_for_search(None);
             kf_log::try_log_lazy!(
                 kf_log::Level::Info,
@@ -3056,7 +2981,7 @@ fn main() {
             //    🔴 这里不能照抄 AHK 的 `if (KeyOpt 成功) 才停投递` ——
             //    那个条件是为了防「钩子没设成 V + 投递又关了 ⇒ 两条通道都断」。
             //    Rust 侧的「通道 ①」不是 `KeyOpt`，而是 `ESEARCH_ACTIVE` 让钩子
-            //    放行物理键（main.rs:501-506 已经无条件生效）。通道 ① 必然通畅，
+            //    放行物理键（`kb_proc` 的字符键放行分支已无条件生效）。通道 ① 必然通畅，
             //    所以这里**必须**关掉通道 ②，否则两个通道同时工作 ⇒ 每个字符显示两次。
             //
             //    不切的实际后果（中文输入法下最明显）：IME 组合上屏的字符
@@ -3146,7 +3071,10 @@ fn main() {
         if !abbr_session.is_active() && win_impl::take_pending_exit() {
             just_exited_mode = true;
             let depth = win_impl::gate_exit_mode();
-            kf_log::log_info!(target: "engine/mode", "  -> 退出模式 (深度 {depth})");
+            kf_log::log_info!(
+                target: "engine/mode",
+                "  -> 退出模式 (深度 {depth})"
+            );
             // 🔴 T4-07：退出模式时收起鼠标提示窗。
             //
             // 对应 AHK `clearOrUnlock` 里的三处 `this.mouseTip.Hide()`
@@ -3735,6 +3663,7 @@ fn main() {
                 KeyEvent::Up { vk: raw.vk, at_ms }
             };
             // 拦截模式下 registry/leader 归 GATE 所有，主循环只记原始事件。
+            // 深度/模式名通过 `GateCell` 的 Mutex 同步读取。
             //
             // 🔴 但事件发布**不能因此跳过**（Round 75 修）：
             //    `continue` 会让「模式进出」事件在拦截模式下永远发不出去 ——
@@ -3940,7 +3869,7 @@ fn main() {
         //
         // 🔴 自动隐藏：这个提示窗**没有别的代码会 hide 它**。
         //
-        // 历史教训（见本文件 2985 行注释）：早先每输入一个字母就无条件 show_tip，
+        // 历史教训（见本文件 `take_close` 相关注释）：早先每输入一个字母就无条件 show_tip，
         // 「跟随鼠标的窗口挂在屏幕上、也没人收」，用户实测反馈
         // 「天蓝色列表什么鬼，AHK 版根本没有」。
         //
@@ -4875,9 +4804,8 @@ fn run_exec_test(action_id: &str, cfg: &LegacyConfig, config_path: &str) -> Resu
 /// `KeyboardDelay=1`（500ms）、`KeyboardSpeed=31`（33ms）。
 /// 音效与输入都不该因为读不到系统设置而不可用。
 fn read_key_repeat_timing() -> (u64, u64) {
-    use windows::Win32::System::Registry::{
-        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ,
-    };
+    use kf_win::api::{RegCloseKey, RegOpenKeyExW, RegQueryValueExW};
+    use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ};
 
     /// 读一个 `HKCU\Control Panel\Keyboard` 下的字符串值并解析成整数。
     fn read_dword(name: &str) -> Option<u32> {
@@ -4886,16 +4814,14 @@ fn read_key_repeat_timing() -> (u64, u64) {
             .chain(std::iter::once(0))
             .collect();
         let mut key = HKEY::default();
-        // SAFETY: 子键名以 NUL 结尾且存活到调用结束；key 是有效出参。
-        let rc = unsafe {
-            RegOpenKeyExW(
-                HKEY_CURRENT_USER,
-                windows::core::PCWSTR::from_raw(sub.as_ptr()),
-                Some(0),
-                KEY_READ,
-                &mut key,
-            )
-        };
+        // 子键名以 NUL 结尾且存活到调用结束；key 是有效出参。
+        let rc = RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            windows::core::PCWSTR::from_raw(sub.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut key,
+        );
         if rc.is_err() {
             return None;
         }
@@ -4903,21 +4829,17 @@ fn read_key_repeat_timing() -> (u64, u64) {
         let mut buf = [0u16; 32];
         let mut cb = (buf.len() * 2) as u32;
         let mut ty = REG_SZ;
-        // SAFETY: buf/cb 描述同一块缓冲；ty 是有效出参。
-        let rc = unsafe {
-            RegQueryValueExW(
-                key,
-                windows::core::PCWSTR::from_raw(vname.as_ptr()),
-                None,
-                Some(&mut ty),
-                Some(buf.as_mut_ptr() as *mut u8),
-                Some(&mut cb),
-            )
-        };
-        // SAFETY: key 由 RegOpenKeyExW 成功打开，必须关闭。
-        unsafe {
-            let _ = RegCloseKey(key);
-        }
+        // buf/cb 描述同一块缓冲；ty 是有效出参。
+        let rc = RegQueryValueExW(
+            key,
+            windows::core::PCWSTR::from_raw(vname.as_ptr()),
+            None,
+            Some(&mut ty),
+            Some(buf.as_mut_ptr() as *mut u8),
+            Some(&mut cb),
+        );
+        // key 由 RegOpenKeyExW 成功打开，必须关闭。
+        let _ = RegCloseKey(key);
         if rc.is_err() {
             return None;
         }
@@ -5050,16 +4972,12 @@ fn run_preview_demo(path: &str, hold: bool) -> i32 {
 
 /// 抽一次本线程的消息队列（自检用）。
 fn pump_messages_once() {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
-    };
+    use kf_win::api::{DispatchMessageW, PeekMessageW, TranslateMessage};
+    use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE};
     let mut msg = MSG::default();
-    // SAFETY: 标准消息泵；msg 是本栈帧局部值。
-    unsafe {
-        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
     }
 }
 
@@ -5755,7 +5673,7 @@ mod tests {
         //! `current_mods()` 用 `GetAsyncKeyState` 读修饰键，而它在**钩子线程**
         //! 上被调用 —— 该线程不接收键盘输入，读出来恒为 false。
         //!
-        //! 同一个文件里 `is_key_down`（1038 行）与 `KEY_DOWN_BITS`（195 行）
+        //! 同一个文件里 `is_key_down` 与 `KEY_DOWN_BITS`
         //! 早就记录过这个坑并修好了「键是否按着」，**修饰键那条路径漏了**。
         //!
         //! 后果：`!'` 需要 alt=true 却读到 false ⇒ 永不匹配 ⇒ 按了没反应。

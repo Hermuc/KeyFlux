@@ -50,45 +50,10 @@ fn init_logging() {
     kf_log::install_panic_hook();
 }
 
-/// 用原始 FFI 弹一个错误框。
-///
-/// # 为什么不引入 windows crate
-///
-/// 启动器只依赖标准库。为一个错误框拉进整个 windows crate 不划算 ——
-/// user32.dll 的 MessageBoxW 是稳定 ABI，直接声明即可。
+/// 通过 kf-win 的安全封装弹错误框（不再在本 crate 内声明 FFI）。
 #[cfg(windows)]
 fn show_error(text: &str) {
-    use std::ffi::OsStr;
-    use std::os::windows::ffi::OsStrExt;
-
-    #[link(name = "user32")]
-    extern "system" {
-        fn MessageBoxW(
-            hwnd: *mut core::ffi::c_void,
-            text: *const u16,
-            caption: *const u16,
-            flags: u32,
-        ) -> i32;
-    }
-
-    const MB_OK: u32 = 0x0000_0000;
-    const MB_ICONERROR: u32 = 0x0000_0010;
-    const MB_TOPMOST: u32 = 0x0004_0000;
-
-    let text_w: Vec<u16> = OsStr::new(text).encode_wide().chain(Some(0)).collect();
-    let cap_w: Vec<u16> = OsStr::new("KeyFlux 启动失败")
-        .encode_wide()
-        .chain(Some(0))
-        .collect();
-    // SAFETY: 两个缓冲都以 0 结尾且在本调用期间存活；MessageBoxW 同步返回。
-    unsafe {
-        MessageBoxW(
-            std::ptr::null_mut(),
-            text_w.as_ptr(),
-            cap_w.as_ptr(),
-            MB_OK | MB_ICONERROR | MB_TOPMOST,
-        );
-    }
+    kf_win::api::message_box_error(text, "KeyFlux 启动失败");
 }
 
 #[cfg(not(windows))]

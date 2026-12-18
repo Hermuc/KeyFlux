@@ -22,9 +22,7 @@
 //!
 //! 不处理这个返回值会让 `^` 后面的字母被吞掉或错显。
 
-use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardLayout;
-use windows::Win32::UI::Input::KeyboardAndMouse::GetKeyboardState;
-use windows::Win32::UI::Input::KeyboardAndMouse::ToUnicodeEx;
+use kf_win::api::{GetKeyboardLayout, GetKeyboardState, ToUnicodeEx};
 
 /// 把虚拟键码转成字符。
 ///
@@ -45,28 +43,26 @@ use windows::Win32::UI::Input::KeyboardAndMouse::ToUnicodeEx;
 pub fn vk_to_char(vk: u16) -> Option<char> {
     // 取当前真实键盘状态（256 字节）
     let mut state = [0u8; 256];
-    // SAFETY: state 是 256 字节，正好是 GetKeyboardState 要求的长度。
-    if unsafe { GetKeyboardState(&mut state) }.is_err() {
+    // state 是 256 字节，正好是 GetKeyboardState 要求的长度。
+    if GetKeyboardState(&mut state).is_err() {
         return None;
     }
 
     // 取当前前台窗口的键盘布局（可能不是默认美式键盘）
-    // SAFETY: 参数 0 表示当前线程的前台窗口。
-    let layout = unsafe { GetKeyboardLayout(0) };
+    // 参数 0 表示当前线程的前台窗口。
+    let layout = GetKeyboardLayout(0);
 
     // ToUnicodeEx 最多产生 4 个 UTF-16 单元（代理对 + 死键缓冲）
     let mut buf = [0u16; 8];
-    // SAFETY: buf 长度 8；state 长度 256；layout 由系统给出。
-    let n = unsafe {
-        ToUnicodeEx(
-            vk as u32,
-            0, // 扫描码：0 表示让系统按 vk 自己查
-            &state,
-            &mut buf,
-            0, // 标志：0 = 不特殊处理
-            Some(layout),
-        )
-    };
+    // buf 长度 8；state 长度 256；layout 由系统给出。
+    let n = ToUnicodeEx(
+        vk as u32,
+        0, // 扫描码：0 表示让系统按 vk 自己查
+        &state,
+        &mut buf,
+        0, // 标志：0 = 不特殊处理
+        Some(layout),
+    );
 
     // 负数 = 死键，正数是产生的字符数，0 = 不产生字符
     if n <= 0 {

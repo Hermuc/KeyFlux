@@ -82,21 +82,22 @@ pub fn close() {}
 mod imp {
     use super::{MONITOR_INDEX, PANEL_HWND};
     use kf_core::brightness::{BrightnessSlider, DragState};
+    use kf_win::api::{
+        BeginPaint, CreateWindowExW, DefWindowProcW, DestroyWindow, EndPaint, FillRect,
+        GetModuleHandleW, GetStockObject, GetSystemMetrics, InvalidateRect, RegisterClassW,
+        SelectObject, SetBkMode, SetTextColor, ShowWindow, TextOutW,
+    };
     use std::sync::atomic::Ordering;
     use std::sync::Mutex;
     use windows::core::w;
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
     use windows::Win32::Graphics::Gdi::{
-        BeginPaint, EndPaint, FillRect, GetStockObject, SelectObject, SetBkMode, SetTextColor,
-        TextOutW, BLACK_BRUSH, DEFAULT_GUI_FONT, DKGRAY_BRUSH, HBRUSH, LTGRAY_BRUSH, PAINTSTRUCT,
-        TRANSPARENT,
+        BLACK_BRUSH, DEFAULT_GUI_FONT, DKGRAY_BRUSH, HBRUSH, LTGRAY_BRUSH, PAINTSTRUCT, TRANSPARENT,
     };
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, RegisterClassW,
-        ShowWindow, SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, WM_DESTROY, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-        WS_EX_TOPMOST, WS_POPUP,
+        SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP,
+        WM_MOUSEMOVE, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+        WS_POPUP,
     };
 
     /// 窗口类名。必须唯一。
@@ -142,8 +143,8 @@ mod imp {
         if PANEL_HWND.load(Ordering::SeqCst) != 0 {
             return;
         }
-        // SAFETY: 无参。
-        let hinst = unsafe { GetModuleHandleW(None) }.unwrap_or_default();
+        // 无参。
+        let hinst = GetModuleHandleW(None).unwrap_or_default();
 
         let wc = WNDCLASSW {
             lpfnWndProc: Some(wndproc),
@@ -151,33 +152,29 @@ mod imp {
             lpszClassName: CLASS,
             ..Default::default()
         };
-        // SAFETY: wc 有效。重复注册返回 0，类已存在时仍可建窗。
-        unsafe {
-            RegisterClassW(&wc);
-        }
+        // wc 有效。重复注册返回 0，类已存在时仍可建窗。
+        RegisterClassW(&wc);
 
-        // SAFETY: 无参。
-        let (sw, sh) = unsafe { (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN)) };
+        // 无参。
+        let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
         let x = (sw - PANEL_W) / 2;
         let y = (sh - PANEL_H) / 2;
 
-        // SAFETY: 参数均有效。
-        let hwnd = unsafe {
-            CreateWindowExW(
-                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-                CLASS,
-                w!("显示器亮度调节"),
-                WS_POPUP,
-                x,
-                y,
-                PANEL_W,
-                PANEL_H,
-                None,
-                None,
-                Some(hinst.into()),
-                None,
-            )
-        };
+        // 参数均有效。
+        let hwnd = CreateWindowExW(
+            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
+            CLASS,
+            w!("显示器亮度调节"),
+            WS_POPUP,
+            x,
+            y,
+            PANEL_W,
+            PANEL_H,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        );
         let Ok(hwnd) = hwnd else {
             return;
         };
@@ -186,10 +183,8 @@ mod imp {
         }
         PANEL_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
 
-        // SAFETY: hwnd 有效。显示但不激活。
-        unsafe {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        }
+        // hwnd 有效。显示但不激活。
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
     }
 
     pub fn close() {
@@ -201,10 +196,8 @@ mod imp {
         if let Ok(mut d) = DRAG.lock() {
             d.cancel();
         }
-        // SAFETY: hwnd 来自本模块。
-        unsafe {
-            let _ = DestroyWindow(HWND(raw as *mut _));
-        }
+        // hwnd 来自本模块。
+        let _ = DestroyWindow(HWND(raw as *mut _));
     }
 
     fn invalidate() {
@@ -212,14 +205,11 @@ mod imp {
         if raw == 0 {
             return;
         }
-        use windows::Win32::Graphics::Gdi::InvalidateRect;
-        // SAFETY: hwnd 有效；NULL rect = 整个客户区。
-        unsafe {
-            let _ = InvalidateRect(Some(HWND(raw as *mut _)), None, true);
-        }
+        // hwnd 有效；NULL rect = 整个客户区。
+        let _ = InvalidateRect(Some(HWND(raw as *mut _)), None, true);
     }
 
-    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             WM_PAINT => {
                 paint(hwnd);
@@ -268,14 +258,14 @@ mod imp {
                 PANEL_HWND.store(0, Ordering::SeqCst);
                 LRESULT(0)
             }
-            _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
 
     fn paint(hwnd: HWND) {
         let mut ps = PAINTSTRUCT::default();
-        // SAFETY: ps 可写；hwnd 有效。
-        let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+        // ps 可写；hwnd 有效。
+        let hdc = BeginPaint(hwnd, &mut ps);
         if hdc.is_invalid() {
             return;
         }
@@ -286,61 +276,57 @@ mod imp {
             _ => (current_percent(), false),
         };
 
-        // SAFETY: hdc 在 EndPaint 前有效。
-        unsafe {
-            let _ = SetBkMode(hdc, TRANSPARENT);
-            let _ = SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x00FF_FFFF));
-            let _ = FillRect(
-                hdc,
-                &RECT {
-                    left: 0,
-                    top: 0,
-                    right: PANEL_W,
-                    bottom: PANEL_H,
-                },
-                HBRUSH(GetStockObject(BLACK_BRUSH).0),
-            );
-            let _ = SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
+        // hdc 在 EndPaint 前有效。
+        let _ = SetBkMode(hdc, TRANSPARENT);
+        let _ = SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x00FF_FFFF));
+        let _ = FillRect(
+            hdc,
+            &RECT {
+                left: 0,
+                top: 0,
+                right: PANEL_W,
+                bottom: PANEL_H,
+            },
+            HBRUSH(GetStockObject(BLACK_BRUSH).0),
+        );
+        let _ = SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
 
-            // 标题 + 当前百分比
-            let head = if dragging {
-                format!("亮度 {percent}%  （松手生效）")
-            } else {
-                format!("亮度 {percent}%")
-            };
-            let hw: Vec<u16> = head.encode_utf16().chain(std::iter::once(0)).collect();
-            let _ = TextOutW(hdc, SLIDER_LEFT, 30, &hw[..hw.len() - 1]);
+        // 标题 + 当前百分比
+        let head = if dragging {
+            format!("亮度 {percent}%  （松手生效）")
+        } else {
+            format!("亮度 {percent}%")
+        };
+        let hw: Vec<u16> = head.encode_utf16().chain(std::iter::once(0)).collect();
+        let _ = TextOutW(hdc, SLIDER_LEFT, 30, &hw[..hw.len() - 1]);
 
-            // 滑块底槽
-            let s = slider();
-            let track = RECT {
-                left: s.x,
-                top: s.y - 5,
-                right: s.x + s.width,
-                bottom: s.y + 5,
-            };
-            let _ = FillRect(hdc, &track, HBRUSH(GetStockObject(DKGRAY_BRUSH).0));
+        // 滑块底槽
+        let s = slider();
+        let track = RECT {
+            left: s.x,
+            top: s.y - 5,
+            right: s.x + s.width,
+            bottom: s.y + 5,
+        };
+        let _ = FillRect(hdc, &track, HBRUSH(GetStockObject(DKGRAY_BRUSH).0));
 
-            // 填充
-            let filled = RECT {
-                left: s.x,
-                top: s.y - 5,
-                right: s.x + s.fill_width(percent),
-                bottom: s.y + 5,
-            };
-            let _ = FillRect(hdc, &filled, HBRUSH(GetStockObject(LTGRAY_BRUSH).0));
+        // 填充
+        let filled = RECT {
+            left: s.x,
+            top: s.y - 5,
+            right: s.x + s.fill_width(percent),
+            bottom: s.y + 5,
+        };
+        let _ = FillRect(hdc, &filled, HBRUSH(GetStockObject(LTGRAY_BRUSH).0));
 
-            // 底部提示
-            let hint: Vec<u16> = "拖动滑块调节亮度；无效果说明显示器未开 DDC/CI"
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let _ = TextOutW(hdc, SLIDER_LEFT, 120, &hint[..hint.len() - 1]);
-        }
+        // 底部提示
+        let hint: Vec<u16> = "拖动滑块调节亮度；无效果说明显示器未开 DDC/CI"
+            .encode_utf16()
+            .chain(std::iter::once(0))
+            .collect();
+        let _ = TextOutW(hdc, SLIDER_LEFT, 120, &hint[..hint.len() - 1]);
 
-        // SAFETY: 与 BeginPaint 配对。
-        unsafe {
-            let _ = EndPaint(hwnd, &ps);
-        }
+        // 与 BeginPaint 配对。
+        let _ = EndPaint(hwnd, &ps);
     }
 }

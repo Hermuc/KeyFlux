@@ -5,8 +5,9 @@
 //! 格式串复刻原版断言宏 @0x1BC40:
 //! `Error: {msg}\n\nHRESULT: {:#X}\n\nCode: {}\n\nFile: {}\n\nLine: {}`
 
+use kf_win::api::MessageBoxW;
 use windows::core::PCWSTR;
-use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_ICONERROR, MB_OK};
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK};
 
 use crate::win::wide;
 
@@ -24,15 +25,11 @@ pub fn fatal(file: &str, line: u32, message: &str, hresult: u32) -> ! {
     kf_log::flush();
     let text_w = wide(&text);
     let caption_w = wide("KeyFlux-CommandInput");
-    // SAFETY: 两个文本入参都是 `wide()` 产出的 NUL 结尾 UTF-16 缓冲，且在本调用期间
-    // 存活；MessageBoxW 只读它们。hwnd = None（无属主窗口）是合法用法。
-    unsafe {
-        MessageBoxW(
-            None,
-            PCWSTR::from_raw(text_w.as_ptr()),
-            PCWSTR::from_raw(caption_w.as_ptr()),
-            MB_OK | MB_ICONERROR,
-        );
-    }
+    MessageBoxW(
+        None,
+        PCWSTR::from_raw(text_w.as_ptr()),
+        PCWSTR::from_raw(caption_w.as_ptr()),
+        MB_OK | MB_ICONERROR,
+    );
     std::process::exit(1);
 }

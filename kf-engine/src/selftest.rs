@@ -22,22 +22,19 @@
 /// 没有 `PeekMessage`+`DispatchMessage` 就不会到达窗口过程。
 /// 自检路径没有主循环，必须自己泵。
 pub(crate) fn pump_messages_for(budget: usize) -> usize {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, PeekMessageW, TranslateMessage, MSG, PM_REMOVE,
-    };
+    use kf_win::api::{DispatchMessageW, PeekMessageW, TranslateMessage};
+    use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE};
 
     let mut n = 0;
     for _ in 0..budget {
         let mut msg = MSG::default();
-        // SAFETY: msg 是本栈结构；PM_REMOVE 表示取走。
-        let got = unsafe { PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE) };
+        // msg 是本栈结构；PM_REMOVE 表示取走。
+        let got = PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE);
         if !got.as_bool() {
             break;
         }
-        unsafe {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
         n += 1;
     }
     n
@@ -110,12 +107,12 @@ pub(crate) fn run_qs_overlay_test() {
             }
             // ── 光标自检：类光标必须是标准箭头（悬停时不能沿用旧光标/圆圈）。
             if let Some(h) = ow.raw_hwnd() {
+                use kf_win::api::{GetClassLongPtrW, LoadCursorW, SendMessageW};
                 use windows::Win32::UI::WindowsAndMessaging::{
-                    GetClassLongPtrW, LoadCursorW, SendMessageW, GCLP_HCURSOR, IDC_ARROW,
-                    WM_SETCURSOR,
+                    GCLP_HCURSOR, IDC_ARROW, WM_SETCURSOR,
                 };
-                let class_cursor = unsafe { GetClassLongPtrW(h, GCLP_HCURSOR) };
-                let arrow = unsafe { LoadCursorW(None, IDC_ARROW) }.unwrap_or_default();
+                let class_cursor = GetClassLongPtrW(h, GCLP_HCURSOR);
+                let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
                 println!(
                     "  类光标: 0x{:X} (IDC_ARROW 0x{:X})",
                     class_cursor, arrow.0 as usize
@@ -126,14 +123,12 @@ pub(crate) fn run_qs_overlay_test() {
                     println!("  ✗ 类光标不是标准箭头");
                 }
                 // 同一线程发 WM_SETCURSOR：wndproc 应显式 SetCursor 并返回 1。
-                let ret = unsafe {
-                    SendMessageW(
-                        h,
-                        WM_SETCURSOR,
-                        Some(windows::Win32::Foundation::WPARAM(0)),
-                        Some(windows::Win32::Foundation::LPARAM(0x0200_0000)),
-                    )
-                };
+                let ret = SendMessageW(
+                    h,
+                    WM_SETCURSOR,
+                    Some(windows::Win32::Foundation::WPARAM(0)),
+                    Some(windows::Win32::Foundation::LPARAM(0x0200_0000)),
+                );
                 if ret.0 == 1 {
                     println!("  ✓ WM_SETCURSOR 返回 1");
                 } else {
@@ -194,14 +189,14 @@ pub(crate) fn run_qs_overlay_test() {
             // 而是直接投递 `WM_LBUTTONUP` 到浮层窗口 ——
             // 走的正是真实点击会走的那条 wndproc 分支。
             {
+                use kf_win::api::PostMessageW;
                 use windows::Win32::Foundation::{LPARAM, WPARAM};
-                use windows::Win32::UI::WindowsAndMessaging::{PostMessageW, WM_LBUTTONUP};
+                use windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP;
                 let s = crate::quickswitchui::LayoutSpec::default();
                 let click_y = s.chrome_h + s.row_h + 5; // 第 1 行
                 let lp = ((click_y as isize) << 16) | 10isize;
                 if let Some(h) = ow.raw_hwnd() {
-                    let posted =
-                        unsafe { PostMessageW(Some(h), WM_LBUTTONUP, WPARAM(0), LPARAM(lp)) };
+                    let posted = PostMessageW(Some(h), WM_LBUTTONUP, WPARAM(0), LPARAM(lp));
                     println!("  投递 WM_LBUTTONUP(第1行) -> {posted:?}");
                     pump_messages_for(20);
                     match ow.take_click() {

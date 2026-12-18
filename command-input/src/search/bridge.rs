@@ -14,12 +14,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
-use windows::Win32::System::Memory::{
-    CreateFileMappingW, MapViewOfFile, UnmapViewOfFile, FILE_MAP_ALL_ACCESS,
-    MEMORY_MAPPED_VIEW_ADDRESS, PAGE_READWRITE,
-};
+use kf_win::api::MemoryMapping;
 
 use super::ipc::{Client, Hit, SearchRequest};
 use crate::results::Item;
@@ -195,16 +190,14 @@ fn append_log(line: &str) {
 #[derive(Debug)]
 pub struct Bridge {
     client: Option<Client>,
-    map: HANDLE,
-    view: *mut u8,
+    mapping: Option<MemoryMapping>,
 }
 
 impl Bridge {
     pub fn new() -> Self {
         Self {
             client: None,
-            map: HANDLE::default(),
-            view: std::ptr::null_mut(),
+            mapping: None,
         }
     }
 
@@ -253,70 +246,30 @@ impl Bridge {
         if bytes.len() > MIRROR_CAP || bytes.is_empty() {
             return false;
         }
-        // SAFETY: view 指向本进程创建的 MIRROR_CAP 字节提交内存; 单线程持有,
-        // 此刻无其他读者 (引擎只在 0x40C 返回后读)。
-        unsafe {
-            std::ptr::copy_nonoverlapping(bytes.as_ptr(), self.view, bytes.len());
-        }
-        true
+        self.mapping
+            .as_mut()
+            .map(|m| m.write(&bytes))
+            .unwrap_or(false)
     }
 
     /// 惰性创建命名镜像段 (页文件支撑, 读写全开)。
     fn ensure_mapping(&mut self) -> bool {
-        if !self.view.is_null() {
+        if self.mapping.is_some() {
             return true;
         }
-        let mut name: Vec<u16> = MIRROR_NAME.encode_utf16().collect();
-        name.push(0);
-        // SAFETY: name 以 NUL 结尾; INVALID_HANDLE_VALUE = 页文件支撑段; 大小 ≤ 4GB 低 32 位足够。
-        let map = unsafe {
-            CreateFileMappingW(
-                INVALID_HANDLE_VALUE,
-                None,
-                PAGE_READWRITE,
-                0,
-                MIRROR_CAP as u32,
-                PCWSTR(name.as_ptr()),
-            )
-        }
-        .ok();
-        let Some(map) = map else {
-            return false;
-        };
-        // SAFETY: map 为刚创建的有效段句柄; 全量映射 (失败 = Value 为空)。
-        let view = unsafe { MapViewOfFile(map, FILE_MAP_ALL_ACCESS, 0, 0, MIRROR_CAP) };
-        if view.Value.is_null() {
-            // SAFETY: 创建成功但映射失败 —— 关闭句柄避免泄漏。
-            unsafe {
-                let _ = CloseHandle(map);
+        match MemoryMapping::create(MIRROR_NAME, MIRROR_CAP) {
+            Some(m) => {
+                self.mapping = Some(m);
+                true
             }
-            return false;
+            None => false,
         }
-        self.map = map;
-        self.view = view.Value as *mut u8;
-        true
     }
 }
 
 impl Default for Bridge {
     fn default() -> Self {
         Self::new()
-    }
-}
-
-impl Drop for Bridge {
-    fn drop(&mut self) {
-        // SAFETY: 句柄与视图由本结构独占持有, Drop 各释放一次; 忽略失败 (进程回收兜底)。
-        unsafe {
-            if !self.view.is_null() {
-                let _ = UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS {
-                    Value: self.view as *mut core::ffi::c_void,
-                });
-            }
-            if !self.map.is_invalid() {
-                let _ = CloseHandle(self.map);
-            }
-        }
     }
 }
 

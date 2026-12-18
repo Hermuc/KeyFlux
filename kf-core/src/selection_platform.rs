@@ -25,13 +25,10 @@ mod win {
 
     /// 清空剪贴板。
     fn clear() {
-        use windows::Win32::System::DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard};
-        // SAFETY: 无入参。失败表示被占用，此时清空也无意义，直接跳过。
-        unsafe {
-            if OpenClipboard(None).is_ok() {
-                let _ = EmptyClipboard();
-                let _ = CloseClipboard();
-            }
+        use kf_win::api::{CloseClipboard, EmptyClipboard, OpenClipboard};
+        if OpenClipboard(None).is_ok() {
+            let _ = EmptyClipboard();
+            let _ = CloseClipboard();
         }
     }
 
@@ -39,9 +36,10 @@ mod win {
     ///
     /// 🔴 全程持有 `InjectGuard`，否则 KeyFlux 自己的钩子会收到这四个事件。
     fn send_copy() {
+        use kf_win::api::SendInput;
         use windows::Win32::UI::Input::KeyboardAndMouse::{
-            SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS,
-            KEYEVENTF_KEYUP, VK_C, VK_CONTROL,
+            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_C,
+            VK_CONTROL,
         };
 
         // 0x11 = VK_CONTROL, 0x43 = VK_C
@@ -77,10 +75,7 @@ mod win {
         ];
 
         let _guard = InjectGuard::enter();
-        // SAFETY: inputs 是本地数组，长度正确。
-        unsafe {
-            let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-        }
+        let _ = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
     }
 
     /// 完整的「获取选中内容」。

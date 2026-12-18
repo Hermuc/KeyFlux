@@ -13,12 +13,13 @@
 
 use std::sync::atomic::{AtomicI32, Ordering};
 
+use kf_win::api::{
+    CreatePen, CreateSolidBrush, DeleteObject, RegGetValueW, RoundRect, SelectObject,
+};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, WIN32_ERROR};
-use windows::Win32::Graphics::Gdi::{
-    CreatePen, CreateSolidBrush, DeleteObject, RoundRect, SelectObject, HDC, PS_SOLID,
-};
-use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::Graphics::Gdi::{HDC, PS_SOLID};
+use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 
 /// 素笺（Sujian）主题的一套完整配色。
 #[derive(Clone, Copy)]
@@ -82,28 +83,26 @@ pub fn of(dark: bool) -> &'static Theme {
 ///
 /// 读不到时返回 false（浅色），与旧版行为一致。
 pub fn system_prefers_dark() -> bool {
-    unsafe {
-        let sub: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let name: Vec<u16> = "AppsUseLightTheme"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let mut value: u32 = 1;
-        let mut size: u32 = 4;
-        let status = RegGetValueW(
-            HKEY_CURRENT_USER,
-            PCWSTR(sub.as_ptr()),
-            PCWSTR(name.as_ptr()),
-            RRF_RT_REG_DWORD,
-            None,
-            Some(&mut value as *mut _ as *mut std::ffi::c_void),
-            Some(&mut size),
-        );
-        status == WIN32_ERROR(0) && value == 0
-    }
+    let sub: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let name: Vec<u16> = "AppsUseLightTheme"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut value: u32 = 1;
+    let mut size: u32 = 4;
+    let status = RegGetValueW(
+        HKEY_CURRENT_USER,
+        PCWSTR(sub.as_ptr()),
+        PCWSTR(name.as_ptr()),
+        RRF_RT_REG_DWORD,
+        None,
+        Some(&mut value as *mut _ as *mut std::ffi::c_void),
+        Some(&mut size),
+    );
+    status == WIN32_ERROR(0) && value == 0
 }
 
 /// 卡片圆角（96-DPI 设计值；调用方按自身 DPI 换算为物理像素）。
@@ -117,13 +116,12 @@ pub const FONT_FAMILY: &str = "Microsoft YaHei UI";
 /// 共享原语：翻译窗、Tip 窗与 QuickSwitch 浮层都走这里；后续改卡片外观（底色/边框/圆角）
 /// 只需改本函数与上方 token。列表控件 `uilist` 的圆角实现不同，不走这里。
 ///
-/// # Safety
 /// `hdc` 必须是有效的设备上下文。
 #[expect(
     clippy::too_many_arguments,
     reason = "GDI 绘制 helper：参数就是坐标与颜色"
 )]
-pub unsafe fn card_rect_px(
+pub fn card_rect_px(
     hdc: HDC,
     l: i32,
     t: i32,

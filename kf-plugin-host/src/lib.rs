@@ -14,11 +14,10 @@ use std::time::Duration;
 #[cfg(windows)]
 use std::os::windows::io::AsRawHandle;
 #[cfg(windows)]
-use windows::Win32::Foundation::{CloseHandle, HANDLE};
+use windows::Win32::Foundation::HANDLE;
 #[cfg(windows)]
 use windows::Win32::System::JobObjects::{
-    AssignProcessToJobObject, CreateJobObjectW, JobObjectExtendedLimitInformation,
-    SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JobObjectExtendedLimitInformation, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
     JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
 };
 
@@ -119,31 +118,25 @@ impl Drop for PluginProcess {
         let _ = self.child.wait();
         #[cfg(windows)]
         if let Some(job) = self.job.take() {
-            unsafe {
-                let _ = CloseHandle(job);
-            }
+            let _ = kf_win::api::CloseHandle(job);
         }
     }
 }
 
 #[cfg(windows)]
 fn create_job() -> Result<HANDLE, HostError> {
-    let job = unsafe { CreateJobObjectW(None, None) }
+    let job = kf_win::api::CreateJobObjectW(None, None)
         .map_err(|e| HostError::Spawn(format!("CreateJobObjectW: {e}")))?;
     let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
     info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
     let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
-    if let Err(e) = unsafe {
-        SetInformationJobObject(
-            job,
-            JobObjectExtendedLimitInformation,
-            &info as *const _ as *const _,
-            size,
-        )
-    } {
-        unsafe {
-            let _ = CloseHandle(job);
-        }
+    if let Err(e) = kf_win::api::SetInformationJobObject(
+        job,
+        JobObjectExtendedLimitInformation,
+        &info as *const _ as *const _,
+        size,
+    ) {
+        let _ = kf_win::api::CloseHandle(job);
         return Err(HostError::Spawn(format!("SetInformationJobObject: {e}")));
     }
     Ok(job)
@@ -178,9 +171,7 @@ impl PluginProcess {
             Ok(child) => child,
             Err(e) => {
                 #[cfg(windows)]
-                unsafe {
-                    let _ = CloseHandle(job);
-                }
+                let _ = kf_win::api::CloseHandle(job);
                 return Err(HostError::Spawn(format!("{}: {e}", spec.exe.display())));
             }
         };
@@ -188,12 +179,10 @@ impl PluginProcess {
         #[cfg(windows)]
         {
             let process = HANDLE(child.as_raw_handle() as _);
-            if let Err(e) = unsafe { AssignProcessToJobObject(job, process) } {
+            if let Err(e) = kf_win::api::AssignProcessToJobObject(job, process) {
                 let _ = child.kill();
                 let _ = child.wait();
-                unsafe {
-                    let _ = CloseHandle(job);
-                }
+                let _ = kf_win::api::CloseHandle(job);
                 return Err(HostError::Spawn(format!("AssignProcessToJobObject: {e}")));
             }
         }

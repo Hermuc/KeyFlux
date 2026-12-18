@@ -4,20 +4,21 @@
 //! 响应码：100 = OK_MORE_DATA（还有后续消息），200 = OK（最后一条），
 //! 400/401/404/500/501 = 错误（见 ES `ipc3.h` IPC3_RESPONSE_*）。
 
-use std::mem::{size_of, MaybeUninit};
+use std::mem::size_of;
 use std::thread::sleep;
 use std::time::Duration;
 
+use kf_win::api::{
+    CancelIoEx, CloseHandle, CreateEventW, CreateFileW, GetLastError, GetOverlappedResult,
+    ReadFile, WaitForSingleObject, WriteFile,
+};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_IO_PENDING, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE,
-    HANDLE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_IO_PENDING, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
 };
-use windows::Win32::Storage::FileSystem::{
-    CreateFileW, ReadFile, WriteFile, FILE_FLAG_OVERLAPPED, OPEN_EXISTING,
-};
-use windows::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
-use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
+use windows::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, OPEN_EXISTING};
+use windows::Win32::System::IO::OVERLAPPED;
 
 use super::query::{StreamRead, COMMAND_SEARCH};
 use super::Error;
@@ -60,11 +61,8 @@ struct Conn {
 
 impl Drop for Conn {
     fn drop(&mut self) {
-        // SAFETY: 句柄由本结构独占持有，Drop 时关闭一次；忽略关闭错误。
-        unsafe {
-            let _ = CloseHandle(self.pipe);
-            let _ = CloseHandle(self.event);
-        }
+        let _ = CloseHandle(self.pipe);
+        let _ = CloseHandle(self.event);
     }
 }
 
@@ -127,23 +125,19 @@ impl Conn {
         name.extend(suffix.encode_utf16());
         name.push(0);
 
-        // SAFETY: name 以 NUL 结尾的 UTF-16；其余参数为常量。
-        let pipe = unsafe {
-            CreateFileW(
-                PCWSTR(name.as_ptr()),
-                GENERIC_READ.0 | GENERIC_WRITE.0,
-                Default::default(),
-                None,
-                OPEN_EXISTING,
-                FILE_FLAG_OVERLAPPED,
-                None,
-            )
-        };
+        let pipe = CreateFileW(
+            PCWSTR::from_raw(name.as_ptr()),
+            GENERIC_READ.0 | GENERIC_WRITE.0,
+            Default::default(),
+            None,
+            OPEN_EXISTING,
+            FILE_FLAG_OVERLAPPED,
+            None,
+        );
         let pipe = match pipe {
             Ok(h) => h,
             Err(_) => {
-                // SAFETY: 仅读取线程局部错误码。
-                let err = unsafe { GetLastError() };
+                let err = GetLastError();
                 return if err == ERROR_PIPE_BUSY {
                     Err(Error::Busy)
                 } else {
@@ -153,9 +147,7 @@ impl Conn {
         };
 
         // 自动复位事件：一次只有一个未决 IO，触发后自动复位，无需手工 ResetEvent。
-        // SAFETY: 常量参数创建无名事件。
-        let event =
-            unsafe { CreateEventW(None, false, false, None) }.map_err(|_| Error::OutOfMemory)?;
+        let event = CreateEventW(None, false, false, None).map_err(|_| Error::OutOfMemory)?;
 
         Ok(Conn { pipe, event })
     }
@@ -203,39 +195,33 @@ impl Conn {
 
     /// 单次 overlapped 写；返回传输字节数。超时先取消再报错。
     fn io_write(&self, buf: &[u8]) -> Result<usize, Error> {
-        let mut overlapped: OVERLAPPED =
-            // SAFETY: OVERLAPPED 为全零可用的 POD；事件句柄立即赋值。
-            unsafe { MaybeUninit::<OVERLAPPED>::zeroed().assume_init() };
-        overlapped.hEvent = self.event;
-        let mut transferred: u32 = 0;
-        // SAFETY: 句柄有效、缓冲区长度匹配、OVERLAPPED 为本次调用独占。
-        let immediate = unsafe {
-            WriteFile(
-                self.pipe,
-                Some(buf),
-                Some(&mut transferred),
-                Some(&mut overlapped),
-            )
+        let mut overlapped = OVERLAPPED {
+            hEvent: self.event,
+            ..Default::default()
         };
+        let mut transferred: u32 = 0;
+        let immediate = WriteFile(
+            self.pipe,
+            Some(buf),
+            Some(&mut transferred),
+            Some(&mut overlapped),
+        );
         self.finish_io(immediate, &mut overlapped, transferred)
     }
 
     /// 单次 overlapped 读；返回传输字节数。超时先取消再报错。
     fn io_read(&self, buf: &mut [u8]) -> Result<usize, Error> {
-        let mut overlapped: OVERLAPPED =
-            // SAFETY: OVERLAPPED 为全零可用的 POD；事件句柄立即赋值。
-            unsafe { MaybeUninit::<OVERLAPPED>::zeroed().assume_init() };
-        overlapped.hEvent = self.event;
-        let mut transferred: u32 = 0;
-        // SAFETY: 句柄有效、缓冲区长度匹配、OVERLAPPED 为本次调用独占。
-        let immediate = unsafe {
-            ReadFile(
-                self.pipe,
-                Some(buf),
-                Some(&mut transferred),
-                Some(&mut overlapped),
-            )
+        let mut overlapped = OVERLAPPED {
+            hEvent: self.event,
+            ..Default::default()
         };
+        let mut transferred: u32 = 0;
+        let immediate = ReadFile(
+            self.pipe,
+            Some(buf),
+            Some(&mut transferred),
+            Some(&mut overlapped),
+        );
         self.finish_io(immediate, &mut overlapped, transferred)
     }
 
@@ -247,23 +233,19 @@ impl Conn {
         mut transferred: u32,
     ) -> Result<usize, Error> {
         if immediate.is_err() {
-            // SAFETY: 仅读取线程局部错误码。
-            let err = unsafe { GetLastError() };
+            let err = GetLastError();
             if err != ERROR_IO_PENDING {
                 return Err(Error::Disconnected);
             }
-            // SAFETY: 事件为本连接独占，等待不与其他 IO 竞争。
-            let wait = unsafe { WaitForSingleObject(self.event, IO_TIMEOUT_MS) };
+            let wait = WaitForSingleObject(self.event, IO_TIMEOUT_MS);
             if wait.0 == WAIT_TIMEOUT.0 {
-                // SAFETY: 取消本句柄全部未决 IO（本连接一次只有一个未决操作）。
-                let _ = unsafe { CancelIoEx(self.pipe, None) };
+                let _ = CancelIoEx(self.pipe, None);
                 return Err(Error::Timeout);
             }
             if wait.0 != WAIT_OBJECT_0.0 {
                 return Err(Error::Disconnected);
             }
-            // SAFETY: overlapped 属本次调用；bWait=false（事件已触发）。
-            let ok = unsafe { GetOverlappedResult(self.pipe, overlapped, &mut transferred, false) };
+            let ok = GetOverlappedResult(self.pipe, overlapped, &mut transferred, false);
             if ok.is_err() {
                 return Err(Error::Disconnected);
             }

@@ -69,20 +69,20 @@ pub fn set_icon_by_file(_file: &str) -> bool {
 #[cfg(windows)]
 mod imp {
     use super::*;
+    use kf_win::api::{
+        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+        DispatchMessageW, GetCursorPos, GetMessageW, GetModuleHandleW, LoadImageW, PostQuitMessage,
+        RegisterClassW, Shell_NotifyIconW, TrackPopupMenu, TranslateMessage,
+    };
     use std::sync::mpsc::Sender;
     use windows::core::{w, PCWSTR};
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY,
-        NOTIFYICONDATAW,
+        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-        DispatchMessageW, GetCursorPos, GetMessageW, LoadImageW, PostQuitMessage, RegisterClassW,
-        SetForegroundWindow, TrackPopupMenu, TranslateMessage, LR_LOADFROMFILE, MF_CHECKED,
-        MF_SEPARATOR, MF_STRING, MSG, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_COMMAND,
-        WM_DESTROY, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+        LR_LOADFROMFILE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+        WM_APP, WM_COMMAND, WM_DESTROY, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
     };
 
     /// 托盘回调消息号。
@@ -189,17 +189,15 @@ mod imp {
                 .encode_utf16()
                 .chain(std::iter::once(0))
                 .collect();
-            // SAFETY: wide 在调用期间存活；失败返回 null 句柄。
-            let h = unsafe {
-                LoadImageW(
-                    None,
-                    PCWSTR(wide.as_ptr()),
-                    IMAGE_ICON,
-                    0,
-                    0,
-                    LR_LOADFROMFILE | LR_DEFAULTSIZE,
-                )
-            };
+            // wide 在调用期间存活；失败返回 null 句柄。
+            let h = LoadImageW(
+                None,
+                PCWSTR(wide.as_ptr()),
+                IMAGE_ICON,
+                0,
+                0,
+                LR_LOADFROMFILE | LR_DEFAULTSIZE,
+            );
             if let Ok(h) = h {
                 if !h.is_invalid() {
                     return Some(HICON(h.0));
@@ -225,15 +223,15 @@ mod imp {
     /// 找不到图标文件时**保持原样**并返回 false —— 图标不变比变成空白好。
     /// 调用方据此决定是否记日志。
     fn set_icon(hwnd: HWND, file: &str) -> bool {
-        use windows::Win32::UI::Shell::{Shell_NotifyIconW, NIF_ICON, NIM_MODIFY};
+        use windows::Win32::UI::Shell::{NIF_ICON, NIM_MODIFY};
         let Some(h) = load_tray_icon(file) else {
             return false;
         };
         let mut n = nid(hwnd);
         n.uFlags = NIF_ICON;
         n.hIcon = h;
-        // SAFETY: n 已按 nid() 设好 cbSize/hWnd/uID，hIcon 是刚加载的有效句柄。
-        unsafe { Shell_NotifyIconW(NIM_MODIFY, &n).as_bool() }
+        // n 已按 nid() 设好 cbSize/hWnd/uID，hIcon 是刚加载的有效句柄。
+        Shell_NotifyIconW(NIM_MODIFY, &n).as_bool()
     }
 
     fn nid(hwnd: HWND) -> NOTIFYICONDATAW {
@@ -251,12 +249,12 @@ mod imp {
         n.szTip[..utf16.len()].copy_from_slice(&utf16);
     }
 
-    unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
         match msg {
             WM_TRAYICON => {
                 let ev = lp.0 as u32;
                 if ev == WM_RBUTTONUP {
-                    unsafe { show_menu(hwnd) };
+                    show_menu(hwnd);
                 } else if ev == windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP {
                     // 🔴 HK-19：左键执行**默认项**，不是硬编码暂停。
                     //
@@ -287,10 +285,10 @@ mod imp {
                 LRESULT(0)
             }
             WM_DESTROY => {
-                unsafe { PostQuitMessage(0) };
+                PostQuitMessage(0);
                 LRESULT(0)
             }
-            _ => unsafe { DefWindowProcW(hwnd, msg, wp, lp) },
+            _ => DefWindowProcW(hwnd, msg, wp, lp),
         }
     }
 
@@ -308,8 +306,8 @@ mod imp {
     ///
     /// 🔴 `SetForegroundWindow` 是必须的：不调用的话菜单点外面不会消失，
     ///    这是 `TrackPopupMenu` 的经典陷阱。
-    unsafe fn show_menu(hwnd: HWND) {
-        let menu = match unsafe { CreatePopupMenu() } {
+    fn show_menu(hwnd: HWND) {
+        let menu = match CreatePopupMenu() {
             Ok(m) => m,
             Err(_) => return,
         };
@@ -319,35 +317,33 @@ mod imp {
         } else {
             MF_STRING
         };
-        let _ = unsafe { AppendMenuW(menu, pause_flags, ID_PAUSE, w!("暂停 / 恢复")) };
-        let _ = unsafe { AppendMenuW(menu, MF_STRING, ID_RELOAD, w!("重新加载配置")) };
-        let _ = unsafe { AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("设置")) };
+        let _ = AppendMenuW(menu, pause_flags, ID_PAUSE, w!("暂停 / 恢复"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_RELOAD, w!("重新加载配置"));
+        let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("设置"));
         // 🔴 HK-18：窗口探测器放在「设置」之后、分隔线之前。
         //
         // 它和「设置」同属工具类，与下面「退出」这种终止操作分开。
-        let _ = unsafe { AppendMenuW(menu, MF_STRING, ID_WINDOWSPY, w!("查看窗口标识符")) };
-        let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
-        let _ = unsafe { AppendMenuW(menu, MF_STRING, ID_EXIT, w!("退出")) };
+        let _ = AppendMenuW(menu, MF_STRING, ID_WINDOWSPY, w!("查看窗口标识符"));
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("退出"));
 
         let mut pt = Default::default();
-        let _ = unsafe { GetCursorPos(&mut pt) };
-        let _ = unsafe { SetForegroundWindow(hwnd) };
-        let cmd = unsafe {
-            TrackPopupMenu(
-                menu,
-                TPM_RETURNCMD | TPM_RIGHTBUTTON,
-                pt.x,
-                pt.y,
-                None,
-                hwnd,
-                None,
-            )
-        };
-        let _ = unsafe { DestroyMenu(menu) };
+        let _ = GetCursorPos(&mut pt);
+        kf_win::set_foreground_window(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_RETURNCMD | TPM_RIGHTBUTTON,
+            pt.x,
+            pt.y,
+            None,
+            hwnd,
+            None,
+        );
+        let _ = DestroyMenu(menu);
 
         if cmd.0 != 0 {
             // 走和 WM_COMMAND 相同的分发
-            unsafe { wndproc(hwnd, WM_COMMAND, WPARAM(cmd.0 as usize), LPARAM(0)) };
+            wndproc(hwnd, WM_COMMAND, WPARAM(cmd.0 as usize), LPARAM(0));
         }
     }
 
@@ -359,12 +355,12 @@ mod imp {
 
         std::thread::Builder::new()
             .name("kf-tray".into())
-            .spawn(move || unsafe { run() })?;
+            .spawn(run)?;
         Ok(())
     }
 
-    unsafe fn run() {
-        let hinst = match unsafe { GetModuleHandleW(None) } {
+    fn run() {
+        let hinst = match GetModuleHandleW(None) {
             Ok(h) => h,
             Err(_) => return,
         };
@@ -376,26 +372,24 @@ mod imp {
             lpszClassName: cls,
             ..Default::default()
         };
-        if unsafe { RegisterClassW(&wc) } == 0 {
+        if RegisterClassW(&wc) == 0 {
             return;
         }
 
-        let hwnd = match unsafe {
-            CreateWindowExW(
-                WS_EX_TOOLWINDOW,
-                cls,
-                w!("KeyFlux"),
-                WS_OVERLAPPED,
-                0,
-                0,
-                0,
-                0,
-                None,
-                None,
-                Some(hinst.into()),
-                None,
-            )
-        } {
+        let hwnd = match CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            cls,
+            w!("KeyFlux"),
+            WS_OVERLAPPED,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinst.into()),
+            None,
+        ) {
             Ok(h) => h,
             Err(_) => return,
         };
@@ -422,18 +416,18 @@ mod imp {
         } else {
             eprintln!("  ⚠ 找不到托盘图标文件，图标将为空白");
         }
-        let _ = unsafe { Shell_NotifyIconW(NIM_ADD, &n) };
+        let _ = Shell_NotifyIconW(NIM_ADD, &n);
 
         // 消息泵
         let mut msg = MSG::default();
-        while unsafe { GetMessageW(&mut msg, None, 0, 0) }.as_bool() {
-            let _ = unsafe { TranslateMessage(&msg) };
-            unsafe { DispatchMessageW(&msg) };
+        while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
 
         // 退出前移除图标
-        let _ = unsafe { Shell_NotifyIconW(NIM_DELETE, &n) };
-        let _ = unsafe { DestroyWindow(hwnd) };
+        let _ = Shell_NotifyIconW(NIM_DELETE, &n);
+        kf_win::destroy_window(hwnd);
         TRAY_HWND.store(0, Ordering::SeqCst);
     }
 
@@ -444,20 +438,18 @@ mod imp {
         if h == 0 {
             return;
         }
-        unsafe {
-            let hwnd = HWND(h as *mut _);
-            let mut n = nid(hwnd);
-            n.uFlags = NIF_TIP;
-            set_tip(
-                &mut n,
-                if paused {
-                    "KeyFlux（已暂停）"
-                } else {
-                    "KeyFlux"
-                },
-            );
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &n);
-        }
+        let hwnd = HWND(h as *mut _);
+        let mut n = nid(hwnd);
+        n.uFlags = NIF_TIP;
+        set_tip(
+            &mut n,
+            if paused {
+                "KeyFlux（已暂停）"
+            } else {
+                "KeyFlux"
+            },
+        );
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &n);
     }
 }
 
