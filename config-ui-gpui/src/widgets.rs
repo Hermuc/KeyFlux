@@ -4,10 +4,10 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
 use gpui_kit::component::checkbox::Checkbox;
-use gpui_kit::component::switch::Switch;
 use gpui_kit::*;
 
 use crate::theme;
+use crate::toggle::Toggle;
 
 pub fn card() -> Div {
     div()
@@ -232,21 +232,9 @@ pub fn icon_button(
     control_button(Button::new(id).icon(icon).ghost().tooltip(tooltip))
 }
 
-pub fn toggle(id: impl Into<ElementId>, checked: bool) -> Switch {
-    // Large 轨道 44×24，与 32px 按钮形成同一视觉重量；外层描边+阴影构成玻璃胶囊。
-    let border = if checked {
-        theme::accent().opacity(0.55)
-    } else {
-        theme::line_strong()
-    };
-    Switch::new(id)
-        .checked(checked)
-        .color(theme::switch_on())
-        .large()
-        .rounded_full()
-        .border_1()
-        .border_color(border)
-        .shadow(theme::switch_shadow(checked))
+/// 统一开关入口：默认圆形 16px；悬停放大到 20px 且开启态荧光增强。
+pub fn toggle(id: impl Into<ElementId>, checked: bool) -> Toggle {
+    Toggle::new(id, checked)
 }
 
 pub fn checkbox(

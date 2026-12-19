@@ -158,6 +158,10 @@ pub struct Shell {
     /// 导航窗格是否展开（true = Left 模式带文字并推开内容；false = LeftCompact 图标窄轨）。
     /// 默认 true（保持原有「展开带文字」的默认观感），汉堡点击后由事件回写翻转。
     pub pane_overlay_open: bool,
+    /// 侧栏分组折叠状态；下标由 [`NavGroup::index`] 给出（0 = 键盘模式组，1 = 鼠标模式组）。
+    ///
+    /// 纯 UI 状态：不进入配置、撤销栈与保存队列；折叠仅在侧栏展开态生效。
+    pub nav_group_collapsed: [bool; 2],
     /// 「管理匹配类型」对话框是否打开。
     pub mt_dialog: bool,
     /// 文件后缀卡内联后缀编辑器：(分组下标, 未落盘文本)——None = 干净态。
@@ -302,6 +306,7 @@ impl Shell {
             acrylic: false,
             theme_preference: crate::services::ui_prefs::ThemePreference::System,
             pane_overlay_open: true,
+            nav_group_collapsed: [false; 2],
             mt_dialog: false,
             exts_edit: None,
             exts_adding: None,
@@ -392,6 +397,7 @@ impl Shell {
             | SchemeHotkeyCaptureStart(..)
             | SchemeHotkeyCaptured(..)
             | PaneOverlay(..)
+            | NavGroupToggle(..)
             | AcrylicToggle(..)
             | ThemePreferenceChanged(..)
             | SelectKey(..)
@@ -777,5 +783,118 @@ mod tests {
             shell.nav.iter().all(|entry| entry.tag != "keymap-9"),
             "导航不应再含已删项"
         );
+    }
+
+    /// 侧栏分组折叠是纯 UI 状态：两次切换往返、两组互不影响，
+    /// 且不改动 config、不入撤销栈、不产生待保存队列。
+    #[test]
+    fn nav_group_toggle_switches_independently_without_touching_config() {
+        let ctx: ComponentContext<Shell> = ComponentContext::default();
+        let mut shell = Shell {
+            config: Some(Config {
+                keymaps: vec![keymap(5, "CapsLock 模式", "*CapsLock", true)],
+                ..Default::default()
+            }),
+            ..Shell::default()
+        };
+        assert_eq!(shell.nav_group_collapsed, [false; 2], "默认两组均展开");
+        let config_before = shell.config.clone();
+
+        shell.apply(Message::NavGroupToggle(NavGroup::KeyboardModes), &ctx);
+        assert_eq!(
+            shell.nav_group_collapsed,
+            [true, false],
+            "切一次键盘组折叠；鼠标组不受影响"
+        );
+        shell.apply(Message::NavGroupToggle(NavGroup::KeyboardModes), &ctx);
+        assert_eq!(
+            shell.nav_group_collapsed,
+            [false, false],
+            "再切一次键盘组展开；鼠标组仍不受影响"
+        );
+
+        shell.apply(Message::NavGroupToggle(NavGroup::MouseModes), &ctx);
+        assert_eq!(
+            shell.nav_group_collapsed,
+            [false, true],
+            "鼠标组独立切换；键盘组保持展开"
+        );
+
+        assert!(shell.undo_stack.is_empty(), "纯 UI 折叠不得入撤销栈");
+        assert!(shell.undo_last.is_none(), "纯 UI 折叠不得改撤销合并状态");
+        assert!(shell.pending.is_empty(), "纯 UI 折叠不得入保存队列");
+        assert_eq!(shell.config, config_before, "纯 UI 折叠不得改动 config");
+    }
+
+    /// 新增模式会把键盘模式组重新展开（防止新行与重命名输入框被折叠隐藏），
+    /// 同时不得改动鼠标模式组的折叠状态。
+    #[test]
+    fn add_mode_expands_keyboard_group_only() {
+        let ctx: ComponentContext<Shell> = ComponentContext::default();
+        let mut shell = Shell {
+            config: Some(Config {
+                keymaps: vec![keymap(5, "CapsLock 模式", "*CapsLock", true)],
+                ..Default::default()
+            }),
+            nav_group_collapsed: [true, true],
+            ..Shell::default()
+        };
+
+        shell.apply(Message::AddMode, &ctx);
+
+        assert!(
+            !shell.nav_group_collapsed[NavGroup::KeyboardModes.index()],
+            "AddMode 后键盘模式组必须展开"
+        );
+        assert!(
+            shell.nav_group_collapsed[NavGroup::MouseModes.index()],
+            "AddMode 只展开键盘组，不改动鼠标组"
+        );
+        assert!(
+            shell
+                .config
+                .as_ref()
+                .unwrap()
+                .keymaps
+                .iter()
+                .any(|km| km.is_new),
+            "AddMode 应在内存配置中追加临时模式"
+        );
+    }
+
+    /// `NavGroupToggle` 必须保持 `record_undo` 的合并窗口原样：
+    /// 不清 `undo_last`、不改时间戳、不追加撤销栈、不入保存队列。
+    #[test]
+    fn nav_group_toggle_preserves_undo_merge_window() {
+        let ctx: ComponentContext<Shell> = ComponentContext::default();
+        let mut shell = Shell {
+            config: Some(Config {
+                keymaps: vec![keymap(5, "CapsLock 模式", "*CapsLock", true)],
+                ..Default::default()
+            }),
+            renaming: Some(5),
+            ..Shell::default()
+        };
+
+        // 先产生一条真实的文本编辑撤销点（重命名提交会改 config）。
+        shell.apply(Message::RenameSubmit("F 模式".to_string()), &ctx);
+        assert_eq!(shell.undo_stack.len(), 1, "文本编辑应入栈一条撤销点");
+        let (kind_before, at_before) = shell.undo_last.expect("文本编辑后应有撤销合并状态");
+        let stack_before = shell.undo_stack.clone();
+        assert!(shell.pending.is_empty(), "重命名提交不产生待保存项");
+
+        // 纯 UI 折叠：不得清掉/改写合并窗口，也不得追加撤销点或保存项。
+        shell.apply(Message::NavGroupToggle(NavGroup::KeyboardModes), &ctx);
+
+        assert!(
+            shell.nav_group_collapsed[NavGroup::KeyboardModes.index()],
+            "折叠本身应生效"
+        );
+        assert_eq!(shell.undo_stack.len(), 1, "折叠不得追加撤销点");
+        assert_eq!(shell.undo_stack, stack_before, "折叠不得改写撤销栈内容");
+        let (kind_after, at_after) = shell.undo_last.expect("折叠不得清空撤销合并状态");
+        assert!(kind_after == kind_before, "折叠不得改变合并消息类型");
+        assert!(at_after == at_before, "折叠不得刷新 800ms 合并窗口时间戳");
+        assert!(shell.pending.is_empty(), "纯 UI 折叠不得入保存队列");
     }
 }

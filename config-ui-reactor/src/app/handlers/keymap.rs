@@ -37,6 +37,9 @@ impl Shell {
             // 禁用键的判断已在状态层完成，这里再兜一道（复刻 `KeymapEditorCore.SelectKey` 的
             // 空值/禁用键 guard：键盘网格页与未来入口共用该消息）
             Message::PaneOverlay(open) => self.pane_overlay_open = open,
+            Message::NavGroupToggle(group) => {
+                self.nav_group_collapsed[group.index()] ^= true;
+            }
             Message::AcrylicToggle(value) => self.acrylic_toggle(value),
             Message::ThemePreferenceChanged(mode) => self.set_theme_preference(mode),
             Message::SchemeHotkeyCaptureStart(id) => self.scheme_hotkey_capture_start(id, context),
@@ -213,6 +216,9 @@ impl Shell {
             is_new: true,
             ..Default::default()
         });
+        // 新增模式时展开键盘模式组：避免重命名输入框孤立显示在折叠标题下，
+        // 并在提交后让新行立即可见。
+        self.nav_group_collapsed[NavGroup::KeyboardModes.index()] = false;
         self.renaming = Some(id);
         self.rename_text = name;
         self.rebuild_nav();

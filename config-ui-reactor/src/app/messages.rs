@@ -59,7 +59,7 @@ pub enum NavGroup {
 }
 
 impl NavGroup {
-    /// 分组在固定数组中的下标（`app::nav_menu` 收集组员用）。
+    /// 分组在固定数组中的下标（`Shell::nav_group_collapsed` 等按组索引的数组用它）。
     pub const fn index(self) -> usize {
         match self {
             NavGroup::KeyboardModes => 0,
@@ -289,6 +289,11 @@ pub enum Message {
     /// 键位/缩写页右侧备注汇总折叠 ⇄ 展开（布局优先保证键盘网格完整显示）。
     /// 导航窗格浮层展开态回写（LeftCompact 模式下汉堡切换；驱动页脚窄轨/完整切换）。
     PaneOverlay(bool),
+    /// 侧栏导航分组折叠 ⇄ 展开（`KeyboardModes` / `MouseModes`，下标见 [`NavGroup::index`]）。
+    ///
+    /// 纯 UI 状态：不改 `config`、不入撤销栈与保存队列；折叠仅在侧栏展开态生效，
+    /// 窄轨（64px）仍显示全部子项。
+    NavGroupToggle(NavGroup),
     /// 选项页「亚克力毛玻璃效果」开关：更新状态并持久化到面板私有偏好文件。
     AcrylicToggle(bool),
     /// 选项页「界面主题」偏好：立即生效并随保存配置持久化到 `ui-prefs.json`。

@@ -17,6 +17,7 @@ mod dialogs;
 mod markdown;
 mod pages;
 mod theme;
+mod toggle;
 mod widgets;
 
 const FONT_FILES: [&str; 4] = [

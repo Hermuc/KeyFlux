@@ -17,6 +17,12 @@ use crate::widgets;
 
 gpui_kit::actions!(settings_window, [SaveConfig, UndoConfig, EscapeAction]);
 
+/// 侧栏渲染行：分组标题，或带原始 `nav` 下标的条目（分组归拢后仍保留下标用于选中与 id）。
+enum SidebarNavRow {
+    Group(NavGroup),
+    Entry(usize, config_ui_reactor::app::NavEntry),
+}
+
 pub struct SettingsWindow {
     pub shell: Shell,
     pub ui: UiState,
@@ -459,26 +465,73 @@ impl SettingsWindow {
             .flex_col()
             .gap(px(2.0));
 
-        let mut seen_groups: Vec<NavGroup> = Vec::new();
-        for (index, entry) in self.shell.nav.clone().into_iter().enumerate() {
-            if let Some(group) = entry.group {
-                if !seen_groups.contains(&group) {
-                    seen_groups.push(group);
+        // 渲染层分组归拢：顶层项按原顺序输出；组首次出现时输出标题并紧接着输出该组全部成员，
+        // 成员按 nav 原顺序并保留各自原下标（选中判定与 id 仍用原始 index）。
+        let mut rows: Vec<SidebarNavRow> = Vec::with_capacity(self.shell.nav.len() + 2);
+        let mut emitted_groups: Vec<NavGroup> = Vec::new();
+        for (index, entry) in self.shell.nav.iter().enumerate() {
+            let Some(group) = entry.group else {
+                rows.push(SidebarNavRow::Entry(index, entry.clone()));
+                continue;
+            };
+            if emitted_groups.contains(&group) {
+                continue;
+            }
+            emitted_groups.push(group);
+            rows.push(SidebarNavRow::Group(group));
+            for (member_index, member) in self.shell.nav.iter().enumerate() {
+                if member.group == Some(group) {
+                    rows.push(SidebarNavRow::Entry(member_index, member.clone()));
+                }
+            }
+        }
+
+        for row in rows {
+            match row {
+                SidebarNavRow::Group(group) => {
                     let label = i18n::t(group.label_key());
                     let mut group_row = div()
                         .id(("nav-group", group.index()))
                         .h(px(28.0))
+                        .flex_shrink_0()
                         .px(px(8.0))
                         .mt(px(8.0))
                         .mb(px(2.0))
                         .flex()
                         .items_center()
-                        .justify_between()
                         .text_size(px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::muted());
                     if expanded {
-                        group_row = group_row.child(label);
+                        let collapsed = self.shell.nav_group_collapsed[group.index()];
+                        group_row = group_row.child(
+                            div()
+                                .id(("nav-group-toggle", group.index()))
+                                .flex()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .h(px(24.0))
+                                // 左内边距 2 + 组行 8 = 10，与普通菜单项图标（行 px 10）同列。
+                                .pl(px(2.0))
+                                .pr(px(4.0))
+                                .items_center()
+                                // gap 9 与普通菜单项行一致（图标 14 后接文字），标题文字同列。
+                                .gap(px(9.0))
+                                .cursor_pointer()
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.dispatch(Message::NavGroupToggle(group), cx);
+                                }))
+                                .child(
+                                    Icon::new(if collapsed {
+                                        IconName::ChevronRight
+                                    } else {
+                                        IconName::ChevronDown
+                                    })
+                                    .small()
+                                    .text_color(theme::muted()),
+                                )
+                                .child(div().flex_1().min_w(px(0.0)).truncate().child(label)),
+                        );
                         if matches!(group, NavGroup::KeyboardModes) {
                             group_row = group_row.child(
                                 widgets::icon_button(
@@ -504,117 +557,138 @@ impl SettingsWindow {
                     }
                     nav_list = nav_list.child(group_row);
                 }
-            }
+                SidebarNavRow::Entry(index, entry) => {
+                    // 重命名中的条目即使所在组折叠也要渲染输入框，避免延迟聚焦指向不存在的元素。
+                    let renaming = matches!(entry.kind, PageKind::Keymap(id) if Some(id) == self.shell.renaming);
+                    if expanded
+                        && !renaming
+                        && entry
+                            .group
+                            .is_some_and(|g| self.shell.nav_group_collapsed[g.index()])
+                    {
+                        continue;
+                    }
 
-            let selected = index == self.shell.page_index;
-            let label = entry.label.clone();
-            let tag = entry.tag.clone();
-            let icon = self.sidebar_icon(&entry);
-            let renaming =
-                matches!(entry.kind, PageKind::Keymap(id) if Some(id) == self.shell.renaming);
-            let enabled = entry.enabled;
-            let is_group_child = entry.group.is_some();
+                    let selected = index == self.shell.page_index;
+                    let label = entry.label.clone();
+                    let tag = entry.tag.clone();
+                    let icon = self.sidebar_icon(&entry);
+                    let enabled = entry.enabled;
+                    let is_group_child = entry.group.is_some();
 
-            if renaming {
-                let value = self.shell.rename_text.clone();
-                let input = self.ui.input_ex(
-                    "rename",
-                    value,
-                    "模式名称",
-                    window,
-                    cx,
-                    Message::RenameText,
-                    Some(Box::new(|text: String| {
-                        Message::RenameSubmit(text.trim_end_matches(['\r', '\n']).to_string())
-                    })),
-                );
-                nav_list = nav_list.child(
-                    div()
-                        .w_full()
-                        .pl(px(if expanded && is_group_child {
-                            12.0
-                        } else {
-                            0.0
-                        }))
-                        .child(Input::new(&input).small().w_full()),
-                );
-                continue;
-            }
-
-            let text_color = if !enabled {
-                theme::faint()
-            } else if selected {
-                theme::ink()
-            } else {
-                theme::ink_soft()
-            };
-            let mut row = div()
-                .id(("nav-item", index))
-                .w_full()
-                .h(px(36.0))
-                .px(px(10.0))
-                .flex()
-                .items_center()
-                .gap(px(9.0))
-                .rounded(px(10.0))
-                .cursor_pointer()
-                .text_size(px(13.0))
-                .text_color(text_color)
-                .when(selected, |this| {
-                    this.bg(theme::nav_active_bg())
-                        .border_1()
-                        .border_color(p.nav_active_line)
-                        .font_weight(FontWeight::MEDIUM)
-                })
-                .when(!selected, |this| {
-                    this.hover(|style| style.bg(theme::palette().nav_hover))
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.dispatch(Message::Nav(Some(tag.clone())), cx);
-                }));
-            if is_group_child && matches!(entry.kind, PageKind::Keymap(_)) {
-                let label_for_delete = label.clone();
-                row = row.on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, _, _, cx| {
-                        this.dispatch(
-                            Message::NavMenu(format!(
-                                "{}「{}」",
-                                i18n::t("2633"),
-                                label_for_delete
-                            )),
+                    if renaming {
+                        let value = self.shell.rename_text.clone();
+                        let input = self.ui.input_ex(
+                            "rename",
+                            value,
+                            "模式名称",
+                            window,
                             cx,
+                            Message::RenameText,
+                            Some(Box::new(|text: String| {
+                                Message::RenameSubmit(
+                                    text.trim_end_matches(['\r', '\n']).to_string(),
+                                )
+                            })),
                         );
-                    }),
-                );
-            }
-            if selected {
-                row = row.child(
-                    div()
-                        .w(px(3.0))
-                        .h(px(16.0))
-                        .rounded_full()
-                        .bg(p.accent)
-                        .flex_shrink_0(),
-                );
-            }
-            let icon_color = if !enabled {
-                theme::faint()
-            } else if selected {
-                p.accent
-            } else {
-                theme::muted()
-            };
-            row = row.child(Icon::new(icon).small().text_color(icon_color));
-            if expanded {
-                row = row.child(div().flex_1().min_w(px(0.0)).truncate().child(label));
-            }
-            if is_group_child && expanded {
-                // 用 wrapper 的 padding 做缩进；直接给 w_full 行加 ml 会额外占宽，
-                // 把右边缘顶到侧栏边框外（实测选中胶囊右侧贴边/被裁）。
-                nav_list = nav_list.child(div().w_full().min_w(px(0.0)).pl(px(10.0)).child(row));
-            } else {
-                nav_list = nav_list.child(row);
+                        nav_list = nav_list.child(
+                            div()
+                                .w_full()
+                                .flex_shrink_0()
+                                .pl(px(if expanded && is_group_child {
+                                    12.0
+                                } else {
+                                    0.0
+                                }))
+                                .child(Input::new(&input).small().w_full()),
+                        );
+                        continue;
+                    }
+
+                    let text_color = if !enabled {
+                        theme::faint()
+                    } else if selected {
+                        theme::ink()
+                    } else {
+                        theme::ink_soft()
+                    };
+                    let mut row = div()
+                        .id(("nav-item", index))
+                        .w_full()
+                        .h(px(36.0))
+                        .flex_shrink_0()
+                        .px(px(10.0))
+                        .flex()
+                        .items_center()
+                        .gap(px(9.0))
+                        .rounded(px(10.0))
+                        .cursor_pointer()
+                        .text_size(px(13.0))
+                        .text_color(text_color)
+                        .when(selected, |this| {
+                            this.bg(theme::nav_active_bg())
+                                .border_1()
+                                .border_color(p.nav_active_line)
+                                .font_weight(FontWeight::MEDIUM)
+                        })
+                        .when(!selected, |this| {
+                            this.hover(|style| style.bg(theme::palette().nav_hover))
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.dispatch(Message::Nav(Some(tag.clone())), cx);
+                        }));
+                    if is_group_child && matches!(entry.kind, PageKind::Keymap(_)) {
+                        let label_for_delete = label.clone();
+                        row = row.on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, _, _, cx| {
+                                this.dispatch(
+                                    Message::NavMenu(format!(
+                                        "{}「{}」",
+                                        i18n::t("2633"),
+                                        label_for_delete
+                                    )),
+                                    cx,
+                                );
+                            }),
+                        );
+                    }
+                    if selected {
+                        row = row.child(
+                            div()
+                                .w(px(3.0))
+                                .h(px(16.0))
+                                .rounded_full()
+                                .bg(p.accent)
+                                .flex_shrink_0(),
+                        );
+                    }
+                    let icon_color = if !enabled {
+                        theme::faint()
+                    } else if selected {
+                        p.accent
+                    } else {
+                        theme::muted()
+                    };
+                    row = row.child(Icon::new(icon).small().text_color(icon_color));
+                    if expanded {
+                        row = row.child(div().flex_1().min_w(px(0.0)).truncate().child(label));
+                    }
+                    if is_group_child && expanded {
+                        // 用 wrapper 的 padding 做缩进；直接给 w_full 行加 ml 会额外占宽，
+                        // 把右边缘顶到侧栏边框外（实测选中胶囊右侧贴边/被裁）。
+                        nav_list = nav_list.child(
+                            div()
+                                .w_full()
+                                .min_w(px(0.0))
+                                .flex_shrink_0()
+                                .pl(px(10.0))
+                                .child(row),
+                        );
+                    } else {
+                        nav_list = nav_list.child(row);
+                    }
+                }
             }
         }
         sidebar = sidebar.child(nav_list);

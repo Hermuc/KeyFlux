@@ -56,6 +56,7 @@ pub struct Palette {
     pub switch_track: Hsla,
     pub switch_thumb: Hsla,
     pub switch_on: Hsla,
+    pub switch_glow: Hsla,
     pub dialog_shadow: Hsla,
     pub keycap_empty_border: Hsla,
     pub keycap_bound_bg: Hsla,
@@ -127,6 +128,7 @@ impl Palette {
             switch_track: black_alpha(0.16),
             switch_thumb: rgb_hex(0xffffff),
             switch_on: accent,
+            switch_glow: rgb_hex(0x6fb0ff),
             dialog_shadow: black_alpha(0.18),
             keycap_empty_border: black_alpha(0.14),
             keycap_bound_bg: success.opacity(0.08),
@@ -184,8 +186,9 @@ impl Palette {
             selection: accent.opacity(0.20),
             scrim: black_alpha(0.45),
             switch_track: black_alpha(0.32),
-            switch_thumb: ink,
-            switch_on: rgb_hex(0x3a76c4),
+            switch_thumb: rgb_hex(0xffffff),
+            switch_on: rgb_hex(0x478fe6),
+            switch_glow: rgb_hex(0x8fc8ff),
             dialog_shadow: black_alpha(0.45),
             keycap_empty_border: white_alpha(0.18),
             keycap_bound_bg: success.opacity(0.12),
@@ -309,8 +312,9 @@ pub fn danger_pressed_bg() -> Hsla {
     }
 }
 
-/// 开关外层阴影：常态投影，开启时叠加强调色光晕。
-pub fn switch_shadow(checked: bool) -> Vec<BoxShadow> {
+/// 开关外层阴影：常态投影；开启时默认叠两层克制的荧光光晕，
+/// 悬停时增强为三层强光晕（亮边近晕 + 中层 + 大范围扩散）。
+pub fn switch_shadow(checked: bool, hovered: bool) -> Vec<BoxShadow> {
     let dark = is_dark();
     let mut shadows = vec![BoxShadow {
         color: if dark {
@@ -324,15 +328,55 @@ pub fn switch_shadow(checked: bool) -> Vec<BoxShadow> {
         inset: false,
     }];
     if checked {
-        shadows.push(BoxShadow {
-            color: palette().accent.opacity(if dark { 0.34 } else { 0.28 }),
+        let p = palette();
+        let glow = |color: Hsla, blur: f32, spread: f32| BoxShadow {
+            color,
             offset: point(px(0.0), px(0.0)),
-            blur_radius: px(6.0),
-            spread_radius: px(0.0),
+            blur_radius: px(blur),
+            spread_radius: px(spread),
             inset: false,
-        });
+        };
+        if hovered {
+            // 悬停：近晕贴边勾亮，中晕出彩，远晕把荧光融进背景。
+            shadows.push(glow(
+                p.switch_glow.opacity(if dark { 0.56 } else { 0.44 }),
+                9.0,
+                1.0,
+            ));
+            shadows.push(glow(
+                p.accent.opacity(if dark { 0.40 } else { 0.28 }),
+                18.0,
+                2.0,
+            ));
+            shadows.push(glow(
+                p.accent.opacity(if dark { 0.22 } else { 0.14 }),
+                30.0,
+                3.0,
+            ));
+        } else {
+            // 常态：偏白的亮蓝紧贴轨道边缘，薄薄一层主题色中晕，不做大范围扩散。
+            shadows.push(glow(
+                p.switch_glow.opacity(if dark { 0.32 } else { 0.24 }),
+                6.0,
+                0.0,
+            ));
+            shadows.push(glow(
+                p.accent.opacity(if dark { 0.16 } else { 0.10 }),
+                11.0,
+                0.0,
+            ));
+        }
     }
     shadows
+}
+
+/// 开关描边：开启时亮蓝描边（悬停更亮），关闭时沿用中性描边。
+pub fn switch_border(checked: bool, hovered: bool) -> Hsla {
+    if checked {
+        switch_glow().opacity(if hovered { 0.85 } else { 0.58 })
+    } else {
+        line_strong()
+    }
 }
 
 pub fn dialog_shadow() -> Vec<BoxShadow> {
@@ -393,6 +437,9 @@ pub fn accent_line() -> Hsla {
 }
 pub fn switch_on() -> Hsla {
     palette().switch_on
+}
+pub fn switch_glow() -> Hsla {
+    palette().switch_glow
 }
 pub fn control() -> Hsla {
     palette().control
