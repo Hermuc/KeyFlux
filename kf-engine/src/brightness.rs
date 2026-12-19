@@ -111,80 +111,10 @@ pub fn ddc_set(index: usize, percent: i32) -> Result<(), String> {
 #[cfg(windows)]
 mod imp {
     use super::MonitorBrightness;
-    use std::ffi::c_void;
-    use windows::core::{w, BOOL, PCSTR};
-    use windows::Win32::Foundation::{HMODULE, LPARAM, RECT};
+    use kf_win::dxva2::{Dxva2, PhysicalMonitor};
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{LPARAM, RECT};
     use windows::Win32::Graphics::Gdi::{HDC, HMONITOR};
-
-    /// `PHYSICAL_MONITOR`（dxva2.h）。
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct PhysicalMonitor {
-        handle: *mut c_void,
-        description: [u16; 128],
-    }
-
-    // 编译期断言：x64 下必须是 264 字节。布局错了这里先红。
-    const _: () = assert!(std::mem::size_of::<PhysicalMonitor>() == 264);
-
-    type GetCountFn = extern "system" fn(HMONITOR, *mut u32) -> BOOL;
-    type GetMonitorsFn = extern "system" fn(HMONITOR, u32, *mut PhysicalMonitor) -> BOOL;
-    type GetBrightnessFn = extern "system" fn(*mut c_void, *mut u32, *mut u32, *mut u32) -> BOOL;
-    type SetBrightnessFn = extern "system" fn(*mut c_void, u32) -> BOOL;
-    type DestroyFn = extern "system" fn(u32, *mut PhysicalMonitor) -> BOOL;
-
-    /// dxva2 的函数指针集合。
-    struct Dxva2 {
-        hmodule: HMODULE,
-        get_count: GetCountFn,
-        get_monitors: GetMonitorsFn,
-        get_brightness: GetBrightnessFn,
-        set_brightness: SetBrightnessFn,
-        destroy: DestroyFn,
-    }
-
-    impl Dxva2 {
-        fn load() -> Result<Self, String> {
-            let h = kf_win::api::LoadLibraryW(w!("dxva2.dll"))
-                .map_err(|e| format!("加载 dxva2.dll 失败: {e}"))?;
-            let loaded = (|| {
-                Ok(Self {
-                    hmodule: h,
-                    get_count: sym(h, b"GetNumberOfPhysicalMonitorsFromHMONITOR\0")?,
-                    get_monitors: sym(h, b"GetPhysicalMonitorsFromHMONITOR\0")?,
-                    get_brightness: sym(h, b"GetMonitorBrightness\0")?,
-                    set_brightness: sym(h, b"SetMonitorBrightness\0")?,
-                    destroy: sym(h, b"DestroyPhysicalMonitors\0")?,
-                })
-            })();
-            if loaded.is_err() {
-                let _ = kf_win::api::FreeLibrary(h);
-            }
-            loaded
-        }
-    }
-
-    impl Drop for Dxva2 {
-        fn drop(&mut self) {
-            let _ = kf_win::api::FreeLibrary(self.hmodule);
-        }
-    }
-
-    /// 取一个符号并转成目标函数指针类型。
-    ///
-    /// 🔴 `name` 必须**以 null 结尾**：`PCSTR` 不检查长度，直接按 C 字符串读。
-    /// 传不带 null 的字节串会让 GetProcAddress 读到后面的垃圾字节，
-    /// 永远返回 NULL —— 实测踩过：5 个符号全部取不到。
-    fn sym<T: Copy>(h: HMODULE, name: &[u8]) -> Result<T, String> {
-        // SAFETY: T 固定为 dxva2 五个导出函数之一的 ABI 签名，下面各调用点按该签名使用。
-        unsafe { kf_win::api::get_proc_address_as::<T>(h, PCSTR::from_raw(name.as_ptr())) }
-            .ok_or_else(|| {
-                format!(
-                    "dxva2 缺少符号: {}",
-                    String::from_utf8_lossy(&name[..name.len() - 1])
-                )
-            })
-    }
 
     /// 枚举回调：把每个 HMONITOR 收进 Vec。
     extern "system" fn collect(mon: HMONITOR, _hdc: HDC, _rect: *mut RECT, data: LPARAM) -> BOOL {
@@ -221,20 +151,14 @@ mod imp {
             if !(api.get_count)(*mon, &mut count).as_bool() || count == 0 {
                 continue;
             }
-            let mut buf = vec![
-                PhysicalMonitor {
-                    handle: std::ptr::null_mut(),
-                    description: [0; 128],
-                };
-                count as usize
-            ];
+            let mut buf = vec![PhysicalMonitor::null(); count as usize];
             if !(api.get_monitors)(*mon, count, buf.as_mut_ptr()).as_bool() {
                 continue;
             }
             let bi = buffers.len();
             for (pi, pm) in buf.iter().enumerate() {
                 let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
-                if (api.get_brightness)(pm.handle, &mut min, &mut cur, &mut max).as_bool() {
+                if (api.get_brightness)(pm.handle(), &mut min, &mut cur, &mut max).as_bool() {
                     targets.push((bi, pi, max));
                 }
             }
@@ -243,7 +167,7 @@ mod imp {
 
         let result = match targets.get(index).copied() {
             Some((bi, pi, max)) => {
-                let handle = buffers[bi].1[pi].handle;
+                let handle = buffers[bi].1[pi].handle();
                 if max == 0 {
                     Err("该屏 max 亮度为 0，无法归一化".to_string())
                 } else {
@@ -285,24 +209,18 @@ mod imp {
             if !(api.get_count)(*mon, &mut count).as_bool() || count == 0 {
                 continue;
             }
-            let mut buf = vec![
-                PhysicalMonitor {
-                    handle: std::ptr::null_mut(),
-                    description: [0; 128],
-                };
-                count as usize
-            ];
+            let mut buf = vec![PhysicalMonitor::null(); count as usize];
             if !(api.get_monitors)(*mon, count, buf.as_mut_ptr()).as_bool() {
                 continue;
             }
             for pm in &buf {
                 let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
-                if !(api.get_brightness)(pm.handle, &mut min, &mut cur, &mut max).as_bool() {
+                if !(api.get_brightness)(pm.handle(), &mut min, &mut cur, &mut max).as_bool() {
                     continue; // 这块屏不支持 DDC/CI
                 }
                 out.push(MonitorBrightness {
                     // 「显示器序号 + 物理句柄」跨调用稳定
-                    id: format!("ddc:{idx}:{}", pm.handle as usize),
+                    id: format!("ddc:{idx}:{}", pm.handle() as usize),
                     current: cur as i32,
                     max: max as i32,
                 });

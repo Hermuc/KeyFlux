@@ -83,6 +83,14 @@ version = "0.1.0"
 name = "kf-win"
 version = "0.1.0"
 dependencies = [
+ "kf-win-ffi",
+ "windows",
+]
+
+[[package]]
+name = "kf-win-ffi"
+version = "0.1.0"
+dependencies = [
  "windows",
 ]
 

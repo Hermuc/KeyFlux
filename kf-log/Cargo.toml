@@ -10,3 +10,7 @@ license = "GPL-3.0-only"
 publish = false
 
 [dependencies]
+
+[lints.rust]
+# 零依赖 std-only 底座：零 unsafe。
+unsafe_code = "forbid"

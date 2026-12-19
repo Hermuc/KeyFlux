@@ -76,3 +76,7 @@ windows = { version = "=0.62.2", features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[lints.rust]
+# 引擎只调用 kf-win 的安全封装（Win32 原语在 kf-win-ffi），编译期锁死零 unsafe。
+unsafe_code = "forbid"

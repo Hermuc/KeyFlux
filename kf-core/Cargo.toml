@@ -55,3 +55,7 @@ windows = { version = "=0.62.2", features = [
     # 发 Ctrl+C（selection_platform.rs）需要 SendInput
     "Win32_UI_Input_KeyboardAndMouse",
 ] }
+
+[lints.rust]
+# 纯逻辑 + 安全封装调用：零 unsafe（Win32 原语在 kf-win-ffi）。
+unsafe_code = "forbid"

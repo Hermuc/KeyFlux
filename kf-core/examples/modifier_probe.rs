@@ -16,13 +16,11 @@
 
 #[cfg(windows)]
 fn main() {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        GetAsyncKeyState, VK_CAPITAL, VK_CONTROL, VK_SHIFT,
-    };
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CAPITAL, VK_CONTROL, VK_SHIFT};
 
     fn is_down(vk: u16) -> bool {
-        // SAFETY: 无指针参数，只读全局键状态。
-        unsafe { (GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0 }
+        // 经 kf-win 的安全封装读取全局键状态（原语在 kf-win-ffi）。
+        (kf_win::api::GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0
     }
 
     println!("=== 当前修饰键状态 ===");

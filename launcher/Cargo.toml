@@ -25,3 +25,6 @@ kf-log = { path = "../kf-log" }
 
 [target.'cfg(windows)'.dependencies]
 kf-win = { path = "../kf-win" }
+
+[lints.rust]
+unsafe_code = "forbid"

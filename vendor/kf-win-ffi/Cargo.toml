@@ -1,0 +1,56 @@
+# kf-win-ffi —— KeyFlux 的 Win32 FFI 原语层（唯一允许 unsafe 的 crate）。
+#
+# 设计（A+ 分层）：
+#   - 本 crate 只保留 Win32 函数指针表与裸指针→引用/切片桥（原语；表 crate 私有，
+#     跨 crate 只导出安全函数与 RAII 类型），不含业务封装；
+#   - 主仓 kf-win 依赖本 crate 并保留全部安全抽象与业务逻辑，`unsafe_code = "forbid"`；
+#   - 其余自有 crate 一律 `unsafe_code = "forbid"`；
+#   - tools/unsafe-audit.ps1 将本 crate 作为唯一白名单层纳入基线（只降不升）。
+
+[package]
+name = "kf-win-ffi"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.98"
+description = "KeyFlux raw Win32 FFI primitives: thin unsafe boundary, not published"
+license = "GPL-3.0-only"
+publish = false
+
+[dependencies]
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "=0.62.2", features = [
+    "Win32_Foundation",
+    "Win32_Globalization",
+    "Win32_Graphics_Dwm",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Imaging",
+    "Win32_Media",
+    "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_Console",
+    "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_JobObjects",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Memory",
+    "Win32_System_Power",
+    "Win32_System_Registry",
+    "Win32_System_Shutdown",
+    "Win32_System_SystemInformation",
+    "Win32_System_Threading",
+    "Win32_System_Time",
+    "Win32_System_Variant",
+    "Win32_UI_Accessibility",
+    "Win32_UI_Controls_Dialogs",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
+] }

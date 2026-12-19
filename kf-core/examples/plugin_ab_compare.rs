@@ -59,8 +59,8 @@ pub struct CApiView {
 /// 方案 B 的入口签名。
 ///
 /// 插件侧必须 `extern "C"`，且**不能 panic**（panic 跨 FFI 边界是未定义行为，
-/// 要 `catch_unwind` 包住）。
-pub type CEntryFn = unsafe extern "C" fn(api: *const CApiView) -> i32;
+/// 要 `catch_unwind` 包住）。这里只作对照说明，用安全函数指针类型示意签名。
+pub type CEntryFn = extern "C" fn(api: *const CApiView) -> i32;
 
 /// 方案 B 的派发。
 ///
@@ -97,8 +97,8 @@ pub fn dispatch_b(entry_fn: CEntryFn, api: &ApiView) -> Result<(), String> {
         plugin_id: cstr.as_ptr(),
     };
 
-    // SAFETY: 符号签名由插件方保证；插件侧必须 catch panic。
-    let rc = unsafe { entry_fn(&capi) };
+    // 对照说明：真实插件加载需要按符号 ABI 校验并用 unsafe 调用；插件侧必须 catch panic。
+    let rc = entry_fn(&capi);
     if rc != 0 {
         return Err(format!("插件返回错误码 {rc}"));
     }

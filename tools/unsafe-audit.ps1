@@ -1,12 +1,20 @@
 # Unsafe-surface audit for the KeyFlux Rust crates.
 #
 # WHY THIS EXISTS:
-#   This script counts only `src/` of the crates we own, then compares the result
-#   with a checked-in baseline so the unsafe surface can only go DOWN.
+#   This script counts the Rust sources we own (`src/`, `examples/` and `tests/`
+#   of each crate), then compares the result with a checked-in baseline so the
+#   unsafe surface can only go DOWN.
 #
 # SCOPE:
-#   kf-core, kf-engine, command-input, config-ui-reactor, config-ui-gpui, kf-win, kf-log,
-#   kf-plugin-host, kf-plugin-protocol, kf-plugin-sdk, launcher, devtools.
+#   Scans `src/` + `examples/` + `tests/` of every crate listed in `$crates`:
+#   vendor/kf-win-ffi, kf-core, kf-engine, command-input, config-ui-reactor,
+#   config-ui-gpui, kf-win, kf-log, kf-plugin-host, kf-plugin-protocol,
+#   kf-plugin-sdk, launcher, devtools.
+#   The ONLY whitelisted unsafe carrier is `vendor/kf-win-ffi` (thin Win32 FFI
+#   primitives; baseline 19 sites = 18 blocks + 1 fn, may only go DOWN). Every
+#   other crate (including `kf-win`, the safe wrapper layer) is at 0 sites and
+#   carries `[lints.rust] unsafe_code = "forbid"`; examples and tests are
+#   audited too.
 #
 # WHAT IS COUNTED:
 #   - unsafe blocks      `unsafe {`
@@ -48,6 +56,7 @@ if ([string]::IsNullOrEmpty($Baseline)) {
 }
 
 $crates = @(
+  'vendor/kf-win-ffi',
   'kf-core',
   'kf-engine',
   'command-input',
@@ -67,6 +76,8 @@ $rows = @()
 foreach ($crate in $crates) {
   $src = Join-Path $repo (Join-Path $crate 'src')
   if (!(Test-Path -LiteralPath $src)) { continue }
+  $examples = Join-Path $repo (Join-Path $crate 'examples')
+  $tests = Join-Path $repo (Join-Path $crate 'tests')
 
   $files = 0
   $lines = 0
@@ -75,7 +86,14 @@ foreach ($crate in $crates) {
   $impls = 0
   $externs = 0
 
-  $rsFiles = Get-ChildItem -LiteralPath $src -Recurse -Filter '*.rs' -ErrorAction SilentlyContinue
+  $rsFiles = @()
+  $rsFiles += Get-ChildItem -LiteralPath $src -Recurse -Filter '*.rs' -ErrorAction SilentlyContinue
+  if (Test-Path -LiteralPath $examples) {
+    $rsFiles += Get-ChildItem -LiteralPath $examples -Recurse -Filter '*.rs' -ErrorAction SilentlyContinue
+  }
+  if (Test-Path -LiteralPath $tests) {
+    $rsFiles += Get-ChildItem -LiteralPath $tests -Recurse -Filter '*.rs' -ErrorAction SilentlyContinue
+  }
   foreach ($file in $rsFiles) {
     $files++
     foreach ($line in (Get-Content -LiteralPath $file.FullName -ErrorAction SilentlyContinue)) {
@@ -103,7 +121,7 @@ foreach ($crate in $crates) {
 $totalSites = ($rows | Measure-Object -Property unsafe_sites -Sum).Sum
 
 Write-Host ''
-Write-Host 'Unsafe surface (src only)'
+Write-Host 'Unsafe surface (src + examples + tests; vendor/kf-win-ffi is the only whitelisted crate)'
 $rows | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
 Write-Host ("TOTAL unsafe sites (blocks + fn + impl + extern): {0}" -f $totalSites)
 Write-Host ''

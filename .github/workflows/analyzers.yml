@@ -24,6 +24,11 @@ name: analyzers
 #
 # 注: 本 workflow 假定 runner 自带 GNU make (windows-latest 镜像的 Build Tools 含 make),
 #   lint / check-texttypes / api-parity job 直接复用 Makefile 目标, 避免把配方抄第二份。
+#
+# 2026-12-19 A+ 分拆后补口:
+#   - reactor-gates 新增 vendor/kf-win-ffi (唯一 unsafe 载体, 19 sites 白名单只降不升);
+#   - reactor-gates 末尾新增 unsafe-audit 步骤 (此前 CI 从未跑过 tools/unsafe-audit.ps1),
+#     与 make analyzers 同一判据, 守住「除 vendor/kf-win-ffi 外全 0 sites」。
 
 on:
   push:
@@ -31,7 +36,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  # 两个 Rust crate (config-ui-reactor + command-input) 三道闸门。
+  # 各 Rust crate 三道闸门 (含 vendor/kf-win-ffi / kf-win / config-ui-reactor / command-input 等)。
   #   cargo-gates.ps1 自己切到 -Project 指定的 crate 目录, 故不需要 defaults.working-directory。
   #   刻意**不传** -EnvScript: config-ui-reactor/env.ps1 钉的是本机的 MSVC/SDK 路径,
   #   在 runner 上找不到会直接 throw (runner 的 cargo/rustc 本来就在 PATH 上)。
@@ -60,7 +65,8 @@ jobs:
             devtools/target
             kf-core/target
             kf-engine/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('config-ui-reactor/Cargo.lock', 'config-ui-gpui/Cargo.lock', 'command-input/Cargo.lock', 'devtools/Cargo.lock', 'kf-core/Cargo.lock', 'kf-engine/Cargo.lock', 'launcher/Cargo.lock', 'kf-log/Cargo.lock') }}
+            vendor/kf-win-ffi/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('config-ui-reactor/Cargo.lock', 'config-ui-gpui/Cargo.lock', 'command-input/Cargo.lock', 'devtools/Cargo.lock', 'kf-core/Cargo.lock', 'kf-engine/Cargo.lock', 'launcher/Cargo.lock', 'kf-log/Cargo.lock', 'vendor/kf-win-ffi/Cargo.lock') }}
 
       - uses: ./.github/actions/fetch-fonts
       # kf-log = 零依赖日志底座，是 kf-engine/command-input/launcher/config-ui-reactor 的
@@ -69,6 +75,12 @@ jobs:
       - name: 'Cargo gates (fmt + clippy + test) -- kf-log (same single source)'
         shell: pwsh
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project kf-log
+
+      # vendor/kf-win-ffi = 唯一 unsafe 载体 (薄 Win32 FFI 原语层, 19 sites 白名单只降不升)。
+      # 2026-12-19 A+ 分拆后纳入; 与 make check 的 check-kf-win-ffi / make analyzers 同一脚本。
+      - name: 'Cargo gates (fmt + clippy + test) -- vendor/kf-win-ffi (same single source)'
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project vendor/kf-win-ffi
 
       - name: 'Cargo gates (fmt + clippy + test) -- config-ui-reactor (single source: tools/cargo-gates.ps1)'
         shell: pwsh
@@ -107,6 +119,12 @@ jobs:
       - name: 'Cargo gates (fmt + clippy + test) -- launcher (same single source)'
         shell: pwsh
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project launcher
+
+      # unsafe 审计 (2026-12-19 A+ 分拆后补): 唯一白名单 vendor/kf-win-ffi = 19 sites,
+      # 其余 12 个自有 crate 全 0; 基线只降不升。与 make unsafe-audit 同一脚本。
+      - name: 'Unsafe surface audit (src + examples + tests; baseline gates)'
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/unsafe-audit.ps1
 
   # 标识符冲突静态闸门 = `make lint`。
   #   AHK 大小写不敏感, 「局部变量遮蔽同名函数」是纯运行时崩溃, /Validate 查不出;

@@ -14,7 +14,7 @@ exe 名 + 消息语义 + 标题 `" "`,spec.md:19)。
 
 ## unsafe 禁令
 
-后续开发禁止在本 crate 新增 `unsafe`（`unsafe {}` / `unsafe fn` / `unsafe impl` / `unsafe extern`，含测试代码）。本 crate 的 unsafe 基线 = **0 sites**；Win32/COM/DIB/钩子等调用统一委托 `kf-win` 的安全封装（`kf_win::api::*`、RAII 类型），不写裸 FFI。不得放宽 `unsafe_code` lint 或加 `#[allow(unsafe_code)]`；缺封装只能经用户批准加到 `kf-win` 并同步 `tools/unsafe-baseline.json`。门禁：`make unsafe-audit`（`make analyzers` 已含，只降不升）。
+后续开发禁止在本 crate 新增 `unsafe`（`unsafe {}` / `unsafe fn` / `unsafe impl` / `unsafe extern`，含测试代码）。本 crate 以 `[lints.rust] unsafe_code = "forbid"` 锁死，unsafe 基线 = **0 sites**；Win32/COM/DIB/钩子等调用统一委托 `kf-win` 的安全封装（`kf_win::api::*`、RAII 类型），不写裸 FFI。薄 FFI 原语层外置在 `vendor/kf-win-ffi`（全仓唯一 unsafe 载体，19 sites 白名单只降不升），本 crate 不得新增任何 FFI 原语。不得放宽 `unsafe_code` lint 或加 `#[allow(unsafe_code)]`；确需新增 FFI 原语只能经用户批准加到 `vendor/kf-win-ffi`（写 `// SAFETY:`）并同步 `tools/unsafe-baseline.json`。门禁：`make unsafe-audit`（`make analyzers` 已含，只降不升）。
 
 ## 构建(本机必须经 env.ps1)
 

@@ -2,11 +2,14 @@
 //!
 //! # 定位
 //!
-//! 所有 `windows` crate 的 `unsafe` 调用集中在本 crate；上层（`kf-engine` /
-//! `command-input`）只调用 safe 函数或 RAII 类型。每个封装的返回类型尽量是
-//! 业务类型（`bool`、`Vec<u16>`、`String`、`i32`）或自有的 RAII 句柄，不把
-//! 裸 `HWND` / `HDC` 的生命周期责任泄漏给调用方 —— 窗口过程等必须拿裸句柄的
-//! 边界除外。
+//! 本 crate 是 KeyFlux 的 **Win32 安全封装层**：保留全部安全抽象与业务逻辑
+//! （RAII、DIB 切片、窗口状态、文本/进程/Job 封装等），以 `unsafe_code = "forbid"`
+//! 编译期锁死零 `unsafe`。裸 FFI 原语（函数指针表、裸指针→引用/切片桥、dxva2
+//! 动态加载）全部在外部依赖 crate `kf-win-ffi`（唯一允许 unsafe 的薄层，基线只降
+//! 不升）；上层（`kf-engine` / `command-input` 等）只调用本 crate 的安全函数或
+//! RAII 类型。每个封装的返回类型尽量是业务类型（`bool`、`Vec<u16>`、`String`、
+//! `i32`）或自有的 RAII 句柄，不把裸 `HWND` / `HDC` 的生命周期责任泄漏给调用方
+//! —— 窗口过程等必须拿裸句柄的边界除外。
 //!
 //! # 与 `kf-engine::gdi` 的边界
 //!
@@ -19,10 +22,12 @@
 //!
 //! `color: u32` 参数一律是 Windows `COLORREF`（`0x00BBGGRR`），不是 RGB。
 
-#![forbid(unsafe_op_in_unsafe_fn)]
+#![forbid(unsafe_code)]
 
 #[cfg(windows)]
 pub mod api;
+#[cfg(windows)]
+pub use kf_win_ffi::dxva2;
 #[cfg(windows)]
 mod gdi;
 #[cfg(windows)]

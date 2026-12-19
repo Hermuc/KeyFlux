@@ -26,7 +26,8 @@ lto = true
 
 # 与 config-ui-reactor / command-input 同口径的 clippy 门禁。
 [lints.rust]
-unsafe_code = "warn"
+# 运维 CLI 零 unsafe（原 warn 收紧为 forbid）。
+unsafe_code = "forbid"
 
 [lints.clippy]
 all = "warn"

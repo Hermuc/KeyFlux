@@ -2,6 +2,13 @@
   "_metric": "unsafe_sites = unsafe_blocks + unsafe_fn + unsafe_impl + unsafe_extern",
   "_total_sites": 19,
   "crates": {
+    "vendor/kf-win-ffi": {
+      "blocks": 18,
+      "fn": 1,
+      "impl": 0,
+      "extern": 0,
+      "sites": 19
+    },
     "kf-core": {
       "blocks": 0,
       "fn": 0,
@@ -10,11 +17,11 @@
       "sites": 0
     },
     "kf-engine": {
-      "blocks": 1,
+      "blocks": 0,
       "fn": 0,
       "impl": 0,
       "extern": 0,
-      "sites": 1
+      "sites": 0
     },
     "command-input": {
       "blocks": 0,
@@ -38,11 +45,11 @@
       "sites": 0
     },
     "kf-win": {
-      "blocks": 17,
-      "fn": 1,
+      "blocks": 0,
+      "fn": 0,
       "impl": 0,
       "extern": 0,
-      "sites": 18
+      "sites": 0
     },
     "kf-log": {
       "blocks": 0,

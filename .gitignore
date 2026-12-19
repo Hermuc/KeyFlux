@@ -95,3 +95,4 @@ PROJECT-CARDS.md
 # kf-log 是独立 crate（不在根 workspace），构建目录单独忽略。
 /kf-log/target/
 /kf-win/target/
+/vendor/kf-win-ffi/target/

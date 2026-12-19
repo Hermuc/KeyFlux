@@ -1,8 +1,9 @@
 # kf-win —— KeyFlux 的 Win32 安全封装层。
 #
-# 设计：所有非设置面板代码禁止直接写 unsafe；全部 Win32 调用集中在本 crate。
-# 各 api 子模块以 LazyLock 安全函数指针表承载 FFI，少量泛型/裸指针辅助
-# 也收敛在 kf-win 内；上层只调用安全函数。
+# 设计：所有非设置面板代码禁止直接写 unsafe；Win32 原语函数指针表与裸指针桥
+# 集中在依赖 vendor/kf-win-ffi（表 crate 私有，跨 crate 只导出安全函数与 RAII
+# 类型）；本 crate 重新导出这些安全函数/RAII 类型并保留业务组合封装，
+# 上层只调用安全函数。
 
 [package]
 name = "kf-win"
@@ -16,6 +17,8 @@ publish = false
 [dependencies]
 
 [target.'cfg(windows)'.dependencies]
+# 唯一含 unsafe 的 Win32 FFI 原语层（薄、机械、只降不升）；本 crate 保留安全抽象与业务逻辑。
+kf-win-ffi = { path = "../vendor/kf-win-ffi" }
 windows = { version = "=0.62.2", features = [
     "Win32_Foundation",
     "Win32_Globalization",
@@ -53,3 +56,7 @@ windows = { version = "=0.62.2", features = [
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
+
+[lints.rust]
+# 安全封装层零 unsafe：裸 FFI 原语全部在 kf-win-ffi，本 crate 编译期锁死。
+unsafe_code = "forbid"

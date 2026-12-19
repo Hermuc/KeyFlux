@@ -3,6 +3,9 @@ ahkVersion = 2.0.19
 folder = KeyFlux-$(version)
 zip = $(folder).7z
 
+# Rust 门禁范围 (2026-12-19 A+ 分拆): vendor/kf-win-ffi (唯一 unsafe 载体, 19 sites 白名单) +
+#   kf-win (安全封装) 等自有 crate 统一走 tools/cargo-gates.ps1; kf-win-ffi 已纳入
+#   make check (check-kf-win-ffi)、make analyzers 与 CI analyzers.yml。
 # ---- 前置硬门禁: 缺 sh 时**解析期**失败 (多维度优化报告 N1 / 防假绿) ----
 # 背景: 本机 PATH 无 sh 时, GNU make 退回用 **cmd** 执行配方; 而本文件配方是 POSIX sh 风格
 #   (`test` / `rm` / `cp` / `||` / `; exit 1`)。后果**不是报错, 而是假绿** —— 2026-10-08 实测:
@@ -254,7 +257,7 @@ deploy-panel:
 #         /Validate 校验这一份; 再复制一份回仓库 bin/ 供 oracle.ps1 用 (它硬编码读 $repo\bin\KeyFlux.ahk)。
 #   注: 生成幂等 (同一 config ⇒ 同一字节, 已用 SHA256 验证), 不改变运行时行为;
 #       唯一新增约束是校验期间实例不应正持锁写入同一文件 (deploy 流程本就要求先关窗)。
-check: sync-templates check-freshness check-texttypes check-plugins-mirror check-kf-log check-kf-win check-command-input check-engine check-plugins-rust sync-plugins | check-deploy-tree $(OUT_DIR)
+check: sync-templates check-freshness check-texttypes check-plugins-mirror check-kf-log check-kf-win-ffi check-kf-win check-command-input check-engine check-plugins-rust sync-plugins | check-deploy-tree $(OUT_DIR)
 	@mkdir -p "$(DEPLOY_DIR)/bin"
 	# 缩写注册表对账（替代 tools/oracle.ps1 的核心验证）。
 	#
@@ -300,15 +303,17 @@ api-parity:
 #   unsafe 并产出正式发布的 bin/KeyFlux-CommandInput.exe, 却从不在 CI/本地过 fmt/clippy;
 #   devtools 是 2026-10-08 新增的第三个 crate (原 tools/*.py 的 Rust 移植), CI 的 reactor-gates
 #   已含它, 本目标此前漏配 ⇒ 本地 analyzers 与 CI 口径不一致 (同一个 cargo-gates.ps1, 只是少一项目)。
+#   2026-12-19: vendor/kf-win-ffi (唯一 unsafe 载体) 也纳入本目标与 CI (同一个脚本, 仅换 -Project)。
 analyzers:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -NoTest -Project kf-log -EnvScript config-ui-reactor/env.ps1
+	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -NoTest -Project vendor/kf-win-ffi -EnvScript config-ui-reactor/env.ps1
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -NoTest -Project kf-win -EnvScript config-ui-reactor/env.ps1
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -NoTest -Project config-ui-reactor -EnvScript config-ui-reactor/env.ps1
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -NoTest -Project command-input -EnvScript config-ui-reactor/env.ps1
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -NoTest -Project devtools -EnvScript config-ui-reactor/env.ps1
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/unsafe-audit.ps1
 
-# unsafe-audit: 自有 crate 的 unsafe 块计数闸门 (仅扫各 crate src/，构建产物不计)。
+# unsafe-audit: 自有 crate 的 unsafe 块计数闸门 (仅扫各 crate src/ + examples/ + tests/，构建产物不计)。
 #   基线 tools/unsafe-baseline.json；只降不升。确有下降时用 -WriteBaseline 重录。
 unsafe-audit:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/unsafe-audit.ps1
@@ -322,6 +327,12 @@ unsafe-audit:
 #   却一度没有任何门禁 —— 它坏掉时四个下游全部编译失败，而 CI 只会在下游报红。
 check-kf-log:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project kf-log -EnvScript config-ui-reactor/env.ps1
+
+# check-kf-win-ffi: Win32 FFI 薄原语层三闸门 (fmt --check / clippy -D warnings / test)。
+#   2026-12-19 A+ 分拆后唯一 unsafe 载体 (19 sites = blocks 18 + fn 1，白名单只降不升)；
+#   kf-win 仅保留安全封装 (0 sites)。
+check-kf-win-ffi:
+	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project vendor/kf-win-ffi -EnvScript config-ui-reactor/env.ps1
 
 # check-kf-win: Win32 安全封装层三闸门 (fmt --check / clippy -D warnings / test)。
 check-kf-win:
@@ -525,4 +536,4 @@ deploy: buildClientReactor kf-engine launcher command-input check sync-out
 verify-deploy:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- verify-deploy'
 
-.PHONY: sync-templates buildClientReactor copyFiles upload build check check-texttypes check-plugins-mirror check-kf-log check-kf-win check-command-input check-engine sync-plugin-mirror analyzers unsafe-audit lint sync-out sync-plugins patch-commandinput check-commandinput-patch command-input kf-engine launcher out deploy verify-deploy check-freshness check-deps parity api-parity check-deploy-tree
+.PHONY: sync-templates buildClientReactor copyFiles upload build check check-texttypes check-plugins-mirror check-kf-log check-kf-win-ffi check-kf-win check-command-input check-engine sync-plugin-mirror analyzers unsafe-audit lint sync-out sync-plugins patch-commandinput check-commandinput-patch command-input kf-engine launcher out deploy verify-deploy check-freshness check-deps parity api-parity check-deploy-tree
