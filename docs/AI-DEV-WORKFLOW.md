@@ -3,7 +3,7 @@
 > 面向 AI 编码代理的 KeyFlux 开发指南。目标：用最短墙钟时间交付，同时一个门禁都不减。
 > 依据：2026-12-19 本机实测 + 仓库现有构建约定（`Makefile`、`tools/cargo-gates.ps1`、`AGENTS.md`）。
 > 适用范围：由 AI 主导的源码修改、修复、新功能、发布。只读调研与纯答疑不强制套用。
-> 最后核对：2026-12-19（WinUI 退役 + Win32 FFI 统一收敛 `kf-win`；`config-ui-reactor` 零 unsafe，全仓 19 sites）。
+> 最后核对：2026-12-19（WinUI 退役 + Win32 FFI 收敛 `kf-win` + GPUI 面板 Argus×VXE 主题重构；`config-ui-reactor` 零 unsafe，全仓 19 sites；**后续开发禁新增 unsafe，基线只降不升**；复核依赖图、测试数、target 体积与门禁覆盖面）。
 >
 > **文档自优化约定（每次 KeyFlux 任务必做）**：见 §0.1。AI 在每次 KeyFlux 任务收尾时必须按实际改动核对并更新本文件，避免文档与仓库漂移。
 >
@@ -19,7 +19,7 @@
 
 每次由 AI 完成的 KeyFlux 任务（源码、配置、依赖、构建脚本、CI、部署流程或文档变更）在给出最终报告前，必须按本次实际情况核对本文件：
 
-1. 核对 §2 现场事实：依赖图 / 改动域、工具链与 target、`tools/cargo-gates.ps1` / `Makefile` / CI 命令、`make check` / `make deploy` / `verify-deploy` 流程、测试计数与热耗时基线是否仍然准确。
+1. 核对 §2 现场事实：依赖图 / 改动域、工具链与 target 体积、`tools/cargo-gates.ps1` / `Makefile` / CI 命令、`make check` / `make analyzers` / `make deploy` / `verify-deploy` 流程与覆盖面、测试计数、热耗时基线，以及文中引用的脚本/工具路径是否存在。
 2. 检查本次是否新增或删除 crate、feature、vendor、工具链、门禁、脚本、部署步骤，或遇到新的返工坑；有则更新对应章节（实测数据写入 §2.2 / §8，流程变化写入 §4–§6）。
 3. 若本文与仓库现行文件（`Makefile`、`tools/cargo-gates.ps1`、`AGENTS.md`、`.github/workflows/`）冲突，以现行文件为准先修正本文，再交付任务。
 4. 只改受影响章节，保留历史结论与依据；不复制大段易过期输出，不新建第二份工作流文档。
@@ -77,6 +77,7 @@ graph LR
   kf-win --> kf-core
   kf-win --> kf-engine
   kf-win --> command-input
+  kf-win --> config-ui-reactor
   kf-win --> kf-plugin-host
   kf-win --> launcher
   kf-plugin-protocol --> kf-plugin-host
@@ -90,14 +91,14 @@ graph LR
 
 > 2026-12-19 WinUI 退役后：`config-ui-reactor` 只保留共享控制器 / 服务 / 生成器 + `settings.exe` / `build-tools.exe` 两个 bin；设置面板 UI 是 `config-ui-gpui`（gpui-kit）；`windows-reactor`、`vendor/windows-reactor`、`winui` feature 与 `keyflux-settings` bin 均已删除。
 >
-> Win32 FFI 安全边界：所有原始 Win32 调用统一收敛在 `kf-win`（唯一允许 unsafe 的封装 crate，18 sites）；`config-ui-reactor` 与 `config-ui-gpui` 均以 `unsafe_code = "forbid"` 锁死零 unsafe。`config-ui-reactor` 依赖 `kf-win` + `windows 0.62`，已移除 `windows-sys` 依赖。
+> Win32 FFI 安全边界：所有原始 Win32 调用统一收敛在 `kf-win`（唯一保留 unsafe 的封装 crate，18 sites）；`config-ui-reactor` 与 `config-ui-gpui` 均以 `unsafe_code = "forbid"` 锁死零 unsafe。`config-ui-reactor` 依赖 `kf-win` + `windows 0.62`，已移除 `windows-sys` 依赖。**后续开发禁止新增 unsafe**（见下「unsafe 禁令」）。
 
 「改哪里 → 至少复验谁」：
 
 | 改动域 | 至少复验的 crate / 目标 | 关键路径等级 |
 |---|---|---|
 | `kf-log/` | kf-core、kf-engine、command-input、config-ui-reactor、config-ui-gpui、launcher | 最高（扇出 6） |
-| `kf-win/` | kf-core、kf-engine、command-input、kf-plugin-host、launcher | 高 |
+| `kf-win/` | kf-core、kf-engine、command-input、kf-plugin-host、launcher、config-ui-reactor、config-ui-gpui（经 reactor） | 最高（扇出 6：kf-core、kf-engine、command-input、config-ui-reactor、kf-plugin-host、launcher） |
 | `kf-plugin-protocol/`、`kf-plugin-sdk/` | kf-plugin-host、kf-engine、plugins workspace 的 Rust 成员 `examples/hello_rust`（其余示例插件是配置/脚本，不参与 cargo 门禁） | 高 |
 | `kf-core/` | kf-core 自身、kf-engine、`kf-core/tests/kfr3cross`（独立测试工程，依赖 kf-core + cmdinput） | 高 |
 | `config-ui-reactor/` | 自身（`settings` / `build-tools`）、config-ui-gpui、settings 后端（api-parity） | 中高 |
@@ -115,30 +116,49 @@ graph LR
 
 | crate / 工程 | `cargo check` 热 | `cargo clippy` 热 | `#[test]` 计数（cargo test --list） | 备注 |
 |---|---:|---:|---:|---|
-| `kf-log` | 0.9 s | — | 21 | 零第三方依赖 |
+| `kf-log` | 0.9 s | — | 22 | 零第三方依赖 |
 | `kf-win` | 0.7 s | — | 2 | |
-| `kf-core` | 1.5 s | — | 1328 | release：`lto=true`，`codegen-units=1` |
+| `kf-core` | 1.5 s | — | 1324 | release：`lto=true`，`codegen-units=1` |
 | `kf-engine` | 10.3 s | 15.3 s | 430 | |
 | `command-input` | 1.3 s | — | 168 | release：`strip=true`，`lto=true` |
 | `config-ui-reactor` | 0.3 s | 0.7 s | 443 | Win32 FFI 迁至 kf-win 后实测（2026-12-19）；lib 434 + bin 9，仅 `settings` / `build-tools` 两个 bin |
 | `config-ui-gpui` | 11.9 s | — | 0 | 独立工具链 `1.100.1` |
 | `launcher` | 0.45 s | — | 0 | |
 | `devtools` | 0.7 s | 0.7 s | 23 | 2026-12-19 实测（删除 check-upstream-reactor / check-vendor-hashes 后）；release：`strip=true`，`lto=true` |
-| `plugins` workspace | 4.2 s | — | — | 唯一 Rust member 是 `examples/hello_rust` |
+| `plugins` workspace | 4.2 s | — | 0 | 唯一 Rust member 是 `examples/hello_rust` |
 
-> 2026-12-19 只重测了 `config-ui-reactor` 与 `devtools`（WinUI 退役涉及的两个工程）；其余行沿用上次实测。测试数口径：`cargo test -- --list` 的用例总数（含不同 bin/lib target）。
+> 2026-12-19 重测了 `config-ui-reactor` 与 `devtools` 的热耗时（WinUI 退役涉及的两个工程），其余热耗时沿用上次实测；测试数于当日下午注入 `config-ui-reactor/env.ps1` 后全量用 `cargo test -- --list` 复核（与表一致）。测试数口径：`cargo test -- --list` 的用例总数（含不同 bin/lib target）。
 
 其他现场事实：
 
-- **独立 target 不共享缓存**：各 crate 各有一个 `target/`，实测约 35 GB（`config-ui-reactor` 14 G、`config-ui-gpui` 8.2 G、`kf-engine` 6.2 G、`kf-core` 3.2 G 等）。改依赖或工具链会触发巨大的重编成本。
+- **独立 target 不共享缓存**：各 crate 各有一个 `target/`，2026-12-19 下午实测合计约 43 GB（`config-ui-reactor` 15 G、`config-ui-gpui` 12 G、`kf-engine` 7.2 G、`kf-core` 4.1 G、`command-input` 2.1 G、`kf-win` 0.8 G、`launcher` 0.8 G、`kf-plugin-host` 0.6 G、`devtools` 0.3 G、`plugins` 0.1 G）。改依赖或工具链会触发巨大的重编成本。
 - **两套工具链**：仓库根 `rust-toolchain.toml` = `1.98.1`；`config-ui-gpui/rust-toolchain.toml` = `1.100.1`。不要跨目录混用 target，也不要共用一个 `CARGO_TARGET_DIR`。
 - **门禁单一真源** `tools/cargo-gates.ps1`：`fmt --check` → `clippy --all-targets -- -D warnings` → `test` →（`-Release` 时）`build --release`，串行 fail-fast。参数：`-Project <目录>`、`-EnvScript config-ui-reactor/env.ps1`（本机 MSVC/SDK）、`-Version`（**只**注入 release 构建）；**不再有 `-NoDefaultFeatures` 参数**（`config-ui-reactor` 已无任何 feature）。
 - `settings.exe` 必须带 `KEYFLUX_VERSION=1.0-beta1` 构建（`option_env!` 编译期注入），否则 `api-parity` 假红。走 `cargo-gates.ps1 -Release -Version 1.0-beta1`，不要手写裸 `cargo build --release`。
-- **`make check`**：6 个 crate 的 fmt/clippy/test（`check-kf-log`、`check-kf-win`、`check-command-input`、`check-engine`、`check-plugins-rust` 等）+ 插件镜像、文本类型、freshness 等非 Rust 校验；**不含**已删除的 `check-vendor` / `check-upstream`；会改部署脚本，须先停引擎。`make analyzers` 跑各 crate 的 fmt/clippy（`-NoTest`）并执行 `unsafe-audit`。
+- **`make check`**：5 个检查目标（`check-kf-log`、`check-kf-win`、`check-command-input`、`check-engine` = kf-core + kf-engine、`check-plugins-rust` 仅 `cargo test`；前四者走 `cargo-gates` 三闸）+ 插件镜像、文本类型、freshness 等非 Rust 校验；**不含**已删除的 `check-vendor` / `check-upstream`；**不覆盖** config-ui-reactor / config-ui-gpui / launcher / devtools；会改部署脚本，须先停引擎。
+- **`make analyzers`**：仅对 kf-log、kf-win、config-ui-reactor、command-input、devtools 跑 `cargo-gates.ps1 -NoTest`（fmt + clippy）并执行 `tools/unsafe-audit.ps1`；**不含** kf-core / kf-engine / launcher / config-ui-gpui。
+- **门禁覆盖矩阵（2026-12-19 按 `Makefile` / `.github/workflows/analyzers.yml` 核对）**：
+
+| 工程 | `make check` | `make analyzers` | 其它全三闸入口 |
+|---|---|---|---|
+| `kf-log` | `check-kf-log` | fmt+clippy（`-NoTest`） | — |
+| `kf-win` | `check-kf-win` | fmt+clippy（`-NoTest`） | — |
+| `kf-core` | `check-engine` | — | — |
+| `kf-engine` | `check-engine` | — | — |
+| `command-input` | `check-command-input` | fmt+clippy（`-NoTest`） | — |
+| `config-ui-reactor` | — | fmt+clippy（`-NoTest`） | `make buildClientReactor`、CI `analyzers.yml` |
+| `config-ui-gpui` | — | — | `make buildClientReactor`、CI `analyzers.yml` |
+| `launcher` | — | — | CI `analyzers.yml`（`make launcher` 只 build，不跑门禁） |
+| `devtools` | — | fmt+clippy（`-NoTest`） | CI `analyzers.yml` |
+| `plugins` workspace | `check-plugins-rust`（仅 test） | — | — |
+
 - **`make buildClientReactor`**：构建 GPUI 面板（`config-ui-gpui`，1.100.1）与共享后端（`config-ui-reactor`，无 feature），stage 为 `bin/ui/KeyFlux.Settings.exe` + `bin/settings.exe` + 4 个字体；不再编译 WinUI，也不落 Windows App Runtime。
 - **`make deploy` 顺序已固定**：`buildClientReactor → kf-engine → launcher → command-input → check → sync-out`（先建后检，避免在旧产物上 check 后用新产物上线）。`sync-out` 用 `/XF KeyFlux-CommandInput.exe` 排除命令框，部署树的 `bin\KeyFlux-CommandInput.exe` 仍需**手工复制**。`make` 必须在 Git Bash 里跑。
-- **unsafe 基线（2026-12-19）**：`tools/unsafe-audit.ps1` = `config-ui-reactor` 0 + `config-ui-gpui` 0 + `kf-win` 18 + `kf-engine` 1 = **19** sites（低于 20）；`config-ui-gpui` / `config-ui-reactor` 均为 `unsafe_code = "forbid"`，仅 `kf-win` 保留平台封装层 unsafe。
+- **unsafe 禁令（2026-12-19）**：后续开发**不得新增任何 `unsafe`**（`unsafe {}` / `unsafe fn` / `unsafe impl` / `unsafe extern`，含 `#[cfg(test)]` 测试）。Win32/COM 调用先查 `kf-win` 是否已有 safe 封装；缺封装只能经用户批准加到 `kf-win` 平台封装层（逐处 `// SAFETY:` 并同步重录基线）。不得放宽 `unsafe_code` lint、加 `#[allow(unsafe_code)]` 或调高 `tools/unsafe-baseline.json`。
+  基线 `tools/unsafe-audit.ps1` = `config-ui-reactor` 0 + `config-ui-gpui` 0 + `command-input` 0 + `kf-plugin-*`/`launcher`/`devtools`/`kf-core`/`kf-log` 0 + `kf-win` 18 + `kf-engine` 1 = **19** sites，**只降不升**；`config-ui-gpui` / `config-ui-reactor` 以 `unsafe_code = "forbid"` 锁死，仅 `kf-win` 保留平台封装层 unsafe。`make analyzers` 含 `unsafe-audit`，单独跑 `make unsafe-audit`。
 - 部署收尾：`Start-ScheduledTask -Name KeyFlux` → 核对 `logs\kf-engine.log` 格式、`logs\engine_error.log` 无新增错误 → `make verify-deploy` 验证 built == staged 且两腿互异。
+- **面板单独部署**：`make deploy-panel` → `tools/deploy_panel.ps1`（默认跑 gpui 门禁 + release；`-SkipGates` 只跳过 fmt/clippy/test，仍做 probe 标记守卫、staging 哈希校验、停旧面板、同步到部署树并比 sha256、重启后检查可见窗口）。
+- **GPUI 面板主题（2026-12-19 实测）**：`config-ui-gpui/src/theme.rs` 支持「浅色 / 深色 / 跟随系统」三态偏好，存于 `<deploy>/data/ui-prefs.json` 的 `themeMode` 字段（默认 `system`，与共享 `config.json` 契约解耦）；`main.rs` 开窗前预读偏好，`Render` 中 `theme::sync(window, cx, pref)` 解析并应用，系统外观变化由 `window.observe_window_appearance` 触发重绘；选项页「其他设置」提供选择下拉，选择即预览、随「保存配置」落盘。动态语义调色板采用 Argus 层级 + VXE Whisper Glass 半透明实体玻璃（无渐变），根层 `theme::veil()` 用主题底色遮罩（暗 0.80 / 浅 0.72）钳制 Mica/Acrylic 背景亮度，避免亮壁纸下浅色文字失去对比度；强调蓝 `#2f80e4`（浅）/`#4f97ee`（深），字体保留 MiSans；**彩色控件**统一用低饱和染色：主/危险按钮走 gpui-kit `Button::outline()` + `ink` 文字（`widgets::soft_primary`/`danger_button`），开关选中轨道用 `theme::switch_on()`（浅 `#2f80e4` / 深 `#3a76c4`）；**控件尺寸**统一走 `widgets`：按钮 `Button::large()` 32px 高 / 13px 字 / 8px 圆角（与输入框同圆角），图标按钮 32×32 / 8px，开关 `Switch` 默认 Medium 36×20。面板单独部署/重启走 `make deploy-panel`（`tools/deploy_panel.ps1`，见上）；视觉/像素核对需另用截图工具完成（仓库内没有 `kf_mouse.py`，不要引用不存在的脚本）。
 - **返工回环是最大变数**：一次红→改→重编，可能让 L1–L3 和 release 全部重跑。
 
 ## 3. 方案对比与推荐
@@ -156,7 +176,7 @@ graph LR
 ### L0 接单冻结（不编译）
 
 - 填任务卡（§7）：目标、非目标、改动域、影响面、可观测的验收判据、最小组验证。
-- 先读 `AGENTS.md`、`docs/CONTRACTS.md`、`docs/pitfalls.md`、本文件 `docs/AI-DEV-WORKFLOW.md` 与相关源码；核对 lint/契约不变量（一次写对，消灭返工回环）。
+- 先读 `AGENTS.md`、`docs/CONTRACTS.md`、`docs/pitfalls.md`、本文件 `docs/AI-DEV-WORKFLOW.md` 与相关源码；核对 lint/契约不变量（含**禁新增 `unsafe`**，一次写对，消灭返工回环）。
 - 先定「最小验证集合」和「交付门禁」；把调研、验收脚本、文档、看板等不依赖编译的工作排在等待窗口或并行支路。
 
 ### L1 内环：编辑 → 最快反馈（只动当前 crate）
@@ -164,7 +184,7 @@ graph LR
 - 只在该 crate 目录用 `cargo check`（要覆盖测试目标用 `cargo check --all-targets`）。**不跑** clippy、fmt、release、部署。
 - 只跑与改动相关的定向测试：`cargo test <过滤词> --quiet`；不要在每个编辑循环跑全套。
 - 同一个 crate 的同类改动在一个编辑窗口批量完成再 check；保持每步可编译的小步 diff，避免长时间「全红」。
-- 写代码前核对 clippy 口径（`-D warnings`、`too_many_lines` 等）与 unsafe `// SAFETY:` 约定，减少 L2 返工。
+- 写代码前核对 clippy 口径（`-D warnings`、`too_many_lines` 等）与 unsafe 禁令：不得新增 `unsafe`（含测试），Win32 能力先查 `kf-win` 安全封装，缺封装只能经用户批准加到 `kf-win`，减少 L2 返工。
 
 ### L2 中环：受影响 crate 门禁（按 §2.1 展开）
 
@@ -177,7 +197,8 @@ graph LR
 
 ### L3 外环：全量门禁、release、部署、活体验收
 
-- 交付前跑全量 `make check`（Git Bash；先停引擎）；按改动附加 `make analyzers`、`make check-plugins-rust`、`make api-parity`、`make parity`、`make check-plugins-mirror` 等。
+- 交付前跑全量 `make check`（Git Bash；先停引擎；已含 `check-plugins-rust` 与 `check-plugins-mirror`，不要重复附加）；再跑 `make analyzers`（覆盖范围见 §2.2 矩阵）。按改动附加 `make api-parity`、`make parity`。
+- `config-ui-gpui` 与 `launcher` 既不在 `make check` 也不在 `make analyzers`：改到它们（或它们的底座）时，交付前单独跑 `tools/cargo-gates.ps1 -Project config-ui-gpui -EnvScript config-ui-reactor/env.ps1` / `-Project launcher`（`make buildClientReactor` 的 gpui 门禁可覆盖前者；二者在 CI `analyzers.yml` 均有全三闸）。
 - release 只为**会部署的产物**构建，且按 Makefile 目标走（内含门禁与收编）：`make kf-engine`、`make command-input`、`make launcher`、`make buildClientReactor`。不要用裸 `cargo build --release` 绕过版本注入、收编与自校验。
 - 部署：`make deploy`（Git Bash；会重建产物 → check → sync-out）；单独同步用 `make sync-out`。`bin\KeyFlux-CommandInput.exe` 不在 sync-out 范围，**手工复制**到部署树 `bin\`。然后 `Start-ScheduledTask -Name KeyFlux`、`make verify-deploy`、检查两份日志。
 - 活体验收（真实窗口行为/像素、日志证据）通过后才算完成；报告只写实际跑过的命令与结果，未验证项明确标注。
@@ -236,6 +257,9 @@ subagent 与 worktree：
 - 把文档、看板、清理等有松弛时间的工作排在编译前，挤占关键路径。
 - 任务收尾不核对 `docs/AI-DEV-WORKFLOW.md`，让依赖图、命令、测试数或基线停留在旧口径。
 - 对已无 feature 的 `config-ui-reactor` 继续传 `-NoDefaultFeatures`，或继续引用已删除的 `check-vendor` / `check-upstream` / WinUI 面板流程。
+- 在自有 crate 新增 `unsafe`（含测试）、把 `unsafe_code = "forbid"` 改回 `warn`/`allow`、加 `#[allow(unsafe_code)]` 绕过，或调高 `tools/unsafe-baseline.json` 来「过门」。
+- 把 `make check` / `make analyzers` 当全覆盖，漏掉 `config-ui-gpui` / `launcher`（二者都要单独跑 `cargo-gates`，见 §2.2 矩阵）。
+- 在文档里引用仓库中不存在的脚本/工具路径（如已删除的 `kf_mouse.py`）。
 
 ## 7. 任务卡模板（AI 开工前填）
 
@@ -255,7 +279,7 @@ subagent 与 worktree：
 ## 8. 基线维护
 
 - **何时重测**：rust 工具链升级、`Cargo.toml`/依赖大改、`target/` 清理或迁移、新增 crate/工具链、流程改动，以及架构/feature/依赖退役（如 2026-12-19 WinUI 彻底退役）。
-- **怎么测**：在 crate 目录串行执行 `Measure-Command { cargo check --quiet }`（本次基线口径）；真实改码后的重编用 `cargo build --timings`（看 `target/cargo-timings/` HTML 的关键链），测试与 release 构建同样计时后登记到 §2.2。
+- **怎么测**：先注入 `config-ui-reactor/env.ps1`（否则直接调 cargo 缺 MSVC/link 环境会编译失败）。热耗时在 crate 目录串行执行 `Measure-Command { cargo check --quiet }`（本次基线口径）；真实改码后的重编用 `cargo build --timings`（看 `target/cargo-timings/` HTML 的关键链），测试与 release 构建同样计时后登记到 §2.2；测试计数用 `cargo test -- --list | Select-String ': test$'` 统计；target 体积用 `du -sh */target`。
 - **怎么比**：同一命令、同一缓存状态、改动前后 A/B；不能拿冷缓存和热缓存对比。
 
 ## 9. 借鉴的成熟实践（来源 / 机制 / 适用条件）

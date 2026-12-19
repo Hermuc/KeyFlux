@@ -12,6 +12,10 @@ exe 名 + 消息语义 + 标题 `" "`,spec.md:19)。
 - 日志(2026-12-15 起):部署态写 exe 上级目录的 `logs/command-input.log`(可用 `KF_LOG_DIR` 覆盖目录;
   级别走 `KF_LOG_LEVEL` 或 `<日志目录>/log-level.txt`; 轮转由 kf-log 管理)
 
+## unsafe 禁令
+
+后续开发禁止在本 crate 新增 `unsafe`（`unsafe {}` / `unsafe fn` / `unsafe impl` / `unsafe extern`，含测试代码）。本 crate 的 unsafe 基线 = **0 sites**；Win32/COM/DIB/钩子等调用统一委托 `kf-win` 的安全封装（`kf_win::api::*`、RAII 类型），不写裸 FFI。不得放宽 `unsafe_code` lint 或加 `#[allow(unsafe_code)]`；缺封装只能经用户批准加到 `kf-win` 并同步 `tools/unsafe-baseline.json`。门禁：`make unsafe-audit`（`make analyzers` 已含，只降不升）。
+
 ## 构建(本机必须经 env.ps1)
 
 rustc 的 VS 自动检测在本机失效(见 `config-ui-reactor/env.ps1` 头注),必须先 source 环境:

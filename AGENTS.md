@@ -31,6 +31,7 @@
 | 命令框 | `make command-input`（fmt + clippy -D warnings + test + release） |
 | 设置端 | `make buildClientReactor` |
 | 全量闸门 | `make check`（会改部署脚本，**须先停引擎**） |
+| unsafe 审计 | `make unsafe-audit`（`tools/unsafe-audit.ps1`；`make analyzers` 已含；只降不升） |
 
 - 🔴 `settings.exe` 必须带 `KEYFLUX_VERSION=1.0-beta1` 编译（`option_env!` 编译期烘焙），否则 api-parity 假红。用 `tools/cargo-gates.ps1 -Release -Version 1.0-beta1 -EnvScript config-ui-reactor/env.ps1`。
 - 🔴 `make sync-out` **只能在 Git Bash 跑**；在 PowerShell 里会半途失败却「看起来成功」。
@@ -57,6 +58,7 @@
 
 ## 5. 铁律
 
+- **禁新增 `unsafe`**：后续开发禁止新增任何 `unsafe`（`unsafe {}` / `unsafe fn` / `unsafe impl` / `unsafe extern`，含 `#[cfg(test)]` 测试代码）。Win32/COM 调用一律走 `kf-win` 的 safe 封装（`kf_win::api::*`、RAII 类型）；`config-ui-reactor` / `config-ui-gpui` 以 `unsafe_code = "forbid"` 编译期锁死，其余自有 crate 基线 0 sites（现存仅 `kf-win` 平台封装层 18 + `kf-engine/src/brightness.rs` 遗留 1 = 全仓 19）。不得放宽 `unsafe_code` lint、不得加 `#[allow(unsafe_code)]` 绕过、不得调高 `tools/unsafe-baseline.json`；确因平台能力缺失必须新增时，先取得用户明确批准，且只允许落在 `kf-win` 平台封装层（逐处写 `// SAFETY:` 并同步重录基线）。门禁 `make unsafe-audit` 只降不升，违规即红灯。
 - **GDI**：`DT_CALCRECT` 与 `DT_END_ELLIPSIS` 互斥（同用宽度无意义，实测 26px）。
 - **Win32/UI**：非客户区残影 → `WM_NCPAINT` 只 `return 0` 不擦，`BeginPaint` 会用类背景刷擦更新区 ⇒ 整套接管 `WM_CTLCOLOR*`/`WM_NCPAINT`/`WM_PAINT`/焦点框；单行 EDIT 居中靠视觉框与控件分离；`UpdateLayeredWindow` 的 `pptdst/psize` 必须显式传；禁 `WDA_EXCLUDEFROMCAPTURE`（窗口会从截图中消失）。
 - **UIPI**：低完整性→高完整性消息失败 `lastError=5`。
@@ -92,3 +94,4 @@
 | 构建与对账工具 | `tools\cargo-gates.ps1`、`tools\parity\run_parity.ps1`、`tools\api-parity\` |
 | AI 开发工作流（关键路径法） | `docs\AI-DEV-WORKFLOW.md` |
 | 字体工具 | `tools\font_{subset,weight_meta,weight_prebake,ttc_extract,otf2ttf,embolden}.py` |
+| unsafe 禁令与审计 | `tools\unsafe-audit.ps1`、`tools\unsafe-baseline.json`（自有 crate `src/` 的 blocks+fn+impl+extern 计数，只降不升；`make unsafe-audit`） |

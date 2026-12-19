@@ -28,9 +28,8 @@ impl Shell {
     // ------------------------------------------------------- 抽取的纯逻辑（可测）
 
     fn guide_edit_open(&mut self) {
-        // 🔴 旧 WinUI TextBox 不认裸 LF 换行 (文档源全是 LF) —— 历史弹窗里整篇
-        // 塌成一行 (2026-10-05 用户报障)。喂框前归一为 CRLF; 渲染侧
-        // markdown::parse 自带归一, 编辑保存后的文本渲染不受影响。
+        // 草稿统一归一为 CRLF：这是旧 WinUI TextBox（不认裸 LF，2026-10-05 用户报障）
+        // 留下的历史契约；GPUI Textarea 两种换行都能处理，但保留统一格式避免换行风格漂移。
         self.guide_edit_text = self.doc_md.replace("\r\n", "\n").replace('\n', "\r\n");
         self.guide_edit_open = true;
     }
@@ -71,8 +70,8 @@ impl Shell {
 mod tests {
     use super::*;
 
-    /// 打开对话框的换行契约：文档源全是 LF，喂框前必须归一为 CRLF
-    /// （🔴 旧 WinUI TextBox 不认裸 LF——2026-10-05 用户报障的根因；GPUI 前端已统一归一）。
+    /// 打开对话框的换行契约：文档源全是 LF，草稿仍统一归一为 CRLF
+    /// （历史契约，源起旧 WinUI TextBox 不认裸 LF；GPUI 前端已能处理两种换行）。
     #[test]
     fn guide_edit_open_normalizes_lf_to_crlf() {
         let mut shell = Shell {

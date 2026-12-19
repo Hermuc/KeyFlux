@@ -22,7 +22,7 @@ impl SettingsWindow {
             .flex_col()
             .gap(px(14.0))
             .w_full()
-            .max_w(px(860.0))
+            .max_w(px(920.0))
             .child(widgets::page_title(title, None));
 
         if self.shell.loading {
@@ -92,7 +92,7 @@ impl SettingsWindow {
             .child(widgets::body_text(i18n::t("937")))
             .child(widgets::body_text(i18n::t("938")))
             .child(
-                widgets::primary_button("guide-edit-empty", i18n::t("2406"))
+                widgets::primary_button(cx, "guide-edit-empty", i18n::t("2406"))
                     .icon(IconName::SquarePen)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.dispatch(Message::GuideEditOpen, cx);
@@ -123,7 +123,8 @@ fn guide_scroll(body: Div) -> AnyElement {
         .id("guide-page-scroll")
         .size_full()
         .overflow_y_scroll()
-        .p(px(24.0))
+        .px(px(28.0))
+        .py(px(24.0))
         .child(body)
         .into_any_element()
 }

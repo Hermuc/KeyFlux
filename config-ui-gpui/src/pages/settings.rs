@@ -2,12 +2,14 @@
 //! 键盘布局 / 触发延时 / 命令框皮肤）。
 //!
 //! 复用共享控制器的消息与字段绑定：`Message::SettingsSection` / `StartupToggle` /
-//! `AcrylicToggle` / `OpenEngineLog` / `Opt(OptEdit::*)`，一次只展开一个分区。
+//! `AcrylicToggle` / `ThemePreferenceChanged` / `OpenEngineLog` / `Opt(OptEdit::*)`，
+//! 一次只展开一个分区。
 
 use config_ui_reactor::app::{Message, OptEdit};
 use config_ui_reactor::services::i18n;
 use config_ui_reactor::services::settings as settings_service;
 use config_ui_reactor::services::settings::SkinFieldKind;
+use config_ui_reactor::services::ui_prefs::ThemePreference;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::select::Select;
@@ -30,7 +32,7 @@ impl SettingsWindow {
             .flex_col()
             .gap(px(12.0))
             .w_full()
-            .max_w(px(880.0))
+            .max_w(px(920.0))
             .child(widgets::page_title(
                 i18n::t("2581"),
                 Some("调整 KeyFlux 的操作、界面与命令框设置".to_string()),
@@ -92,7 +94,8 @@ impl SettingsWindow {
             .id("settings-page-scroll")
             .size_full()
             .overflow_y_scroll()
-            .p(px(24.0))
+            .px(px(28.0))
+            .py(px(24.0))
             .child(body)
             .into_any_element()
     }
@@ -112,14 +115,15 @@ impl SettingsWindow {
         let header = div()
             .id(header_id)
             .w_full()
+            .min_h(px(48.0))
             .flex()
             .flex_row()
             .items_center()
             .gap(px(10.0))
-            .px(px(16.0))
-            .py(px(12.0))
+            .px(px(14.0))
+            .py(px(10.0))
             .cursor_pointer()
-            .hover(|style| style.bg(rgb(theme::SAND)))
+            .hover(|style| style.bg(theme::layer()))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.dispatch(Message::SettingsSection(id), cx);
             }))
@@ -130,23 +134,23 @@ impl SettingsWindow {
                     IconName::ChevronRight
                 })
                 .small()
-                .text_color(rgb(if open {
-                    theme::ACCENT
+                .text_color(if open {
+                    theme::accent()
                 } else {
-                    theme::STONE_GRAY
-                })),
+                    theme::muted()
+                }),
             )
             .child(
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .text_size(px(14.0))
+                    .text_size(px(15.0))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(if open {
-                        theme::ACCENT
+                    .text_color(if open {
+                        theme::ink()
                     } else {
-                        theme::NEAR_BLACK
-                    }))
+                        theme::ink_soft()
+                    })
                     .child(title),
             );
 
@@ -154,10 +158,11 @@ impl SettingsWindow {
             .w_full()
             .flex()
             .flex_col()
-            .bg(rgb(theme::CARD))
+            .bg(theme::card_bg())
             .border_1()
-            .border_color(rgb(theme::BORDER))
+            .border_color(theme::line())
             .rounded(px(12.0))
+            .shadow(theme::inset_highlight())
             .overflow_hidden()
             .child(header);
 
@@ -167,10 +172,10 @@ impl SettingsWindow {
                 div()
                     .w_full()
                     .px(px(16.0))
-                    .py(px(14.0))
+                    .py(px(10.0))
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
+                    .gap(px(2.0))
                     .child(content),
             );
         }
@@ -197,7 +202,7 @@ impl SettingsWindow {
         Input::new(&state).small().w(px(width)).into_any_element()
     }
 
-    /// 505 其他设置：开机自启 / 隐藏矩阵 / 毛玻璃 / 语言 / 引擎日志。
+    /// 505 其他设置：开机自启 / 隐藏矩阵 / 界面主题 / 毛玻璃 / 语言 / 引擎日志。
     fn settings_section_other(
         &mut self,
         window: &mut Window,
@@ -217,19 +222,11 @@ impl SettingsWindow {
             None => (false, false, 0, self.shell.acrylic),
         };
 
-        let startup_control = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .child(
-                widgets::toggle("settings-startup", startup).on_change(cx.listener(
-                    |this, checked: &bool, _, cx| {
-                        this.dispatch(Message::StartupToggle(*checked), cx);
-                    },
-                )),
-            )
-            .child(widgets::onoff(startup));
+        let startup_control = widgets::toggle("settings-startup", startup).on_change(cx.listener(
+            |this, checked: &bool, _, cx| {
+                this.dispatch(Message::StartupToggle(*checked), cx);
+            },
+        ));
         let startup_row = widgets::setting_row(i18n::t("506"), None, startup_control);
 
         let hide_matrix_control = widgets::checkbox("settings-hide-matrix", hide_matrix, "")
@@ -238,20 +235,13 @@ impl SettingsWindow {
             }));
         let hide_matrix_row = widgets::setting_row(i18n::t("902"), None, hide_matrix_control);
 
-        let acrylic_control = div()
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(8.0))
-            .child(
-                widgets::toggle("settings-acrylic", acrylic).on_change(cx.listener(
-                    |this, checked: &bool, _, cx| {
-                        this.dispatch(Message::AcrylicToggle(*checked), cx);
-                    },
-                )),
-            )
-            .child(widgets::onoff(acrylic));
+        let acrylic_control = widgets::toggle("settings-acrylic", acrylic).on_change(cx.listener(
+            |this, checked: &bool, _, cx| {
+                this.dispatch(Message::AcrylicToggle(*checked), cx);
+            },
+        ));
         let acrylic_row = widgets::setting_row(i18n::t("2593"), None, acrylic_control);
+        let theme_row = self.theme_preference_row(window, cx);
 
         let languages = vec!["中文".to_string(), "English".to_string()];
         let language_state = self.ui.select(
@@ -290,10 +280,47 @@ impl SettingsWindow {
         settings_rows(vec![
             startup_row,
             hide_matrix_row,
+            theme_row,
             acrylic_row,
             language_row,
             log_row,
         ])
+    }
+
+    /// 选项页「界面主题」行：浅色 / 深色 / 跟随系统（选中即预览，保存配置后落盘）。
+    fn theme_preference_row(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Div {
+        let theme_selected = match self.shell.theme_preference {
+            ThemePreference::Light => 0,
+            ThemePreference::Dark => 1,
+            ThemePreference::System => 2,
+        };
+        let lang_tag = if matches!(i18n::language(), i18n::Lang::En) {
+            "en"
+        } else {
+            "zh"
+        };
+        let theme_state = self.ui.select(
+            &format!("settings-theme-{lang_tag}"),
+            vec![i18n::t("2638"), i18n::t("2639"), i18n::t("2640")],
+            Some(theme_selected),
+            "",
+            vec![
+                Message::ThemePreferenceChanged(ThemePreference::Light),
+                Message::ThemePreferenceChanged(ThemePreference::Dark),
+                Message::ThemePreferenceChanged(ThemePreference::System),
+            ],
+            Some(Message::ThemePreferenceChanged(ThemePreference::System)),
+            window,
+            cx,
+        );
+        widgets::setting_row(
+            i18n::t("2637"),
+            None,
+            Select::new(&theme_state)
+                .small()
+                .w(px(160.0))
+                .placeholder("选择主题"),
+        )
     }
 
     /// 601 编辑程序分组（哨兵 Exclude/Global 不进编辑器）。
@@ -896,15 +923,15 @@ impl SettingsWindow {
                         .rounded(px(4.0))
                         .bg(rgb(hex))
                         .border_1()
-                        .border_color(rgb(theme::BORDER))
+                        .border_color(theme::line())
                         .into_any_element(),
                     None => div()
                         .w(px(16.0))
                         .h(px(16.0))
                         .rounded(px(4.0))
-                        .bg(rgb(theme::SAND))
+                        .bg(theme::layer())
                         .border_1()
-                        .border_color(rgb(theme::BORDER))
+                        .border_color(theme::line())
                         .into_any_element(),
                 };
                 div()

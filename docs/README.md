@@ -12,6 +12,7 @@
 |---|---|---|
 | [CONTRACTS.md](./CONTRACTS.md) | **权威** | 行为契约：§0 总原则、约束 #1–#7、各模块接口与消息族（0x401–0x40C）。改动前先查它有没有被冻结 |
 | [pitfalls.md](./pitfalls.md) | **权威** | 踩过的坑与反直觉行为（AHK v2 语义、GDI 细节、竞态），改相关代码前扫一遍 |
+| [AI-DEV-WORKFLOW.md](./AI-DEV-WORKFLOW.md) | **权威** | AI 开发工作流：分层验证、门禁命令、**禁止新增 `unsafe`**（`make unsafe-audit` 基线只降不升） |
 | [CHANGELOG.md](./CHANGELOG.md) | 流水 | 逐条变更记录（174KB）。查「某天为什么改了这个」时用关键词搜，不要通读 |
 
 ## 2. 为什么这样设计（决策记录）

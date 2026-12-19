@@ -49,7 +49,7 @@ impl SettingsWindow {
                     .w_full()
                     .py(px(10.0))
                     .text_size(px(12.5))
-                    .text_color(rgb(theme::STONE_GRAY))
+                    .text_color(theme::muted())
                     .child("（暂无缩写条目：在下方命令框输入内容并回车即可新增）"),
             )
         } else {
@@ -81,40 +81,41 @@ impl SettingsWindow {
                         FontWeight::MEDIUM
                     })
                     .child(chip.label.clone());
+                let p = theme::palette();
                 if !chip.enabled {
                     chip_el = chip_el
-                        .bg(rgb(0xdfe5ee))
-                        .border_color(rgb(0xd2dae6))
-                        .text_color(rgb(theme::STONE_GRAY));
+                        .bg(p.keycap_disabled_bg)
+                        .border_color(p.keycap_disabled_border)
+                        .text_color(p.faint);
                 } else if chip.selected {
                     chip_el = chip_el
-                        .bg(rgb(theme::ACCENT))
-                        .border_color(rgb(theme::ACCENT))
-                        .text_color(rgb(theme::WHITE))
-                        .shadow_xs()
+                        .bg(p.accent)
+                        .border_color(p.accent)
+                        .text_color(p.on_accent)
+                        .shadow(theme::inset_highlight())
                         .cursor_pointer()
                         .hover(|style| {
                             style
-                                .bg(rgb(theme::ACCENT_HOVER))
-                                .border_color(rgb(theme::ACCENT_HOVER))
+                                .bg(theme::accent_hover())
+                                .border_color(theme::accent_hover())
                         })
-                        .active(|style| style.bg(rgb(0x3b6fc4)))
+                        .active(|style| style.bg(theme::accent_active()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.dispatch(Message::SelectKey(hotkey.clone()), cx);
                         }));
                 } else {
                     chip_el = chip_el
-                        .bg(rgb(theme::WHITE))
-                        .border_color(rgb(0xd3dcea))
-                        .text_color(rgb(theme::NEAR_BLACK))
+                        .bg(p.control)
+                        .border_color(p.line)
+                        .text_color(p.ink)
                         .cursor_pointer()
                         .hover(|style| {
                             style
-                                .bg(rgb(theme::ACCENT_SOFT))
-                                .border_color(rgb(theme::ACCENT))
-                                .text_color(rgb(theme::ACCENT))
+                                .bg(theme::accent_soft())
+                                .border_color(theme::accent())
+                                .text_color(theme::accent())
                         })
-                        .active(|style| style.bg(rgb(0xdbe7fb)))
+                        .active(|style| style.bg(theme::accent_soft()))
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.dispatch(Message::SelectKey(hotkey.clone()), cx);
                         }));
@@ -152,7 +153,7 @@ impl SettingsWindow {
                     .child(
                         Icon::new(IconName::SquareTerminal)
                             .small()
-                            .text_color(rgb(theme::ACCENT)),
+                            .text_color(theme::accent()),
                     )
                     .child(
                         div()

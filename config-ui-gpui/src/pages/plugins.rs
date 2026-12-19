@@ -72,35 +72,51 @@ fn setting_group_header(title: &str) -> Div {
         .mb(px(2.0))
         .pb(px(4.0))
         .border_b_1()
-        .border_color(rgb(theme::BORDER_SOFT))
+        .border_color(theme::line_soft())
         .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(theme::ACCENT))
+        .text_color(theme::accent())
         .child(title.to_string())
 }
 
-/// 插件图标：元数据校验通过则用 `img(path)`，否则用首字母圆角方块占位。
+/// 插件图标：SVG 以主题墨色单色渲染，位图原样显示；不套边框容器。
 ///
 /// 只走 `plugin_icon::check` 的 `fs::metadata`（普通文件 + 非空 + 扩展名白名单），
-/// 不在渲染线程读取图像内容。
+/// 不在渲染线程读取图像内容。SVG 通过 GPUI `svg().external_path` 异步读取并作为
+/// alpha mask 着色，因此插件自带的描边色不参与显示，深浅色主题自动使用可读的墨色。
 fn plugin_icon_element(card: &PluginCard, english: bool, plugins_dir: Option<&Path>) -> Div {
-    // 面板当前恒浅色；接入深色主题时这里改传主题判定即可。
-    let declaration = plugin_icon::select(card.icon.as_deref(), card.icon_dark.as_deref(), false);
+    let declaration = plugin_icon::select(
+        card.icon.as_deref(),
+        card.icon_dark.as_deref(),
+        theme::is_dark(),
+    );
     let path = match plugin_icon::resolve(plugins_dir, &card.id, declaration) {
         IconSource::Declared(path) if plugin_icon::check(&path).is_ok() => Some(path),
         _ => None,
     };
     if let Some(path) = path {
+        let is_svg = path
+            .extension()
+            .and_then(|ext| ext.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("svg"));
+        let glyph: AnyElement = if is_svg {
+            svg()
+                .external_path(path.to_string_lossy().into_owned())
+                .w(px(40.0))
+                .h(px(40.0))
+                .text_color(theme::ink_soft())
+                .into_any_element()
+        } else {
+            img(path).w(px(40.0)).h(px(40.0)).into_any_element()
+        };
         return div()
             .w(px(40.0))
             .h(px(40.0))
             .flex_shrink_0()
-            .rounded(px(10.0))
-            .overflow_hidden()
-            .border_1()
-            .border_color(rgb(theme::BORDER))
-            .bg(rgb(theme::WHITE))
-            .child(img(path).w(px(40.0)).h(px(40.0)).rounded(px(9.0)));
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(glyph);
     }
     let initial = card
         .display_name(english)
@@ -113,16 +129,12 @@ fn plugin_icon_element(card: &PluginCard, english: bool, plugins_dir: Option<&Pa
         .w(px(40.0))
         .h(px(40.0))
         .flex_shrink_0()
-        .rounded(px(10.0))
-        .border_1()
-        .border_color(rgb(theme::BORDER))
-        .bg(rgb(theme::ACCENT_SOFT))
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(16.0))
+        .text_size(px(20.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(theme::ACCENT))
+        .text_color(theme::accent())
         .child(initial.to_string())
 }
 
@@ -131,7 +143,7 @@ fn empty_plugins_state() -> Div {
         .w_full()
         .p(px(20.0))
         .rounded(px(12.0))
-        .bg(rgb(theme::SAND))
+        .bg(theme::layer())
         .flex()
         .flex_col()
         .gap(px(4.0))
@@ -174,7 +186,7 @@ impl SettingsWindow {
             .flex_col()
             .gap(px(14.0))
             .w_full()
-            .max_w(px(880.0));
+            .max_w(px(920.0));
 
         // 页头：标题 + 市场/导入入口。
         let actions = div()
@@ -191,7 +203,7 @@ impl SettingsWindow {
                     })),
             )
             .child(
-                widgets::primary_button(("plugins-import", 0usize), i18n::t("2427"))
+                widgets::primary_button(cx, ("plugins-import", 0usize), i18n::t("2427"))
                     .icon(IconName::Upload)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.dispatch(Message::PluginImport, cx);
@@ -227,7 +239,7 @@ impl SettingsWindow {
                     .prefix(
                         Icon::new(IconName::Search)
                             .small()
-                            .text_color(rgb(theme::STONE_GRAY)),
+                            .text_color(theme::muted()),
                     ),
             ),
         );
@@ -287,8 +299,7 @@ impl SettingsWindow {
                 .items_center()
                 .gap(px(8.0))
                 .flex_shrink_0()
-                .child(switch)
-                .child(widgets::onoff(card.enabled));
+                .child(switch);
             if card.can_delete {
                 let delete_id = card.id.clone();
                 controls = controls.child(
@@ -316,7 +327,7 @@ impl SettingsWindow {
                         .truncate()
                         .text_size(px(14.5))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::NEAR_BLACK))
+                        .text_color(theme::ink())
                         .child(card.display_name(english)),
                 );
             let version = card.version_text();
@@ -348,7 +359,7 @@ impl SettingsWindow {
                     div()
                         .text_size(px(12.5))
                         .line_height(px(19.0))
-                        .text_color(rgb(theme::CHARCOAL))
+                        .text_color(theme::ink_soft())
                         .child(card.description.clone()),
                 );
             }
@@ -400,9 +411,10 @@ impl SettingsWindow {
                 .flex_col()
                 .gap(px(12.0))
                 .w_full()
-                .hover(|style| style.bg(rgb(theme::WHITE)).border_color(rgb(0xd3dceb)))
+                .hover(|style| style.border_color(theme::line_strong()))
                 .when(expanded, |el| {
-                    el.bg(rgb(theme::WHITE)).border_color(rgb(theme::ACCENT))
+                    el.border_color(theme::accent())
+                        .shadow(theme::inset_highlight())
                 })
                 .child(body);
             if expanded {
@@ -452,7 +464,7 @@ impl SettingsWindow {
                 .child(
                     div()
                         .text_size(px(11.5))
-                        .text_color(rgb(theme::ACCENT))
+                        .text_color(theme::accent())
                         .child(i18n::t("2426")),
                 ),
         );
@@ -514,7 +526,7 @@ impl SettingsWindow {
             );
         }
 
-        let save = widgets::primary_button(("ps-save", card_index), i18n::t("610"))
+        let save = widgets::primary_button(cx, ("ps-save", card_index), i18n::t("610"))
             .icon(IconName::Check)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.dispatch(Message::PsClosed(DialogResult::Primary), cx);
@@ -600,7 +612,7 @@ impl SettingsWindow {
                     div()
                         .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme::NEAR_BLACK))
+                        .text_color(theme::ink())
                         .child(label),
                 );
             }
@@ -646,7 +658,7 @@ impl SettingsWindow {
                 div()
                     .pb(px(4.0))
                     .text_size(px(11.5))
-                    .text_color(rgb(theme::MUTED_GREEN))
+                    .text_color(theme::success())
                     .child(i18n::t("2587")),
             );
         }

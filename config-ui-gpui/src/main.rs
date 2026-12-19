@@ -8,7 +8,9 @@ use std::path::{Path, PathBuf};
 use gpui_kit::component::TitleBar;
 use gpui_kit::*;
 
+use config_ui_reactor::app::resolve_deployment_root;
 use config_ui_reactor::services;
+use config_ui_reactor::services::backend::BackendSessionOptions;
 
 mod app;
 mod dialogs;
@@ -108,13 +110,22 @@ fn main() {
     init_logging();
     let args: Vec<String> = std::env::args().collect();
     services::transport::set_transport(services::transport::parse_transport(&args));
+    // 首帧前预读主题偏好，避免先按系统外观渲染再切到用户固定主题造成闪烁。
+    let initial_theme = {
+        let options = BackendSessionOptions::parse(&args);
+        resolve_deployment_root(&options)
+            .as_deref()
+            .map(services::ui_prefs::load)
+            .unwrap_or_default()
+            .theme_mode
+    };
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::AllAssets)
-        .run(|cx| {
+        .run(move |cx| {
             gpui_kit::init(cx);
             load_fonts(cx);
-            theme::install(cx);
+            theme::install(cx, initial_theme);
             cx.bind_keys([
                 KeyBinding::new("ctrl-s", app::SaveConfig, Some("SettingsWindow")),
                 KeyBinding::new("ctrl-z", app::UndoConfig, Some("SettingsWindow")),

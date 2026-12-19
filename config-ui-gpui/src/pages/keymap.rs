@@ -3,7 +3,6 @@
 use config_ui_reactor::app::{Message, OptEdit};
 use config_ui_reactor::services::{i18n, keymap};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
@@ -16,71 +15,73 @@ const KEYCAP_HEIGHT: f32 = 44.0;
 const KEYCAP_GAP: f32 = 6.0;
 
 struct KeycapPalette {
-    bg: u32,
-    border: u32,
-    fg: u32,
-    hover_bg: u32,
-    hover_border: u32,
-    hover_fg: u32,
-    active_bg: u32,
-    active_fg: u32,
+    bg: Hsla,
+    border: Hsla,
+    fg: Hsla,
+    hover_bg: Hsla,
+    hover_border: Hsla,
+    hover_fg: Hsla,
+    active_bg: Hsla,
+    active_fg: Hsla,
 }
 
 fn keycap_palette(state: keymap::CellState) -> KeycapPalette {
+    let p = theme::palette();
     match state {
         keymap::CellState::Selected => KeycapPalette {
-            bg: theme::WHITE,
-            border: theme::ACCENT,
-            fg: theme::ACCENT,
-            hover_bg: theme::ACCENT,
-            hover_border: theme::ACCENT,
-            hover_fg: theme::WHITE,
-            active_bg: theme::ACCENT_HOVER,
-            active_fg: theme::WHITE,
+            bg: p.accent_soft,
+            border: p.accent,
+            fg: p.accent,
+            hover_bg: p.accent,
+            hover_border: p.accent,
+            hover_fg: p.on_accent,
+            active_bg: p.accent_hover,
+            active_fg: p.on_accent,
         },
         keymap::CellState::Disabled => KeycapPalette {
-            bg: 0xdfe5ee,
-            border: 0xd2dae6,
-            fg: theme::STONE_GRAY,
-            hover_bg: 0xdfe5ee,
-            hover_border: 0xd2dae6,
-            hover_fg: theme::STONE_GRAY,
-            active_bg: 0xdfe5ee,
-            active_fg: theme::STONE_GRAY,
+            bg: p.keycap_disabled_bg,
+            border: p.keycap_disabled_border,
+            fg: p.faint,
+            hover_bg: p.keycap_disabled_bg,
+            hover_border: p.keycap_disabled_border,
+            hover_fg: p.faint,
+            active_bg: p.keycap_disabled_bg,
+            active_fg: p.faint,
         },
         keymap::CellState::Bound => KeycapPalette {
-            bg: theme::MUTED_GREEN_SOFT,
-            border: 0xa9c6b7,
-            fg: theme::NEAR_BLACK,
-            hover_bg: 0xd3e4da,
-            hover_border: theme::MUTED_GREEN,
-            hover_fg: theme::NEAR_BLACK,
-            active_bg: 0xc5dace,
-            active_fg: theme::NEAR_BLACK,
+            bg: p.keycap_bound_bg,
+            border: p.keycap_bound_border,
+            fg: p.ink,
+            hover_bg: p.keycap_bound_hover,
+            hover_border: p.success,
+            hover_fg: p.ink,
+            active_bg: p.success.opacity(0.24),
+            active_fg: p.ink,
         },
         keymap::CellState::Empty => KeycapPalette {
-            bg: theme::WHITE,
-            border: 0xd3dcea,
-            fg: theme::NEAR_BLACK,
-            hover_bg: theme::ACCENT_SOFT,
-            hover_border: theme::ACCENT,
-            hover_fg: theme::ACCENT,
-            active_bg: 0xdbe7fb,
-            active_fg: theme::ACCENT,
+            bg: p.control,
+            border: p.keycap_empty_border,
+            fg: p.ink,
+            hover_bg: p.accent_soft,
+            hover_border: p.accent,
+            hover_fg: p.accent,
+            active_bg: p.accent_soft,
+            active_fg: p.accent,
         },
     }
 }
 
-/// 键盘板/缩写板共用的浅冷色底板。
+/// 键盘板/缩写板共用的玻璃底板。
 pub(crate) fn board_frame() -> Div {
     div()
         .w_full()
         .min_w(px(0.0))
-        .p(px(12.0))
+        .p(px(14.0))
         .rounded(px(14.0))
-        .bg(rgb(theme::SAND))
+        .bg(theme::card_bg())
         .border_1()
-        .border_color(rgb(theme::BORDER))
+        .border_color(theme::line())
+        .shadow(theme::inset_highlight())
 }
 
 /// 键位页与缩写页共用的右侧备注汇总列。
@@ -93,7 +94,7 @@ pub(crate) fn comments_column(entries: &[keymap::CommentEntry]) -> AnyElement {
         .child(
             Icon::new(IconName::FileText)
                 .small()
-                .text_color(rgb(theme::ACCENT)),
+                .text_color(theme::accent()),
         )
         .child(widgets::heading(i18n::t("305")));
     if !entries.is_empty() {
@@ -111,37 +112,48 @@ pub(crate) fn comments_column(entries: &[keymap::CommentEntry]) -> AnyElement {
                 .w_full()
                 .py(px(10.0))
                 .text_size(px(12.5))
-                .text_color(rgb(theme::STONE_GRAY))
+                .text_color(theme::muted())
                 .child("（暂无备注）"),
         );
     } else {
         for entry in entries {
-            let comment = entry.comment.replace("\r\n", "\n");
+            // 多动作备注按 `\n` 合并：先折成单行分隔符，再由 `.truncate()` 做省略号截断。
+            let comment = entry.comment.replace("\r\n", "\n").replace('\n', " · ");
+            // 单字符统一 20×20 圆形徽标；多字符按内容伸展但保持同高与最小宽。
+            let single_char = entry.key_text.chars().count() == 1;
             card = card.child(
                 div()
                     .flex()
-                    .flex_col()
-                    .gap(px(4.0))
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
                     .w_full()
                     .min_w(px(0.0))
                     .child(
-                        div().flex().flex_row().items_center().gap(px(6.0)).child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(rgb(theme::ACCENT_SOFT))
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(rgb(theme::ACCENT))
-                                .child(entry.key_text.clone()),
-                        ),
+                        div()
+                            .flex_shrink_0()
+                            .h(px(20.0))
+                            .when(single_char, |this| this.w(px(20.0)))
+                            .when(!single_char, |this| this.min_w(px(20.0)).px(px(6.0)))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(theme::accent_soft())
+                            .border_1()
+                            .border_color(theme::line_soft())
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme::accent())
+                            .child(entry.key_text.clone()),
                     )
                     .child(
                         div()
-                            .w_full()
+                            .flex_1()
+                            .min_w(px(0.0))
+                            .truncate()
                             .text_size(px(12.5))
-                            .text_color(rgb(theme::CHARCOAL))
+                            .text_color(theme::ink_soft())
                             .child(comment),
                     ),
             );
@@ -205,7 +217,7 @@ impl SettingsWindow {
         };
         let cap_button = widgets::secondary_button(("keymap-cap", id as usize), cap_label)
             .icon(IconName::Keyboard)
-            .when(capturing, |button| button.primary())
+            .when(capturing, |button| widgets::soft_primary(cx, button))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.dispatch(Message::SchemeHotkeyCaptureStart(id), cx);
             }));
@@ -220,7 +232,7 @@ impl SettingsWindow {
                 .disabled(true)
                 .tooltip(i18n::t("950"))
         } else {
-            widgets::danger_button(("keymap-delete", id as usize), i18n::t("1121"))
+            widgets::danger_button(cx, ("keymap-delete", id as usize), i18n::t("1121"))
                 .icon(IconName::Trash)
                 .tooltip(i18n::t("1121"))
                 .on_click(cx.listener(move |this, _, _, cx| {
@@ -250,7 +262,6 @@ impl SettingsWindow {
                     .gap(px(8.0))
                     .child(cap_button)
                     .child(enable_toggle)
-                    .child(widgets::onoff(enable))
                     .child(delete_button),
             );
 
@@ -283,32 +294,30 @@ impl SettingsWindow {
                     .flex_shrink_0()
                     .items_center()
                     .justify_center()
-                    .rounded(px(9.0))
+                    .rounded(px(10.0))
                     .border_1()
                     .border_b_2()
-                    .border_color(rgb(palette.border))
-                    .bg(rgb(palette.bg))
+                    .border_color(palette.border)
+                    .bg(palette.bg)
                     .text_size(px(if single_char { single_font } else { multi_font }))
                     .font_weight(if state == keymap::CellState::Selected {
                         FontWeight::SEMIBOLD
                     } else {
                         FontWeight::MEDIUM
                     })
-                    .text_color(rgb(palette.fg))
+                    .text_color(palette.fg)
                     .child(cell.label.clone());
                 if enabled {
                     keycap = keycap
                         .cursor_pointer()
                         .hover(move |style| {
                             style
-                                .bg(rgb(palette.hover_bg))
-                                .border_color(rgb(palette.hover_border))
-                                .text_color(rgb(palette.hover_fg))
+                                .bg(palette.hover_bg)
+                                .border_color(palette.hover_border)
+                                .text_color(palette.hover_fg)
                         })
                         .active(move |style| {
-                            style
-                                .bg(rgb(palette.active_bg))
-                                .text_color(rgb(palette.active_fg))
+                            style.bg(palette.active_bg).text_color(palette.active_fg)
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.dispatch(Message::SelectKey(hotkey.clone()), cx);
@@ -326,7 +335,7 @@ impl SettingsWindow {
                 .w_full()
                 .py(px(10.0))
                 .text_size(px(12.5))
-                .text_color(rgb(theme::STONE_GRAY))
+                .text_color(theme::muted())
                 .child("（当前布局没有可显示的按键）")
                 .into_any_element()
         } else {

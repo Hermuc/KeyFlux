@@ -21,13 +21,13 @@ fn field(label: impl Into<SharedString>, control: impl IntoElement) -> Div {
     div()
         .flex()
         .flex_col()
-        .gap(px(5.0))
+        .gap(px(6.0))
         .w_full()
         .child(
             div()
-                .text_size(px(12.0))
+                .text_size(px(13.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(rgb(theme::CHARCOAL))
+                .text_color(theme::muted())
                 .child(label.into()),
         )
         .child(control)
@@ -43,12 +43,12 @@ fn error_line(message: impl Into<SharedString>) -> Div {
         .child(
             Icon::new(IconName::CircleAlert)
                 .small()
-                .text_color(rgb(theme::ERROR_CRIMSON)),
+                .text_color(theme::danger()),
         )
         .child(
             div()
-                .text_size(px(12.0))
-                .text_color(rgb(theme::ERROR_CRIMSON))
+                .text_size(px(13.0))
+                .text_color(theme::danger())
                 .child(message.into()),
         )
 }
@@ -60,16 +60,12 @@ fn panel_hint(message: impl Into<SharedString>) -> Div {
         .items_center()
         .gap(px(8.0))
         .w_full()
-        .py(px(6.0))
-        .child(
-            Icon::new(IconName::Info)
-                .small()
-                .text_color(rgb(theme::STONE_GRAY)),
-        )
+        .py(px(8.0))
+        .child(Icon::new(IconName::Info).small().text_color(theme::muted()))
         .child(
             div()
-                .text_size(px(13.0))
-                .text_color(rgb(theme::STONE_GRAY))
+                .text_size(px(14.0))
+                .text_color(theme::muted())
                 .child(message.into()),
         )
 }
@@ -93,8 +89,8 @@ fn toggle_field(
         .child(switch)
         .child(
             div()
-                .text_size(px(13.0))
-                .text_color(rgb(theme::CHARCOAL))
+                .text_size(px(14.0))
+                .text_color(theme::ink_soft())
                 .child(label.into()),
         )
 }
@@ -375,7 +371,7 @@ impl SettingsWindow {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let rows = action_editor::radio_rows(action.type_id, is_abbr);
-        let mut container = div().flex().flex_col().gap(px(10.0)).w_full();
+        let mut container = div().flex().flex_col().gap(px(14.0)).w_full();
         let base_id = action.type_id.max(0) as usize * 1000;
         for (row_index, groups) in rows.iter().enumerate() {
             let mut row = div()
@@ -383,15 +379,15 @@ impl SettingsWindow {
                 .flex_row()
                 .flex_wrap()
                 .items_start()
-                .gap(px(20.0))
+                .gap(px(28.0))
                 .w_full();
             for (col_index, group) in groups.iter().enumerate() {
                 let mut column = div()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(10.0))
                     .flex_1()
-                    .min_w(px(180.0));
+                    .min_w(px(220.0));
                 for (item_index, item) in group.iter().enumerate() {
                     let value_id = item.value_id;
                     let label_key = item.label_key;
@@ -400,7 +396,7 @@ impl SettingsWindow {
                     let radio = Radio::new(("ae.radio", elem_id))
                         .checked(checked)
                         .label(item.label())
-                        .small()
+                        .large()
                         .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                             if *checked {
                                 this.dispatch(
@@ -430,15 +426,15 @@ impl SettingsWindow {
                         .flex_row()
                         .flex_wrap()
                         .items_start()
-                        .gap(px(20.0))
+                        .gap(px(28.0))
                         .w_full();
                     for (col_index, group) in pair.iter().enumerate() {
                         let mut column = div()
                             .flex()
                             .flex_col()
-                            .gap(px(6.0))
+                            .gap(px(10.0))
                             .flex_1()
-                            .min_w(px(180.0));
+                            .min_w(px(220.0));
                         for (item_index, item) in group.iter().enumerate() {
                             let action_id = item.full_id.clone();
                             let checked = action.action_id == action_id;
@@ -446,7 +442,7 @@ impl SettingsWindow {
                             let radio = Radio::new(("ae.plugin-radio", elem_id))
                                 .checked(checked)
                                 .label(item.label.clone())
-                                .small()
+                                .large()
                                 .on_click(cx.listener(move |this, checked: &bool, _, cx| {
                                     if *checked {
                                         this.dispatch(
@@ -646,8 +642,10 @@ impl SettingsWindow {
                     .gap(px(3.0))
                     .w_full()
                     .p(px(10.0))
-                    .rounded(px(8.0))
-                    .bg(rgb(theme::SAND))
+                    .rounded(px(10.0))
+                    .bg(theme::layer())
+                    .border_1()
+                    .border_color(theme::line_soft())
                     .child(widgets::caption(i18n::t("955")))
                     .child(widgets::caption(i18n::t("956"))),
             )

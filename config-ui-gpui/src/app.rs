@@ -23,6 +23,7 @@ pub struct SettingsWindow {
     pub focus_handle: FocusHandle,
     last_acrylic: bool,
     last_page: usize,
+    _appearance_subscription: Subscription,
 }
 
 struct InputField {
@@ -279,12 +280,17 @@ impl SettingsWindow {
         let shell = Shell::new_controller();
         let ctx = ComponentContext::<Shell>::new();
         shell.start_backend(&ctx);
+        let weak = cx.entity().downgrade();
+        let appearance_subscription = window.observe_window_appearance(move |_, cx| {
+            let _ = weak.update(cx, |_, cx| cx.notify());
+        });
         let this = Self {
             shell,
             ui: UiState::default(),
             focus_handle: cx.focus_handle(),
             last_acrylic: false,
             last_page: 0,
+            _appearance_subscription: appearance_subscription,
         };
         this.spawn_tasks(ctx.take_tasks(), cx);
         window.set_window_title("KeyFlux Settings");
@@ -375,8 +381,8 @@ impl SettingsWindow {
     #[allow(clippy::too_many_lines, clippy::collapsible_if)]
     fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let expanded = self.shell.pane_overlay_open;
-        let width = if expanded { 224.0 } else { 64.0 };
-        let acrylic = self.shell.acrylic;
+        let width = if expanded { 208.0 } else { 64.0 };
+        let p = theme::palette();
         let mut sidebar = div()
             .id("sidebar")
             .w(px(width))
@@ -385,21 +391,21 @@ impl SettingsWindow {
             .flex_col()
             .flex_shrink_0()
             .border_r_1()
-            .border_color(rgb(theme::BORDER))
-            .bg(theme::surface_bg(acrylic, theme::SIDEBAR, 0.86));
+            .border_color(theme::line())
+            .bg(theme::sidebar_bg());
 
         let mut brand = div()
-            .h(px(52.0))
+            .h(px(48.0))
             .px(px(if expanded { 14.0 } else { 10.0 }))
             .flex()
             .items_center()
             .gap(px(8.0))
             .border_b_1()
-            .border_color(rgb(theme::BORDER_SOFT));
+            .border_color(theme::line_soft());
         brand = brand.child(
             gpui_kit::component::Icon::new(IconName::Settings)
                 .small()
-                .text_color(rgb(theme::ACCENT)),
+                .text_color(theme::accent()),
         );
         if expanded {
             brand = brand
@@ -412,12 +418,13 @@ impl SettingsWindow {
                             div()
                                 .text_size(px(14.0))
                                 .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(theme::ink())
                                 .child("KeyFlux"),
                         )
                         .child(
                             div()
                                 .text_size(px(10.5))
-                                .text_color(rgb(theme::STONE_GRAY))
+                                .text_color(theme::muted())
                                 .child("Settings"),
                         ),
                 )
@@ -446,7 +453,7 @@ impl SettingsWindow {
             .flex_1()
             .min_h(px(0.0))
             .overflow_y_scroll()
-            .py(px(8.0))
+            .py(px(10.0))
             .px(px(8.0))
             .flex()
             .flex_col()
@@ -463,12 +470,13 @@ impl SettingsWindow {
                         .h(px(28.0))
                         .px(px(8.0))
                         .mt(px(8.0))
+                        .mb(px(2.0))
                         .flex()
                         .items_center()
                         .justify_between()
-                        .text_size(px(10.5))
+                        .text_size(px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::STONE_GRAY));
+                        .text_color(theme::muted());
                     if expanded {
                         group_row = group_row.child(label);
                         if matches!(group, NavGroup::KeyboardModes) {
@@ -533,34 +541,38 @@ impl SettingsWindow {
                 continue;
             }
 
+            let text_color = if !enabled {
+                theme::faint()
+            } else if selected {
+                theme::ink()
+            } else {
+                theme::ink_soft()
+            };
             let mut row = div()
                 .id(("nav-item", index))
                 .w_full()
-                .h(px(34.0))
+                .h(px(36.0))
                 .px(px(10.0))
                 .flex()
                 .items_center()
                 .gap(px(9.0))
-                .rounded(px(8.0))
+                .rounded(px(10.0))
                 .cursor_pointer()
                 .text_size(px(13.0))
-                .text_color(if !enabled {
-                    rgb(theme::STONE_GRAY)
-                } else if selected {
-                    rgb(theme::ACCENT)
-                } else {
-                    rgb(theme::NEAR_BLACK)
-                })
+                .text_color(text_color)
                 .when(selected, |this| {
-                    this.bg(rgb(0xe2ebf9)).font_weight(FontWeight::MEDIUM)
+                    this.bg(theme::nav_active_bg())
+                        .border_1()
+                        .border_color(p.nav_active_line)
+                        .shadow(theme::inset_highlight())
+                        .font_weight(FontWeight::MEDIUM)
                 })
-                .hover(|style| style.bg(rgb(0xe9eff8)))
+                .when(!selected, |this| {
+                    this.hover(|style| style.bg(theme::palette().nav_hover))
+                })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.dispatch(Message::Nav(Some(tag.clone())), cx);
                 }));
-            if is_group_child && expanded {
-                row = row.ml(px(10.0));
-            }
             if is_group_child && matches!(entry.kind, PageKind::Keymap(_)) {
                 let label_for_delete = label.clone();
                 row = row.on_mouse_down(
@@ -577,11 +589,34 @@ impl SettingsWindow {
                     }),
                 );
             }
-            row = row.child(Icon::new(icon).small());
+            if selected {
+                row = row.child(
+                    div()
+                        .w(px(3.0))
+                        .h(px(16.0))
+                        .rounded_full()
+                        .bg(p.accent)
+                        .flex_shrink_0(),
+                );
+            }
+            let icon_color = if !enabled {
+                theme::faint()
+            } else if selected {
+                p.accent
+            } else {
+                theme::muted()
+            };
+            row = row.child(Icon::new(icon).small().text_color(icon_color));
             if expanded {
                 row = row.child(div().flex_1().min_w(px(0.0)).truncate().child(label));
             }
-            nav_list = nav_list.child(row);
+            if is_group_child && expanded {
+                // 用 wrapper 的 padding 做缩进；直接给 w_full 行加 ml 会额外占宽，
+                // 把右边缘顶到侧栏边框外（实测选中胶囊右侧贴边/被裁）。
+                nav_list = nav_list.child(div().w_full().min_w(px(0.0)).pl(px(10.0)).child(row));
+            } else {
+                nav_list = nav_list.child(row);
+            }
         }
         sidebar = sidebar.child(nav_list);
 
@@ -591,33 +626,30 @@ impl SettingsWindow {
             .gap(px(8.0))
             .p(px(if expanded { 12.0 } else { 8.0 }))
             .border_t_1()
-            .border_color(rgb(theme::BORDER_SOFT));
+            .border_color(theme::line_soft());
         if let Some(notice) = self.shell.notice.clone() {
             if expanded {
                 let color = if self.shell.notice_error {
-                    theme::ERROR_CRIMSON
+                    theme::danger()
                 } else {
-                    theme::MUTED_GREEN
+                    theme::success()
                 };
-                footer = footer.child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(rgb(color))
-                        .child(notice),
-                );
+                footer = footer.child(div().text_size(px(11.5)).text_color(color).child(notice));
             }
         }
         if expanded && self.shell.has_unsaved_mode_changes() {
             footer = footer.child(
                 div()
                     .text_size(px(11.0))
-                    .text_color(rgb(theme::ACCENT))
+                    .text_color(theme::accent())
                     .child(i18n::t("2632")),
             );
         }
         if expanded {
-            let save = widgets::primary_button(("save", 0usize), i18n::t("507"))
+            let save_label = i18n::t("507");
+            let save = widgets::primary_button(cx, ("save", 0usize), save_label.clone())
                 .icon(IconName::Save)
+                .tooltip(format!("{save_label} (Ctrl+S)"))
                 .w_full()
                 .on_click(cx.listener(|this, _, _, cx| this.dispatch(Message::Save, cx)));
             footer = footer.child(
@@ -637,8 +669,12 @@ impl SettingsWindow {
             );
         } else {
             footer = footer.child(
-                widgets::icon_button(("save", 0usize), IconName::Save, i18n::t("507"))
-                    .on_click(cx.listener(|this, _, _, cx| this.dispatch(Message::Save, cx))),
+                widgets::icon_button(
+                    ("save", 0usize),
+                    IconName::Save,
+                    format!("{} (Ctrl+S)", i18n::t("507")),
+                )
+                .on_click(cx.listener(|this, _, _, cx| this.dispatch(Message::Save, cx))),
             );
         }
         sidebar = sidebar.child(footer);
@@ -646,14 +682,13 @@ impl SettingsWindow {
     }
 
     fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let acrylic = self.shell.acrylic;
         let mut root = div()
             .flex_1()
             .min_w(px(0.0))
             .h_full()
             .flex()
             .flex_col()
-            .bg(theme::surface_bg(acrylic, theme::PARCHMENT, 0.88));
+            .bg(theme::palette().window.opacity(0.0));
         if self.shell.loading {
             root = root.child(
                 div()
@@ -663,11 +698,16 @@ impl SettingsWindow {
                     .items_center()
                     .justify_center()
                     .gap(px(10.0))
-                    .child(div().text_size(px(15.0)).child(i18n::t("917")))
+                    .child(
+                        div()
+                            .text_size(px(15.0))
+                            .text_color(theme::ink())
+                            .child(i18n::t("917")),
+                    )
                     .child(
                         div()
                             .text_size(px(12.0))
-                            .text_color(rgb(theme::STONE_GRAY))
+                            .text_color(theme::muted())
                             .child("正在连接设置后端…"),
                     ),
             );
@@ -687,17 +727,18 @@ impl SettingsWindow {
                         div()
                             .text_size(px(18.0))
                             .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::ink())
                             .child(i18n::t("919")),
                     )
                     .child(
                         div()
                             .max_w(px(520.0))
                             .text_size(px(12.5))
-                            .text_color(rgb(theme::STONE_GRAY))
+                            .text_color(theme::muted())
                             .child(error),
                     )
                     .child(
-                        widgets::primary_button(("retry", 0usize), i18n::t("920")).on_click(
+                        widgets::primary_button(cx, ("retry", 0usize), i18n::t("920")).on_click(
                             cx.listener(|this, _, _, cx| this.dispatch(Message::Retry, cx)),
                         ),
                     ),
@@ -717,6 +758,7 @@ impl Focusable for SettingsWindow {
 
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        theme::sync(window, cx, self.shell.theme_preference);
         let acrylic = self.shell.acrylic;
         if acrylic != self.last_acrylic {
             window.set_background_appearance(if acrylic {
@@ -736,13 +778,13 @@ impl Render for SettingsWindow {
                 .child(
                     gpui_kit::component::Icon::new(IconName::Settings)
                         .small()
-                        .text_color(rgb(theme::ACCENT)),
+                        .text_color(theme::accent()),
                 )
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(px(13.0))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(theme::CHARCOAL))
+                        .text_color(theme::ink_soft())
                         .child("KeyFlux 设置面板"),
                 ),
         );
@@ -764,8 +806,8 @@ impl Render for SettingsWindow {
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme::surface_bg(acrylic, theme::PARCHMENT, 0.88))
-            .text_color(rgb(theme::NEAR_BLACK))
+            .bg(theme::veil())
+            .text_color(theme::ink())
             .text_size(px(13.0))
             .on_action(cx.listener(Self::on_save))
             .on_action(cx.listener(Self::on_undo))

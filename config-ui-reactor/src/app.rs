@@ -26,6 +26,7 @@ mod handlers;
 mod messages;
 mod state;
 
+pub use glue::resolve_deployment_root;
 use glue::*;
 pub use messages::*;
 
@@ -152,6 +153,8 @@ pub struct Shell {
     pub sa_add: Option<SaAddDraft>,
     /// 选项页「亚克力毛玻璃效果」状态（持久化于面板私有偏好文件 `data/ui-prefs.json`）。
     pub acrylic: bool,
+    /// 选项页「界面主题」偏好（浅/深/跟随系统；持久化于 `data/ui-prefs.json`）。
+    pub theme_preference: crate::services::ui_prefs::ThemePreference,
     /// 导航窗格是否展开（true = Left 模式带文字并推开内容；false = LeftCompact 图标窄轨）。
     /// 默认 true（保持原有「展开带文字」的默认观感），汉堡点击后由事件回写翻转。
     pub pane_overlay_open: bool,
@@ -297,6 +300,7 @@ impl Shell {
             sa_status: None,
             sa_add: None,
             acrylic: false,
+            theme_preference: crate::services::ui_prefs::ThemePreference::System,
             pane_overlay_open: true,
             mt_dialog: false,
             exts_edit: None,
@@ -389,6 +393,7 @@ impl Shell {
             | SchemeHotkeyCaptured(..)
             | PaneOverlay(..)
             | AcrylicToggle(..)
+            | ThemePreferenceChanged(..)
             | SelectKey(..)
             | CmdText(..)
             | Noop

@@ -56,7 +56,7 @@ impl SettingsWindow {
         let title: SharedString = title.into();
         div()
             .size_full()
-            .bg(theme::with_alpha(0x121415, 0.38))
+            .bg(theme::scrim())
             .flex()
             .items_center()
             .justify_center()
@@ -67,11 +67,11 @@ impl SettingsWindow {
                     .w(px(width))
                     .max_w_full()
                     .max_h(px(720.0))
-                    .bg(rgb(theme::IVORY))
+                    .bg(theme::palette().menu)
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
-                    .rounded(px(14.0))
-                    .shadow_lg()
+                    .border_color(theme::line())
+                    .rounded(px(16.0))
+                    .shadow(theme::dialog_shadow())
                     .flex()
                     .flex_col()
                     .overflow_hidden()
@@ -80,7 +80,7 @@ impl SettingsWindow {
                             .px(px(20.0))
                             .py(px(15.0))
                             .border_b_1()
-                            .border_color(rgb(theme::BORDER_SOFT))
+                            .border_color(theme::line_soft())
                             .flex()
                             .items_center()
                             .gap(px(8.0))
@@ -88,7 +88,7 @@ impl SettingsWindow {
                                 div()
                                     .text_size(px(16.0))
                                     .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(rgb(theme::NEAR_BLACK))
+                                    .text_color(theme::ink())
                                     .child(title),
                             ),
                     )
@@ -106,7 +106,7 @@ impl SettingsWindow {
                             .px(px(18.0))
                             .py(px(12.0))
                             .border_t_1()
-                            .border_color(rgb(theme::BORDER_SOFT))
+                            .border_color(theme::line_soft())
                             .flex()
                             .flex_row()
                             .items_center()
@@ -133,7 +133,7 @@ impl SettingsWindow {
         message: Message,
         cx: &mut Context<Self>,
     ) -> gpui_kit::component::button::Button {
-        widgets::primary_button((id, 0usize), label)
+        widgets::primary_button(cx, (id, 0usize), label)
             .on_click(cx.listener(move |this, _, _, cx| this.dispatch(message.clone(), cx)))
     }
 
@@ -157,7 +157,7 @@ impl SettingsWindow {
             .unwrap_or_else(|| id.clone());
         let body = div()
             .text_size(px(13.0))
-            .text_color(rgb(theme::CHARCOAL))
+            .text_color(theme::ink_soft())
             .child(i18n::t_fmt("1109", &[&label]))
             .into_any_element();
         let footer = div()
@@ -181,7 +181,7 @@ impl SettingsWindow {
     fn dialog_sa_group_delete(&self, name: String, cx: &mut Context<Self>) -> AnyElement {
         let body = div()
             .text_size(px(13.0))
-            .text_color(rgb(theme::CHARCOAL))
+            .text_color(theme::ink_soft())
             .child(i18n::t_fmt("2626", &[&name]))
             .into_any_element();
         let footer = div()
@@ -558,7 +558,7 @@ impl SettingsWindow {
         let mut footer = div().flex().flex_row().items_center().gap(px(8.0));
         if draft.index != match_types_edit::NEW_INDEX {
             footer = footer.child(
-                widgets::danger_button("mt-delete", i18n::t("967"))
+                widgets::danger_button(cx, "mt-delete", i18n::t("967"))
                     .on_click(cx.listener(|this, _, _, cx| this.dispatch(Message::MtDelete, cx))),
             );
         }
@@ -796,7 +796,7 @@ impl SettingsWindow {
                 );
             if !is_new {
                 body = body.child(
-                    widgets::danger_button("bh-delete", i18n::t("967")).on_click(
+                    widgets::danger_button(cx, "bh-delete", i18n::t("967")).on_click(
                         cx.listener(|this, _, _, cx| this.dispatch(Message::BhDelete, cx)),
                     ),
                 );
@@ -838,10 +838,10 @@ impl SettingsWindow {
                     .w_full()
                     .overflow_y_scroll()
                     .p(px(10.0))
-                    .rounded(px(8.0))
+                    .rounded(px(10.0))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
-                    .bg(rgb(theme::WHITE))
+                    .border_color(theme::line())
+                    .bg(theme::control())
                     .text_size(px(13.0))
                     .child(Textarea::new(&state)),
             )
@@ -932,8 +932,8 @@ impl SettingsWindow {
                 let id = entry.id.clone();
                 let url = entry.url.clone();
                 card = card.child(
-                    widgets::primary_button(("market-install", index), i18n::t("2434")).on_click(
-                        cx.listener(move |this, _, _, cx| {
+                    widgets::primary_button(cx, ("market-install", index), i18n::t("2434"))
+                        .on_click(cx.listener(move |this, _, _, cx| {
                             this.dispatch(
                                 Message::MarketInstall {
                                     id: id.clone(),
@@ -941,8 +941,7 @@ impl SettingsWindow {
                                 },
                                 cx,
                             );
-                        }),
-                    ),
+                        })),
                 );
             } else {
                 card = card.child(widgets::caption(i18n::t("2435")));

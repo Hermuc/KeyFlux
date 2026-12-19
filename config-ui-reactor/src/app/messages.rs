@@ -291,6 +291,8 @@ pub enum Message {
     PaneOverlay(bool),
     /// 选项页「亚克力毛玻璃效果」开关：更新状态并持久化到面板私有偏好文件。
     AcrylicToggle(bool),
+    /// 选项页「界面主题」偏好：立即生效并随保存配置持久化到 `ui-prefs.json`。
+    ThemePreferenceChanged(crate::services::ui_prefs::ThemePreference),
     /// 缩写页命令框输入。
     CmdText(String),
     /// 空操作（单选取消选中、下拉未命中索引等场景）。

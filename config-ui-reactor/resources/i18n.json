@@ -456,8 +456,8 @@
     "en": "Run on system startup"
   },
   "507": {
-    "zh": "保存配置（CTRL+S）",
-    "en": "Save（CTRL+S）"
+    "zh": "保存配置",
+    "en": "Save"
   },
   "601": {
     "zh": "编辑程序分组",
@@ -1424,8 +1424,8 @@
     "en": "Acrylic blur effect"
   },
   "2594": {
-    "zh": "亚克力效果设置无法保存",
-    "en": "Failed to save acrylic setting"
+    "zh": "界面偏好设置无法保存",
+    "en": "Failed to save UI preferences"
   },
   "2595": {
     "zh": "修改已暂存,点击左下角「保存配置」提交",
@@ -1494,5 +1494,21 @@
   "2636": {
     "zh": "命令",
     "en": "Command"
+  },
+  "2637": {
+    "zh": "界面主题",
+    "en": "Appearance"
+  },
+  "2638": {
+    "zh": "浅色",
+    "en": "Light"
+  },
+  "2639": {
+    "zh": "深色",
+    "en": "Dark"
+  },
+  "2640": {
+    "zh": "跟随系统",
+    "en": "Follow system"
   }
 }

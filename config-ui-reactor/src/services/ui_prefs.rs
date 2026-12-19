@@ -1,8 +1,8 @@
 //! 面板**私有** UI 偏好（与共享 `config.json` 解耦）。
 //!
 //! 为什么不进 `options`：`options` 是 Go/Rust **逐字节契约**（字段序 + 无 omitempty，
-//! 受 `tools/parity` 与 `tools/api-parity` 基线守护）。而「窗口背景材质」纯属设置面板
-//! 自身的观感偏好，Go 侧既不读也不写 —— 塞进契约会为一个 UI 开关牵动双向对账基线。
+//! 受 `tools/parity` 与 `tools/api-parity` 基线守护）。而「窗口背景材质」「界面主题」
+//! 纯属设置面板自身的观感偏好，Go 侧既不读也不写 —— 塞进契约会为一个 UI 开关牵动双向对账基线。
 //!
 //! 落点：`<deploy>/data/ui-prefs.json`（随便携部署树移动；**不是** 配置第二真源，
 //! 不承载任何引擎/生成器语义）。
@@ -14,7 +14,20 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-/// 面板 UI 偏好（当前仅一项：窗口背景材质）。
+/// 设置面板界面主题偏好（三态；落盘键 `themeMode`）。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ThemePreference {
+    /// 跟随 Windows 浅/深外观（默认，与旧版行为一致）。
+    #[default]
+    System,
+    /// 固定浅色。
+    Light,
+    /// 固定深色。
+    Dark,
+}
+
+/// 面板 UI 偏好（窗口背景材质 + 界面主题）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiPrefs {
@@ -22,6 +35,9 @@ pub struct UiPrefs {
     /// `false` = 系统 Mica + 不透明表面（默认，与改动前一致）。字段名沿用首版
     /// 落盘键 `acrylic`（持久化兼容）。
     pub acrylic: bool,
+    /// 界面主题偏好；旧文件缺字段 ⇒ `System`（保持自动跟随系统）。
+    #[serde(rename = "themeMode")]
+    pub theme_mode: ThemePreference,
 }
 
 /// 偏好文件路径：`<deploy>/data/ui-prefs.json`。
@@ -80,7 +96,14 @@ mod tests {
         let root = TempRoot::new("roundtrip");
         assert_eq!(load(&root.0), UiPrefs::default(), "缺失文件 ⇒ 默认 false");
 
-        save(&root.0, UiPrefs { acrylic: true }).unwrap();
+        save(
+            &root.0,
+            UiPrefs {
+                acrylic: true,
+                ..UiPrefs::default()
+            },
+        )
+        .unwrap();
         assert!(load(&root.0).acrylic);
         assert!(prefs_path(&root.0).is_file());
         assert!(
@@ -88,7 +111,14 @@ mod tests {
             "临时文件必须已 rename 掉"
         );
 
-        save(&root.0, UiPrefs { acrylic: false }).unwrap();
+        save(
+            &root.0,
+            UiPrefs {
+                acrylic: false,
+                ..UiPrefs::default()
+            },
+        )
+        .unwrap();
         assert!(!load(&root.0).acrylic);
     }
 
@@ -113,7 +143,53 @@ mod tests {
     fn save_creates_missing_data_directory() {
         let root = TempRoot::new("mkdir");
         let bare = root.0.join("fresh");
-        save(&bare, UiPrefs { acrylic: true }).unwrap();
+        save(
+            &bare,
+            UiPrefs {
+                acrylic: true,
+                ..UiPrefs::default()
+            },
+        )
+        .unwrap();
         assert!(load(&bare).acrylic, "父目录不存在时应自动创建");
+    }
+
+    #[test]
+    fn theme_mode_round_trip_and_legacy_default() {
+        let root = TempRoot::new("theme");
+        let prefs = UiPrefs {
+            acrylic: true,
+            theme_mode: ThemePreference::Dark,
+        };
+        save(&root.0, prefs).unwrap();
+        let raw = std::fs::read_to_string(prefs_path(&root.0)).unwrap();
+        assert!(
+            raw.contains("\"themeMode\": \"dark\""),
+            "主题字段按 themeMode 落盘"
+        );
+        assert_eq!(load(&root.0), prefs);
+
+        // 旧版本文件（无 themeMode）⇒ 默认 System，不影响 acrylic。
+        std::fs::write(prefs_path(&root.0), br#"{"acrylic": true}"#).unwrap();
+        let legacy = load(&root.0);
+        assert!(legacy.acrylic);
+        assert_eq!(legacy.theme_mode, ThemePreference::System);
+
+        // 三态往返。
+        for mode in [
+            ThemePreference::Light,
+            ThemePreference::Dark,
+            ThemePreference::System,
+        ] {
+            save(
+                &root.0,
+                UiPrefs {
+                    acrylic: false,
+                    theme_mode: mode,
+                },
+            )
+            .unwrap();
+            assert_eq!(load(&root.0).theme_mode, mode);
+        }
     }
 }

@@ -41,14 +41,10 @@ sync-templates:
 # 三道闸门 (迁移知识库 12 号): fmt --check / clippy -D warnings / test, 全绿才允许出包。
 # ⚠️ 单一真源: 闸门序列只在 tools/cargo-gates.ps1 定义一处 (analyzers / release.yml /
 #   两个 GitHub workflow 全部调用它), 勿在本文件再抄一份。
-# 自包含: build.rs 的 as_self_contained() 把 pinned Windows App Runtime stage 进 target/release
-#   (exe + 28 DLL + 4 PRI + ~87 语言资源目录), 排除 cargo 中间产物后整体拷入 bin/ui
-#   ⇒ 实测 45 文件 / 92.7 MB（2026-12-13 复核）。
-#   ⚠️ 这两个数字**会随 Windows App Runtime 版本变化**，不要当成契约：
-#     旧注释写「207 文件 / 65MB」那组值早已过时（差一倍），读到异常先复核再下结论。
-#     构成大致是：面板 exe ~9 MB + 自包含运行时 ~52 MB + 4 个 MiSans 字体 ~31 MB。
+# 产出: bin/ui/KeyFlux.Settings.exe（GPUI 单 exe）+ bin/ui/fonts/ 下 4 个 MiSans 字体；
+#   settings.exe 后端单独落 bin/settings.exe。无 WinUI / Windows App Runtime 运行时依赖。
 # ⚠️ 产物必须改名 KeyFlux.Settings.exe: 引擎按该文件名拉起面板
-#   (bin/lib/core/Functions.ahk: Run('...ui\KeyFlux.Settings.exe') / ProcessClose 同名)。
+#   (kf-engine/src/hosts.rs: open_or_activate("bin\\ui\\KeyFlux.Settings.exe"))。
 # i18n 用 include_str! 编译期内嵌 (唯一真源 resources/i18n.json), 故无「散资源」拷贝;
 #   键数与语义一致性由 i18n 单测闸门守护 (cargo test)。
 # robocopy 退出码 0-7 均为成功 (与 deploy 目标同一约定)。
@@ -312,7 +308,7 @@ analyzers:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -NoTest -Project devtools -EnvScript config-ui-reactor/env.ps1
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/unsafe-audit.ps1
 
-# unsafe-audit: 自有 crate 的 unsafe 块计数闸门 (vendor/ 与 target/ 不计)。
+# unsafe-audit: 自有 crate 的 unsafe 块计数闸门 (仅扫各 crate src/，构建产物不计)。
 #   基线 tools/unsafe-baseline.json；只降不升。确有下降时用 -WriteBaseline 重录。
 unsafe-audit:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/unsafe-audit.ps1

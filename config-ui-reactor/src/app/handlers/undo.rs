@@ -119,11 +119,10 @@ impl Shell {
     ///
     /// # 焦点在输入框时不会触发
     ///
-    /// 旧 WinUI 的 `TextBox` 自带 Ctrl+Z（内置撤销栈），而键盘加速器是「从焦点元素
-    /// 向上冒泡」查找的 ⇒ 焦点在文本框里时，加速器**收不到**这个键，
-    /// 用户按 Ctrl+Z 撤的是文字而不是配置（2026-12-13 实测确认）。
-    /// 要覆盖那条路只有两条：重新生成 winrt 绑定加 `TextBox.UndoLimit`，
-    /// 或面板自装 WH_KEYBOARD_LL（会与引擎的钩子竞争）。用户裁定：不处理。
+    /// gpui-kit 的 Input/Textarea 在输入上下文自带 `ctrl-z` 撤销绑定（gpui-base
+    /// `input/base/state.rs`），焦点在输入框时用户按 Ctrl+Z 撤的是文字而不是配置，
+    /// 根窗口的 `UndoConfig` 绑定不会接管。目前仍不接管输入框内撤销；需要撤销配置时
+    /// 使用页脚撤销按钮或让焦点离开输入框。
     pub(in crate::app) fn undo_last_change(&mut self) {
         let Some(previous) = self.undo_stack.pop() else {
             self.notice = Some("没有可撤销的改动".to_string());

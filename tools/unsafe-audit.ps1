@@ -3,12 +3,10 @@
 # WHY THIS EXISTS:
 #   This script counts only `src/` of the crates we own, then compares the result
 #   with a checked-in baseline so the unsafe surface can only go DOWN.
-#   `vendor/` and `target/` are never scanned.
 #
 # SCOPE:
 #   kf-core, kf-engine, command-input, config-ui-reactor, config-ui-gpui, kf-win, kf-log,
 #   kf-plugin-host, kf-plugin-protocol, kf-plugin-sdk, launcher, devtools.
-#   `vendor/` and `target/` are never scanned.
 #
 # WHAT IS COUNTED:
 #   - unsafe blocks      `unsafe {`
@@ -105,7 +103,7 @@ foreach ($crate in $crates) {
 $totalSites = ($rows | Measure-Object -Property unsafe_sites -Sum).Sum
 
 Write-Host ''
-Write-Host 'Unsafe surface (src only; vendor/ and target/ excluded)'
+Write-Host 'Unsafe surface (src only)'
 $rows | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
 Write-Host ("TOTAL unsafe sites (blocks + fn + impl + extern): {0}" -f $totalSites)
 Write-Host ''

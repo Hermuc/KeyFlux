@@ -7,7 +7,6 @@ use config_ui_reactor::services::{action_editor, i18n};
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::Sizable as _;
-use gpui_kit::component::button::ButtonVariants as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::select::Select;
 use gpui_kit::prelude::*;
@@ -52,24 +51,27 @@ impl SettingsWindow {
         let header = div()
             .flex()
             .flex_row()
+            .flex_wrap()
             .items_center()
             .justify_between()
             .w_full()
             .gap(px(16.0))
-            .child(widgets::page_title(
+            .child(div().flex_1().min_w(px(220.0)).child(widgets::page_title(
                 i18n::t("914"),
                 Some("选中的文本或文件按热键弹出动作菜单".to_string()),
-            ))
+            )))
             .child(
                 div()
                     .flex()
                     .flex_row()
+                    .flex_wrap()
                     .items_center()
+                    .justify_end()
                     .gap(px(10.0))
                     .child(
                         widgets::secondary_button("sa-hotkey-cap", keycap_label)
                             .icon(IconName::Keyboard)
-                            .when(capturing, |b| b.primary())
+                            .when(capturing, |button| widgets::soft_primary(cx, button))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dispatch(Message::SaHotkeyCaptureStart, cx);
                             })),
@@ -79,7 +81,6 @@ impl SettingsWindow {
                             this.dispatch(Message::SaEnable(*checked), cx);
                         },
                     )))
-                    .child(widgets::onoff(enabled))
                     .child(
                         widgets::secondary_button("sa-match-types", i18n::t("2519"))
                             .icon(IconName::SlidersHorizontal)
@@ -95,7 +96,7 @@ impl SettingsWindow {
                             })),
                     )
                     .child(
-                        widgets::primary_button("sa-add", i18n::t("1105"))
+                        widgets::primary_button(cx, "sa-add", i18n::t("1105"))
                             .icon(IconName::Plus)
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.dispatch(Message::SaAddOpen, cx);
@@ -108,7 +109,7 @@ impl SettingsWindow {
             .flex_col()
             .gap(px(14.0))
             .w_full()
-            .max_w(px(980.0));
+            .max_w(px(920.0));
 
         body = body.child(header).child(widgets::hint_bar(i18n::t("960")));
         if !hint.is_empty() {
@@ -185,23 +186,23 @@ impl SettingsWindow {
                 .rounded(px(7.0))
                 .border_1()
                 .border_color(if selected {
-                    rgb(0xbfd4f4)
+                    theme::accent()
                 } else {
-                    rgb(theme::BORDER_SOFT)
+                    theme::line_soft()
                 })
                 .bg(if selected {
-                    rgb(theme::ACCENT_SOFT)
+                    theme::accent_soft()
                 } else {
-                    rgb(theme::WHITE)
+                    theme::control()
                 })
                 .text_size(px(12.5))
                 .text_color(if selected {
-                    rgb(theme::ACCENT)
+                    theme::accent()
                 } else {
-                    rgb(theme::CHARCOAL)
+                    theme::ink_soft()
                 })
                 .cursor_pointer()
-                .hover(|style| style.bg(rgb(0xeef3fb)))
+                .hover(|style| style.bg(theme::layer()))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.dispatch(
                         Message::SaSelectToggle {
@@ -322,9 +323,9 @@ impl SettingsWindow {
                     .px(px(8.0))
                     .py(px(3.0))
                     .rounded(px(6.0))
-                    .bg(rgb(theme::CHIP_SOFT))
+                    .bg(theme::chip())
                     .border_1()
-                    .border_color(rgb(theme::BORDER_SOFT))
+                    .border_color(theme::line_soft())
                     .text_size(px(12.0))
                     .child(ext.clone())
                     .child(
@@ -652,10 +653,18 @@ impl SettingsWindow {
             )
             .child(
                 widgets::primary_button(
+                    cx,
                     gpui_kit::SharedString::from(format!("sa-add-behavior-{match_type}")),
                     i18n::t("1106"),
                 )
                 .icon(IconName::Plus)
+                .when(!can_add, |button| {
+                    button
+                        .bg(theme::chip())
+                        .border_color(theme::line_soft())
+                        .text_color(theme::muted())
+                        .shadow(Vec::<gpui_kit::BoxShadow>::new())
+                })
                 .disabled(!can_add)
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.dispatch(Message::SaAddBehavior { match_type }, cx);

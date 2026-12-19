@@ -89,7 +89,6 @@
 |---|---|---|---|
 | C1 | 明明有失败却报成功 / 反之 | robocopy **退出码 0–7 都是成功**（位标志），`>=8` 才是失败 | PowerShell 用 `Test-KfRobocopyOk`；sh 内联 `[ $$? -le 7 ]` |
 | C2 | `make` 挂死不返回 | 见 A5（锁定文件无限重试） | `Assert-KfEngineStopped` |
-| C3 | 排除集在改一处后仍带旧行为 | 同一个 `/XD`+`/XF` 列表曾在 **3 处**各抄一份 | 单一真源 `Get-KfReactorExcludes` / `Invoke-KfReactorStaging`（`kf-tools.ps1`）——该 WinUI staging 辅助已随 2026-12-19 WinUI 彻底退役删除 |
 
 ---
 
@@ -133,6 +132,7 @@
 | F4 | 换机器 / 换 clone 位置后 `OUT_DIR` 失效 | `OUT_DIR ?= D:/PortableApps/KeyFlux-compiled` 是绝对路径 | 默认改**相对** `../KeyFlux-compiled`（与仓库同级，本机同值） |
 | F5 | 注释称"固定 channel 保证 CI 一致"，值却是 `stable` | 注释与取值矛盾 | 按实情订正注释（channel = stable）；锁版需本机预装该工具链 + 同步 CI —— 本机 `toolchains/` 只有 stable，硬锁会联网拉取而失败（离线实测） |
 | F6 | `make upload` 发不出去 | `createRelease` POST 到 `xianyukang/KeyFlux`，而 remote 是 `Hermuc/KeyFlux` | 仓库名改为 `Hermuc/KeyFlux` |
+| F7 | 新功能图省事直接写 `unsafe {}` / `unsafe fn`，或加 `#[allow(unsafe_code)]` / 调高基线来「过门」 | 平台调用没走 `kf-win` 安全封装；unsafe 面扩大后 UB 与句柄生命周期失守 | `make analyzers` → `tools/unsafe-audit.ps1`（自有 crate `src/` 的 blocks+fn+impl+extern 只降不升，基线 `tools/unsafe-baseline.json` 19 sites = `kf-win` 18 + `kf-engine` 1）；`config-ui-reactor` / `config-ui-gpui` `unsafe_code = "forbid"`；规则 = 后续开发禁止新增 unsafe，Win32 一律走 `kf-win` 安全封装 |
 
 ---
 
@@ -151,3 +151,4 @@
 | `make lint-ahk-style`（`devtools lint-ahk-style`，原 `tools/lint_ahk_style.py`，2026-10-08 移植为 Rust） | F2、F3 |
 | `tools/deploy_panel.ps1` 内建门禁 | A5、A6 |
 | `tools/lib/kf-tools.ps1` | C1、E4（单一真源本身） |
+| `make unsafe-audit`（`make analyzers` 已含） | F7 |

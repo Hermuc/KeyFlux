@@ -19,7 +19,7 @@
 ### 现状
 
 ```
-AHK 引擎 ──(Run)──> KeyFlux.Settings.exe（Rust/WinUI 面板）
+AHK 引擎 ──(Run)──> KeyFlux.Settings.exe（当时为 Rust/WinUI 面板；2026-12-19 起改为 GPUI）
                         │ spawn --headless
                         ▼
                     settings.exe（Go 后端，HTTP 127.0.0.1:12333）
@@ -107,7 +107,7 @@ config-ui-reactor/            ← crate = lib + 2 bin（cargo 原生布局，不
 | 9 | 保存副作用遗漏：缓存失效 / 外观变更 kill CommandInput / `restartFailed` 提示 | CLI 子命令逐条等价，用例 + parity 覆盖 |
 | 10 | `options.startup` 直读失真（现靠后端查 `schtasks` 回填） | 面板自查计划任务 |
 | 11 | 并发写 / 半写文件（面板被杀留 `*.tmp`） | `*.tmp` + 原子 rename；读侧容忍半写 |
-| 12 | ~~静态资源（指南 4 图 + 内部链接）依赖 `127.0.0.1:<port>`~~ | ✅ **已解**：vendor reactor **内建** `Image::source_data(EncodedImage)`（WinRT `SetSourceAsync` **流式**加载，不依赖 URI 方案）与 `source_file`。CLI 模式登记 `<deploy>/bin/site` 后：图片直读 + `source_data`、内部链接走 `file:///`（`ui/doc_assets.rs`）。**未登记时（HTTP 模式）行为逐字不变** |
+| 12 | ~~静态资源（指南 4 图 + 内部链接）依赖 `127.0.0.1:<port>`~~ | ✅ **已解**：vendor reactor **内建** `Image::source_data(EncodedImage)`（WinRT `SetSourceAsync` **流式**加载，不依赖 URI 方案）与 `source_file`（该 vendor 已随 2026-12-19 WinUI 退役删除；当前由 GPUI 面板 `doc_assets` 处理）。CLI 模式登记 `<deploy>/bin/site` 后：图片直读 + `source_data`、内部链接走 `file:///`（`ui/doc_assets.rs`）。**未登记时（HTTP 模式）行为逐字不变** |
 | 13 | **`GET /config` 的响应是 `config.json` 的严格超集** ⇒ 面板直读 `config.json` 会**静默丢字段**。2026-09-29 实测（出厂 config）：DTO 多出顶层 `fileGroups` / `matchTypes`、`options.commandFont` / `options.plugins`（`ConfigToDTO` 补），且 `options.startup` 被 `schtasks` 回填（`cfg.startup=false` 而 `dto.startup=true`） | **config 一律走后端**；若将来要直读，必须先让 `ConfigToDTO` 的派生集合成为**受测契约**（多一个派生字段即测试变红），并在 Rust 侧复刻 5 个派生项 —— 代价高，暂不做 |
 | 14 | **纯目录 glob 的两个隐性口径**（`GET /shortcuts`）：① 分隔符 —— Go 的 `filepath.Glob` 产出 `<root>\shortcuts\X.lnk` 后按前缀截取 ⇒ 结果是**反斜杠**，Rust 手写 `shortcuts/{name}` 会与后端不等（已实测复现）；② `filepath.Glob` **只按名字匹配、不 stat** ⇒ **目录条目也算命中**，加 `is_file()` 过滤即行为变更 | 复制 Go 口径（`Path::join` 生成反斜杠；不过滤目录），并以单测 + 与后端的逐项对账锁定（`services/local_fs.rs`）。**2026-10-05 注**：该锁定实现已随面板「快捷方式下拉」移除而删除（见 §P2 注）；口径记录保留，若将来恢复直读须照此复刻 |
 

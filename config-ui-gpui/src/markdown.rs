@@ -30,7 +30,7 @@ pub fn render_blocks(
                         .mb(px(4.0))
                         .text_size(px(size))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(theme::NEAR_BLACK))
+                        .text_color(theme::ink())
                         .child(text.clone())
                         .into_any_element(),
                 );
@@ -58,7 +58,7 @@ pub fn render_blocks(
                                 div()
                                     .w(px(18.0))
                                     .text_size(px(13.0))
-                                    .text_color(rgb(theme::STONE_GRAY))
+                                    .text_color(theme::muted())
                                     .child(marker),
                             )
                             .child(render_inlines_flex(&item.inlines)),
@@ -71,10 +71,10 @@ pub fn render_blocks(
                 let mut image_box = div()
                     .my(px(8.0))
                     .w_full()
-                    .rounded(px(10.0))
+                    .rounded(px(12.0))
                     .border_1()
-                    .border_color(rgb(theme::BORDER))
-                    .bg(rgb(theme::WHITE))
+                    .border_color(theme::line())
+                    .bg(theme::control())
                     .p(px(8.0))
                     .flex()
                     .justify_center();
@@ -88,7 +88,7 @@ pub fn render_blocks(
                             .flex()
                             .items_center()
                             .gap(px(8.0))
-                            .text_color(rgb(theme::STONE_GRAY))
+                            .text_color(theme::muted())
                             .child(Icon::new(IconName::Image).small())
                             .child(if alt.is_empty() {
                                 "图片".to_string()
@@ -124,7 +124,7 @@ fn render_inline_paragraph(inlines: &[MdInline], size: f32) -> Div {
         .items_center()
         .gap(px(4.0))
         .text_size(px(size))
-        .text_color(rgb(theme::CHARCOAL));
+        .text_color(theme::ink_soft());
     for inline in inlines {
         match inline.kind {
             MdInlineKind::Code => {
@@ -132,11 +132,13 @@ fn render_inline_paragraph(inlines: &[MdInline], size: f32) -> Div {
                     div()
                         .px(px(5.0))
                         .py(px(1.0))
-                        .rounded(px(4.0))
-                        .bg(rgb(theme::SAND))
+                        .rounded(px(5.0))
+                        .bg(theme::layer())
+                        .border_1()
+                        .border_color(theme::line_soft())
                         .font_family("Consolas")
                         .text_size(px(size - 1.0))
-                        .text_color(rgb(theme::CHARCOAL))
+                        .text_color(theme::ink_soft())
                         .child(inline.text.clone()),
                 );
             }
@@ -145,9 +147,9 @@ fn render_inline_paragraph(inlines: &[MdInline], size: f32) -> Div {
                 row = row.child(
                     div()
                         .id(url.clone())
-                        .text_color(rgb(theme::ACCENT))
+                        .text_color(theme::accent())
                         .cursor_pointer()
-                        .hover(|style| style.text_color(rgb(theme::ACCENT_HOVER)))
+                        .hover(|style| style.text_color(theme::accent_hover()))
                         .on_click(move |_, _, cx| {
                             let target = resolve_link_url(&url);
                             cx.open_url(&target);

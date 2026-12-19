@@ -62,3 +62,4 @@ config-ui-reactor/
 - **HTTP 协议**：`KEYFLUX_PORT` / `KEYFLUX_GUI_READY` / `KEYFLUX_BACKEND_EXITED` 语义与全部路由、响应格式不变。
 - **DTO**：字段名与既有契约逐字一致，`GET/PUT /config` 等端点行为不变。
 - **`config.json`**：结构与写盘格式不变，后端是唯一写盘方；面板 UI 只经 localhost HTTP 访问后端。
+- **零 `unsafe`**：`Cargo.toml` 的 `unsafe_code = "forbid"` 不得改回 `warn`/`allow`，不得新增 `unsafe`（含测试）；Win32 能力缺失只能经用户批准加到 `kf-win` 安全封装层并同步 `tools/unsafe-baseline.json`。门禁 `make unsafe-audit`（只降不升）。

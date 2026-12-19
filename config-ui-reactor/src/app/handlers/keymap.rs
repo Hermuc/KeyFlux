@@ -38,6 +38,7 @@ impl Shell {
             // 空值/禁用键 guard：键盘网格页与未来入口共用该消息）
             Message::PaneOverlay(open) => self.pane_overlay_open = open,
             Message::AcrylicToggle(value) => self.acrylic_toggle(value),
+            Message::ThemePreferenceChanged(mode) => self.set_theme_preference(mode),
             Message::SchemeHotkeyCaptureStart(id) => self.scheme_hotkey_capture_start(id, context),
             Message::SchemeHotkeyCaptured(id, chord) => self.scheme_hotkey_captured(id, chord),
             Message::SelectKey(hotkey) => self.select_key(hotkey),
@@ -257,7 +258,24 @@ impl Shell {
         // 「保存配置」成功后才写 `data/ui-prefs.json`（保存策略统一咽喉）。
         self.acrylic = value;
         self.pending.push(save_pipeline::PendingChange::UiPrefs(
-            crate::services::ui_prefs::UiPrefs { acrylic: value },
+            crate::services::ui_prefs::UiPrefs {
+                acrylic: value,
+                theme_mode: self.theme_preference,
+            },
+        ));
+    }
+
+    fn set_theme_preference(&mut self, mode: crate::services::ui_prefs::ThemePreference) {
+        // 视觉即时生效（theme::sync 按偏好解析）；持久化入队，随「保存配置」统一落盘。
+        if self.theme_preference == mode {
+            return;
+        }
+        self.theme_preference = mode;
+        self.pending.push(save_pipeline::PendingChange::UiPrefs(
+            crate::services::ui_prefs::UiPrefs {
+                acrylic: self.acrylic,
+                theme_mode: mode,
+            },
         ));
     }
 
@@ -361,6 +379,7 @@ impl Shell {
         context: &ComponentContext<Self>,
     ) {
         self.acrylic = ui_prefs.acrylic;
+        self.theme_preference = ui_prefs.theme_mode;
         self.nav = build_nav(&config.keymaps);
         self.saved_enable = config.keymaps.iter().map(|km| (km.id, km.enable)).collect();
         self.config = Some(*config);
