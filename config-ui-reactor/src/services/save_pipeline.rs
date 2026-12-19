@@ -216,13 +216,40 @@ pub fn put_config(port: u16, config: &Config) -> Result<String, String> {
             .unwrap_or_else(|| format!("保存失败 (HTTP {})", response.status)));
     }
 
-    // `restartFailed`：保存已落盘但引擎重启失败 ⇒ 引导用户经托盘「重载」手动生效
-    // （复刻旧版 1078 标题 + 1079 正文的模态文案，此处合并为提示条文本）
-    if response.value.as_ref().and_then(|body| body.restart_failed) == Some(true) {
-        return Ok(format!("{}：{}", i18n::t("1078"), i18n::t("1079")));
+    if let Some(notice) = restart_failed_notice(response.value.as_ref()) {
+        return Ok(notice);
     }
 
     Ok(i18n::t("928"))
+}
+
+/// 把响应里的 `restartFailed` 统一翻成用户提示（`PUT /config` 与
+/// `POST /api/behaviors/apply` 共用，避免两处各写一份文案而漂移）。
+///
+/// `None` = 重启成功（或旧后端无此字段，视同成功）。
+pub fn restart_failed_notice(body: Option<&MessageBody>) -> Option<String> {
+    if body.and_then(|body| body.restart_failed) == Some(true) {
+        // 复刻旧版 1078 标题 + 1079 正文的模态文案，此处合并为提示条文本
+        Some(format!("{}：{}", i18n::t("1078"), i18n::t("1079")))
+    } else {
+        None
+    }
+}
+
+/// `POST /api/behaviors/apply`：重启引擎使行为变更生效。
+///
+/// 与 [`put_config`] 共用 [`restart_failed_notice`]，确保接入该端点时不会漏读
+/// `restartFailed`（2026-12-17 补齐；当前面板行为包变更走 `PUT /config` 重启，
+/// 此路由为 API 契约兼容保留）。
+pub fn apply_behaviors(port: u16) -> Result<String, String> {
+    let api = transport::new_settings_api(port);
+    let response: ApiResponse<MessageBody> = api.apply_behaviors();
+    if !response.success {
+        return Err(response
+            .error_message
+            .unwrap_or_else(|| format!("重启失败 (HTTP {})", response.status)));
+    }
+    Ok(restart_failed_notice(response.value.as_ref()).unwrap_or_else(|| i18n::t("928")))
 }
 
 #[cfg(test)]
@@ -292,6 +319,25 @@ mod tests {
         queue.push(PendingChange::StartupCommand(4));
         let items = queue.take();
         assert_eq!(items.len(), 4, "两条导入保留 + 自启去重为最终值");
+    }
+
+    /// `restartFailed` 统一翻成用户提示：true → 1078/1079 文案，false/缺失 → None。
+    #[test]
+    fn restart_failed_notice_maps_flag_to_user_text() {
+        let failed = MessageBody {
+            message: String::new(),
+            restart_failed: Some(true),
+        };
+        let notice = restart_failed_notice(Some(&failed)).expect("true 应给出提示");
+        assert!(notice.contains(&i18n::t("1078")), "{notice}");
+        assert!(notice.contains(&i18n::t("1079")), "{notice}");
+
+        let ok = MessageBody {
+            message: String::new(),
+            restart_failed: Some(false),
+        };
+        assert_eq!(restart_failed_notice(Some(&ok)), None);
+        assert_eq!(restart_failed_notice(None), None, "旧后端无字段视同成功");
     }
 
     /// 失败余项按原序退回（flush 的错误路径由集成测试覆盖，这里只测队列语义）。

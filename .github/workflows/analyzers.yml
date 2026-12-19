@@ -32,8 +32,6 @@ on:
 
 jobs:
   # 两个 Rust crate (config-ui-reactor + command-input) 三道闸门。
-  # 说明: build.rs 的 windows_reactor_setup 在构建期会拉取 pinned Windows App Runtime
-  #   (NuGet 缓存), GitHub 托管机自带网络与 MSVC, 无需额外准备。
   #   cargo-gates.ps1 自己切到 -Project 指定的 crate 目录, 故不需要 defaults.working-directory。
   #   刻意**不传** -EnvScript: config-ui-reactor/env.ps1 钉的是本机的 MSVC/SDK 路径,
   #   在 runner 上找不到会直接 throw (runner 的 cargo/rustc 本来就在 PATH 上)。
@@ -56,12 +54,13 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             config-ui-reactor/target
+            config-ui-gpui/target
             command-input/target
             kf-log/target
             devtools/target
             kf-core/target
             kf-engine/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('config-ui-reactor/Cargo.lock', 'command-input/Cargo.lock', 'devtools/Cargo.lock', 'kf-core/Cargo.lock', 'kf-engine/Cargo.lock', 'launcher/Cargo.lock', 'kf-log/Cargo.lock') }}
+          key: cargo-${{ runner.os }}-${{ hashFiles('config-ui-reactor/Cargo.lock', 'config-ui-gpui/Cargo.lock', 'command-input/Cargo.lock', 'devtools/Cargo.lock', 'kf-core/Cargo.lock', 'kf-engine/Cargo.lock', 'launcher/Cargo.lock', 'kf-log/Cargo.lock') }}
 
       - uses: ./.github/actions/fetch-fonts
       # kf-log = 零依赖日志底座，是 kf-engine/command-input/launcher/config-ui-reactor 的
@@ -74,6 +73,10 @@ jobs:
       - name: 'Cargo gates (fmt + clippy + test) -- config-ui-reactor (single source: tools/cargo-gates.ps1)'
         shell: pwsh
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1
+
+      - name: 'Cargo gates (fmt + clippy + test) -- config-ui-gpui (single source: tools/cargo-gates.ps1)'
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project config-ui-gpui
 
       # command-input 此前**零闸门**（cargo-gates 硬编码 config-ui-reactor）：它装着全部
       # Win32 unsafe 并产出正式发布的 bin/KeyFlux-CommandInput.exe，却从不被 fmt/clippy 检查
@@ -294,34 +297,3 @@ jobs:
       - uses: actions/checkout@v5
       - name: 'make check-plugins-mirror (bundled plugin trees must be byte-identical)'
         run: make check-plugins-mirror
-  # 断链护栏四: 第三方随包内容「勿改」hash 门禁 = `make check-vendor` (2026-10-08, 报告 #13)。
-  #   Monitor.ahk / AHK 运行时 / 小工具 / windows-reactor fork 逐个 SHA256 对账 —— 防"好人误修正"
-  #   上游(拼写、看似死代码的分支、格式)。清单与理由 = vendor/README.md;
-  #   有意变更后须 `devtools check-vendor-hashes -Write` 重录并在提交里说明。
-  vendor-hashes:
-    runs-on: windows-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@v5
-
-      # make check-vendor 现走 devtools crate（原 tools/check-vendor-hashes.ps1）⇒ 需自带 Rust。
-      - name: Setup Rust toolchain (channel = stable)
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo registry & devtools target
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            devtools/target
-          key: devtools-${{ runner.os }}-${{ hashFiles('devtools/Cargo.lock') }}
-
-      - name: 'make check-vendor (vendored third-party content unchanged)'
-        run: make check-vendor
-
-      # check-vendor 只说「树变了」，这个说「哪个补丁文件变了」。
-      # PATCHES.md:8-10 自述补丁对编译器/测试/CI 全都不可见 ⇒ 丢了不会有任何信号。
-      # 2026-11-30 接入：此前该脚本存在但没有任何门禁调用它。
-      - name: 'make check-vendor-patch (the 8 patched files are intact)'
-        run: make check-vendor-patch

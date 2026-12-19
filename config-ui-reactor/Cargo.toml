@@ -2,14 +2,8 @@
 name = "config-ui-reactor"
 version = "1.0.0"          # 与 KeyFlux 版本联动（构建溯源用）
 edition = "2024"
-rust-version = "1.98"           # 与官方 windows-reactor 样例一致
+rust-version = "1.98"
 publish = false
-
-[[bin]]
-# ⚠️ Cargo 的 bin 名不允许含 '.'，故此处用连字符；**部署阶段必须重命名为
-#    KeyFlux.Settings.exe**（引擎按该文件名拉起设置面板，见 bin/ 侧引用）。
-name = "keyflux-settings"
-path = "src/main.rs"
 
 [[bin]]
 # P3：Rust 版 `settings.exe`（drop-in 替代 Go）。**增量实现** —— 未实现的子命令显式报错。
@@ -27,11 +21,7 @@ name = "build-tools"
 path = "src/bin/build_tools.rs"
 
 [lib]
-# P3（Rust 迁移）起 crate = lib + bin：
-# * lib 承载面板各层（app/models/platform/services/theme/ui），并作为后续 **Rust 生成器**
-#   （同名 settings.exe drop-in）的落点 —— 生成器要被 bin 与单测共享，放 bin 里会因
-#   "未被引用的 pub 项" 触发 dead_code，而 `clippy -D warnings` 是闸门。
-# * bin `keyflux-settings` 仍是唯一二进制入口（`src/main.rs`，保留 GUI 子系统属性）。
+# 共享控制器/服务/生成器库；bin 为 settings.exe 与 build-tools.exe。
 name = "config_ui_reactor"
 path = "src/lib.rs"
 
@@ -50,22 +40,11 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 # 不含用户安装的代理/企业根，国内网络下 raw.githubusercontent 被劫持时恒报
 # UnknownIssuer（2026-10-02 实测）。跟随 OS 信任库 = git/curl 同行为。
 ureq = { version = "3.4.2", features = ["platform-verifier"] }
-windows-reactor = "0.100"
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_UI_Controls_Dialogs", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
-
-# vendor 补丁（2026-09-28）：上游 0.100.0 无字体通道（无 font_family builder /
-# ResourceOverrides 仅色值 / AppContext 不暴露 Resources），fork 在装完 Fluent
-# 资源后经 XamlReader 覆盖 ContentControlThemeFontFamily 全局字体键（MiSans）。
-# 补丁面与升级步骤见 vendor/windows-reactor/PATCHES.md —— 该文件是**唯一清单**，
-# 勿在此处重复维护（历史教训：本注释曾停留在 P1 时代，P2~P5 一直没写进来）。
-[patch.crates-io]
-windows-reactor = { path = "vendor/windows-reactor" }
-
-[build-dependencies]
-windows-reactor-setup = "0.100"   # 自包含部署：staging Windows App Runtime
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_Diagnostics_ToolHelp", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_LibraryLoader", "Win32_UI_Controls_Dialogs", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 
 [lints.rust]
-unsafe_code = "warn"
+# 平台层 8 个 FFI 模块用文件级 `#![allow(unsafe_code)]` 局部放宽；其余位置由 deny 锁死。
+unsafe_code = "deny"
 
 [lints.clippy]
 all = "warn"

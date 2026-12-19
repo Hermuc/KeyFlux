@@ -56,7 +56,7 @@ fn assemble(api: &dyn SettingsApi, port: u16, options: &BackendSessionOptions) -
     // NoRoute 静态服务当前整体 404（Vue UI 退役后无人验证的旧账），依赖它图片
     // 恒不显示（2026-10-05 用户报障）。两种传输统一登记（OnceLock 重复 set 是 no-op）。
     if let Some(deploy) = data_root.as_deref() {
-        crate::ui::doc_assets::set_site_dir(Some(deploy.join("bin").join("site")));
+        crate::services::doc_assets::set_site_dir(Some(deploy.join("bin").join("site")));
     }
 
     // 使用指南文档：自定义内容优先；为空时**本机直读**静态站（纯文件、零变换），

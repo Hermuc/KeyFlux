@@ -29,6 +29,7 @@ lanzou_cookie.txt
 CommandInputSkin.txt
 # Rust 构建产物 (cargo, 不入库; bin/ui 由 buildClientReactor 生成)
 config-ui-reactor/target/
+config-ui-gpui/target/
 # Rust 插件构建产物 (源码入库，exe/target 不入库)
 kf-plugin-*/target/
 plugins/target/

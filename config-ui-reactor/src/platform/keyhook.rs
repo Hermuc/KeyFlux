@@ -35,7 +35,7 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, KBDLLHOOKSTRUCT, MSG, PM_REMOVE, PeekMessageW,
+    CallNextHookEx, DispatchMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, PM_REMOVE, PeekMessageW,
     SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
     WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
@@ -51,6 +51,20 @@ const MOD_CTRL: u32 = 1;
 const MOD_ALT: u32 = 2;
 const MOD_SHIFT: u32 = 4;
 const MOD_WIN: u32 = 8;
+
+/// 记录首个捕获结果；已捕获后不再覆盖（快速连按两个键时保留先按下的键）。
+///
+/// 返回 `true` 表示本次写入生效。Release/Acquire 配对保证泵线程读到标志时
+/// `CAPTURED_VK` / `CAPTURED_MODS` 已可见。
+fn record_capture(vk: u16, mods: u32) -> bool {
+    if CAPTURED.load(Ordering::Acquire) {
+        return false;
+    }
+    CAPTURED_VK.store(u32::from(vk), Ordering::Relaxed);
+    CAPTURED_MODS.store(mods, Ordering::Relaxed);
+    CAPTURED.store(true, Ordering::Release);
+    true
+}
 
 /// 低级键盘钩子回调。
 ///
@@ -73,26 +87,26 @@ const MOD_WIN: u32 = 8;
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: usize, lparam: isize) -> isize {
     if code >= 0 {
         let msg = wparam as u32;
+        // SAFETY: code >= 0 时 Win32 保证 lparam 指向本次回调有效的 KBDLLHOOKSTRUCT；
+        //         只读取 vkCode，不跨回调保存引用。
         let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
         let vk = kb.vkCode as u16;
         if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
             // 修饰键按下时**什么都不做**：它可能只是组合键的前缀，也可能是
             // 「单按修饰键」热键的前半 —— 两者都要等到松开才能判定，见下面的 KEYUP 分支。
             // （这里曾经还写一个 LONE_MODIFIER 原子量，但它从未被读取，属死代码。）
+            // 已经捕获后不再覆盖：快速连按两个普通键时保留先按下的键。
             if !is_modifier_vk(vk) {
-                CAPTURED_VK.store(u32::from(vk), Ordering::Relaxed);
-                CAPTURED_MODS.store(current_modifiers(), Ordering::Relaxed);
-                CAPTURED.store(true, Ordering::Release);
+                let _ = record_capture(vk, current_modifiers());
             }
         } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
             // 松开一个修饰键，且期间没有任何普通键被按过 ⇒ 用户就是想把它本身设成热键。
-            if is_modifier_vk(vk) && !CAPTURED.load(Ordering::Acquire) {
-                CAPTURED_VK.store(u32::from(vk), Ordering::Relaxed);
-                CAPTURED_MODS.store(0, Ordering::Relaxed);
-                CAPTURED.store(true, Ordering::Release);
+            if is_modifier_vk(vk) {
+                let _ = record_capture(vk, 0);
             }
         }
     }
+    // SAFETY: 原样透传系统传入的参数；hhk 为 null 时 CallNextHookEx 忽略该参数。
     unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
 }
 
@@ -119,6 +133,20 @@ fn current_modifiers() -> u32 {
     mods
 }
 
+/// 低级钩子的 RAII 守卫：正常返回、早返回或 panic 展开都保证卸载钩子。
+struct HookGuard(HHOOK);
+
+impl Drop for HookGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: self.0 来自成功的 SetWindowsHookExW，且每个守卫只卸载一次。
+            unsafe {
+                let _ = UnhookWindowsHookEx(self.0);
+            }
+        }
+    }
+}
+
 /// 阻塞式捕获一个按键组合。
 ///
 /// * 成功：返回 AHK 风格的热键串（如 `^+a`、`RShift`）；
@@ -136,6 +164,8 @@ pub fn capture_blocking(timeout_ms: u64) -> Result<String, String> {
     if hook.is_null() {
         return Err("无法安装键盘钩子（可能被安全软件拦截）".to_string());
     }
+    // 从此刻起所有退出路径（含 panic 展开）都由守卫卸载钩子。
+    let _guard = HookGuard(hook);
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut msg = MSG::default();
@@ -144,6 +174,8 @@ pub fn capture_blocking(timeout_ms: u64) -> Result<String, String> {
         // 抽干消息队列：低级钩子的回调要靠它被调用。
         // SAFETY: msg 是有效局部变量；PM_REMOVE 抽走消息。
         while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
+            // SAFETY: msg 来自成功的 PeekMessageW；TranslateMessage/DispatchMessageW
+            //         只在本线程消息泵内消费该合法消息。
             unsafe {
                 TranslateMessage(&msg);
                 DispatchMessageW(&msg);
@@ -158,8 +190,6 @@ pub fn capture_blocking(timeout_ms: u64) -> Result<String, String> {
         // 10ms 一轮：既不让 CPU 空转，也不至于让用户觉得「按了没反应」。
         std::thread::sleep(Duration::from_millis(10));
     }
-    // SAFETY: hook 由上面的 SetWindowsHookExW 返回且非 0。
-    unsafe { UnhookWindowsHookEx(hook) };
     result.unwrap_or_else(|| Err("等待按键超时".to_string()))
 }
 
@@ -345,5 +375,24 @@ mod tests {
     #[test]
     fn unknown_vk_is_an_error() {
         assert!(format_chord(0xFE, 0).is_err());
+    }
+
+    /// 快速连按两个普通键：第一个结果生效，第二个不得覆盖。
+    #[test]
+    fn first_captured_key_wins() {
+        CAPTURED_VK.store(0, Ordering::Relaxed);
+        CAPTURED_MODS.store(0, Ordering::Relaxed);
+        CAPTURED.store(false, Ordering::Release);
+
+        assert!(record_capture(0x41, MOD_CTRL));
+        assert!(!record_capture(0x42, 0));
+        assert_eq!(CAPTURED_VK.load(Ordering::Relaxed), 0x41u32);
+        assert_eq!(CAPTURED_MODS.load(Ordering::Relaxed), MOD_CTRL);
+        assert!(CAPTURED.load(Ordering::Acquire));
+
+        // 复位全局原子量，避免影响同进程其它测试。
+        CAPTURED_VK.store(0, Ordering::Relaxed);
+        CAPTURED_MODS.store(0, Ordering::Relaxed);
+        CAPTURED.store(false, Ordering::Release);
     }
 }

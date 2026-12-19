@@ -241,7 +241,7 @@ pub(crate) fn dispatch(
 /// 自提权（`bin/**` 边界零改动，无法给 Off 补）——引擎托盘拉起的面板链本就提权
 /// 无感，直启未提权面板弹一次 UAC，与 On 自提权的既有 UX 对称。
 /// spawn 结果照旧被忽略（Go 同）：HTTP 契约恒 `200 {}`，失败只进 stderr 诊断。
-fn server_command(_ctx: &ServerContext, id: &str) -> HttpReply {
+fn server_command(ctx: &ServerContext, id: &str) -> HttpReply {
     if id.is_empty() || id.contains('/') {
         return HttpReply::empty(404);
     }
@@ -249,35 +249,34 @@ fn server_command(_ctx: &ServerContext, id: &str) -> HttpReply {
     // 即退」，而提权 spawn 只会对账一次 UAC 噪音；与 query_startup_from_task 的
     // 夹具分支（handlers_config）同一口径。响应字节不受影响，恒 `200 {}`。
     let fixture = std::env::var("KEYFLUX_API_PARITY").as_deref() == Ok("1");
-    // proc.ExecCmd 的返回值在此被忽略（Go 同）
-    if let Some((elevated, args)) = command_spec(id)
-        && !fixture
-    {
-        if elevated {
-            proc::exec_cmd_elevated("./KeyFlux.exe", args);
-        } else {
-            proc::exec_cmd("./KeyFlux.exe", args);
+    if !fixture {
+        match id {
+            "2" => {
+                if !proc::exec_cmd("./bin/kf-engine.exe", &["--window-spy"]) {
+                    crate::devlog!("server_command: 启动 --window-spy 失败");
+                }
+            }
+            "3" => {
+                if !(ctx.hooks.set_startup)(true) {
+                    crate::devlog!("server_command: 开启开机自启失败");
+                }
+                ctx.startup.invalidate();
+            }
+            "4" => {
+                if !(ctx.hooks.set_startup)(false) {
+                    crate::devlog!("server_command: 关闭开机自启失败");
+                }
+                ctx.startup.invalidate();
+            }
+            _ => {}
         }
     }
     HttpReply::json(200, "{}".to_string())
 }
 
-/// 白名单命令表（KeyFlux.exe 参数，与 Go 逐字一致）。
-const WINDOWSPY_ARGS: &[&str] = &["/script", "bin/WindowSpy.ahk"];
-const STARTUP_ON_ARGS: &[&str] = &["/script", "./bin/MiscTools.ahk", "RunAtStartup", "On"];
-const STARTUP_OFF_ARGS: &[&str] = &["/script", "./bin/MiscTools.ahk", "RunAtStartup", "Off"];
-
 /// 白名单命令表：id → (是否需提权, KeyFlux.exe 参数)。
 /// 3/4 写计划任务需要提权（见 [`server_command`] 边界说明），2=WindowSpy 不需要。
-fn command_spec(id: &str) -> Option<(bool, &'static [&'static str])> {
-    match id {
-        "2" => Some((false, WINDOWSPY_ARGS)),
-        "3" => Some((true, STARTUP_ON_ARGS)),
-        "4" => Some((true, STARTUP_OFF_ARGS)),
-        _ => None,
-    }
-}
-
+// （2/3/4 的实现见上方 `server_command`。）
 /// Go `net.Listen("tcp", addr)` 的语义复刻：**只绑一个地址**。
 ///
 /// Go 对 `localhost` 这类多址名只选一个（`favoriteAddrFamily` 偏好 IPv4，
@@ -394,6 +393,7 @@ mod tests {
                 restart_engine: Box::new(|| false),
                 stop_process: Box::new(|_| false),
                 query_startup: Box::new(|| false),
+                set_startup: Box::new(|_| true),
             },
         )
     }
@@ -442,18 +442,11 @@ mod tests {
     /// 白名单 id 的参数表与 Go 逐字一致（字节锁定，防止参数漂移）；
     /// 提权分类：3/4 写计划任务需提权（见 `server_command` 边界说明），2 不需要。
     #[test]
-    fn whitelist_command_args_match_go() {
-        assert_eq!(command_spec("2"), Some((false, WINDOWSPY_ARGS)));
-        assert_eq!(command_spec("3"), Some((true, STARTUP_ON_ARGS)));
-        assert_eq!(command_spec("4"), Some((true, STARTUP_OFF_ARGS)));
-        assert_eq!(command_spec("99"), None);
-        for (id, spec) in [
-            ("2", command_spec("2")),
-            ("3", command_spec("3")),
-            ("4", command_spec("4")),
-        ] {
-            let (_, args) = spec.expect("白名单 id 恒有表");
-            assert_eq!(args.first(), Some(&"/script"), "id={id} 应以 /script 开头");
+    fn whitelist_commands_return_empty_object() {
+        for id in ["3", "4", "99"] {
+            let reply = dispatch(&ctx(), "POST", &format!("/server/command/{id}"), b"", "");
+            assert_eq!(reply.status, 200, "id={id}");
+            assert_eq!(reply.body, b"{}", "id={id}");
         }
     }
 

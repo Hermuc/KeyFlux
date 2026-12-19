@@ -17,7 +17,7 @@ use crate::services::keymap::{self, CommentEntry};
 
 /// 尾部空格的可见替代符。
 ///
-/// ⚠️ 旧版用 `◻️`（U+25FD + VS16）；该字符在 WinUI/Segoe UI 下会走 **emoji 回退**渲染成彩色圆角方块
+/// ⚠️ 旧版用 `◻️`（U+25FD + VS16）；该字符在系统字体下会走 **emoji 回退**渲染成彩色圆角方块
 /// （Avalonia 侧同样踩过 emoji 回退坑，见迁移知识库）⇒ 改用单色 `□`（U+25A1）。
 pub const SPACE_MARK: char = '\u{25a1}';
 

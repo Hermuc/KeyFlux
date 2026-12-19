@@ -37,7 +37,7 @@ sync-templates:
 	rm -f -r bin/templates
 	cp -r templates bin/templates
 
-# 发布 Rust/WinUI3 原生设置界面 (config-ui-reactor) 到 bin/ui/。
+# 构建 GPUI 设置面板与 settings.exe 后端并暂存到 bin/。
 # 三道闸门 (迁移知识库 12 号): fmt --check / clippy -D warnings / test, 全绿才允许出包。
 # ⚠️ 单一真源: 闸门序列只在 tools/cargo-gates.ps1 定义一处 (analyzers / release.yml /
 #   两个 GitHub workflow 全部调用它), 勿在本文件再抄一份。
@@ -54,18 +54,12 @@ sync-templates:
 # robocopy 退出码 0-7 均为成功 (与 deploy 目标同一约定)。
 buildClientReactor: fetch-fonts
 	rm -f -r bin/ui
-	mkdir bin/ui
-	# 🔴 -Version 不可省 (2026-10-07 补): 版本经 KEYFLUX_VERSION 注入 settings.exe / 面板
-	#    (本文件顶部注释即如此声明, deploy_panel.ps1 与 release.yml 也都带)。此前本地漏传 ⇒
-	#    本地 `make out`/`deploy` 产出**无版本号**的二进制, 与 CI / 面板部署脚本产出不一致。
-	#    注: reactor 两个 bin 的构建**非逐字节可复现** (同一源码+参数重编 md5 亦不同) ⇒
-	#    判定一致性只能用「配置/参数一致」, 不能拿 md5 相等当证据 (与 command-input 不同)。
-	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Release -Version $(version) -EnvScript config-ui-reactor/env.ps1
-	# 排除集**单一真源** = tools/lib/kf-tools.ps1 的 Get-KfReactorExcludes / Invoke-KfReactorStaging
-	#   (2026-10-08 收编): 该 /XD+/XF 列表曾在本 Makefile / tools/deploy_panel.ps1 /
-	#   .github/workflows/release.yml 三处逐字各抄一份 —— 正是本仓库已付过代价的
-	#   「同一命令抄多份 ⇒ 悄悄漂移」模式。改排除集只改 kf-tools.ps1 一处。
-	@pwsh -NoProfile -Command '. ./tools/lib/kf-tools.ps1; $$src=(Resolve-Path "config-ui-reactor/target/release").Path; $$dst="bin/ui"; $$code=Invoke-KfReactorStaging -Source $$src -Destination $$dst; if($$code -ge 8){Write-Error ("[FAIL] robocopy exit " + $$code); exit 1}; Copy-Item "$$src/keyflux-settings.exe" "$$dst/KeyFlux.Settings.exe" -Force; (Get-Item "$$dst/KeyFlux.Settings.exe").LastWriteTime = Get-Date; Write-Host ("[OK] reactor client -> bin/ui: " + (Get-ChildItem $$dst -Recurse -File | Measure-Object).Count + " files")'
+	mkdir -p bin/ui/fonts
+	# GPUI 面板（独立 crate，使用 config-ui-gpui/rust-toolchain.toml 的 1.100.1）。
+	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project config-ui-gpui -Release -Version $(version) -EnvScript config-ui-reactor/env.ps1
+	# settings.exe 后端（共享控制器，无 WinUI 依赖）。
+	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project config-ui-reactor -Release -Version $(version) -EnvScript config-ui-reactor/env.ps1
+	@pwsh -NoProfile -Command 'Copy-Item "config-ui-gpui/target/release/keyflux-settings-gpui.exe" "bin/ui/KeyFlux.Settings.exe" -Force; if(!(Test-Path "bin/ui/KeyFlux.Settings.exe")){Write-Error "[FAIL] missing bin/ui/KeyFlux.Settings.exe"; exit 1}; (Get-Item "bin/ui/KeyFlux.Settings.exe").LastWriteTime = Get-Date; Write-Host ("[OK] gpui panel -> bin/ui/KeyFlux.Settings.exe  md5=" + (Get-FileHash "bin/ui/KeyFlux.Settings.exe" -Algorithm MD5).Hash)'
 	@pwsh -NoProfile -Command 'New-Item -ItemType Directory -Force -Path "bin/ui/fonts" | Out-Null; Copy-Item "config-ui-reactor/resources/fonts/*.ttf" "bin/ui/fonts/" -Force; Write-Host "[OK] bundled fonts -> bin/ui/fonts: " + (Get-ChildItem "bin/ui/fonts" -File).Count + " files"'
 	# 🔴 后端 settings.exe 也必须落 bin/ (2026-10-07 补): 它是 `sync-out` 白名单要推给部署树的
 	#    暂存副本 (bin/settings.exe 被 .gitignore, 非入库)。此前本地**没有任何目标生产它** ——
@@ -193,15 +187,6 @@ check-deploy-tree:
 check-freshness:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- check-freshness'
 
-# check-upstream: 上游 windows-reactor 是否有新版 (多维度优化报告 #7)。
-#   vendored fork (vendor/windows-reactor, P1..P8) 的补丁面对编译器/测试/CI 全不可见 ⇒
-#   上游发新版时仓库不会有任何提示。本目标把"上游已往前走"变成一次可见信号, 交给人按
-#   PATCHES.md §四 的 rebase 清单重放补丁 (不自动升级)。
-#   ⚠ 需要网络 ⇒ **不并入 check** (check 是随时可跑的无副作用闸门); 每周由
-#     .github/workflows/deps-watch.yml 跑一次 (单一真源 = devtools check-upstream-reactor, 原 tools/check-upstream-reactor.ps1)。
-check-upstream:
-	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- check-upstream-reactor'
-
 # check-deps: 依赖供应链审计 (多维度优化报告 #8) —— RUSTSEC 漏洞库 + 许可/来源合规。
 #   单一真源 = devtools check-deps (原 tools/check-deps.ps1, 2026-10-08 移植为 Rust; 覆盖三个 cargo 工程); 配置 = 仓库根 deny.toml。
 #   ⚠ 需要网络 + 预装 cargo-audit / cargo-deny (cargo install cargo-audit cargo-deny)
@@ -238,36 +223,6 @@ check-plugins-mirror:
 	@#   详见 devtools/src/sync_plugins.rs 的 list_plugin_dirs 文档。
 	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- check-plugin-mirror'
 
-# check-vendor: 第三方随包内容「勿改」hash 门禁 (多维度优化报告 #13)。
-#   守护 Monitor.ahk / AHK 运行时 / 小工具 / windows-reactor fork —— 防止好人误"修正"上游
-#   (拼写、看似死代码的分支、格式)。清单与理由见 vendor/README.md;
-#   单一真源 = devtools check-vendor-hashes（原 tools/check-vendor-hashes.ps1，2026-10-08 移植为 Rust）+ tools/vendor-manifest.json。
-#   有意变更后跑 `cargo run --release --manifest-path devtools/Cargo.toml -- check-vendor-hashes -Write` 重录并在提交里说明原因。
-check-vendor:
-	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- check-vendor-hashes'
-
-# check-vendor-patch: 补丁文件「勿改」门禁 —— check-vendor 的补充，不是重复。
-#
-#   两者守护的对象不同：
-#
-#   | 门禁 | 守护什么 | 漂移时的信息量 |
-#   |---|---|---|
-#   | `check-vendor`       | 整棵 vendor 树 + 4 个单文件 | 只说「树变了」 |
-#   | `check-vendor-patch` | PATCHES.md 第三节的 8 个补丁文件 | 说「哪个补丁文件变了」 |
-#
-#   为什么需要后者：`PATCHES.md:8-10` 自述这些补丁「对编译器、测试、CI 全都是不可见的」
-#   （依赖 crate 被 `--cap-lints allow`，且没有任何闸门比对上游）。补丁丢了或被覆盖不会有
-#   任何提示 —— 而整树哈希只能告诉你「有东西变了」，分不清是上游内容还是我们的补丁。
-#
-#   2026-11-30 接入：此前这个脚本存在但**没有任何门禁调用它**，只能手动跑。
-#   实测它是有效的：P9 补丁（`cb4254b`）改了 2 个文件，`check-vendor` 只报「树漂移」，
-#   而这个脚本能精确指出是哪 8 个受保护文件之一。
-#
-#   有意变更补丁后：`pwsh -NoProfile -File tools/check-vendor-patch.ps1 -Update` 重录，
-#   并在提交里说明原因（与 `check-vendor` 的 `-Write` 同一纪律）。
-check-vendor-patch:
-	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/check-vendor-patch.ps1
-
 # sync-plugin-mirror: 把**唯一手改点** plugins/examples 单向同步到发布源 data/plugins。
 #   让「同步」从口头约定变成一条可执行、可自验的动作（跑完立即复验门禁）。
 #   /MIR 是有意的：官方插件目录就该是 examples 的精确镜像。
@@ -303,7 +258,7 @@ deploy-panel:
 #         /Validate 校验这一份; 再复制一份回仓库 bin/ 供 oracle.ps1 用 (它硬编码读 $repo\bin\KeyFlux.ahk)。
 #   注: 生成幂等 (同一 config ⇒ 同一字节, 已用 SHA256 验证), 不改变运行时行为;
 #       唯一新增约束是校验期间实例不应正持锁写入同一文件 (deploy 流程本就要求先关窗)。
-check: sync-templates check-freshness check-texttypes check-plugins-mirror check-vendor check-vendor-patch check-kf-log check-kf-win check-command-input check-engine check-plugins-rust sync-plugins | check-deploy-tree $(OUT_DIR)
+check: sync-templates check-freshness check-texttypes check-plugins-mirror check-kf-log check-kf-win check-command-input check-engine check-plugins-rust sync-plugins | check-deploy-tree $(OUT_DIR)
 	@mkdir -p "$(DEPLOY_DIR)/bin"
 	# 缩写注册表对账（替代 tools/oracle.ps1 的核心验证）。
 	#
@@ -574,4 +529,4 @@ deploy: buildClientReactor kf-engine launcher command-input check sync-out
 verify-deploy:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- verify-deploy'
 
-.PHONY: sync-templates buildClientReactor copyFiles upload build check check-texttypes check-plugins-mirror check-vendor check-vendor-patch check-kf-log check-kf-win check-command-input check-engine sync-plugin-mirror analyzers unsafe-audit lint sync-out sync-plugins patch-commandinput check-commandinput-patch command-input kf-engine launcher out deploy verify-deploy check-freshness check-upstream check-deps parity api-parity check-deploy-tree
+.PHONY: sync-templates buildClientReactor copyFiles upload build check check-texttypes check-plugins-mirror check-kf-log check-kf-win check-command-input check-engine sync-plugin-mirror analyzers unsafe-audit lint sync-out sync-plugins patch-commandinput check-commandinput-patch command-input kf-engine launcher out deploy verify-deploy check-freshness check-deps parity api-parity check-deploy-tree

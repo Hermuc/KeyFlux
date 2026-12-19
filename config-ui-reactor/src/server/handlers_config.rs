@@ -36,6 +36,8 @@ pub(crate) struct Hooks {
     pub stop_process: Box<dyn Fn(&str) -> bool + Send + Sync>,
     /// Go `queryStartupFromTask`：schtasks 查询计划任务存在性。
     pub query_startup: Box<dyn Fn() -> bool + Send + Sync>,
+    /// 设置开机自启（`LogonTrigger` 启用/禁用），返回复核后是否生效。
+    pub set_startup: Box<dyn Fn(bool) -> bool + Send + Sync>,
 }
 
 impl Default for Hooks {
@@ -50,14 +52,56 @@ impl Default for Hooks {
                 // 用户实测两次都撞上这个 —— 改了热键、消解了 comment，引擎的
                 // pid 与启动段都没变，界面却显示「已保存」。
                 //
-                // 停掉后等 400ms 再拉起：taskkill 返回时进程已退出，但计划任务的
-                // 状态回落到 Ready 有一点延迟，早了会再撞一次「currently running」。
-                let _ = super::proc::stop_process_by_name("kf-engine");
-                std::thread::sleep(std::time::Duration::from_millis(400));
-                super::proc::exec_cmd("./KeyFlux.exe", &[])
+                // 🔴 2026-12-17：光「发出停止请求」不够 —— 任一步失败都必须返回 false
+                // （经 restartFailed 如实报到面板），不能静默假成功：
+                //   ① `stop_process_by_name` 传裸名时 taskkill 返回 128（与无此进程
+                //      不可区分），旧引擎继续活着、新实例被单实例锁 exit(4) 挡掉；
+                //   ② 即使 taskkill 成功，也要等进程**真的**从快照里消失；
+                //   ③ launcher spawn 成功 ≠ 引擎起来了，要等新进程真的出现。
+                //
+                // 时间预算：2s（等旧进程消失）+ 400ms + 4s（等新进程出现）= 6.4s，
+                // 必须小于面板 HTTP 客户端 10s 全局超时（HttpSettingsApi::new）。
+                // 夹具模式（api-parity）：沙箱里没有真实 kf-engine，只有吞参数即退的
+                // KeyFlux stub —— 若执行 stop/wait 会误杀生产引擎且必然等待超时。
+                if std::env::var("KEYFLUX_API_PARITY").as_deref() == Ok("1") {
+                    return super::proc::exec_cmd("./KeyFlux.exe", &[]);
+                }
+                const ENGINE: &str = "kf-engine.exe";
+                if !super::proc::stop_process_by_name(ENGINE) {
+                    crate::devlog!("restartEngine: 停止 {ENGINE} 失败");
+                    return false;
+                }
+                if !crate::platform::process::wait_process_gone(ENGINE, Duration::from_secs(2)) {
+                    crate::devlog!("restartEngine: 等待 {ENGINE} 退出超时");
+                    return false;
+                }
+                // taskkill 返回时进程已退出，但计划任务状态回落到 Ready 有一点延迟，
+                // 早了会再撞一次「currently running」。
+                std::thread::sleep(Duration::from_millis(400));
+                if !super::proc::exec_cmd("./KeyFlux.exe", &[]) {
+                    crate::devlog!("restartEngine: 启动 launcher 失败");
+                    return false;
+                }
+                if !crate::platform::process::wait_process_started(ENGINE, Duration::from_secs(4)) {
+                    crate::devlog!("restartEngine: 等待新 {ENGINE} 启动超时");
+                    return false;
+                }
+                true
             }),
-            stop_process: Box::new(super::proc::stop_process_by_name),
+            stop_process: Box::new(|name| {
+                if !super::proc::stop_process_by_name(name) {
+                    return false;
+                }
+                // 裸名补 `.exe`（ToolHelp 快照按完整映像名匹配）
+                let image = if name.to_ascii_lowercase().ends_with(".exe") {
+                    name.to_string()
+                } else {
+                    format!("{name}.exe")
+                };
+                crate::platform::process::wait_process_gone(&image, Duration::from_secs(2))
+            }),
             query_startup: Box::new(query_startup_from_task),
+            set_startup: Box::new(crate::platform::task::set_logon_startup),
         }
     }
 }
@@ -72,16 +116,7 @@ impl Default for Hooks {
 /// `startupFixture` 同构。计划任务存在性是机器态，会冻进 api-parity 基线；
 /// 基线与被测 exe 都在 harness 的夹具模式下运行，GET /config 才能跨机器逐字节等价。
 fn query_startup_from_task() -> bool {
-    if std::env::var("KEYFLUX_API_PARITY").as_deref() == Ok("1") {
-        return false;
-    }
-    match std::process::Command::new("schtasks")
-        .args(["/query", "/tn", "KeyFlux"])
-        .output()
-    {
-        Ok(output) => output.status.success() && output.stdout.windows(7).any(|w| w == b"KeyFlux"),
-        Err(_) => false,
-    }
+    crate::platform::task::logon_startup_enabled()
 }
 
 /// 开机自启显示态缓存（Go `startupMu/startupCacheVal/startupCacheAt` 的等价物，
@@ -259,10 +294,35 @@ pub(crate) fn put_config(ctx: &super::ServerContext, body: &[u8]) -> HttpReply {
     // 配置已变（含开机自启），显示态缓存失效待重查
     ctx.startup.invalidate();
 
-    if !command_font_eq(&config.options.command_font, &prev_appearance.font)
-        || config.options.command_input_skin != prev_appearance.skin
+    let fixture = std::env::var("KEYFLUX_API_PARITY").as_deref() == Ok("1");
+    if !fixture
+        && (!command_font_eq(&config.options.command_font, &prev_appearance.font)
+            || config.options.command_input_skin != prev_appearance.skin)
     {
-        (ctx.hooks.stop_process)("KeyFlux-CommandInput.exe");
+        // 先停旧命令框（带等待校验）；新引擎启动时会按新皮肤重新拉起。
+        if !(ctx.hooks.stop_process)("KeyFlux-CommandInput.exe") {
+            crate::devlog!("put_config: 停止命令框失败或超时");
+        }
+        // 设置面板改外观后立刻生效：重生成皮肤文件并安装字体。
+        // 此前只有 `settings.exe GenerateScripts` 会做这两步，面板保存后命令框
+        // 读到的仍是旧皮肤（2026-12-17 核实）。
+        let bin_dir = ctx
+            .paths
+            .config_file
+            .parent()
+            .and_then(|data| data.parent())
+            .map(|root| root.join("bin"));
+        if let Some(bin_dir) = bin_dir {
+            let skin_path = bin_dir.join("CommandInputSkin.txt");
+            let skin = crate::generator::template::render_command_input_skin(&config);
+            if let Err(error) = std::fs::write(&skin_path, skin.as_bytes()) {
+                crate::devlog!("put_config: 写皮肤文件失败: {error}");
+            }
+            let _ = crate::generator::font::install_command_font(
+                &config.options.command_font,
+                &bin_dir.to_string_lossy(),
+            );
+        }
     }
     // 重启引擎；启动失败经 restartFailed 告知前端（旧前端不读该字段，向后兼容）。
     // gin.H map 的 JSON 键按字典序输出：message < restartFailed（serde_json Map
@@ -338,6 +398,7 @@ mod tests {
                 true
             }),
             query_startup: Box::new(|| false),
+            set_startup: Box::new(|_| true),
         };
         (hooks, calls)
     }
@@ -538,6 +599,7 @@ mod tests {
                 true
             }),
             query_startup: Box::new(|| false),
+            set_startup: Box::new(|_| true),
         };
         let ctx = super::super::ServerContext::with_hooks(sandbox.paths(), hooks);
         let body =
@@ -549,6 +611,29 @@ mod tests {
             *stops.lock().unwrap(),
             vec!["KeyFlux-CommandInput.exe".to_string()]
         );
+    }
+
+    /// PUT /config：外观变化时把新皮肤渲染到部署树 `bin/CommandInputSkin.txt`，
+    /// 使命令框重启后立即读到新外观（此前只有 `settings.exe GenerateScripts` 会写）。
+    #[test]
+    fn put_config_regenerates_skin_file_when_appearance_changes() {
+        let sandbox = ConfigSandbox::new("put-skin-write");
+        sandbox.write_config(r#"{"keymaps":[]}"#);
+        let hooks = Hooks {
+            restart_engine: Box::new(|| true),
+            stop_process: Box::new(|_| true),
+            query_startup: Box::new(|| false),
+            set_startup: Box::new(|_| true),
+        };
+        let ctx = super::super::ServerContext::with_hooks(sandbox.paths(), hooks);
+        let body =
+            r##"{"keymaps":[],"options":{"commandInputSkin":{"backgroundColor":"#123456"}}}"##
+                .as_bytes();
+        let reply = super::put_config(&ctx, body);
+        assert_eq!(reply.status, 200);
+        let skin = std::fs::read_to_string(sandbox.root.join("bin").join("CommandInputSkin.txt"))
+            .expect("外观变化应写出皮肤文件");
+        assert!(skin.contains("#123456"), "皮肤文件应含新背景色: {skin}");
     }
 
     /// PUT /config：绑定失败（类型不匹配）→ 500 空 body（Go panic → Recovery）。
@@ -594,6 +679,7 @@ mod tests {
                 *sink.lock().unwrap() += 1;
                 true
             }),
+            set_startup: Box::new(|_| true),
         };
         let cache = StartupCache::default();
         assert!(cache.get(&hooks));

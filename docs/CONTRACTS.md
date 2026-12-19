@@ -29,6 +29,17 @@
 > **新写代码请以 [PLUGIN-ARCHITECTURE.md](./PLUGIN-ARCHITECTURE.md) 与各 crate 源码为准。**
 > （原指向的 `DESIGN-LUA-PLUGIN.md` 已随 Lua 运行时移除而删除。）
 
+> 🔴 **2026-12-19 WinUI 面板彻底退役**
+>
+> `config-ui-reactor` 的旧 WinUI 实现（`src/ui/`、`src/theme.rs`、`src/platform/glass.rs`、
+> `src/platform/fonts.rs`、`src/app/views.rs`、`src/app/dialogs.rs`、`src/app/pages/` 等）与
+> `config-ui-reactor/vendor/windows-reactor` 已删除。设置面板 UI 由 `config-ui-gpui`
+> （Rust 1.100.1 + GPUI / gpui-kit）构建为 `bin/ui/KeyFlux.Settings.exe`；`config-ui-reactor`
+> 只保留共享控制器/服务/生成器与 `settings.exe` 后端。
+> 本文中 `config-ui-avalonia`、`bin/lib/core/Functions.ahk`、`KeyFlux.Settings.Tests` 等
+> 旧面板/旧入口描述均属历史记录；当前入口为 `bin/ui/KeyFlux.Settings.exe`
+> （命令框 `se`、托盘菜单或直接运行）。
+
 > 本文档是模块化重构的**唯一权威契约**。所有接口先在此定义并冻结,再迁移实现。
 > 状态:**骨架版(阶段 0)** — 接口签名已定,实现细节随阶段推进补充。
 > 分支:`dev`(原名 refactor/modularize, 重构完成后更名, 继续承载新功能开发)
@@ -1095,14 +1106,14 @@ v4.1 焦点降级语义 + 延后收尾状态 + 终止字符强制投递语义) +
   校验只管**路径安全**(拒绝绝对路径 / 盘符 / `..`, 与 `entry.file` 同一口径), **不校验格式与存在性**:
   文件缺失 / 损坏只让该卡退回占位图, 不影响插件加载。未声明的旧清单零改动即可解析。
   面板侧解析与回退策略见 `config-ui-reactor/src/services/plugin_icon.rs`(纯逻辑)与
-  `ui/plugin_icon.rs`(唯一构造点)。
+  `config-ui-gpui/src/pages/plugins.rs`(唯一构造点)。
 - `iconDark`(2026-12-14 新增, 可选): 与 `icon` **完全同构**的深色主题变体(同一插件目录
   内的相对路径, 同一路径安全校验, 同一"只管安全不管格式"口径, 引擎同样解析但不消费)。
   **回落规则**: 深色主题优先 `iconDark`, 缺失则回落 `icon`; 浅色主题优先 `icon`,
   缺失则回落 `iconDark` —— 即两者**互补**, 只声明一份照样能显示(与 PowerToys 的
   `IcoPathDark`/`IcoPathLight` 同向)。选路唯一实现 = `services::plugin_icon::select`(纯函数, 单测钉住四组合)。
-  ⚠️ **当前面板强制浅色**(`platform::WindowSpec::default()` 的 `theme = Light`), 所以
-  `iconDark` 目前恒不生效; 接入深色主题时只需改 `platform::is_dark_theme()` 这一处。
+  ⚠️ **当前面板固定浅色**(`config-ui-gpui/src/pages/plugins.rs` 的 `plugin_icon::select(..., false)`), 所以
+  `iconDark` 目前恒不生效; 接入深色主题时只需把该实参改为主题判定结果。
 - `entry` 是**对象**: `kind` 当前仅支持 `"script"`(`{file, func}` 必填) —— 加载器对其他
   kind 产 `[插件错误]` 并跳过。`late`(2026-10-02 P7a, 可选): 晚初始化函数名
   (`^[A-Za-z_][A-Za-z0-9_]{0,63}$`), 生成端渲染进 `PLUGIN_LATE_INIT` 扩展点为**无参**调用

@@ -170,6 +170,12 @@ pub trait SettingsApi: Send + Sync {
     ) -> ApiResponse<crate::models::BehaviorPack>;
     /// `DELETE /api/behaviors/{id}`：删除用户行为包。
     fn delete_behavior(&self, id: &str) -> ApiResponse<MessageBody>;
+    /// `POST /api/behaviors/apply`：重启引擎使行为变更生效。
+    ///
+    /// 响应 `{"restartFailed":bool}` 与 `PUT /config` 的 `MessageBody` 同形；
+    /// 调用方必须经 [`crate::services::save_pipeline::restart_failed_notice`] 消费，
+    /// 不能忽略重启失败。
+    fn apply_behaviors(&self) -> ApiResponse<MessageBody>;
 }
 
 /// 基于 `ureq` 的阻塞式实现（在 `spawn_background` 中调用）。
@@ -464,6 +470,10 @@ impl SettingsApi for HttpSettingsApi {
 
     fn delete_behavior(&self, id: &str) -> ApiResponse<MessageBody> {
         self.delete(&format!("api/behaviors/{id}"))
+    }
+
+    fn apply_behaviors(&self) -> ApiResponse<MessageBody> {
+        self.post_empty("api/behaviors/apply")
     }
 }
 

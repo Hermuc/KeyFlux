@@ -25,6 +25,7 @@ pub mod behaviors_edit;
 pub mod build_tools;
 pub mod cli_api;
 pub mod devlog;
+pub mod doc_assets;
 pub mod http;
 pub mod i18n;
 pub mod keymap;

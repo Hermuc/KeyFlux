@@ -3,8 +3,8 @@
 # 单一真源 = 本文件；CI 由 .github/workflows/deps-watch.yml 每周调用（见该文件注释）。
 # 本地跑法：cargo deny --config deny.toml check（在 config-ui-reactor/ 或 command-input/ 下）。
 #
-# 为什么需要：本项目是 GPL-3.0 且 vendored 了一个 fork（windows-reactor），缺自动化审计时
-# 「依赖里混入不兼容许可 / 已知漏洞 / 未知源」都不会有任何提示。
+# 为什么需要：本项目是 GPL-3.0，缺自动化审计时「依赖里混入不兼容许可 / 已知漏洞 / 未知源」
+# 都不会有任何提示。
 
 [advisories]
 # RUSTSEC 漏洞库（cargo-audit 同源）。

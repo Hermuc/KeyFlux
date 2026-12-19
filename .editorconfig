@@ -31,7 +31,7 @@ indent_style = space
 indent_size = 2
 
 # vendored 上游库（AutoHotkey 社区的 Monitor.ahk）：保持上游原样（tab），
-# 改它 = 破坏 vendor 差异基线（同 vendor/windows-reactor/PATCHES.md 的纪律）。
+# 改它 = 破坏 vendor 差异基线。
 [bin/lib/core/Monitor.ahk]
 indent_style = tab
 

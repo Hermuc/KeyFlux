@@ -1,14 +1,12 @@
 # Unsafe-surface audit for the KeyFlux Rust crates.
 #
 # WHY THIS EXISTS:
-#   `cargo geiger` also counts the vendored windows-reactor COM bindings
-#   (~2,500 unsafe lines of generated upstream code), which drowns out the
-#   number that actually belongs to us and makes the metric useless. This
-#   script counts only `src/` of the crates we own, then compares the result
+#   This script counts only `src/` of the crates we own, then compares the result
 #   with a checked-in baseline so the unsafe surface can only go DOWN.
+#   `vendor/` and `target/` are never scanned.
 #
 # SCOPE:
-#   kf-core, kf-engine, command-input, config-ui-reactor, kf-win, kf-log,
+#   kf-core, kf-engine, command-input, config-ui-reactor, config-ui-gpui, kf-win, kf-log,
 #   kf-plugin-host, kf-plugin-protocol, kf-plugin-sdk, launcher, devtools.
 #   `vendor/` and `target/` are never scanned.
 #
@@ -56,6 +54,7 @@ $crates = @(
   'kf-engine',
   'command-input',
   'config-ui-reactor',
+  'config-ui-gpui',
   'kf-win',
   'kf-log',
   'kf-plugin-host',

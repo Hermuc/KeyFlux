@@ -1,7 +1,7 @@
 //! devtools 各子命令共用的原语 —— 等价 PS 侧 `tools/lib/kf-tools.ps1` 的 helper 子集。
 //!
 //! 只收编被移植脚本真正用到的：repo-root 解析、SHA256（大写十六进制，= `Get-FileHash`
-//! 口径）、以及 git / curl / robocopy 的外壳调用（这些外部命令在 PS 版里也是直接 shell out，
+//! 口径）、以及 git / robocopy 的外壳调用（这些外部命令在 PS 版里也是直接 shell out，
 //! 移植后保持一致，避免引入 git2 / ureq+rustls 等重型依赖）。
 
 use std::path::{Path, PathBuf};
@@ -48,31 +48,6 @@ pub fn run_git(cwd: &Path, args: &[&str]) -> Option<String> {
         return None;
     }
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
-}
-
-/// 用系统 `curl` GET 一个 URL（带 User-Agent），返回响应体文本。
-/// 刻意不引 HTTP/TLS 库 —— curl 在 Windows 10+ 与 CI windows runner 均内置。
-pub fn curl_get(url: &str, user_agent: &str) -> Result<String, String> {
-    let out = Command::new("curl")
-        .args([
-            "-sS",
-            "--max-time",
-            "30",
-            "-H",
-            &format!("User-Agent: {user_agent}"),
-            url,
-        ])
-        .output()
-        .map_err(|e| format!("curl 启动失败: {e}"))?;
-    if !out.status.success() {
-        let stderr = String::from_utf8_lossy(&out.stderr);
-        return Err(format!(
-            "curl exit {}: {}",
-            out.status.code().unwrap_or(-1),
-            stderr.trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
 }
 
 /// 运行 `robocopy`，返回其退出码（0-7 = 成功，>= 8 = 失败；见 `Test-KfRobocopyOk`）。

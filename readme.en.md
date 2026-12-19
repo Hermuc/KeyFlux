@@ -28,7 +28,7 @@
 
 This fork is based on [xianyukang/MyKeymap](https://github.com/xianyukang/MyKeymap). Main differences:
 
-- 🖥️ **Native settings window (Rust + WinUI3 GUI)** — the old browser-based (Vue) settings page has been fully replaced by a native desktop app (`config-ui-reactor/`, migrated from the former Avalonia client); the GUI launches `settings.exe --headless` as a child process and talks to the backend over localhost HTTP (the backend is now the Rust `settings.exe` built from `config-ui-reactor`; the Go backend was retired on 2026-10-06), config writing stays in the backend
+- 🖥️ **Native settings window (Rust + GPUI GUI)** — the old browser-based (Vue) settings page has been fully replaced by a native desktop app (`config-ui-gpui/`, gpui-kit); the GUI launches `settings.exe --headless` as a child process and talks to the backend over localhost HTTP (the backend is the Rust `settings.exe` built from `config-ui-reactor`; the Go backend was retired on 2026-10-06), config writing stays in the backend
 - ⚡ **Selected action system** — select text or files, then press a hotkey to trigger a preset action; rules are editable visually. Two match types: file extensions (with customizable group quick-fill) and text features (URL / path / magnet link / Bilibili video ID (AV / BV) / plain text), strictly paired with dedicated actions
 - 🎨 **CommandInput skin** — background, border, gridlines, key colors, window position/width, shadow, hide animation and more, configurable via the `commandInputSkin` field in config.json
 - 💊 **"Matrix" digital rain** — running `bin\settings.exe` directly still shows the digital rain in the console (disable via `options.hideMatrix`)
@@ -47,7 +47,8 @@ All Rust, with no script runtime dependency:
 | `kf-core/` | Pure logic: action plans, abbreviation reconciliation, fuzzy matching, text features, open policy (no Win32, unit-testable) |
 | `kf-engine/` | Win32 host: keyboard hook, mode machine, command-box bridge, plugin host |
 | `command-input/` | Command box (standalone exe, KFR3 result protocol) |
-| `config-ui-reactor/` | Settings panel (Rust + windows-reactor / WinUI3) and the `settings.exe` backend |
+| `config-ui-gpui/` | Settings panel UI (Rust + GPUI / gpui-kit) |
+| `config-ui-reactor/` | Shared settings controller/services/generator and the `settings.exe` backend |
 | `launcher/` | The `KeyFlux.exe` you double-click (starts the engine via the scheduled task) |
 | `plugins/examples/` | Bundled plugin sources (12: 11 `kind=builtin` + 1 `kind=exe` sample) |
 
@@ -55,9 +56,11 @@ Bundled plugins are `kind=builtin` (Rust entry compiled into the main binary); t
 
 ### Building from source
 
+`config-ui-gpui/` provides the GPUI settings panel; `config-ui-reactor/` is the shared controller/services/generator crate and builds the `settings.exe` backend and `build-tools.exe`.
+
 ```bash
 make fetch-fonts         # first time only: bundled fonts are third-party assets, not in git
-make buildClientReactor  # settings panel -> bin/ui/
+make buildClientReactor  # GPUI settings panel -> bin/ui/ + settings.exe backend -> bin/
 make kf-engine           # engine -> bin/kf-engine.exe
 make command-input       # command box -> bin/KeyFlux-CommandInput.exe
 make launcher            # entry point -> launcher/target/release/KeyFlux.exe

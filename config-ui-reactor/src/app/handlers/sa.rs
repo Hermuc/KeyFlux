@@ -479,7 +479,7 @@ impl Shell {
     /// 把焦点移到后缀新增输入框（仅当仍处于展开态）。
     fn sa_exts_add_focus(&mut self) {
         if self.exts_adding.is_some() {
-            let _ = self.exts_input_ref.request_focus();
+            self.request_focus(FocusTarget::ExtsAdd);
         }
     }
 

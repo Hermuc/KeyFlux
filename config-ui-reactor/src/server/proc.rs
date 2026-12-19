@@ -93,15 +93,7 @@ pub(crate) fn exec_cmd(exe: &str, args: &[&str]) -> bool {
 /// Off 补自提权）⇒ 由本函数统一 runas 提权：面板经引擎托盘拉起时本就提权，
 /// 直启（未提权）时弹一次 UAC —— 与 On 的既有 UX 对称且不会二次叠加
 /// （提权后的 MiscTools 看到 `A_IsAdmin` 即真，跳过自身 `*RunAs`）。
-pub(crate) fn exec_cmd_elevated(exe: &str, args: &[&str]) -> bool {
-    let Ok(cwd) = std::env::current_dir() else {
-        crate::devlog!("execCmdElevated: 获取项目根目录失败");
-        return false;
-    };
-    let dir = clean_path(&cwd.join(".."));
-    crate::platform::elevation::spawn_elevated(&resolve_exe(&dir, exe), args, &dir)
-}
-
+// （历史说明：原命令入口已随 AHK 退场移除。）
 /// 无参数中转的**纯决策函数**：目标确实存在才返回可交给 explorer.exe 的绝对路径。
 ///
 /// 由来（用户报「保存设置后成批弹出『文档』资源管理器窗口」）：explorer.exe 收到一个
@@ -151,10 +143,28 @@ fn fallback_exec_cmd(dir: &Path, exe: &str, args: &[&str]) -> bool {
     }
 }
 
+/// `taskkill /IM` 的映像名口径：Windows 进程映像带 `.exe`，传裸名 `kf-engine`
+/// 时 taskkill 返回 128（"没有找到进程"）—— 与"进程本来就不在"不可区分，
+/// 于是停旧引擎的步骤静默空转、保存配置后引擎实际没重启（2026-12-17 实测：
+/// 传 `kf-dummy` exit=128，传 `kf-dummy.exe` exit=0 并终止）。
+/// 统一补 `.exe`，调用方传裸名或带扩展名都命中。
+fn image_name(name: &str) -> String {
+    let bytes = name.as_bytes();
+    if bytes.len() >= 4 && bytes[bytes.len() - 4..].eq_ignore_ascii_case(b".exe") {
+        name.to_string()
+    } else {
+        format!("{name}.exe")
+    }
+}
+
 /// Go `proc.StopProcessByName`（proc.go:73-84）：`taskkill /F /IM <name>`，
 /// 退出码 128（无此进程）视为幂等成功 —— 命令框懒加载，"从未唤起"是正常情形。
 pub(crate) fn stop_process_by_name(name: &str) -> bool {
-    match Command::new("taskkill").args(["/F", "/IM", name]).status() {
+    let image = image_name(name);
+    match Command::new("taskkill")
+        .args(["/F", "/IM", &image])
+        .status()
+    {
         Ok(status) if status.success() => true,
         Ok(status) if status.code() == Some(128) => true, // 无此进程，幂等成功
         Ok(status) => {
@@ -211,6 +221,17 @@ mod tests {
         if !spawn_normal("./cmd.exe", &["/c", "exit 0"], &system32) {
             crate::devlog!("spawn 冒烟被环境 Job 策略限制，解析断言已覆盖修复口径");
         }
+    }
+
+    #[test]
+    fn image_name_appends_exe_once() {
+        assert_eq!(image_name("kf-engine"), "kf-engine.exe");
+        assert_eq!(image_name("kf-engine.exe"), "kf-engine.exe");
+        assert_eq!(image_name("KF-ENGINE.EXE"), "KF-ENGINE.EXE");
+        assert_eq!(image_name("a"), "a.exe");
+        // 非 ASCII 名字：len-4 可能落在字符边界内，按字节切片比较才不会 panic
+        assert_eq!(image_name("中中"), "中中.exe");
+        assert_eq!(image_name("幕布.exe"), "幕布.exe");
     }
 
     #[test]

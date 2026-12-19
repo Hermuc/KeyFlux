@@ -58,16 +58,17 @@ jobs:
             echo "version from Makefile: ${VERSION}"
           fi
 
-      # (2026-10-06 Go 后端退役) settings.exe 由 cargo 直接产出 (config-ui-reactor
-      # 的 bin 目标 settings), 版本注入走 KEYFLUX_VERSION (对齐 Go 时代的 ldflags 注入口径
-      # —— GET /config 的 keyfluxVersion 与发布版本号一致)。
-      # 自包含: build.rs 的 as_self_contained() 把 pinned Windows App Runtime stage 进
-      # target/release, robocopy 排除 cargo 中间产物后整体拷入 bin/ui (实测 207 文件 / 65MB)。
-      - name: Build reactor UI + settings.exe (cargo gates + release)
+      # settings.exe 由 cargo 直接产出 (config-ui-reactor 的 bin 目标 settings),
+      # 版本注入走 KEYFLUX_VERSION (GET /config 的 keyfluxVersion 与发布版本号一致)。
+      - name: Build GPUI panel + settings.exe (cargo gates + release)
         shell: pwsh
         env:
           KEYFLUX_VERSION: ${{ steps.ver.outputs.version }}
-        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Release -Version "${{ steps.ver.outputs.version }}"
+        run: |
+          pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project config-ui-gpui -Release -Version "${{ steps.ver.outputs.version }}"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project config-ui-reactor -Release -Version "${{ steps.ver.outputs.version }}"
+          if ($LASTEXITCODE -ne 0) { exit 1 }
 
       - name: Deploy settings.exe (CLI/backend, drop-in)
         shell: pwsh
@@ -85,19 +86,16 @@ jobs:
       - name: Sync templates
         run: make sync-templates
 
-      - name: Deploy reactor UI to bin/ui (self-contained, renamed)
+      - name: Deploy GPUI panel to bin/ui (renamed)
         shell: pwsh
         run: |
-          $src = (Resolve-Path "config-ui-reactor/target/release").Path
           $dst = "bin/ui"
-          # Exclude set + robocopy step come from tools/lib/kf-tools.ps1 (single
-          # source -- it used to be copied verbatim in three places).
-          . ./tools/lib/kf-tools.ps1
-          $code = Invoke-KfReactorStaging -Source $src -Destination $dst
-          if ($code -ge 8) { Write-Error "robocopy exit $code"; exit 1 }
-          Copy-Item "$src/keyflux-settings.exe" "$dst/KeyFlux.Settings.exe" -Force
+          if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
+          New-Item -ItemType Directory -Force -Path "$dst/fonts" | Out-Null
+          Copy-Item "config-ui-gpui/target/release/keyflux-settings-gpui.exe" "$dst/KeyFlux.Settings.exe" -Force
           if (!(Test-Path "$dst/KeyFlux.Settings.exe")) { Write-Error "missing bin/ui/KeyFlux.Settings.exe"; exit 1 }
-          Write-Host ("[OK] reactor client -> bin/ui: " + (Get-ChildItem $dst -Recurse -File | Measure-Object).Count + " files")
+          Copy-Item "config-ui-reactor/resources/fonts/*.ttf" "$dst/fonts/" -Force
+          Write-Host ("[OK] gpui panel -> bin/ui: " + (Get-ChildItem $dst -Recurse -File | Measure-Object).Count + " files")
 
       # 部署「双腿」一致性 (多维度优化报告 #6): 后端 bin/settings.exe 与面板
       # bin/ui/KeyFlux.Settings.exe 必须各自 == 其 target/release 源, 且两者互不相等。

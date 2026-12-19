@@ -37,7 +37,7 @@
 
 本 fork 基于上游 [xianyukang/MyKeymap](https://github.com/xianyukang/MyKeymap)，主要差异如下：
 
-- 🖥️ **原生设置窗口**：Rust + WinUI3 桌面端（`config-ui-reactor/`），热键/托盘直接唤起，经 localhost HTTP 与 Rust 后端（`config-ui-reactor` 构建的 `settings.exe`）通信，配置写盘由后端统一负责
+- 🖥️ **原生设置窗口**：Rust + GPUI 桌面端（`config-ui-gpui/`，gpui-kit），热键/托盘直接唤起，经 localhost HTTP 与 Rust 后端（`config-ui-reactor` 构建的 `settings.exe`）通信，配置写盘由后端统一负责
 - ⚡ **「选中动作」系统**：选中文本或文件后按快捷键即执行预设操作，规则可可视化配置；支持「文件后缀」「文本特征」两类匹配，文本特征与行为强制联动，避免「选中链接却被程序打开」的错配
 - 🎨 **CommandInput 皮肤可配置**：输入框外观（背景、边框、圆角、网格线、按键配色、窗口位置、阴影等 18 项）可视化调整，存于 `commandInputSkin`
 - 🛡️ **更不容易崩溃**：单个热键配置出错只跳过并提示，不会导致整个程序退出
@@ -74,7 +74,8 @@
 | `kf-core/` | 纯逻辑：动作计划、缩写对账、模糊匹配、文本特征、搜索结果解析、开放策略（零 Win32 依赖，可单测） |
 | `kf-engine/` | Win32 宿主：键盘钩子、模式机、命令框桥、插件宿主 |
 | `command-input/` | 命令框（独立 exe，KFR3 结果协议） |
-| `config-ui-reactor/` | 设置面板（Rust + windows-reactor / WinUI3）+ `settings.exe` 后端 |
+| `config-ui-gpui/` | 设置面板 UI（Rust + GPUI / gpui-kit） |
+| `config-ui-reactor/` | 设置面板共享控制器/服务/生成器 + `settings.exe` 后端 |
 | `launcher/` | 用户双击的入口 `KeyFlux.exe`（调计划任务拉起引擎） |
 | `plugins/examples/` | 随包插件源码（12 个：11 个 `kind=builtin` + 1 个 `kind=exe` 示例） |
 
@@ -107,13 +108,13 @@
 <details>
 <summary>🛠️ 构建说明（开发者）</summary>
 
-**源码**：`config-ui-reactor/`（Rust + windows-reactor / WinUI3），单元测试随源码。
+**源码**：`config-ui-gpui/`（Rust + GPUI UI）与 `config-ui-reactor/`（共享控制器/服务/生成器 + `settings.exe` 后端；面板 UI 只经 localhost HTTP 访问后端），单元测试随源码。
 
 **构建**（仓库根，Git Bash）：
 
 ```bash
 make fetch-fonts        # 首次必须：拉取随包字体（第三方素材，48 MB，不入库）
-make buildClientReactor # 设置面板 → bin/ui/
+make buildClientReactor # GPUI 设置面板 → bin/ui/ + settings.exe 后端 → bin/
 make kf-engine          # 引擎 → bin/kf-engine.exe
 make command-input      # 命令框 → bin/KeyFlux-CommandInput.exe
 make launcher           # 入口 → launcher/target/release/KeyFlux.exe

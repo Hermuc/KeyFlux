@@ -1,8 +1,8 @@
 //! 部署「双腿」暂存一致性机械校验 —— 原 `tools/verify_deploy.ps1` 的 Rust 移植。
 //!
 //! KeyFlux 出货两个由**同一次 cargo release 构建**产出的二进制 + 一个自建 exe：
-//! * leg A（backend）：`target/release/settings.exe` → `bin/settings.exe`
-//! * leg B（panel）：`target/release/keyflux-settings.exe` → `bin/ui/KeyFlux.Settings.exe`
+//! * leg A（backend）：`config-ui-reactor/target/release/settings.exe` → `bin/settings.exe`
+//! * leg B（panel）：`config-ui-gpui/target/release/keyflux-settings-gpui.exe` → `bin/ui/KeyFlux.Settings.exe`
 //! * leg C（command input）：`command-input/target/release/…` → `bin/KeyFlux-CommandInput.exe`
 //!
 //! 每一起「部署没问题」的事故都是某条腿悄悄变旧（各腿由不同步骤产出/复制，无人比对）。
@@ -124,7 +124,7 @@ pub fn run(args: &[String]) -> i32 {
             label: "panel         bin/ui/KeyFlux.Settings.exe",
             hash: assert_leg(
                 "panel         bin/ui/KeyFlux.Settings.exe",
-                j(&[&release_dir, "keyflux-settings.exe"]),
+                j(&["config-ui-gpui/target/release/keyflux-settings-gpui.exe"]),
                 j(&[&bin_root, "ui/KeyFlux.Settings.exe"]),
                 false,
                 &mut failures,

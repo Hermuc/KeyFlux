@@ -1,0 +1,789 @@
+//! GPUI 设置窗口：控制器适配、输入/下拉实体缓存、外壳与侧栏。
+
+use std::collections::HashMap;
+
+use config_ui_reactor::app::{ComponentContext, FocusTarget, Message, NavGroup, PageKind, Shell};
+use config_ui_reactor::services::i18n;
+use gpui_kit::assets::IconName;
+use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
+use gpui_kit::component::searchable_list::SearchableVec;
+use gpui_kit::component::select::{SelectEvent, SelectState};
+use gpui_kit::component::{Icon, IndexPath, Sizable as _, TitleBar};
+use gpui_kit::prelude::*;
+use gpui_kit::*;
+
+use crate::theme;
+use crate::widgets;
+
+gpui_kit::actions!(settings_window, [SaveConfig, UndoConfig, EscapeAction]);
+
+pub struct SettingsWindow {
+    pub shell: Shell,
+    pub ui: UiState,
+    pub focus_handle: FocusHandle,
+    last_acrylic: bool,
+    last_page: usize,
+}
+
+struct InputField {
+    state: Entity<InputState>,
+    value: String,
+}
+
+struct TextareaField {
+    state: Entity<TextareaState>,
+    value: String,
+}
+
+struct SelectField {
+    state: Entity<SelectState<SearchableVec<String>>>,
+    labels: Vec<String>,
+    messages: Vec<Message>,
+    on_none: Option<Message>,
+    selected: Option<usize>,
+}
+
+#[derive(Default)]
+pub struct UiState {
+    inputs: HashMap<String, InputField>,
+    textareas: HashMap<String, TextareaField>,
+    selects: HashMap<String, SelectField>,
+    subscriptions: Vec<Subscription>,
+    pub pending_focus: Option<String>,
+}
+
+impl UiState {
+    pub fn input(
+        &mut self,
+        key: &str,
+        value: impl Into<String>,
+        placeholder: &str,
+        window: &mut Window,
+        cx: &mut Context<SettingsWindow>,
+        on_change: impl Fn(String) -> Message + 'static,
+    ) -> Entity<InputState> {
+        self.input_ex(key, value, placeholder, window, cx, on_change, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn input_ex(
+        &mut self,
+        key: &str,
+        value: impl Into<String>,
+        placeholder: &str,
+        window: &mut Window,
+        cx: &mut Context<SettingsWindow>,
+        on_change: impl Fn(String) -> Message + 'static,
+        on_enter: Option<Box<dyn Fn(String) -> Message>>,
+    ) -> Entity<InputState> {
+        let value = value.into();
+        if let Some(field) = self.inputs.get_mut(key) {
+            if field.value != value {
+                field.value = value.clone();
+                let state = field.state.clone();
+                state.update(cx, |state, cx| {
+                    if state.value().as_ref() != value {
+                        state.set_value(value.clone(), window, cx);
+                    }
+                });
+            }
+            let state = field.state.clone();
+            if self.pending_focus.as_deref() == Some(key) {
+                self.pending_focus = None;
+                state.update(cx, |state, cx| state.focus(window, cx));
+            }
+            return state;
+        }
+        let state = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(placeholder.to_string())
+                .default_value(value.clone())
+        });
+        let sub = cx.subscribe(
+            &state,
+            move |this, state, event: &InputEvent, cx| match event {
+                InputEvent::Change => {
+                    let text = state.read(cx).value().to_string();
+                    this.dispatch(on_change(text), cx);
+                }
+                InputEvent::PressEnter { .. } => {
+                    if let Some(on_enter) = &on_enter {
+                        let text = state.read(cx).value().to_string();
+                        this.dispatch(on_enter(text), cx);
+                    }
+                }
+                _ => {}
+            },
+        );
+        self.subscriptions.push(sub);
+        if self.pending_focus.as_deref() == Some(key) {
+            self.pending_focus = None;
+            state.update(cx, |state, cx| state.focus(window, cx));
+        }
+        self.inputs.insert(
+            key.to_string(),
+            InputField {
+                state: state.clone(),
+                value,
+            },
+        );
+        state
+    }
+
+    pub fn textarea(
+        &mut self,
+        key: &str,
+        value: impl Into<String>,
+        placeholder: &str,
+        window: &mut Window,
+        cx: &mut Context<SettingsWindow>,
+        on_change: impl Fn(String) -> Message + 'static,
+    ) -> Entity<TextareaState> {
+        let value = value.into();
+        if let Some(field) = self.textareas.get_mut(key) {
+            if field.value != value {
+                field.value = value.clone();
+                let state = field.state.clone();
+                state.update(cx, |state, cx| {
+                    if state.value().as_ref() != value {
+                        state.set_value(value.clone(), window, cx);
+                    }
+                });
+            }
+            return field.state.clone();
+        }
+        let state = cx.new(|cx| {
+            TextareaState::new(window, cx)
+                .placeholder(placeholder.to_string())
+                .default_value(value.clone())
+        });
+        let sub = cx.subscribe(&state, move |this, state, event: &InputEvent, cx| {
+            if matches!(event, InputEvent::Change) {
+                let text = state.read(cx).value().to_string();
+                this.dispatch(on_change(text), cx);
+            }
+        });
+        self.subscriptions.push(sub);
+        self.textareas.insert(
+            key.to_string(),
+            TextareaField {
+                state: state.clone(),
+                value,
+            },
+        );
+        state
+    }
+
+    pub fn reset_input(
+        &mut self,
+        key: &str,
+        value: &str,
+        window: &mut Window,
+        cx: &mut Context<SettingsWindow>,
+    ) {
+        if let Some(field) = self.inputs.get_mut(key) {
+            let state = field.state.clone();
+            state.update(cx, |state, cx| {
+                if state.value().as_ref() != value {
+                    state.set_value(value.to_string(), window, cx);
+                }
+            });
+            if field.value != value {
+                field.value = value.to_string();
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn select(
+        &mut self,
+        key: &str,
+        labels: Vec<String>,
+        selected: Option<usize>,
+        _placeholder: &str,
+        messages: Vec<Message>,
+        on_none: Option<Message>,
+        window: &mut Window,
+        cx: &mut Context<SettingsWindow>,
+    ) -> Entity<SelectState<SearchableVec<String>>> {
+        if let Some(field) = self.selects.get_mut(key) {
+            field.messages = messages;
+            field.on_none = on_none;
+            let labels_changed = field.labels != labels;
+            if labels_changed {
+                field.labels = labels.clone();
+                let state = field.state.clone();
+                state.update(cx, |state, cx| {
+                    state.set_items(SearchableVec::new(labels.clone()), window, cx);
+                });
+            }
+            if field.selected != selected || labels_changed {
+                field.selected = selected;
+                let state = field.state.clone();
+                state.update(cx, |state, cx| {
+                    state.set_selected_index(selected.map(IndexPath::new), window, cx);
+                });
+            }
+            return field.state.clone();
+        }
+        let state = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(labels.clone()),
+                selected.map(IndexPath::new),
+                window,
+                cx,
+            )
+        });
+        let key_for_lookup = key.to_string();
+        let sub = cx.subscribe(
+            &state,
+            move |this, _state, event: &SelectEvent<SearchableVec<String>>, cx| {
+                let SelectEvent::Confirm(value) = event;
+                let chosen = this
+                    .ui
+                    .selects
+                    .get(&key_for_lookup)
+                    .and_then(|field| match value {
+                        Some(value) => {
+                            let value_text: &str = value.as_ref();
+                            field
+                                .labels
+                                .iter()
+                                .position(|label| label == value_text)
+                                .and_then(|ix| field.messages.get(ix).cloned())
+                        }
+                        None => field.on_none.clone(),
+                    });
+                if let Some(message) = chosen {
+                    this.dispatch(message, cx);
+                }
+            },
+        );
+        self.subscriptions.push(sub);
+        self.selects.insert(
+            key.to_string(),
+            SelectField {
+                state: state.clone(),
+                labels,
+                messages,
+                on_none,
+                selected,
+            },
+        );
+        state
+    }
+}
+
+impl SettingsWindow {
+    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let shell = Shell::new_controller();
+        let ctx = ComponentContext::<Shell>::new();
+        shell.start_backend(&ctx);
+        let this = Self {
+            shell,
+            ui: UiState::default(),
+            focus_handle: cx.focus_handle(),
+            last_acrylic: false,
+            last_page: 0,
+        };
+        this.spawn_tasks(ctx.take_tasks(), cx);
+        window.set_window_title("KeyFlux Settings");
+        this
+    }
+
+    fn spawn_tasks(
+        &self,
+        tasks: Vec<Box<dyn FnOnce() -> Message + Send + 'static>>,
+        cx: &mut Context<Self>,
+    ) {
+        for task in tasks {
+            cx.spawn(async move |this, cx| {
+                let message = cx.background_spawn(async move { task() }).await;
+                let _ = this.update(cx, |view, cx| view.dispatch(message, cx));
+            })
+            .detach();
+        }
+    }
+
+    pub fn dispatch(&mut self, message: Message, cx: &mut Context<Self>) {
+        let ctx = ComponentContext::<Shell>::new();
+        self.shell.apply(message, &ctx);
+        let tasks = ctx.take_tasks();
+        if let Some(target) = self.shell.take_focus_request() {
+            self.ui.pending_focus = Some(match target {
+                FocusTarget::Rename => "rename".to_string(),
+                FocusTarget::ExtsAdd => format!(
+                    "sa.exts.add.{}",
+                    self.shell.exts_adding.unwrap_or(usize::MAX)
+                ),
+            });
+        }
+        self.last_page = self.shell.page_index;
+        self.spawn_tasks(tasks, cx);
+        cx.notify();
+    }
+
+    fn on_save(&mut self, _: &SaveConfig, _: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch(Message::Save, cx);
+    }
+
+    fn on_undo(&mut self, _: &UndoConfig, _: &mut Window, cx: &mut Context<Self>) {
+        self.dispatch(Message::Undo, cx);
+    }
+
+    fn on_escape(&mut self, _: &EscapeAction, _: &mut Window, cx: &mut Context<Self>) {
+        let message = if self.shell.sa_delete_confirm {
+            Some(Message::SaDeleteCancelled)
+        } else if self.shell.sa_group_delete.is_some() {
+            Some(Message::SaGroupDeleteCancelled)
+        } else if self.shell.sa_add.is_some() {
+            Some(Message::SaAddCancel)
+        } else if self.shell.mt_dialog {
+            Some(Message::MatchTypesClose)
+        } else if self.shell.bh_dialog {
+            Some(Message::BehaviorsClose)
+        } else if self.shell.guide_edit_open {
+            Some(Message::GuideEditClose)
+        } else if self.shell.hotkey_editor_row.is_some() {
+            Some(Message::CustomHotkeyEditClose)
+        } else if self.shell.market_open {
+            Some(Message::MarketClosed)
+        } else if self.shell.renaming.is_some() {
+            Some(Message::RenameCancel)
+        } else {
+            None
+        };
+        if let Some(message) = message {
+            self.dispatch(message, cx);
+        }
+    }
+
+    fn sidebar_icon(&self, entry: &config_ui_reactor::app::NavEntry) -> IconName {
+        match entry.kind {
+            PageKind::Guide => IconName::BookOpen,
+            PageKind::SelectedAction => IconName::MousePointer2,
+            PageKind::Plugins => IconName::Puzzle,
+            PageKind::Settings => IconName::Settings,
+            PageKind::Abbr(_) => IconName::Link,
+            PageKind::Keymap(_) => match entry.group {
+                Some(NavGroup::MouseModes) => IconName::Mouse,
+                _ => IconName::Keyboard,
+            },
+        }
+    }
+
+    #[allow(clippy::too_many_lines, clippy::collapsible_if)]
+    fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let expanded = self.shell.pane_overlay_open;
+        let width = if expanded { 224.0 } else { 64.0 };
+        let acrylic = self.shell.acrylic;
+        let mut sidebar = div()
+            .id("sidebar")
+            .w(px(width))
+            .h_full()
+            .flex()
+            .flex_col()
+            .flex_shrink_0()
+            .border_r_1()
+            .border_color(rgb(theme::BORDER))
+            .bg(theme::surface_bg(acrylic, theme::SIDEBAR, 0.86));
+
+        let mut brand = div()
+            .h(px(52.0))
+            .px(px(if expanded { 14.0 } else { 10.0 }))
+            .flex()
+            .items_center()
+            .gap(px(8.0))
+            .border_b_1()
+            .border_color(rgb(theme::BORDER_SOFT));
+        brand = brand.child(
+            gpui_kit::component::Icon::new(IconName::Settings)
+                .small()
+                .text_color(rgb(theme::ACCENT)),
+        );
+        if expanded {
+            brand = brand
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child("KeyFlux"),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.5))
+                                .text_color(rgb(theme::STONE_GRAY))
+                                .child("Settings"),
+                        ),
+                )
+                .child(
+                    widgets::icon_button(
+                        ("collapse-pane", 0usize),
+                        IconName::PanelLeft,
+                        "折叠侧栏",
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dispatch(Message::PaneOverlay(false), cx);
+                    })),
+                );
+        } else {
+            brand = brand.child(
+                widgets::icon_button(("expand-pane", 0usize), IconName::PanelLeft, "展开侧栏")
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.dispatch(Message::PaneOverlay(true), cx);
+                    })),
+            );
+        }
+        sidebar = sidebar.child(brand);
+
+        let mut nav_list = div()
+            .id("nav-list")
+            .flex_1()
+            .min_h(px(0.0))
+            .overflow_y_scroll()
+            .py(px(8.0))
+            .px(px(8.0))
+            .flex()
+            .flex_col()
+            .gap(px(2.0));
+
+        let mut seen_groups: Vec<NavGroup> = Vec::new();
+        for (index, entry) in self.shell.nav.clone().into_iter().enumerate() {
+            if let Some(group) = entry.group {
+                if !seen_groups.contains(&group) {
+                    seen_groups.push(group);
+                    let label = i18n::t(group.label_key());
+                    let mut group_row = div()
+                        .id(("nav-group", group.index()))
+                        .h(px(28.0))
+                        .px(px(8.0))
+                        .mt(px(8.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .text_size(px(10.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(theme::STONE_GRAY));
+                    if expanded {
+                        group_row = group_row.child(label);
+                        if matches!(group, NavGroup::KeyboardModes) {
+                            group_row = group_row.child(
+                                widgets::icon_button(
+                                    ("add-mode", group.index()),
+                                    IconName::Plus,
+                                    "新增模式",
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.dispatch(Message::AddMode, cx);
+                                    },
+                                )),
+                            );
+                        }
+                    } else {
+                        group_row = group_row.child(
+                            Icon::new(match group {
+                                NavGroup::KeyboardModes => IconName::Keyboard,
+                                NavGroup::MouseModes => IconName::Mouse,
+                            })
+                            .xsmall(),
+                        );
+                    }
+                    nav_list = nav_list.child(group_row);
+                }
+            }
+
+            let selected = index == self.shell.page_index;
+            let label = entry.label.clone();
+            let tag = entry.tag.clone();
+            let icon = self.sidebar_icon(&entry);
+            let renaming =
+                matches!(entry.kind, PageKind::Keymap(id) if Some(id) == self.shell.renaming);
+            let enabled = entry.enabled;
+            let is_group_child = entry.group.is_some();
+
+            if renaming {
+                let value = self.shell.rename_text.clone();
+                let input = self.ui.input_ex(
+                    "rename",
+                    value,
+                    "模式名称",
+                    window,
+                    cx,
+                    Message::RenameText,
+                    Some(Box::new(|text: String| {
+                        Message::RenameSubmit(text.trim_end_matches(['\r', '\n']).to_string())
+                    })),
+                );
+                nav_list = nav_list.child(
+                    div()
+                        .w_full()
+                        .pl(px(if expanded && is_group_child {
+                            12.0
+                        } else {
+                            0.0
+                        }))
+                        .child(Input::new(&input).small().w_full()),
+                );
+                continue;
+            }
+
+            let mut row = div()
+                .id(("nav-item", index))
+                .w_full()
+                .h(px(34.0))
+                .px(px(10.0))
+                .flex()
+                .items_center()
+                .gap(px(9.0))
+                .rounded(px(8.0))
+                .cursor_pointer()
+                .text_size(px(13.0))
+                .text_color(if !enabled {
+                    rgb(theme::STONE_GRAY)
+                } else if selected {
+                    rgb(theme::ACCENT)
+                } else {
+                    rgb(theme::NEAR_BLACK)
+                })
+                .when(selected, |this| {
+                    this.bg(rgb(0xe2ebf9)).font_weight(FontWeight::MEDIUM)
+                })
+                .hover(|style| style.bg(rgb(0xe9eff8)))
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.dispatch(Message::Nav(Some(tag.clone())), cx);
+                }));
+            if is_group_child && expanded {
+                row = row.ml(px(10.0));
+            }
+            if is_group_child && matches!(entry.kind, PageKind::Keymap(_)) {
+                let label_for_delete = label.clone();
+                row = row.on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _, _, cx| {
+                        this.dispatch(
+                            Message::NavMenu(format!(
+                                "{}「{}」",
+                                i18n::t("2633"),
+                                label_for_delete
+                            )),
+                            cx,
+                        );
+                    }),
+                );
+            }
+            row = row.child(Icon::new(icon).small());
+            if expanded {
+                row = row.child(div().flex_1().min_w(px(0.0)).truncate().child(label));
+            }
+            nav_list = nav_list.child(row);
+        }
+        sidebar = sidebar.child(nav_list);
+
+        let mut footer = div()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .p(px(if expanded { 12.0 } else { 8.0 }))
+            .border_t_1()
+            .border_color(rgb(theme::BORDER_SOFT));
+        if let Some(notice) = self.shell.notice.clone() {
+            if expanded {
+                let color = if self.shell.notice_error {
+                    theme::ERROR_CRIMSON
+                } else {
+                    theme::MUTED_GREEN
+                };
+                footer = footer.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(rgb(color))
+                        .child(notice),
+                );
+            }
+        }
+        if expanded && self.shell.has_unsaved_mode_changes() {
+            footer = footer.child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(rgb(theme::ACCENT))
+                    .child(i18n::t("2632")),
+            );
+        }
+        if expanded {
+            let save = widgets::primary_button(("save", 0usize), i18n::t("507"))
+                .icon(IconName::Save)
+                .w_full()
+                .on_click(cx.listener(|this, _, _, cx| this.dispatch(Message::Save, cx)));
+            footer = footer.child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .gap(px(6.0))
+                    .w_full()
+                    .items_center()
+                    .child(
+                        widgets::icon_button(("undo", 0usize), IconName::Undo2, "撤销 (Ctrl+Z)")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch(Message::Undo, cx);
+                            })),
+                    )
+                    .child(div().flex_1().child(save)),
+            );
+        } else {
+            footer = footer.child(
+                widgets::icon_button(("save", 0usize), IconName::Save, i18n::t("507"))
+                    .on_click(cx.listener(|this, _, _, cx| this.dispatch(Message::Save, cx))),
+            );
+        }
+        sidebar = sidebar.child(footer);
+        sidebar.into_any_element()
+    }
+
+    fn render_content(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let acrylic = self.shell.acrylic;
+        let mut root = div()
+            .flex_1()
+            .min_w(px(0.0))
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme::surface_bg(acrylic, theme::PARCHMENT, 0.88));
+        if self.shell.loading {
+            root = root.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(10.0))
+                    .child(div().text_size(px(15.0)).child(i18n::t("917")))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(rgb(theme::STONE_GRAY))
+                            .child("正在连接设置后端…"),
+                    ),
+            );
+            return root.into_any_element();
+        }
+        if let Some(error) = self.shell.error.clone() {
+            root = root.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(12.0))
+                    .p(px(24.0))
+                    .child(
+                        div()
+                            .text_size(px(18.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(i18n::t("919")),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(520.0))
+                            .text_size(px(12.5))
+                            .text_color(rgb(theme::STONE_GRAY))
+                            .child(error),
+                    )
+                    .child(
+                        widgets::primary_button(("retry", 0usize), i18n::t("920")).on_click(
+                            cx.listener(|this, _, _, cx| this.dispatch(Message::Retry, cx)),
+                        ),
+                    ),
+            );
+            return root.into_any_element();
+        }
+        root = root.child(self.render_page(window, cx));
+        root.into_any_element()
+    }
+}
+
+impl Focusable for SettingsWindow {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl Render for SettingsWindow {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let acrylic = self.shell.acrylic;
+        if acrylic != self.last_acrylic {
+            window.set_background_appearance(if acrylic {
+                WindowBackgroundAppearance::Blurred
+            } else {
+                WindowBackgroundAppearance::MicaBackdrop
+            });
+            self.last_acrylic = acrylic;
+        }
+
+        let title_bar = TitleBar::new().child(
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    gpui_kit::component::Icon::new(IconName::Settings)
+                        .small()
+                        .text_color(rgb(theme::ACCENT)),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(theme::CHARCOAL))
+                        .child("KeyFlux 设置面板"),
+                ),
+        );
+
+        let content = div()
+            .flex()
+            .flex_row()
+            .flex_1()
+            .min_h(px(0.0))
+            .w_full()
+            .child(self.render_sidebar(window, cx))
+            .child(self.render_content(window, cx));
+
+        let mut root = div()
+            .id("settings-root")
+            .key_context("SettingsWindow")
+            .track_focus(&self.focus_handle)
+            .relative()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme::surface_bg(acrylic, theme::PARCHMENT, 0.88))
+            .text_color(rgb(theme::NEAR_BLACK))
+            .text_size(px(13.0))
+            .on_action(cx.listener(Self::on_save))
+            .on_action(cx.listener(Self::on_undo))
+            .on_action(cx.listener(Self::on_escape))
+            .child(title_bar)
+            .child(content);
+
+        if let Some(dialog) = self.render_dialogs(window, cx) {
+            root = root.child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full()
+                    .occlude()
+                    .child(dialog),
+            );
+        }
+        root
+    }
+}

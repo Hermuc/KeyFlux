@@ -15,9 +15,9 @@
 # stderr, which PowerShell would then treat as a terminating error.
 
 # Rust home/caches on D: to honour the "C: read-only" rule.
-$env:RUSTUP_HOME  = 'D:\PortableApps\rust\rustup'
-$env:CARGO_HOME   = 'D:\PortableApps\rust\cargo'
-# windows-reactor-setup caches NuGet packages under %LOCALAPPDATA% by default.
+$env:RUSTUP_HOME  = 'D:\DevTools\Runtime\rust\rustup'
+$env:CARGO_HOME   = 'D:\DevTools\Runtime\rust\cargo'
+# Keep LocalAppData cache on D: to honour the "C: read-only" rule.
 $env:LOCALAPPDATA = 'D:\PortableApps\cache\LocalAppData'
 
 $msvc = 'C:\Program Files\Microsoft Visual Studio\18\Community\VC\Tools\MSVC\14.44.35207'

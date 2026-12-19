@@ -23,7 +23,7 @@ pub enum PageKind {
 
 impl PageKind {
     /// 页面标题（Fluent：页面用 Title 档）。
-    pub(super) fn title(self) -> String {
+    pub fn title(self) -> String {
         match self {
             Self::Guide => i18n::t("913"),
             Self::SelectedAction => i18n::t("914"),
@@ -34,7 +34,7 @@ impl PageKind {
     }
 
     /// 导航图标（Segoe Fluent Icons 字形；折叠窄轨仅显示图标，展开浮层图标+文字）。
-    pub(super) fn glyph(self) -> &'static str {
+    pub fn glyph(self) -> &'static str {
         match self {
             Self::Guide => "\u{E8E9}",          // Read（使用指南）
             Self::SelectedAction => "\u{E73E}", // CheckMark（选中动作）
@@ -173,13 +173,13 @@ pub fn unique_mode_name(keymaps: &[Keymap], raw: &str, exclude: Option<i32>) -> 
 #[derive(Clone, Debug)]
 pub struct NavEntry {
     /// 稳定 tag（`NavigationView` 选中匹配 + 重建后保持选中）。
-    pub(super) tag: String,
-    pub(super) label: String,
-    pub(super) kind: PageKind,
+    pub tag: String,
+    pub label: String,
+    pub kind: PageKind,
     /// 所属分组（`None` = 留在侧栏顶层）。
-    pub(super) group: Option<NavGroup>,
+    pub group: Option<NavGroup>,
     /// 该条目对应的模式当前是否启用（固定页恒 `true`）。仅用于侧栏灰显。
-    pub(super) enabled: bool,
+    pub enabled: bool,
 }
 
 impl NavEntry {
@@ -187,7 +187,7 @@ impl NavEntry {
     ///
     /// 子项 `kind` 仍是 `Keymap(id)`，只有分组信息能区分键盘/鼠标模式；
     /// `PageKind::glyph` 的契约测试不受影响。
-    pub(super) fn glyph(&self) -> &'static str {
+    pub fn glyph(&self) -> &'static str {
         match self.group {
             Some(NavGroup::MouseModes) => "\u{E962}", // Mouse（鼠标模式）
             _ => self.kind.glyph(),
@@ -554,7 +554,7 @@ pub enum Message {
         result: Result<PluginSettingsResponse, String>,
     },
     /// 对话框关闭（Primary = 校验并保存；校验失败则原样重开）。
-    PsClosed(ContentDialogResult),
+    PsClosed(DialogResult),
     // ------------------------------------------------------------- 选项页
     /// 开合一个分区（一次只展开一张，复刻旧版手风琴）。
     SettingsSection(&'static str),
@@ -635,11 +635,11 @@ pub enum OptEdit {
 #[derive(Debug, Clone, Default)]
 pub struct SaAddDraft {
     /// 类型下拉下标（`None` = 未选；候选项由 [`sa_add_type_options`] 生成）。
-    pub(super) type_selected: Option<usize>,
+    pub type_selected: Option<usize>,
     /// 已勾选行为 ID（**保序** = 菜单数字键序）。
-    pub(super) checked: Vec<String>,
+    pub checked: Vec<String>,
     /// 弹窗内错误（重复条件 1115 等）。
-    pub(super) error: Option<String>,
+    pub error: Option<String>,
 }
 
 /// 可编辑的动作字段（消息载荷；`Clone` 以满足 `Component::Message` 约束）。

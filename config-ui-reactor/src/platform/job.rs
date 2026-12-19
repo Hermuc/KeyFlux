@@ -4,8 +4,8 @@
 //! OS 连带回收后端子进程树」。Rust 侧若只有 `Drop`，**强杀面板会留下孤儿 `settings.exe`**：
 //!
 //! ```text
-//! 面板运行中  → keyflux-settings:1, settings:1
-//! 强杀面板后  → keyflux-settings:0, settings:1   ← 孤儿
+//! 面板运行中  → KeyFlux.Settings:1, settings:1
+//! 强杀面板后  → KeyFlux.Settings:0, settings:1   ← 孤儿
 //! ```
 //!
 //! 语义对齐 `config-ui-avalonia/Services/BackendSession.cs:90` 的注释：

@@ -6,8 +6,8 @@
 //! * [`check`] 判定这个路径**能不能画**（普通文件 / 非空 / 扩展名受支持），并给出
 //!   可区分的原因。
 //!
-//! 本模块**建控件之外的事都做完了**：UI 层（`ui::plugin_icon`）只负责把路径变成
-//! `Image`、以及在 WinUI 异步解码失败时切占位图 —— 那是唯一无法预先判定的失败。
+//! 本模块**建控件之外的事都做完了**：UI 层只负责把路径变成图像，并在异步解码
+//! 失败时切占位图 —— 那是唯一无法预先判定的失败。
 //!
 //! # 为什么要独立成模块
 //!
@@ -39,17 +39,16 @@ pub const REASON_UNDECLARED: &str = "manifest 未声明 icon";
 pub const REASON_UNSAFE: &str = "icon 路径不安全 (须为插件目录内的相对路径)";
 /// 图标文件不存在 / 不是普通文件 / 为空时的占位原因。
 pub const REASON_MISSING: &str = "icon 文件不存在或为空";
-/// 扩展名不在 WinUI 可解码集合内时的占位原因。
+/// 扩展名不在可解码集合内时的占位原因。
 pub const REASON_UNSUPPORTED: &str = "icon 扩展名不受支持";
-/// 文件可用（存在、非空、扩展名受支持），但 WinUI **解码失败**时的占位原因
-/// （损坏的图片、WinUI 不支持的 SVG 语法）。由 UI 层在收到 `ImageFailed` 时使用。
-pub const REASON_DECODE_FAILED: &str = "icon 解码失败 (文件损坏或格式不受 WinUI 支持)";
+/// 文件可用（存在、非空、扩展名受支持），但解码失败时的占位原因
+/// （损坏的图片或不支持的 SVG 语法）。
+pub const REASON_DECODE_FAILED: &str = "icon 解码失败 (文件损坏或格式不受支持)";
 
-/// WinUI `Image` 能解码的扩展名。
+/// 面板可解码的图标扩展名。
 ///
-/// `svg` 走 `SvgImageSource`（按扩展名分流，见 vendor `native/winui/generated.rs`），
-/// 其余走 `BitmapImage`（WIC 解码）。**白名单而非黑名单**：不在表内的扩展名
-/// 直接占位，不把注定失败的解码交给 WinUI —— 那样只会多一次异步失败。
+/// `svg` 与位图分别由 GPUI 图像加载器解码；不在表内的扩展名直接占位，
+/// 不把注定失败的解码交给界面层。
 pub const SUPPORTED_EXTENSIONS: [&str; 8] =
     ["svg", "png", "jpg", "jpeg", "bmp", "gif", "ico", "webp"];
 
@@ -296,7 +295,7 @@ mod tests {
         assert!(check(&upper).is_ok(), ".PNG 应识别为受支持");
     }
 
-    /// 目录不算文件：把目录路径当 icon 时必须判不可用（否则会交给 WinUI 去解码目录）。
+    /// 目录不算文件：把目录路径当 icon 时必须判不可用（否则会交给图像加载器去解码目录）。
     #[test]
     fn availability_rejects_directories() {
         let dir = temp_dir("dircase");

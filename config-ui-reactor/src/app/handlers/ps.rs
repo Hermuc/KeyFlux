@@ -73,8 +73,8 @@ impl Shell {
         }
     }
 
-    fn ps_closed(&mut self, result: ContentDialogResult, context: &ComponentContext<Self>) {
-        if result != ContentDialogResult::Primary {
+    fn ps_closed(&mut self, result: DialogResult, context: &ComponentContext<Self>) {
+        if result != DialogResult::Primary {
             self.ps_open = false;
             self.ps_error = None;
             return;

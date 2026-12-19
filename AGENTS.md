@@ -11,13 +11,13 @@
 |---|---|
 | 源码 | `D:\Repos\KeyFlux-source`（main，push 走 SSH） |
 | 生产树 | `D:\PortableApps\KeyFlux-compiled`（唯一 `OUT_DIR`） |
-| 构建坑 | cargo **不在 PATH**，用全路径或先注入 `config-ui-reactor\env.ps1` |
-| 已退役 | Go、AutoHotkey（仓库与 PATH 均无残留）、clangd |
+| 构建坑 | cargo 已在用户 PATH（`D:\DevTools\Runtime\rust\cargo\bin`）；仍建议先注入 `config-ui-reactor\env.ps1`，它负责 MSVC/Windows SDK 与 `RUSTUP_HOME`/`CARGO_HOME`（`D:\DevTools\Runtime\rust`） |
+| 已退役 | Go、AutoHotkey（仓库与 PATH 均无残留）、clangd、WinUI（2026-12-19；旧面板代码与 `vendor/windows-reactor` 已删除） |
 
 ## 1. 产物链
 
 - 计划任务只有一个 **`KeyFlux`**（`RunLevel=Highest`，**只能这样启动**，普通权限会被 UIPI 挡）。
-- `KeyFlux.exe`（crate `launcher`）在部署树**根目录**；引擎 `bin\kf-engine.exe`；命令框 `bin\KeyFlux-CommandInput.exe`（crate `cmdinput`）；面板 `bin\ui\KeyFlux.Settings.exe` + `bin\settings.exe`（crate `config-ui-reactor`）。
+- `KeyFlux.exe`（crate `launcher`）在部署树**根目录**；引擎 `bin\kf-engine.exe`；命令框 `bin\KeyFlux-CommandInput.exe`（crate `cmdinput`）；面板 `bin\ui\KeyFlux.Settings.exe`（crate `config-ui-gpui`，Rust 1.100.1 + gpui-kit，2026-12-19 起）+ `bin\settings.exe`（crate `config-ui-reactor`，共享控制器/服务/生成器与 `settings.exe` 后端）。
 - 🔴 **2026-12-13 起，上面前三个产物 + 5 个字体都不入库**（见 `.gitignore`）：
   它们是可重建的构建产物或第三方素材。**新 clone 上它们不存在**，先跑
   `make kf-engine command-input launcher fetch-fonts` 才会有（`make deploy` 自带这些前置）。
@@ -58,12 +58,13 @@
 ## 5. 铁律
 
 - **GDI**：`DT_CALCRECT` 与 `DT_END_ELLIPSIS` 互斥（同用宽度无意义，实测 26px）。
+- **Win32/UI**：非客户区残影 → `WM_NCPAINT` 只 `return 0` 不擦，`BeginPaint` 会用类背景刷擦更新区 ⇒ 整套接管 `WM_CTLCOLOR*`/`WM_NCPAINT`/`WM_PAINT`/焦点框；单行 EDIT 居中靠视觉框与控件分离；`UpdateLayeredWindow` 的 `pptdst/psize` 必须显式传；禁 `WDA_EXCLUDEFROMCAPTURE`（窗口会从截图中消失）。
 - **UIPI**：低完整性→高完整性消息失败 `lastError=5`。
 - **字节保真**：`git checkout -- <dir>` 在 `autocrlf=true` 下写 CRLF 会毁门禁 ⇒ 加 `-c core.autocrlf=false`；CRLF 文件 `replace(b"\n", b"\r\n")` 会变 `\r\r\n`，先按行 split/join。
 - **生成物**：`bin/templates`、parity 基线都是派生物，改源不改它们。
 - **可复现性**：reactor 两个 bin **非逐字节可复现**，别拿「重编 md5 相等」当证据；只在「副本 vs 源」比对（`make verify-deploy`）。
 - **配置**：`commandFont.sourcePath` 为空 = 用仓库基线字体，保存设置不会覆盖 `font/font.ttf`。
-- **别 `Remove-Item -Recurse`** 大目录：可重建的派生物用 robocopy `/MIR` 或 `[System.IO.Directory]::Delete($p,$true)`；需保留的用户数据一律走回收站（见全局红线 2）。
+- **别 `Remove-Item -Recurse`** 大目录：可重建的派生物用 robocopy `/MIR` 或 `[System.IO.Directory]::Delete($p,$true)`；需保留的用户数据一律走回收站（见全局 §2「D 盘删除」）。
 
 ## 6. 日志系统（2026-12-15 起）
 
@@ -89,4 +90,5 @@
 |---|---|
 | 仓内文档 | `docs\`（README / CONTRACTS / CHANGELOG / LOGGING / pitfalls / TECH-DEBT） |
 | 构建与对账工具 | `tools\cargo-gates.ps1`、`tools\parity\run_parity.ps1`、`tools\api-parity\` |
+| AI 开发工作流（关键路径法） | `docs\AI-DEV-WORKFLOW.md` |
 | 字体工具 | `tools\font_{subset,weight_meta,weight_prebake,ttc_extract,otf2ttf,embolden}.py` |

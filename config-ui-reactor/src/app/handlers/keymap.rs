@@ -31,7 +31,7 @@ impl Shell {
             Message::RenameCancel => self.rename_cancel(),
             Message::RenameFocus => {
                 if self.renaming.is_some() {
-                    let _ = self.rename_input_ref.request_focus();
+                    self.request_focus(FocusTarget::Rename);
                 }
             }
             // 禁用键的判断已在状态层完成，这里再兜一道（复刻 `KeymapEditorCore.SelectKey` 的
@@ -370,7 +370,7 @@ impl Shell {
         // CLI 传输没有端口 ⇒ 登记本地静态站目录：指南图片走直读 + `source_data`、
         // 内部链接走 `file:///`。HTTP 模式**不登记** ⇒ 行为与改动前完全一致。
         if crate::services::transport::transport() == crate::services::transport::Transport::Cli {
-            crate::ui::doc_assets::set_site_dir(
+            crate::services::doc_assets::set_site_dir(
                 self.data_root
                     .as_ref()
                     .map(|root| root.join("bin").join("site")),
@@ -459,8 +459,8 @@ impl Shell {
         }
         self.picking = true;
         // 高亮框颜色 = 品牌强调色 (theme 令牌直取, 与 UI 同源)。
-        let accent = theme::ACCENT;
-        let highlight = crate::platform::window_picker::Rgb(accent.r, accent.g, accent.b);
+        // 与 GPUI 主题 ACCENT (#4980db) 同一色值；共享控制器不依赖 UI 主题模块。
+        let highlight = crate::platform::window_picker::Rgb(0x49, 0x80, 0xdb);
         let _ = context.spawn_background(move |_token| {
             Message::WindowPicked(crate::platform::window_picker::pick(highlight))
         });

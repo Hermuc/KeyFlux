@@ -89,7 +89,7 @@
 |---|---|---|---|
 | C1 | 明明有失败却报成功 / 反之 | robocopy **退出码 0–7 都是成功**（位标志），`>=8` 才是失败 | PowerShell 用 `Test-KfRobocopyOk`；sh 内联 `[ $$? -le 7 ]` |
 | C2 | `make` 挂死不返回 | 见 A5（锁定文件无限重试） | `Assert-KfEngineStopped` |
-| C3 | 排除集在改一处后仍带旧行为 | 同一个 `/XD`+`/XF` 列表曾在 **3 处**各抄一份 | 单一真源 `Get-KfReactorExcludes` / `Invoke-KfReactorStaging`（`kf-tools.ps1`） |
+| C3 | 排除集在改一处后仍带旧行为 | 同一个 `/XD`+`/XF` 列表曾在 **3 处**各抄一份 | 单一真源 `Get-KfReactorExcludes` / `Invoke-KfReactorStaging`（`kf-tools.ps1`）——该 WinUI staging 辅助已随 2026-12-19 WinUI 彻底退役删除 |
 
 ---
 
@@ -142,8 +142,6 @@
 |---|---|
 | `make verify-deploy` | A1、A3 |
 | `make check-freshness`（`make check` 前置） | B1、B5 |
-| `make check-vendor` | 第三方随包内容「勿改」（好人误修正上游） |
-| `make check-upstream`（`deps-watch.yml` 每周） | 上游 `windows-reactor` 新版（#7） |
 | `make check-deps`（`deps-watch.yml` 每周） | 依赖漏洞 / 许可 / 来源（#8） |
 | `make api-parity` | B2、B4、E6 |
 | `make check-plugins-mirror` | E3 |
@@ -152,4 +150,4 @@
 | `make check-command-input`（`check` 前置；`make analyzers` 双工程） | F1 |
 | `make lint-ahk-style`（`devtools lint-ahk-style`，原 `tools/lint_ahk_style.py`，2026-10-08 移植为 Rust） | F2、F3 |
 | `tools/deploy_panel.ps1` 内建门禁 | A5、A6 |
-| `tools/lib/kf-tools.ps1` | C1、C3、E4（单一真源本身） |
+| `tools/lib/kf-tools.ps1` | C1、E4（单一真源本身） |

@@ -8,7 +8,7 @@ use super::*;
 
 impl Shell {
     /// 当前卡「添加行为」下拉的有效选中（越界折叠为 `None`）。
-    pub(super) fn sa_selected(&self, match_type: &str, covering_len: usize) -> Option<usize> {
+    pub fn sa_selected(&self, match_type: &str, covering_len: usize) -> Option<usize> {
         let stored = match match_type {
             MATCH_TEXT_TYPE => self.sa_text_selected,
             _ => self.sa_file_selected,
@@ -17,7 +17,7 @@ impl Shell {
     }
 
     /// 覆盖行为的显示名列表（下拉源）。
-    pub(super) fn sa_covering_labels(&self, match_type: &str, match_value: &str) -> Vec<String> {
+    pub fn sa_covering_labels(&self, match_type: &str, match_value: &str) -> Vec<String> {
         sa::covering(&self.catalog, match_type, match_value)
             .iter()
             .map(|pack| self.catalog.label_for(&pack.id))
@@ -25,7 +25,7 @@ impl Shell {
     }
 
     /// 某卡当前点亮的 toggle id。
-    pub(super) fn sa_selected_id(&self, match_type: &str) -> Option<String> {
+    pub fn sa_selected_id(&self, match_type: &str) -> Option<String> {
         match match_type {
             MATCH_TEXT_TYPE => self.sa_text_sel.clone(),
             _ => self.sa_file_sel.clone(),
@@ -234,7 +234,7 @@ impl Shell {
     ///
     /// 自定义热键动作编辑对话框打开时**覆盖**为 id=1（复刻 `ActionEditorWindow`
     /// 把动作编辑面板指向 keymap 1 的宿主逻辑）。
-    pub(super) fn current_keymap_id(&self) -> Option<i32> {
+    pub fn current_keymap_id(&self) -> Option<i32> {
         if self.hotkey_editor_row.is_some() {
             return Some(1);
         }
@@ -245,7 +245,7 @@ impl Shell {
     }
 
     /// 当前页面对应的 keymap。
-    pub(super) fn current_keymap(&self) -> Option<&Keymap> {
+    pub fn current_keymap(&self) -> Option<&Keymap> {
         let id = self.current_keymap_id()?;
         self.config
             .as_ref()?
@@ -255,7 +255,7 @@ impl Shell {
     }
 
     /// 当前编辑的动作（只读）。
-    pub(super) fn current_action(&self) -> Option<&Action> {
+    pub fn current_action(&self) -> Option<&Action> {
         let keymap = self.current_keymap()?;
         keymap::find_action(
             keymap,
@@ -767,7 +767,7 @@ impl Shell {
 
     /// 是否存在**未保存**的模式改动：新增（`is_new`）/ 本次删除（`modes_removed`）
     /// / 启用态与上次落盘快照不同。页脚提示与保存语义共用这一个判据。
-    pub(super) fn has_unsaved_mode_changes(&self) -> bool {
+    pub fn has_unsaved_mode_changes(&self) -> bool {
         let Some(config) = self.config.as_ref() else {
             return false;
         };

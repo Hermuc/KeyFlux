@@ -13,10 +13,10 @@ name = "devtools"
 path = "src/main.rs"
 
 [dependencies]
-# 仅少量轻量依赖 —— 刻意不引 windows-reactor/WinUI，令 CI 闸门 job 秒级构建。
+# 仅少量轻量依赖，令 CI 闸门 job 秒级构建。
 regex = "1.13.1"
 serde_json = "1.0.151"
-# SHA256（check-vendor-hashes / verify-deploy 用；等价 PS 侧 Get-KfSha256 = Get-FileHash）。
+# SHA256（verify-deploy 等校验用；等价 PS 侧 Get-KfSha256 = Get-FileHash）。
 # 纯 Rust、无 C 后端；HTTP 刻意改用系统 curl 外壳，避免拉入 ureq/rustls 重型 TLS 栈。
 sha2 = "0.10"
 

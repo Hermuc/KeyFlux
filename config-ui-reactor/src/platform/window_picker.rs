@@ -192,6 +192,8 @@ static SWALLOW_R_UP: AtomicBool = AtomicBool::new(false);
 static SWALLOW_ESC_UP: AtomicBool = AtomicBool::new(false);
 /// 钩子内 PostThreadMessage 失败闩锁: timer 检测补投 (旧 M2)。
 static COMMIT_POST_FAILED: AtomicBool = AtomicBool::new(false);
+/// 取消消息同样设置补投闩锁: 钩子回调只投递一次, 不在回调内自旋/睡眠。
+static CANCEL_POST_FAILED: AtomicBool = AtomicBool::new(false);
 /// 排空中标志: timer 直接 return, 不再探测/刷新高亮 (旧 L-A)。
 static DRAINING: AtomicBool = AtomicBool::new(false);
 /// 防重入 (旧 Shared._busy): 已有会话在跑时再次 pick 直接返回 Cancelled。
@@ -244,6 +246,7 @@ fn run_session(kind: MatchKind, highlight: Rgb, throttle_ms: u32) -> PickOutcome
     SWALLOW_R_UP.store(false, Ordering::Relaxed);
     SWALLOW_ESC_UP.store(false, Ordering::Relaxed);
     COMMIT_POST_FAILED.store(false, Ordering::Relaxed);
+    CANCEL_POST_FAILED.store(false, Ordering::Relaxed);
     DRAINING.store(false, Ordering::Relaxed);
     LAST_ROOT.store(0, Ordering::Relaxed);
     LAST_PROBE_MS.store(0, Ordering::Relaxed);
@@ -252,6 +255,8 @@ fn run_session(kind: MatchKind, highlight: Rgb, throttle_ms: u32) -> PickOutcome
 
     let mut guard = PickGuard::default();
 
+    // SAFETY: 本块只在本线程创建消息队列、安装低级钩子/定时器并创建高亮窗；
+    // 所有参数均为合法局部/静态值，返回的句柄立即交给 guard 在 Drop 时配对清理。
     unsafe {
         // 先 PeekMessage(PM_NOREMOVE) 强制创建本线程消息队列, 再发布 tid —— 保证
         // 任何线程读到非零 tid 时队列必已存在, PostThreadMessage 不会因队列未建
@@ -279,6 +284,8 @@ fn run_session(kind: MatchKind, highlight: Rgb, throttle_ms: u32) -> PickOutcome
 
     // 消息泵: 提交/取消消息驱动状态机, WM_TIMER 驱动节流探测。
     let mut outcome: Option<PickOutcome> = None;
+    // SAFETY: msg 是有效局部变量；GetMessageW 返回 >0 时消息已填充，
+    //         TranslateMessage/DispatchMessageW 只消费该合法消息；循环受 guard 生命周期约束。
     unsafe {
         loop {
             let mut msg: MSG = std::mem::zeroed();
@@ -305,21 +312,17 @@ fn run_session(kind: MatchKind, highlight: Rgb, throttle_ms: u32) -> PickOutcome
     outcome.unwrap_or_else(PickOutcome::cancelled)
 }
 
-/// 向泵线程投递消息 (带 5 次有界重试; 旧 PostToPump)。
-fn post_to_pump(msg: u32) -> bool {
+/// 向泵线程投递一次消息（不在低级钩子回调里重试或睡眠，保持回调 O(1)）。
+///
+/// 失败由调用方写入 `*_POST_FAILED` 闩锁，由 `timer_proc` 在下一拍补投。
+fn post_once(msg: u32) -> bool {
     let tid = PUMP_TID.load(Ordering::SeqCst);
     if tid == 0 {
         return false;
     }
-    for _ in 0..5 {
-        unsafe {
-            if PostThreadMessageW(tid, msg, 0, 0) != 0 {
-                return true;
-            }
-        }
-        sleep(Duration::from_millis(1));
-    }
-    false
+    // SAFETY: PUMP_TID 在 PeekMessageW 建立线程消息队列后、钩子/定时器安装前发布，
+    //         且整个会话期间泵线程存活，因此该线程 ID 对应一个有效队列。
+    unsafe { PostThreadMessageW(tid, msg, 0, 0) != 0 }
 }
 
 // ---------------------------------------------------------------- 提交 / 取消
@@ -346,8 +349,14 @@ fn handle_commit(kind: MatchKind) -> PickOutcome {
 
 // ---------------------------------------------------------------- 钩子回调 (铁律1: 严格 O(1))
 
+/// 低级鼠标钩子回调。
+///
+/// # Safety
+/// 只能由系统以 `WH_MOUSE_LL` 回调约定调用：`ncode >= 0` 时 `lparam` 指向有效的
+/// `MSLLHOOKSTRUCT`，且只在本回调内读取；返回前必须交给 `CallNextHookEx`。
 unsafe extern "system" fn mouse_proc(ncode: i32, wparam: usize, lparam: LPARAM) -> LRESULT {
-    // 钩子回调体内只做原子写 + post (铁律1); unsafe 块 = 解引用系统给的 lParam。
+    // SAFETY: ncode >= 0 时 lparam 指向本次回调有效的 MSLLHOOKSTRUCT；只读取 pt 字段，
+    //         不保存引用。原子写与 PostThreadMessageW 不阻塞；CallNextHookEx 透传参数。
     unsafe {
         if ncode >= 0 {
             let data = &*(lparam as *const MSLLHOOKSTRUCT);
@@ -364,7 +373,7 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: usize, lparam: LPARAM) 
                     COMMIT_Y.store(data.pt.y, Ordering::Relaxed);
                     // Medium#4: 标记吞配对 UP, 防向目标投递不成对事件。
                     SWALLOW_L_UP.store(true, Ordering::Relaxed);
-                    if !post_to_pump(PUMP_COMMIT) {
+                    if !post_once(PUMP_COMMIT) {
                         COMMIT_POST_FAILED.store(true, Ordering::Relaxed);
                     }
                     return 1; // 吞掉这次 down (防误激活目标程序)
@@ -377,9 +386,9 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: usize, lparam: LPARAM) 
                 WM_RBUTTONDOWN | WM_RBUTTONDBLCLK => {
                     // 防孤立 RBUTTONUP 弹残留上下文菜单夺焦。
                     SWALLOW_R_UP.store(true, Ordering::Relaxed);
-                    // 与旧版差异: 取消消息不设 timer 补投闩锁 (旧 L-B) —— 取消丢失时
-                    // 表现为「右键无效」, Esc/左键仍能结束会话, 无资源泄漏。
-                    let _ = post_to_pump(PUMP_CANCEL);
+                    if !post_once(PUMP_CANCEL) {
+                        CANCEL_POST_FAILED.store(true, Ordering::Relaxed);
+                    }
                     return 1;
                 }
                 WM_RBUTTONUP if SWALLOW_R_UP.swap(false, Ordering::Relaxed) => {
@@ -392,7 +401,14 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: usize, lparam: LPARAM) 
     }
 }
 
+/// 低级键盘钩子回调（只处理 Esc 取消）。
+///
+/// # Safety
+/// 只能由系统以 `WH_KEYBOARD_LL` 回调约定调用：`ncode >= 0` 时 `lparam` 指向有效的
+/// `KBDLLHOOKSTRUCT`，且只在本回调内读取。
 unsafe extern "system" fn kb_proc(ncode: i32, wparam: usize, lparam: LPARAM) -> LRESULT {
+    // SAFETY: ncode >= 0 时 lparam 指向本次回调有效的 KBDLLHOOKSTRUCT；只读 vkCode，
+    //         不保存引用；其余操作同 mouse_proc（原子量 + 非阻塞消息投递）。
     unsafe {
         if ncode >= 0 {
             let data = &*(lparam as *const KBDLLHOOKSTRUCT);
@@ -400,7 +416,9 @@ unsafe extern "system" fn kb_proc(ncode: i32, wparam: usize, lparam: LPARAM) -> 
                 match wparam as u32 {
                     WM_KEYDOWN | WM_SYSKEYDOWN => {
                         SWALLOW_ESC_UP.store(true, Ordering::Relaxed);
-                        let _ = post_to_pump(PUMP_CANCEL);
+                        if !post_once(PUMP_CANCEL) {
+                            CANCEL_POST_FAILED.store(true, Ordering::Relaxed);
+                        }
                         return 1;
                     }
                     WM_KEYUP | WM_SYSKEYUP if SWALLOW_ESC_UP.swap(false, Ordering::Relaxed) => {
@@ -416,14 +434,21 @@ unsafe extern "system" fn kb_proc(ncode: i32, wparam: usize, lparam: LPARAM) -> 
 
 // ---------------------------------------------------------------- 定时器 (节流探测)
 
+/// 高亮刷新定时器回调；运行在安装钩子的泵线程上。
+///
+/// # Safety
+/// 只能由 `SetTimer` 在拥有消息队列的泵线程上调用；本函数不跨线程共享非原子状态。
 unsafe extern "system" fn timer_proc(_hwnd: HWND, _msg: u32, _id: usize, _tick: u32) {
     // 排空中: 不探测、不刷新高亮 (高亮已在排空开头隐藏)。
     if DRAINING.load(Ordering::Relaxed) {
         return;
     }
-    // 提交消息补投 (旧 M2: 钩子内 post 失败的闩锁自愈)。
-    if COMMIT_POST_FAILED.load(Ordering::Relaxed) && post_to_pump(PUMP_COMMIT) {
+    // 提交/取消消息补投 (旧 M2 + 取消路径): 钩子内只尝试一次，失败由本定时器自愈。
+    if COMMIT_POST_FAILED.load(Ordering::Relaxed) && post_once(PUMP_COMMIT) {
         COMMIT_POST_FAILED.store(false, Ordering::Relaxed);
+    }
+    if CANCEL_POST_FAILED.load(Ordering::Relaxed) && post_once(PUMP_CANCEL) {
+        CANCEL_POST_FAILED.store(false, Ordering::Relaxed);
     }
     if !DIRTY.swap(false, Ordering::Relaxed) {
         return;
@@ -432,6 +457,8 @@ unsafe extern "system" fn timer_proc(_hwnd: HWND, _msg: u32, _id: usize, _tick: 
     let y = CUR_Y.load(Ordering::Relaxed);
     // High#1: 先 WindowFromPoint + GA_ROOT, root 未变且 <500ms 则短路 —— 不跑整条
     // 跨进程链 (标题/类名/进程映像), 杜绝鼠标每移一格就重探的输入迟滞。
+    // SAFETY: WindowFromPoint 接受任意屏幕坐标并返回 HWND 或 null；GetAncestor 只对非空
+    //         窗口句柄调用；返回值仅作整数值比较，不解引用。
     let (root, now) = unsafe {
         let hit = WindowFromPoint(POINT { x, y });
         let root = if hit.is_null() {
@@ -460,6 +487,9 @@ unsafe extern "system" fn timer_proc(_hwnd: HWND, _msg: u32, _id: usize, _tick: 
 
 /// 注册高亮窗类 (进程内一次) 并创建分层高亮窗。失败返回空句柄 (无高亮, 钩子仍可用)。
 fn create_highlight(highlight: Rgb) -> HWND {
+    // SAFETY: WNDCLASSW 是局部 POD；CLASS_NAME 为静态 UTF-16 且以 NUL 结尾；窗口过程
+    //         def_wndproc 与系统调用约定匹配；CreateWindowExW 返回的 HWND 存入全局并在
+    //         PickGuard::drop 于同一线程销毁。画刷保留到类注销/进程结束，避免悬垂句柄。
     unsafe {
         CLASS_REGISTERED.call_once(|| {
             let brush = CreateSolidBrush(rgb_to_colorref(highlight));
@@ -500,12 +530,17 @@ fn create_highlight(highlight: Rgb) -> HWND {
     }
 }
 
+/// 高亮窗的窗口过程；所有消息原样交给系统默认处理。
+///
+/// # Safety
+/// 只能由系统以 `WNDPROC` 约定调用；参数由系统提供且在本调用期间有效。
 unsafe extern "system" fn def_wndproc(
     hwnd: HWND,
     msg: u32,
     wparam: usize,
     lparam: LPARAM,
 ) -> LRESULT {
+    // SAFETY: 原样透传系统提供的窗口过程参数；DefWindowProcW 不保存任何入参。
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
@@ -519,6 +554,8 @@ fn update_highlight(bounds: RECT) {
     let y = bounds.top;
     let w = (bounds.right - bounds.left).max(1);
     let h = (bounds.bottom - bounds.top).max(1);
+    // SAFETY: hwnd 取自 HIGHLIGHT_HWND，只可能由本泵线程创建且为合法窗口或空；
+    //         w/h 已夹到至少 1；SetWindowPos 使用 HWND_TOPMOST(-1) 与有效尺寸。
     unsafe {
         apply_frame_region(hwnd, w, h);
         SetWindowPos(
@@ -538,24 +575,34 @@ fn update_highlight(bounds: RECT) {
 /// # Panics / Safety
 /// `hwnd` 必须是本线程创建的合法窗口 (Win32 窗口句柄线程亲和)。
 unsafe fn apply_frame_region(hwnd: HWND, w: i32, h: i32) {
+    // SAFETY: hwnd 是本线程创建的合法高亮窗；CreateRectRgn 返回的 HRGN 由本函数检查并用
+    //         DeleteObject 管理；SetWindowRgn 成功时所有权交给系统，失败时由本函数释放。
     unsafe {
         let outer = CreateRectRgn(0, 0, w, h);
+        if outer.is_null() {
+            return;
+        }
         let inner = CreateRectRgn(
             FRAME_THICKNESS,
             FRAME_THICKNESS,
             FRAME_THICKNESS.max(w - FRAME_THICKNESS),
             FRAME_THICKNESS.max(h - FRAME_THICKNESS),
         );
-        CombineRgn(outer, outer, inner, RGN_DIFF);
-        DeleteObject(inner);
-        SetWindowRgn(hwnd, outer, 1);
-        // SetWindowRgn 成功后系统接管 region 所有权, outer 不再手动 DeleteObject。
+        if !inner.is_null() {
+            CombineRgn(outer, outer, inner, RGN_DIFF);
+            DeleteObject(inner);
+        }
+        if SetWindowRgn(hwnd, outer, 1) == 0 {
+            // 失败时不转移所有权，必须自行释放，避免每拍探测泄漏一个 GDI region。
+            DeleteObject(outer);
+        }
     }
 }
 
 fn hide_highlight() {
     let hwnd = HIGHLIGHT_HWND.load(Ordering::Relaxed) as HWND;
     if !hwnd.is_null() {
+        // SAFETY: hwnd 是本泵线程创建的合法高亮窗，且调用在本会话清理前完成。
         unsafe {
             ShowWindow(hwnd, SW_HIDE);
         }
@@ -567,7 +614,12 @@ fn hide_highlight() {
 /// 把系统箭头光标临时替换为十字 (旧 ApplySystemCrossCursor):
 /// LoadCursor 取的是**共享**系统句柄, 绝不能直接交给 SetSystemCursor (它会销毁
 /// 传入句柄) —— 先 CopyImage 复制私有副本, 加固不变量与旧 L-1 相同。
+///
+/// # Safety
+/// 必须在装有消息泵的拾取线程调用；成功后由 `PickGuard` 在 Drop 中负责恢复光标。
 unsafe fn apply_cross_cursor() -> Option<()> {
+    // SAFETY: LoadCursorW 返回共享光标句柄；CopyImage 复制私有副本后仅在
+    //         SetSystemCursor 成功时转移所有权（系统销毁），失败时立即 DestroyCursor。
     unsafe {
         let cross = LoadCursorW(std::ptr::null_mut(), IDC_CROSS);
         if cross.is_null() {
@@ -586,7 +638,11 @@ unsafe fn apply_cross_cursor() -> Option<()> {
 }
 
 /// 无条件幂等重载用户既有光标方案 (恢复箭头; 旧 RestoreSystemCursors)。
+///
+/// # Safety
+/// 必须在 `apply_cross_cursor` 成功后由同一会话的 `PickGuard::drop` 调用。
 unsafe fn restore_cursors() {
+    // SAFETY: SPI_SETCURSORS 不接收指针参数，只重载当前用户光标方案，可重复调用。
     unsafe {
         SystemParametersInfoW(SPI_SETCURSORS, 0, std::ptr::null_mut(), 0);
     }
@@ -606,6 +662,8 @@ struct PickGuard {
 
 impl Drop for PickGuard {
     fn drop(&mut self) {
+        // SAFETY: guard 只持有本线程创建/安装的句柄与定时器；Drop 在泵线程执行，
+        //         先排空再逐项摘钩/杀定时器/销毁高亮窗/恢复光标，所有句柄只释放一次。
         unsafe {
             // H-1: 终止路径吞配对 UP 的**有界**排空, 覆盖全部退出路径 (排空必须
             // 发生在摘钩之前 —— 目的所在); PeekMessage 轮询保证有界性与定时器成败
@@ -650,6 +708,8 @@ impl PickGuard {
         hide_highlight();
         let deadline = now_ms() + DRAIN_BUDGET_MS;
         while pending() && now_ms() < deadline {
+            // SAFETY: msg 是有效局部变量；PeekMessageW 只在成功时填充它，且当前线程
+            //         仍持有消息队列；WM_QUIT 立即退出，不向已销毁窗口派发消息。
             unsafe {
                 let mut msg: MSG = std::mem::zeroed();
                 if PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
@@ -691,6 +751,9 @@ struct WindowProbe;
 impl WindowProbe {
     /// 探测屏幕坐标 (物理像素) 指向的顶层窗口。
     fn probe_at(&mut self, x: i32, y: i32) -> Result<Descriptor, PickStatus> {
+        // SAFETY: WindowFromPoint/GetAncestor 接受屏幕坐标并返回窗口句柄；pid 与 bounds
+        //         都是有效局部变量；window_text/window_class 仅在 hwnd 有效时调用；
+        //         返回的 Descriptor 不跨会话保存 HWND，且只在同线程使用。
         unsafe {
             let hit = WindowFromPoint(POINT { x, y });
             if hit.is_null() {
@@ -747,6 +810,8 @@ fn resolve_process_image(pid: u32) -> Result<String, PickStatus> {
     if let Some(cached) = PATH_CACHE.with(|cache| cache.borrow().get(&pid).cloned()) {
         return Ok(cached);
     }
+    // SAFETY: OpenProcess 返回独立进程查询句柄或 null；查询后立即 CloseHandle，
+    //         不会在关闭后继续使用句柄；GetLastError 在失败路径紧邻读取。
     unsafe {
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
         if handle.is_null() {
@@ -767,7 +832,12 @@ fn resolve_process_image(pid: u32) -> Result<String, PickStatus> {
 }
 
 /// 查询进程完整映像名 (缓冲不足自动扩容, 上限 32K; 旧 QueryFullImageName)。
+///
+/// # Safety
+/// `handle` 必须是有效的 `PROCESS_QUERY_LIMITED_INFORMATION` 进程句柄，且调用期间未关闭。
 unsafe fn query_full_image_name(handle: HANDLE) -> String {
+    // SAFETY: 缓冲容量与传入长度一致；API 成功时最多写入 capacity 个宽字符（含 NUL），
+    //         返回的 size 是实际写入字符数，因此 `buf[..size]` 始终在界内。
     unsafe {
         let mut capacity = 1024usize;
         loop {
@@ -795,6 +865,8 @@ fn resolve_uwp_child(afh_hwnd: HWND, afh_pid: u32) -> Result<(u32, String), Pick
             found: None,
         });
     });
+    // SAFETY: afh_hwnd 来自刚探测到的顶层窗口；回调在同一线程同步执行，期间 UWP_ENUM
+    //         已初始化且不被其他调用借用；EnumChildWindows 不跨线程保留回调。
     unsafe {
         EnumChildWindows(afh_hwnd, Some(enum_child_proc), 0);
     }
@@ -809,7 +881,13 @@ fn resolve_uwp_child(afh_hwnd: HWND, afh_pid: u32) -> Result<(u32, String), Pick
     })
 }
 
+/// `EnumChildWindows` 回调：在 thread_local 上下文中寻找 UWP 子窗口宿主。
+///
+/// # Safety
+/// 只能由本线程的 `EnumChildWindows` 调用；回调执行期间不得重入 `resolve_uwp_child`。
 unsafe extern "system" fn enum_child_proc(child: HWND, _lparam: LPARAM) -> i32 {
+    // SAFETY: child 是系统传入的有效窗口句柄；UWP_ENUM 由外层 resolve_uwp_child 在同一
+    //         线程同步设置，回调内只做 RefCell 借用且无重入；全部返回码符合枚举约定。
     unsafe {
         UWP_ENUM.with(|cell| {
             let mut slot = cell.borrow_mut();
@@ -837,7 +915,12 @@ unsafe extern "system" fn enum_child_proc(child: HWND, _lparam: LPARAM) -> i32 {
 }
 
 /// 窗口标题 (长度前置探测 + 定长缓冲; 空串合法)。
+///
+/// # Safety
+/// `hwnd` 必须是有效窗口句柄；只在调用期间用于读取标题，不保留任何指针。
 unsafe fn window_text(hwnd: HWND) -> String {
+    // SAFETY: len 由 API 给出且夹为非负；缓冲区为 len+1 个 u16；GetWindowTextW 最多
+    //         写入 len+1 个字符，copied 为实际复制字符数，切片不会越界。
     unsafe {
         let len = GetWindowTextLengthW(hwnd).max(0) as usize;
         if len == 0 {
@@ -853,7 +936,12 @@ unsafe fn window_text(hwnd: HWND) -> String {
 }
 
 /// 窗口类名 (定长 256, Win32 类名上限)。
+///
+/// # Safety
+/// `hwnd` 必须是有效窗口句柄；只在调用期间用于读取类名，不保留任何指针。
 unsafe fn window_class(hwnd: HWND) -> String {
+    // SAFETY: 定长缓冲区 256 个 u16 与传入容量一致；GetClassNameW 成功时 copied
+    //         为 1..=255，切片在界内；失败/空类名直接返回空串。
     unsafe {
         let mut buf = [0u16; 256];
         let copied = GetClassNameW(hwnd, buf.as_mut_ptr(), 256);

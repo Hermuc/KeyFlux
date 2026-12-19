@@ -43,12 +43,9 @@
 |---|---|
 | [command-input/README.md](../command-input/README.md) | 命令框：构建、协议接线、渲染分层、部署注意 |
 | [command-input/doc/reference/README.md](../command-input/doc/reference/README.md) | 参考实现收编说明（`EverythingQueryEdit.ahk` 禁改约束） |
-| [config-ui-reactor/README.md](../config-ui-reactor/README.md) | 设置面板：分层、生成端、构建与部署双腿 |
+| [config-ui-reactor/README.md](../config-ui-reactor/README.md) | 设置共享后端/控制器：分层、生成器、构建与闸门 |
 | [tools/parity/README.md](../tools/parity/README.md) | 生成端差分对账闸门：语料、基线、重录方法 |
 | [tools/api-parity/README.md](../tools/api-parity/README.md) | API 逐位对账：23 条路由的基线口径 |
-| [vendor/README.md](../vendor/README.md) | 第三方随包内容「勿改」清单与理由 |
-| [config-ui-reactor/vendor/windows-reactor/readme.md](../config-ui-reactor/vendor/windows-reactor/readme.md) | 上游 fork 的用途与同步方式 |
-| [config-ui-reactor/vendor/windows-reactor/PATCHES.md](../config-ui-reactor/vendor/windows-reactor/PATCHES.md) | 对上游打的全部补丁清单（升级时逐条复查） |
 
 ## 5. 随包分发（镜像）
 
@@ -94,7 +91,6 @@
 | 文档 | 移动后会发生什么 |
 |---|---|
 | `docs/design-ime-guard.md` 之外的 `config-ui-reactor/src/generator/template.rs:456` | 该行注释会被**生成进 `keyflux.ahk`**，改路径 ⇒ 生成物字节变化 ⇒ parity 4/4 基线漂移 |
-| `vendor/**` | `check-vendor` 校验逐文件 hash，改动或移动即红 |
 | `plugins/examples/*/README.md` | 与 `data/plugins/*` 镜像比对；且随安装包分发到用户机器 |
 | `site-assets/config_doc.md` | 被 `i18n.json` / `guide.rs` 按路径读取 |
 | 各模块 `README.md` | 就近维护；多处代码注释以相对路径引用 |

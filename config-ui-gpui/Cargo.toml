@@ -1,0 +1,23 @@
+[package]
+name = "config-ui-gpui"
+version = "1.0.0"
+edition = "2024"
+rust-version = "1.100"
+publish = false
+
+[[bin]]
+name = "keyflux-settings-gpui"
+path = "src/main.rs"
+
+[dependencies]
+gpui-kit = "=1.0.0"
+config-ui-reactor = { path = "../config-ui-reactor", default-features = false }
+kf-log = { path = "../kf-log" }
+
+[lints.rust]
+# UI 层零 unsafe：forbid 在编译期锁死，连 crate 内 allow 也无法绕过。
+unsafe_code = "forbid"
+
+[lints.clippy]
+all = "warn"
+too_many_lines = "warn"

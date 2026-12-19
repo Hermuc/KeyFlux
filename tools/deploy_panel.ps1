@@ -3,9 +3,9 @@
 # Why this exists: the hand-rolled deploy chain (build -> robocopy -> restart)
 # pushed STALE artifacts twice on 2026-10-01 because a failed gate did not stop
 # the chain. This script makes every step a hard gate:
-#   0. probe-marker guard      : no "TEMP-PROBE" left in config-ui-reactor/src
-#   1. gates + release build   : tools/cargo-gates.ps1 -Release (single source)
-#   2. staging                 : robocopy target/release -> bin/ui + rename + fonts
+#   0. probe-marker guard      : no "TEMP-PROBE" left in panel sources
+#   1. gates + release build   : tools/cargo-gates.ps1 -Project config-ui-gpui -Release
+#   2. staging                 : copy GPUI panel exe -> bin/ui + fonts
 #   3. stop running panels     : terminate KeyFlux.Settings.exe (file lock)
 #   4. production sync + hash  : robocopy bin/ui -> <DeployRoot>\bin\ui, sha256 equal
 #   5. relaunch + window check : detached start, top-level window must appear
@@ -32,8 +32,8 @@ function Step($n, $msg) { Write-Host "[deploy-panel $n/6] $msg" }
 
 # ---- 0. probe-marker guard -------------------------------------------------
 Step 0 'probe-marker guard'
-$markers = Get-ChildItem 'config-ui-reactor/src' -Recurse -Filter '*.rs' |
-    Select-String -Pattern 'TEMP-PROBE' -SimpleMatch
+$markers = @(Get-ChildItem 'config-ui-gpui/src','config-ui-reactor/src' -Recurse -Filter '*.rs' -ErrorAction SilentlyContinue |
+    Select-String -Pattern 'TEMP-PROBE' -SimpleMatch)
 if ($markers) {
     $markers | ForEach-Object { Write-Host ("  MARKED: " + $_.Path + ":" + $_.LineNumber) }
     Write-Error '[FAIL] probe markers left in src/. Remove them first.'
@@ -45,27 +45,26 @@ Write-Host '  [OK] no probe markers'
 if ($SkipGates) {
     Step 1 'gates SKIPPED (-SkipGates); building release only'
     & pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 `
-        -Release -NoTest -Version $Version -EnvScript config-ui-reactor/env.ps1
+        -Project config-ui-gpui -Release -NoTest -Version $Version -EnvScript config-ui-reactor/env.ps1
     if ($LASTEXITCODE -ne 0) { Write-Error '[FAIL] release build failed'; exit 1 }
 } else {
-    Step 1 'gates + release build (cargo-gates.ps1 -Release)'
+    Step 1 'gates + release build (cargo-gates.ps1 -Project config-ui-gpui -Release)'
     & pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 `
-        -Release -Version $Version -EnvScript config-ui-reactor/env.ps1
+        -Project config-ui-gpui -Release -Version $Version -EnvScript config-ui-reactor/env.ps1
     if ($LASTEXITCODE -ne 0) { Write-Error '[FAIL] gates/build failed'; exit 1 }
 }
 
 # ---- 2. staging (same recipe as make buildClientReactor) -------------------
-Step 2 'staging target/release -> bin/ui'
-$src = (Resolve-Path 'config-ui-reactor/target/release').Path
+Step 2 'staging GPUI panel -> bin/ui'
+$src = (Resolve-Path 'config-ui-gpui/target/release').Path
 $dst = Join-Path $repo 'bin/ui'
-# Exclude set + robocopy step come from tools/lib/kf-tools.ps1 (single source --
-# it used to be copied verbatim here, in the Makefile and in release.yml).
-$code = Invoke-KfReactorStaging -Source $src -Destination $dst
-if (!(Test-KfRobocopyOk $code)) { Write-Error "[FAIL] robocopy exit $code"; exit 1 }
-Copy-Item "$src/keyflux-settings.exe" "$dst/KeyFlux.Settings.exe" -Force
+# GPUI panel is a single executable plus the bundled MiSans fonts.
+if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }
 New-Item -ItemType Directory -Force -Path "$dst/fonts" | Out-Null
+Copy-Item "$src/keyflux-settings-gpui.exe" "$dst/KeyFlux.Settings.exe" -Force
+(Get-Item "$dst/KeyFlux.Settings.exe").LastWriteTime = Get-Date
 Copy-Item 'config-ui-reactor/resources/fonts/*.ttf' "$dst/fonts/" -Force
-Write-Host '  [OK] staged (exe renamed to KeyFlux.Settings.exe, fonts copied)'
+Write-Host '  [OK] staged (GPUI exe renamed to KeyFlux.Settings.exe, fonts copied)'
 
 # ---- 3. stop running panels ------------------------------------------------
 Step 3 'stop running KeyFlux.Settings.exe'
