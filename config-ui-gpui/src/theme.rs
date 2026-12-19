@@ -24,8 +24,6 @@ pub struct Palette {
     pub line: Hsla,
     pub line_soft: Hsla,
     pub line_strong: Hsla,
-    pub highlight: Hsla,
-    pub edge: Hsla,
     pub card: Hsla,
     pub sidebar: Hsla,
     pub control: Hsla,
@@ -97,8 +95,6 @@ impl Palette {
             line: black_alpha(0.10),
             line_soft: black_alpha(0.05),
             line_strong: black_alpha(0.16),
-            highlight: white_alpha(0.78),
-            edge: black_alpha(0.06),
             card: white_alpha(0.66),
             sidebar: white_alpha(0.40),
             control: white_alpha(0.68),
@@ -158,8 +154,6 @@ impl Palette {
             line: white_alpha(0.16),
             line_soft: white_alpha(0.09),
             line_strong: white_alpha(0.26),
-            highlight: white_alpha(0.18),
-            edge: black_alpha(0.28),
             card: white_alpha(0.10),
             sidebar: white_alpha(0.045),
             control: white_alpha(0.14),
@@ -315,114 +309,6 @@ pub fn danger_pressed_bg() -> Hsla {
     }
 }
 
-/// 浮起控件基础阴影：内侧顶部白色高光 + 内侧底部暗边 + 外侧柔和投影。
-fn raised_shadow_layers() -> Vec<BoxShadow> {
-    let dark = is_dark();
-    vec![
-        BoxShadow {
-            color: if dark {
-                white_alpha(0.24)
-            } else {
-                white_alpha(0.95)
-            },
-            offset: point(px(0.0), px(1.0)),
-            blur_radius: px(0.0),
-            spread_radius: px(0.0),
-            inset: true,
-        },
-        BoxShadow {
-            color: if dark {
-                black_alpha(0.30)
-            } else {
-                black_alpha(0.06)
-            },
-            offset: point(px(0.0), px(-1.0)),
-            blur_radius: px(0.0),
-            spread_radius: px(0.0),
-            inset: true,
-        },
-        BoxShadow {
-            color: if dark {
-                black_alpha(0.26)
-            } else {
-                black_alpha(0.10)
-            },
-            offset: if dark {
-                point(px(0.0), px(2.0))
-            } else {
-                point(px(0.0), px(1.0))
-            },
-            blur_radius: if dark { px(5.0) } else { px(3.0) },
-            spread_radius: px(0.0),
-            inset: false,
-        },
-    ]
-}
-
-/// 浮起控件外层阴影。
-pub fn raised_shadow() -> Vec<BoxShadow> {
-    raised_shadow_layers()
-}
-
-/// 按下态内凹阴影：顶部暗影更重，无外侧投影。
-pub fn pressed_shadow() -> Vec<BoxShadow> {
-    let dark = is_dark();
-    vec![
-        BoxShadow {
-            color: if dark {
-                black_alpha(0.36)
-            } else {
-                black_alpha(0.12)
-            },
-            offset: point(px(0.0), px(1.0)),
-            blur_radius: px(2.0),
-            spread_radius: px(0.0),
-            inset: true,
-        },
-        BoxShadow {
-            color: if dark {
-                white_alpha(0.10)
-            } else {
-                white_alpha(0.45)
-            },
-            offset: point(px(0.0), px(-1.0)),
-            blur_radius: px(0.0),
-            spread_radius: px(0.0),
-            inset: true,
-        },
-    ]
-}
-
-/// 强调/开启态浮起阴影：基础结构 + 强调色外光晕。
-pub fn accent_shadow() -> Vec<BoxShadow> {
-    let mut shadows = raised_shadow_layers();
-    shadows.push(BoxShadow {
-        color: palette()
-            .accent
-            .opacity(if is_dark() { 0.30 } else { 0.24 }),
-        offset: point(px(0.0), px(2.0)),
-        blur_radius: px(6.0),
-        spread_radius: px(0.0),
-        inset: false,
-    });
-    shadows
-}
-
-/// 危险态浮起阴影：基础结构 + 危险色外光晕。
-pub fn danger_shadow() -> Vec<BoxShadow> {
-    let mut shadows = raised_shadow_layers();
-    shadows.push(BoxShadow {
-        color: palette()
-            .danger
-            .opacity(if is_dark() { 0.24 } else { 0.18 }),
-        offset: point(px(0.0), px(2.0)),
-        blur_radius: px(6.0),
-        spread_radius: px(0.0),
-        inset: false,
-    });
-    shadows
-}
-
 /// 开关外层阴影：常态投影，开启时叠加强调色光晕。
 pub fn switch_shadow(checked: bool) -> Vec<BoxShadow> {
     let dark = is_dark();
@@ -447,26 +333,6 @@ pub fn switch_shadow(checked: bool) -> Vec<BoxShadow> {
         });
     }
     shadows
-}
-
-pub fn inset_highlight() -> Vec<BoxShadow> {
-    let p = palette();
-    vec![
-        BoxShadow {
-            color: p.highlight,
-            offset: point(px(0.0), px(1.0)),
-            blur_radius: px(0.0),
-            spread_radius: px(0.0),
-            inset: true,
-        },
-        BoxShadow {
-            color: p.edge,
-            offset: point(px(0.0), px(-1.0)),
-            blur_radius: px(0.0),
-            spread_radius: px(0.0),
-            inset: true,
-        },
-    ]
 }
 
 pub fn dialog_shadow() -> Vec<BoxShadow> {
@@ -570,7 +436,8 @@ fn apply_kit_theme(cx: &mut App) {
         theme.font_size = px(13.0);
         theme.radius = px(8.0);
         theme.radius_lg = px(12.0);
-        theme.shadow = true;
+        // 组件层平面化；开关荧光光晕与弹窗阴影走自绘 shadow。
+        theme.shadow = false;
         theme.focus_ring = true;
 
         // 窗口根背景保持透明，Mica/Acrylic 才能透出到半透明卡片。

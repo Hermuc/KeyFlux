@@ -92,7 +92,6 @@ impl SettingsWindow {
                         .bg(p.accent)
                         .border_color(p.accent)
                         .text_color(p.on_accent)
-                        .shadow(theme::inset_highlight())
                         .cursor_pointer()
                         .hover(|style| {
                             style

@@ -564,7 +564,6 @@ impl SettingsWindow {
                     this.bg(theme::nav_active_bg())
                         .border_1()
                         .border_color(p.nav_active_line)
-                        .shadow(theme::inset_highlight())
                         .font_weight(FontWeight::MEDIUM)
                 })
                 .when(!selected, |this| {

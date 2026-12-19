@@ -405,10 +405,7 @@ impl SettingsWindow {
                 .gap(px(12.0))
                 .w_full()
                 .hover(|style| style.border_color(theme::line_strong()))
-                .when(expanded, |el| {
-                    el.border_color(theme::accent())
-                        .shadow(theme::inset_highlight())
-                })
+                .when(expanded, |el| el.border_color(theme::accent()))
                 .child(body);
             if expanded {
                 let panel = self.plugin_settings_panel(

@@ -15,7 +15,6 @@ pub fn card() -> Div {
         .border_1()
         .border_color(theme::line())
         .rounded(px(12.0))
-        .shadow(theme::inset_highlight())
 }
 
 pub fn card_padded() -> Div {
@@ -153,7 +152,6 @@ fn raised_control_button(button: Button) -> Button {
     control_button(button)
         .border_1()
         .border_color(theme::raised_border())
-        .shadow(theme::raised_shadow())
 }
 
 /// 自定义变体显式接管 hover/active 背景与前景，避免 gpui-kit 默认状态色覆盖浮起玻璃。
@@ -175,13 +173,11 @@ pub fn soft_primary(cx: &App, button: Button) -> Button {
     )))
     .bg(theme::raised_accent_bg())
     .border_color(theme::accent_line())
-    .shadow(theme::accent_shadow())
     .active(|style| {
         style
             .bg(theme::accent_pressed_bg())
             .text_color(theme::ink())
             .border_color(theme::accent_line())
-            .shadow(theme::pressed_shadow())
     })
 }
 
@@ -204,7 +200,6 @@ pub fn secondary_button(id: impl Into<ElementId>, label: impl Into<SharedString>
         style
             .bg(theme::raised_active())
             .border_color(theme::raised_border())
-            .shadow(theme::pressed_shadow())
     })
 }
 
@@ -221,13 +216,11 @@ pub fn danger_button(cx: &App, id: impl Into<ElementId>, label: impl Into<Shared
     )))
     .bg(theme::danger_soft())
     .border_color(theme::danger_line())
-    .shadow(theme::danger_shadow())
     .active(|style| {
         style
             .bg(theme::danger_pressed_bg())
             .text_color(theme::ink())
             .border_color(theme::danger_line())
-            .shadow(theme::pressed_shadow())
     })
 }
 

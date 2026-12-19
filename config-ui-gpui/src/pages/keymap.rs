@@ -81,7 +81,6 @@ pub(crate) fn board_frame() -> Div {
         .bg(theme::card_bg())
         .border_1()
         .border_color(theme::line())
-        .shadow(theme::inset_highlight())
 }
 
 /// 键位页与缩写页共用的右侧备注汇总列。
@@ -322,9 +321,6 @@ impl SettingsWindow {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.dispatch(Message::SelectKey(hotkey.clone()), cx);
                         }));
-                }
-                if state == keymap::CellState::Selected {
-                    keycap = keycap.shadow_xs();
                 }
                 row_el = row_el.child(keycap);
             }

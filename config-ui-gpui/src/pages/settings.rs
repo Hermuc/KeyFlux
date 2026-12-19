@@ -162,7 +162,6 @@ impl SettingsWindow {
             .border_1()
             .border_color(theme::line())
             .rounded(px(12.0))
-            .shadow(theme::inset_highlight())
             .overflow_hidden()
             .child(header);
 
