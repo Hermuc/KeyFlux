@@ -43,7 +43,7 @@ config-ui-reactor/
 │   ├── generator/             生成器（config/plan/actions/behaviors/plugins/font/template/text）
 │   ├── models/                配置、契约、插件与行为模型
 │   ├── server/                内嵌 localhost HTTP 服务、DTO、校验与请求处理器
-│   ├── platform/              Win32 FFI 平台层（elevation/file_dialog/job/keyhook/process/shell/task/window_picker）
+│   ├── platform/              Win32 平台层（委托 kf-win 安全封装；elevation/file_dialog/job/keyhook/process/shell/task/window_picker）
 │   ├── bin/
 │   │   ├── settings.rs        settings.exe：后端 / CLI 入口（DumpPlan、GenerateAHK、GenerateScripts、ChangeVersion）
 │   │   └── build_tools.rs     build-tools.exe：发布运维 CLI
@@ -55,7 +55,7 @@ config-ui-reactor/
 └── Cargo.toml
 ```
 
-`src/platform/` 是 Win32 FFI 封装的唯一落点；`unsafe_code = "deny"` 仅对这 7 个 FFI 模块局部放宽（`unsafe-audit` 基线 53 sites）。
+`src/platform/` 负责会话与流程编排，全部 Win32 FFI 委托 `kf-win`；本 crate 以 `unsafe_code = "forbid"` 锁死零 unsafe（0 sites，全仓基线 19 sites = `kf-win` 18 + `kf-engine` 1）。
 
 ## 边界（不可动）
 

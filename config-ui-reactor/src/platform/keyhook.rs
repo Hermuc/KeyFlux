@@ -1,43 +1,14 @@
 //! 面板内的按键捕获：点一个按钮，然后抓用户按下的那个键（单键或组合键）。
 //!
-//! # 为什么必须自己装钩子
-//!
-//! reactor 没有任何窗口级键盘事件（`ViewContext` 只暴露 color-scheme / window-size；
-//! `KeyDown` 在私有 COM vtable 里拿不到，见 `app/views.rs` 的 `window_accelerators` 文档）。
-//! 现成的 `KeyAccelerators` 只能绑**枚举里写死的那几个键**，无法「捕获用户按下的任意键」。
-//! 所以这里用 `WH_KEYBOARD_LL` 低级键盘钩子 —— 与 `platform/window_picker.rs` 同源做法。
-//!
-//! # 三条硬约束（沿用 window_picker 的铁律）
-//!
-//! 1. **回调严格 O(1)**：只写几个原子量就 `CallNextHookEx`。回调里做任何可能阻塞的事
-//!    （锁、跨进程消息、文件 IO）都会逼近系统的 `LowLevelHooksTimeout`（默认 300ms），
-//!    被系统静默摘钩并拖慢全系统键盘。
-//! 2. **钩子绝不泄漏**：会话结束（成功/超时/出错）统一走同一段清理，RAII 不参与是因为
-//!    钩子必须在本线程卸载，而本函数是阻塞式的一次调用。
-//! 3. **只跑在调用线程**：低级钩子的回调在**安装它的线程**上被调用，所以本模块用
-//!    阻塞式 API（`capture_blocking`），由调用方放进后台线程（`spawn_background`）。
-//!
-//! # 输出格式
-//!
-//! 与 KeyFlux 的 AHK 热键语法对齐：
-//! * 修饰键前缀 `^`（Ctrl）/ `!`（Alt）/ `+`（Shift）/ `#`（Win），顺序固定；
-//! * 键名用 AHK 习惯（`A`-`Z`、`0`-`9`、`F1`-`F24`、`CapsLock`、`RShift`、`Space`、`Tab` …）；
-//! * 单按修饰键（如只按右 Shift）输出 `RShift` 而不是 `+RShift`。
-//!
-//! 这样捕获结果可以直接交给 `Shell::sa_set_hotkey`（它按同一套语法校验冲突）。
-
-#![allow(unsafe_code)]
+//! 低级键盘钩子的 Win32 调用全部由 [`kf_win::api`] 的安全封装完成；本模块只维护
+//! 原子捕获状态与消息泵。三条约束：回调严格 O(1)、钩子 RAII 不泄漏、只在调用线程运行。
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
-};
-use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, DispatchMessageW, HHOOK, KBDLLHOOKSTRUCT, MSG, PM_REMOVE, PeekMessageW,
-    SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP,
-    WM_SYSKEYDOWN, WM_SYSKEYUP,
+use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::{
+    HHOOK, MSG, PM_REMOVE, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 /// 捕获到的键（虚拟键码）。0 = 还没捕获。
@@ -68,67 +39,44 @@ fn record_capture(vk: u16, mods: u32) -> bool {
 
 /// 低级键盘钩子回调。
 ///
-/// 🔴 只做三件事：读 `vkCode`、读修饰键状态、写原子量。绝不加锁、绝不分配。
-///
-/// # 为什么不能在「任何键按下」时立刻提交（2026-12-13 实测踩到）
-///
-/// 第一版在 `WM_KEYDOWN` 就提交，于是按 `Ctrl+Shift+K` 时，**Ctrl 先按下**、
-/// 钩子立刻把结果定成 `LCtrl` —— 用户明明按的是组合键，热键框里却出现 `LCtrl`。
-///
-/// 现在分三种情况：
-///
-/// | 事件 | 处理 |
-/// |---|---|
-/// | 修饰键**按下** | **不提交**（它可能只是组合键的前缀，也可能是单按热键的前半，都要等松开才判定） |
-/// | 普通键**按下** | 提交：这个键 + 此刻按着的修饰键 |
-/// | 修饰键**松开**且期间没按过普通键 | 提交该修饰键本身（`RShift` 这类热键） |
-///
-/// 这样组合键的修饰键总能先按住，而单按修饰键依然可捕获。
-unsafe extern "system" fn keyboard_proc(code: i32, wparam: usize, lparam: isize) -> isize {
+/// 只读 `HookKey` 字段、读修饰键状态、写原子量，然后立即交给 `CallNextHookEx`。
+extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
-        let msg = wparam as u32;
-        // SAFETY: code >= 0 时 Win32 保证 lparam 指向本次回调有效的 KBDLLHOOKSTRUCT；
-        //         只读取 vkCode，不跨回调保存引用。
-        let kb = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-        let vk = kb.vkCode as u16;
-        if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
-            // 修饰键按下时**什么都不做**：它可能只是组合键的前缀，也可能是
-            // 「单按修饰键」热键的前半 —— 两者都要等到松开才能判定，见下面的 KEYUP 分支。
-            // （这里曾经还写一个 LONE_MODIFIER 原子量，但它从未被读取，属死代码。）
-            // 已经捕获后不再覆盖：快速连按两个普通键时保留先按下的键。
-            if !is_modifier_vk(vk) {
-                let _ = record_capture(vk, current_modifiers());
-            }
-        } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
-            // 松开一个修饰键，且期间没有任何普通键被按过 ⇒ 用户就是想把它本身设成热键。
-            if is_modifier_vk(vk) {
-                let _ = record_capture(vk, 0);
+        let msg = wparam.0 as u32;
+        if let Some(kb) = kf_win::api::hook_key(lparam) {
+            let vk = kb.vk_code as u16;
+            if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
+                // 修饰键按下时不提交：可能只是组合键前缀，等松开再判定。
+                if !is_modifier_vk(vk) {
+                    let _ = record_capture(vk, current_modifiers());
+                }
+            } else if msg == WM_KEYUP || msg == WM_SYSKEYUP {
+                // 松开修饰键且期间没有普通键被按过 ⇒ 单按该修饰键本身。
+                if is_modifier_vk(vk) {
+                    let _ = record_capture(vk, 0);
+                }
             }
         }
     }
-    // SAFETY: 原样透传系统传入的参数；hhk 为 null 时 CallNextHookEx 忽略该参数。
-    unsafe { CallNextHookEx(std::ptr::null_mut(), code, wparam, lparam) }
+    kf_win::api::CallNextHookEx(None, code, wparam, lparam)
 }
 
 /// 当前按着的修饰键（位掩码）。
-///
-/// `GetAsyncKeyState` 是轻量 API（不跨进程、不加锁），可以在钩子回调里用。
 fn current_modifiers() -> u32 {
     let mut mods = 0u32;
-    // SAFETY: 无参数、无副作用。
-    unsafe {
-        if GetAsyncKeyState(i32::from(VK_CONTROL)) < 0 {
-            mods |= MOD_CTRL;
-        }
-        if GetAsyncKeyState(i32::from(VK_MENU)) < 0 {
-            mods |= MOD_ALT;
-        }
-        if GetAsyncKeyState(i32::from(VK_SHIFT)) < 0 {
-            mods |= MOD_SHIFT;
-        }
-        if GetAsyncKeyState(i32::from(VK_LWIN)) < 0 || GetAsyncKeyState(i32::from(VK_RWIN)) < 0 {
-            mods |= MOD_WIN;
-        }
+    // VK_CONTROL=0x11, VK_MENU=0x12, VK_SHIFT=0x10, VK_LWIN=0x5B, VK_RWIN=0x5C。
+    let key_down = |vk: i32| kf_win::api::GetAsyncKeyState(vk) < 0;
+    if key_down(0x11) {
+        mods |= MOD_CTRL;
+    }
+    if key_down(0x12) {
+        mods |= MOD_ALT;
+    }
+    if key_down(0x10) {
+        mods |= MOD_SHIFT;
+    }
+    if key_down(0x5B) || key_down(0x5C) {
+        mods |= MOD_WIN;
     }
     mods
 }
@@ -138,32 +86,22 @@ struct HookGuard(HHOOK);
 
 impl Drop for HookGuard {
     fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: self.0 来自成功的 SetWindowsHookExW，且每个守卫只卸载一次。
-            unsafe {
-                let _ = UnhookWindowsHookEx(self.0);
-            }
+        if !self.0.0.is_null() {
+            let _ = kf_win::api::UnhookWindowsHookEx(self.0);
         }
     }
 }
 
 /// 阻塞式捕获一个按键组合。
 ///
-/// * 成功：返回 AHK 风格的热键串（如 `^+a`、`RShift`）；
-/// * 超时 / 装钩子失败：返回 `Err`（调用方转成用户可见提示）。
-///
-/// 🔴 必须在后台线程调用（本函数会装钩子并跑消息泵直到捕获或超时）。
+/// 必须在后台线程调用（本函数会装钩子并跑消息泵直到捕获或超时）。
 pub fn capture_blocking(timeout_ms: u64) -> Result<String, String> {
     CAPTURED_VK.store(0, Ordering::Relaxed);
     CAPTURED_MODS.store(0, Ordering::Relaxed);
     CAPTURED.store(false, Ordering::Release);
 
-    // SAFETY: 标准钩子安装；hmod 传 0 表示「本进程模块」，低级钩子允许。
-    let hook =
-        unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), std::ptr::null_mut(), 0) };
-    if hook.is_null() {
-        return Err("无法安装键盘钩子（可能被安全软件拦截）".to_string());
-    }
+    let hook = kf_win::api::SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), None, 0)
+        .map_err(|_| "无法安装键盘钩子（可能被安全软件拦截）".to_string())?;
     // 从此刻起所有退出路径（含 panic 展开）都由守卫卸载钩子。
     let _guard = HookGuard(hook);
 
@@ -171,15 +109,9 @@ pub fn capture_blocking(timeout_ms: u64) -> Result<String, String> {
     let mut msg = MSG::default();
     let mut result: Option<Result<String, String>> = None;
     while Instant::now() < deadline {
-        // 抽干消息队列：低级钩子的回调要靠它被调用。
-        // SAFETY: msg 是有效局部变量；PM_REMOVE 抽走消息。
-        while unsafe { PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) } != 0 {
-            // SAFETY: msg 来自成功的 PeekMessageW；TranslateMessage/DispatchMessageW
-            //         只在本线程消息泵内消费该合法消息。
-            unsafe {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+        while kf_win::api::PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = kf_win::api::TranslateMessage(&msg);
+            let _ = kf_win::api::DispatchMessageW(&msg);
         }
         if CAPTURED.load(Ordering::Acquire) {
             let vk = CAPTURED_VK.load(Ordering::Relaxed) as u16;
@@ -187,7 +119,6 @@ pub fn capture_blocking(timeout_ms: u64) -> Result<String, String> {
             result = Some(format_chord(vk, mods));
             break;
         }
-        // 10ms 一轮：既不让 CPU 空转，也不至于让用户觉得「按了没反应」。
         std::thread::sleep(Duration::from_millis(10));
     }
     result.unwrap_or_else(|| Err("等待按键超时".to_string()))
@@ -196,8 +127,6 @@ pub fn capture_blocking(timeout_ms: u64) -> Result<String, String> {
 /// 把（虚拟键码, 修饰键位掩码）格式化成 AHK 热键串。
 fn format_chord(vk: u16, mods: u32) -> Result<String, String> {
     let name = vk_to_ahk_name(vk).ok_or_else(|| format!("不支持的按键（VK 0x{vk:02X}）"))?;
-    // 单按修饰键：输出键名本身（`RShift`），不加 `+` 前缀 ——
-    // 否则 `+RShift` 会被解析成「Shift + RShift」，语义不同。
     if is_modifier_vk(vk) {
         return Ok(name.to_string());
     }
@@ -222,18 +151,11 @@ fn format_chord(vk: u16, mods: u32) -> Result<String, String> {
 fn is_modifier_vk(vk: u16) -> bool {
     matches!(
         vk,
-        0x10 | 0x11 | 0x12        // Shift / Ctrl / Alt（通用）
-            | 0xA0 | 0xA1         // LShift / RShift
-            | 0xA2 | 0xA3         // LCtrl / RCtrl
-            | 0xA4 | 0xA5         // LAlt / RAlt
-            | 0x5B | 0x5C // LWin / RWin
+        0x10 | 0x11 | 0x12 | 0xA0 | 0xA1 | 0xA2 | 0xA3 | 0xA4 | 0xA5 | 0x5B | 0x5C
     )
 }
 
 /// 虚拟键码 → AHK 键名。
-///
-/// 只覆盖键盘实际能按到的范围（字母/数字/功能键/常用编辑键/修饰键）。
-/// 未收录的返回 `None` —— 上层提示「不支持的按键」，而不是静默写入一个错串。
 fn vk_to_ahk_name(vk: u16) -> Option<&'static str> {
     Some(match vk {
         0x30..=0x39 => match vk {
@@ -302,7 +224,6 @@ fn vk_to_ahk_name(vk: u16) -> Option<&'static str> {
         0xA5 => "RAlt",
         0x5B => "LWin",
         0x5C => "RWin",
-        // 符号键（US 布局、未按 Shift 时）
         0xBA => ";",
         0xBB => "=",
         0xBC => ",",
@@ -318,7 +239,7 @@ fn vk_to_ahk_name(vk: u16) -> Option<&'static str> {
     })
 }
 
-/// F1..F24 的键名表（`vk_to_ahk_name` 按 0x70 起的偏移查）。
+/// F1..F24 的键名表。
 const F_KEYS: [&str; 24] = [
     "F1", "F2", "F3", "F4", "F5", "F6", "F7", "F8", "F9", "F10", "F11", "F12", "F13", "F14", "F15",
     "F16", "F17", "F18", "F19", "F20", "F21", "F22", "F23", "F24",
@@ -328,7 +249,6 @@ const F_KEYS: [&str; 24] = [
 mod tests {
     use super::*;
 
-    /// 字母键 + 修饰键前缀顺序（AHK 是 `^!+#`）。
     #[test]
     fn combos_are_formatted_in_ahk_order() {
         assert_eq!(format_chord(0x41, 0).unwrap(), "A");
@@ -340,15 +260,12 @@ mod tests {
         );
     }
 
-    /// 单按修饰键输出键名本身，不加前缀。
     #[test]
     fn lone_modifier_is_plain_name() {
         assert_eq!(format_chord(0xA1, MOD_SHIFT).unwrap(), "RShift");
         assert_eq!(format_chord(0x14, 0).unwrap(), "CapsLock");
     }
 
-    /// 组合键里的修饰键必须被识别成修饰键（否则会像 2026-12-13 那次一样，
-    /// 按 Ctrl+Shift+K 却把 Ctrl 当成主键提交）。
     #[test]
     fn modifier_vks_are_recognised() {
         for vk in [
@@ -356,13 +273,11 @@ mod tests {
         ] {
             assert!(is_modifier_vk(vk), "VK 0x{vk:02X} 应被识别为修饰键");
         }
-        // 反例：字母键不能被当成修饰键，否则永远提交不了。
         for vk in [0x4Bu16, 0x41, 0x70, 0x20] {
             assert!(!is_modifier_vk(vk), "VK 0x{vk:02X} 不是修饰键");
         }
     }
 
-    /// 功能键与常用键。
     #[test]
     fn function_and_editing_keys() {
         assert_eq!(format_chord(0x70, 0).unwrap(), "F1");
@@ -371,13 +286,11 @@ mod tests {
         assert_eq!(format_chord(0x09, 0).unwrap(), "Tab");
     }
 
-    /// 未收录的键要报错，不能静默返回空串（否则会写进一个无效热键）。
     #[test]
     fn unknown_vk_is_an_error() {
         assert!(format_chord(0xFE, 0).is_err());
     }
 
-    /// 快速连按两个普通键：第一个结果生效，第二个不得覆盖。
     #[test]
     fn first_captured_key_wins() {
         CAPTURED_VK.store(0, Ordering::Relaxed);
@@ -390,7 +303,6 @@ mod tests {
         assert_eq!(CAPTURED_MODS.load(Ordering::Relaxed), MOD_CTRL);
         assert!(CAPTURED.load(Ordering::Acquire));
 
-        // 复位全局原子量，避免影响同进程其它测试。
         CAPTURED_VK.store(0, Ordering::Relaxed);
         CAPTURED_MODS.store(0, Ordering::Relaxed);
         CAPTURED.store(false, Ordering::Release);

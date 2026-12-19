@@ -1,5 +1,6 @@
 //! 进程 / 线程 / 系统 / COM 初始化的安全封装。
 
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::sync::LazyLock;
 
 use windows::core::{PCSTR, PCWSTR, PWSTR};
@@ -514,4 +515,93 @@ pub fn SetInformationJobObject(
 }
 pub fn AssignProcessToJobObject(hjob: HANDLE, hprocess: HANDLE) -> windows::core::Result<()> {
     (API.assign_process_to_job_object)(hjob, hprocess)
+}
+
+/// `ShellExecuteW` 的高层安全封装：成功发起返回 `true`（异步，不等子进程退出）。
+pub fn shell_execute_checked(
+    operation: Option<&str>,
+    file: &str,
+    parameters: Option<&str>,
+    directory: Option<&str>,
+) -> bool {
+    use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let op = operation.map(crate::strings::wide);
+    let file_w = crate::strings::wide(file);
+    let params_w = parameters.map(crate::strings::wide);
+    let dir_w = directory.map(crate::strings::wide);
+    let pc = |value: &Option<Vec<u16>>| {
+        value
+            .as_ref()
+            .map_or(PCWSTR::null(), |wide| PCWSTR::from_raw(wide.as_ptr()))
+    };
+    let result = ShellExecuteW(
+        None,
+        pc(&op),
+        PCWSTR::from_raw(file_w.as_ptr()),
+        pc(&params_w),
+        pc(&dir_w),
+        SW_SHOWNORMAL,
+    );
+    result.0 as isize > 32
+}
+
+/// 按映像名枚举进程 PID（大小写不敏感）；快照失败返回 `None`。
+pub fn process_pids_by_name(name: &str) -> Option<Vec<u32>> {
+    use windows::Win32::System::Diagnostics::ToolHelp::TH32CS_SNAPPROCESS;
+    let snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
+    let mut entry = PROCESSENTRY32W {
+        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+        ..Default::default()
+    };
+    let mut out = Vec::new();
+    let mut ok = Process32FirstW(snapshot, &mut entry).is_ok();
+    while ok {
+        let end = entry
+            .szExeFile
+            .iter()
+            .position(|&unit| unit == 0)
+            .unwrap_or(entry.szExeFile.len());
+        if String::from_utf16_lossy(&entry.szExeFile[..end]).eq_ignore_ascii_case(name) {
+            out.push(entry.th32ProcessID);
+        }
+        ok = Process32NextW(snapshot, &mut entry).is_ok();
+    }
+    let _ = CloseHandle(snapshot);
+    Some(out)
+}
+
+/// 创建一个 `KILL_ON_JOB_CLOSE | BREAKAWAY_OK` 的 Job Object，句柄由 `OwnedHandle` 托管。
+pub fn new_kill_on_close_job() -> std::io::Result<OwnedHandle> {
+    use windows::Win32::System::JobObjects::{
+        JobObjectExtendedLimitInformation, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+        JOB_OBJECT_LIMIT_BREAKAWAY_OK, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+    };
+    let raw =
+        CreateJobObjectW(None, None).map_err(|error| std::io::Error::other(error.to_string()))?;
+    // SAFETY: raw 是 CreateJobObjectW 刚返回的有效 Job 句柄，由本函数独占；OwnedHandle
+    //         接管所有权并在失败返回或析构时关闭一次。
+    let owned = unsafe { OwnedHandle::from_raw_handle(raw.0 as RawHandle) };
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags =
+        JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_BREAKAWAY_OK;
+    let hjob = HANDLE(owned.as_raw_handle());
+    SetInformationJobObject(
+        hjob,
+        JobObjectExtendedLimitInformation,
+        std::ptr::from_ref(&info).cast(),
+        std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+    )
+    .map_err(|error| std::io::Error::other(error.to_string()))?;
+    Ok(owned)
+}
+
+/// 把子进程加入指定 Job Object。
+pub fn assign_process_to_job_handle(
+    job: &OwnedHandle,
+    child: &std::process::Child,
+) -> std::io::Result<()> {
+    let hjob = HANDLE(job.as_raw_handle());
+    let hprocess = HANDLE(child.as_raw_handle());
+    AssignProcessToJobObject(hjob, hprocess)
+        .map_err(|error| std::io::Error::other(error.to_string()))
 }

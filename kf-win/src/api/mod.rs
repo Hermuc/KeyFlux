@@ -16,6 +16,7 @@
 pub mod audio;
 pub mod clipboard;
 pub mod com;
+pub mod dialog;
 pub mod gdi;
 pub mod hook;
 pub mod input;
@@ -28,6 +29,7 @@ pub mod window;
 pub use audio::*;
 pub use clipboard::*;
 pub use com::*;
+pub use dialog::*;
 pub use gdi::*;
 pub use hook::*;
 pub use input::*;

@@ -1009,12 +1009,13 @@ name = "config-ui-reactor"
 version = "1.0.0"
 dependencies = [
  "kf-log",
+ "kf-win",
  "regex",
  "serde",
  "serde_json",
  "tiny_http",
  "ureq",
- "windows-sys 0.61.2",
+ "windows 0.62.2",
  "zip",
 ]
 
@@ -3788,6 +3789,13 @@ dependencies = [
 [[package]]
 name = "kf-log"
 version = "0.1.0"
+
+[[package]]
+name = "kf-win"
+version = "0.1.0"
+dependencies = [
+ "windows 0.62.2",
+]
 
 [[package]]
 name = "khronos-egl"

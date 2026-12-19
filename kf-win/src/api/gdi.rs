@@ -28,6 +28,12 @@ struct Api {
         fn(Option<windows::Win32::Foundation::HWND>, Option<*const RECT>) -> windows::core::BOOL,
     update_window: fn(windows::Win32::Foundation::HWND) -> windows::core::BOOL,
     set_window_rgn: fn(windows::Win32::Foundation::HWND, Option<HRGN>, bool) -> i32,
+    combine_rgn: fn(
+        Option<HRGN>,
+        Option<HRGN>,
+        Option<HRGN>,
+        windows::Win32::Graphics::Gdi::RGN_COMBINE_MODE,
+    ) -> windows::Win32::Graphics::Gdi::GDI_REGION_TYPE,
     get_stock_object: fn(GET_STOCK_OBJECT_FLAGS) -> HGDIOBJ,
     gdi_flush: fn() -> windows::core::BOOL,
     bit_blt:
@@ -155,13 +161,13 @@ static API: LazyLock<Api> = LazyLock::new(|| unsafe {
         DwmExtendFrameIntoClientArea, DwmIsCompositionEnabled, DwmSetWindowAttribute,
     };
     use windows::Win32::Graphics::Gdi::{
-        AddFontResourceExW, BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC,
-        CreateDIBSection, CreateFontW, CreatePen, CreateRectRgn, CreateRoundRectRgn,
-        CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint, FillRect, FillRgn, GdiFlush,
-        GetDC, GetDIBits, GetPixel, GetStockObject, GetTextExtentPoint32W, IntersectClipRect,
-        InvalidateRect, ReleaseDC, RestoreDC, RoundRect, SaveDC, SelectClipRgn, SelectObject,
-        SetBkColor, SetBkMode, SetTextColor, SetWindowRgn, StretchDIBits, TextOutW, UpdateWindow,
-        ValidateRect,
+        AddFontResourceExW, BeginPaint, BitBlt, CombineRgn, CreateCompatibleBitmap,
+        CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, CreateRectRgn,
+        CreateRoundRectRgn, CreateSolidBrush, DeleteDC, DeleteObject, DrawTextW, EndPaint,
+        FillRect, FillRgn, GdiFlush, GetDC, GetDIBits, GetPixel, GetStockObject,
+        GetTextExtentPoint32W, IntersectClipRect, InvalidateRect, ReleaseDC, RestoreDC, RoundRect,
+        SaveDC, SelectClipRgn, SelectObject, SetBkColor, SetBkMode, SetTextColor, SetWindowRgn,
+        StretchDIBits, TextOutW, UpdateWindow, ValidateRect,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         CharUpperW, DrawIconEx, SetLayeredWindowAttributes, UpdateLayeredWindow,
@@ -175,6 +181,7 @@ static API: LazyLock<Api> = LazyLock::new(|| unsafe {
         validate_rect: |hwnd, rc| ValidateRect(hwnd, rc),
         update_window: |hwnd| UpdateWindow(hwnd),
         set_window_rgn: |hwnd, rgn, redraw| SetWindowRgn(hwnd, rgn, redraw),
+        combine_rgn: |dst, src1, src2, mode| CombineRgn(dst, src1, src2, mode),
         get_stock_object: |i| GetStockObject(i),
         gdi_flush: || GdiFlush(),
         bit_blt: |hdc, x, y, cx, cy, src, x1, y1, rop| BitBlt(hdc, x, y, cx, cy, src, x1, y1, rop),
@@ -299,6 +306,14 @@ pub fn SetWindowRgn(
     bredraw: bool,
 ) -> i32 {
     (API.set_window_rgn)(hwnd, hrgn, bredraw)
+}
+pub fn CombineRgn(
+    hrgndst: Option<HRGN>,
+    hrgnsrc1: Option<HRGN>,
+    hrgnsrc2: Option<HRGN>,
+    imode: windows::Win32::Graphics::Gdi::RGN_COMBINE_MODE,
+) -> windows::Win32::Graphics::Gdi::GDI_REGION_TYPE {
+    (API.combine_rgn)(hrgndst, hrgnsrc1, hrgnsrc2, imode)
 }
 pub fn GetStockObject(i: GET_STOCK_OBJECT_FLAGS) -> HGDIOBJ {
     (API.get_stock_object)(i)

@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::sync::LazyLock;
 
 use windows::core::{BOOL, PCWSTR};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{HMONITOR, MONITORINFO, MONITOR_FROM_FLAGS};
 use windows::Win32::System::DataExchange::COPYDATASTRUCT;
 use windows::Win32::UI::Input::KeyboardAndMouse::TRACKMOUSEEVENT;
@@ -103,6 +103,20 @@ struct Api {
     translate_message: fn(&MSG) -> BOOL,
     dispatch_message_w: fn(&MSG) -> LRESULT,
     post_message_w: fn(Option<HWND>, u32, WPARAM, LPARAM) -> windows::core::Result<()>,
+    post_thread_message_w: fn(u32, u32, WPARAM, LPARAM) -> windows::core::Result<()>,
+    copy_image: fn(
+        HANDLE,
+        windows::Win32::UI::WindowsAndMessaging::GDI_IMAGE_TYPE,
+        i32,
+        i32,
+        windows::Win32::UI::WindowsAndMessaging::IMAGE_FLAGS,
+    ) -> windows::core::Result<HANDLE>,
+    set_system_cursor: fn(
+        HCURSOR,
+        windows::Win32::UI::WindowsAndMessaging::SYSTEM_CURSOR_ID,
+    ) -> windows::core::Result<()>,
+    destroy_cursor: fn(HCURSOR) -> windows::core::Result<()>,
+    get_open_file_name_w: fn(*mut windows::Win32::UI::Controls::Dialogs::OPENFILENAMEW) -> BOOL,
     send_message_w: fn(HWND, u32, Option<WPARAM>, Option<LPARAM>) -> LRESULT,
     send_message_a: fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
     send_message_timeout_w: fn(
@@ -194,6 +208,13 @@ static API: LazyLock<Api> = LazyLock::new(|| unsafe {
         translate_message: |msg| um::TranslateMessage(msg),
         dispatch_message_w: |msg| um::DispatchMessageW(msg),
         post_message_w: |hwnd, msg, wp, lp| um::PostMessageW(hwnd, msg, wp, lp),
+        post_thread_message_w: |tid, msg, wp, lp| um::PostThreadMessageW(tid, msg, wp, lp),
+        copy_image: |h, ty, cx, cy, flags| um::CopyImage(h, ty, cx, cy, flags),
+        set_system_cursor: |hcur, id| um::SetSystemCursor(hcur, id),
+        destroy_cursor: |hcur| um::DestroyCursor(hcur),
+        get_open_file_name_w: |params| {
+            windows::Win32::UI::Controls::Dialogs::GetOpenFileNameW(params)
+        },
         send_message_w: |hwnd, msg, wp, lp| um::SendMessageW(hwnd, msg, wp, lp),
         send_message_a: |hwnd, msg, wp, lp| um::SendMessageA(hwnd, msg, wp, lp),
         send_message_timeout_w: |hwnd, msg, wp, lp, flags, timeout, result| {
@@ -465,6 +486,37 @@ pub fn PostMessageW(
     lparam: LPARAM,
 ) -> windows::core::Result<()> {
     (API.post_message_w)(hwnd, msg, wparam, lparam)
+}
+pub fn PostThreadMessageW(
+    idthread: u32,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> windows::core::Result<()> {
+    (API.post_thread_message_w)(idthread, msg, wparam, lparam)
+}
+pub fn CopyImage(
+    h: HANDLE,
+    r#type: windows::Win32::UI::WindowsAndMessaging::GDI_IMAGE_TYPE,
+    cx: i32,
+    cy: i32,
+    flags: windows::Win32::UI::WindowsAndMessaging::IMAGE_FLAGS,
+) -> windows::core::Result<HANDLE> {
+    (API.copy_image)(h, r#type, cx, cy, flags)
+}
+pub fn SetSystemCursor(
+    hcur: HCURSOR,
+    id: windows::Win32::UI::WindowsAndMessaging::SYSTEM_CURSOR_ID,
+) -> windows::core::Result<()> {
+    (API.set_system_cursor)(hcur, id)
+}
+pub fn DestroyCursor(hcursor: HCURSOR) -> windows::core::Result<()> {
+    (API.destroy_cursor)(hcursor)
+}
+pub(crate) fn get_open_file_name_w(
+    params: *mut windows::Win32::UI::Controls::Dialogs::OPENFILENAMEW,
+) -> BOOL {
+    (API.get_open_file_name_w)(params)
 }
 pub fn SendMessageW(
     hwnd: HWND,

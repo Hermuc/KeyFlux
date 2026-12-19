@@ -1,6 +1,6 @@
 {
   "_metric": "unsafe_sites = unsafe_blocks + unsafe_fn + unsafe_impl + unsafe_extern",
-  "_total_sites": 71,
+  "_total_sites": 19,
   "crates": {
     "kf-core": {
       "blocks": 0,
@@ -24,11 +24,11 @@
       "sites": 0
     },
     "config-ui-reactor": {
-      "blocks": 41,
-      "fn": 6,
+      "blocks": 0,
+      "fn": 0,
       "impl": 0,
-      "extern": 6,
-      "sites": 53
+      "extern": 0,
+      "sites": 0
     },
     "config-ui-gpui": {
       "blocks": 0,
@@ -38,11 +38,11 @@
       "sites": 0
     },
     "kf-win": {
-      "blocks": 16,
+      "blocks": 17,
       "fn": 1,
       "impl": 0,
       "extern": 0,
-      "sites": 17
+      "sites": 18
     },
     "kf-log": {
       "blocks": 0,
