@@ -13,9 +13,9 @@
 //!
 //! * `schtasks /query /tn KeyFlux /xml ONE` 的输出虽声明 `encoding="UTF-16"`，实际字节是
 //!   UTF-8（本机实测）；按 UTF-8 lossy 解码即可。
-//! * 回写走 `schtasks /create /tn KeyFlux /xml <临时文件> /f`：直接以 UTF-8 写 XML 已被
-//!   本机实测接受（声明里的 UTF-16 与实际编码不一致也不影响 `schtasks` 解析）。
-//! * 模板 `templates/KeyFlux-task.xml` 是 UTF-16LE（带 BOM）—— 读取时自动解码。
+//! * 回写走 `schtasks /create /tn KeyFlux /xml <临时文件> /f`：模板与回写均以 UTF-8 写
+//!   XML，本机实测 `schtasks` 可直接接受。
+//! * 模板 `templates/KeyFlux-task.xml` 是 UTF-8（带 BOM）；读取时兼容 UTF-16 BOM（历史格式）。
 //! * 夹具模式（`KEYFLUX_API_PARITY=1`）跳过一切 schtasks 访问，与
 //!   `query_startup_from_task` 的既有口径一致。
 

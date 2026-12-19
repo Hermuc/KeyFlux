@@ -2070,21 +2070,17 @@
         "dq": [
           {
             "windowGroupID": 0,
-            "actionTypeID": 1,
+            "actionTypeID": 8,
             "comment": "对齐代码注释",
-            "target": "bin\\AutoHotkey64.exe",
-            "args": "bin\\AlignComment.ahk",
-            "runInBackground": true
+            "ahkCode": "AlignComment()"
           }
         ],
         "fz": [
           {
             "windowGroupID": 0,
-            "actionTypeID": 1,
+            "actionTypeID": 8,
             "comment": "用剪切板收集文本 (连续复制然后合并粘贴)",
-            "winTitle": "连续复制后 ahk_class AutoHotkeyGUI",
-            "target": "bin\\AutoHotkey64.exe",
-            "args": "bin\\CollectText.ahk"
+            "ahkCode": "CollectText()"
           }
         ],
         "gg": [

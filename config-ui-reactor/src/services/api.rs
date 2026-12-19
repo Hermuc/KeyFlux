@@ -13,7 +13,7 @@
 //!   | GET | `/shortcuts` | `[{"path":"shortcuts\\xx.lnk"}]` |
 //!   | POST | `/server/command/:id` | id=2/3/4，恒 `200 {}` |
 //!   | POST | `/api/selected-action/test` | 模拟测试 |
-//!   | POST | `/api/selected-action/play` | 真实执行（写请求文件，AHK 轮询消费）|
+//!   | POST | `/api/selected-action/play` | 真实执行（写请求文件，kf-engine 轮询消费）|
 //!   | GET/POST/PUT/DELETE | `/api/behaviors[/:id]`、`/api/behaviors/apply` | 行为包 |
 //!   | GET/DELETE | `/api/plugins[/:id]`、POST `/api/plugins/import` | 插件管理 |
 //!   | GET/PUT | `/api/plugins/:id/settings` | 插件声明式设置 |

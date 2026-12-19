@@ -49,7 +49,8 @@
 ## 0. 总原则
 
 1. **数据进配置,代码进插件**:`config.json` 只存纯数据(热键→动作ID→参数);
-   一切代码载荷(自定义函数、AHK 表达式)迁入插件文件(真 `.ahk`,编译期 Include)。
+   一切代码载荷迁入插件(历史形态为 `.ahk` 编译期 Include,已随 AHK 退场删除;
+   现行插件形态见 §4 与 [PLUGIN-ARCHITECTURE.md](./PLUGIN-ARCHITECTURE.md))。
 2. **快路径红线**:按键重映射 / 发送按键 / 鼠标动作只在启动期做原生注册,
    永不进入运行时查表,永不经过事件总线。
 3. **同接口双挂载**:内置能力与第三方插件实现同一组契约;内置为静态挂载
@@ -59,7 +60,7 @@
 
 | # | 约束 | 验证方式 |
 |---|---|---|
-| 1 | 零行为变更 | 基线真源 = 部署目录 `MyKeymap-2.0-beta33\data\config.json`(已同步仓库);阶段 1 生成脚本与基线字节级一致(忽略 `#Include` 行);阶段 2+ 用注册计划 Oracle diff（重构期的人工核对清单已随迁移完成退役，2026-10-30 清理） |
+| 1 | 零行为变更 | 基线真源 = 部署目录 `MyKeymap-2.0-beta33\data\config.json`(历史;现部署树为 `D:\PortableApps\KeyFlux-compiled`);历史阶段 1 生成脚本与基线字节级一致、阶段 2+ 注册计划 Oracle diff 均已随 AHK 退场退役（`tools/oracle.ps1` 已删）。现行验证：`make parity`（Go 冻结逐字节基线）+ `make api-parity`（Go 冻结 API 基线）+ `make check`（含 `kf-core/src/abbrreconcile.rs` 缩写注册表对账） |
 | 2 | 接口先行 | 契约先写入本文档并冻结,再写实现 |
 | 3 | 依赖倒置 | 上层只依赖 Registry/Bus/Provider 抽象;`fileGroupExts` 等表收敛单源 |
 | 4 | 错误隔离 + 阻塞隔离 | L1 插件 try/catch + 日志 + 总线广播;回调 ≤50ms;长任务走 ScriptHost 子进程 |
@@ -68,6 +69,11 @@
 | 7 | 数据/代码分离 | 新功能禁止向 `config.json` 写入 AHK 表达式 |
 
 ## 2. 目录布局(目标态)
+
+> 历史（2026-09 目标态）：本节的 AHK/`bin/lib`、Go `config-server/`、Avalonia `config-ui-avalonia/`
+> 目录与 i18n 契约均已随各自退役删除；现行代码布局见各 crate（`config-ui-reactor/`、
+> `config-ui-gpui/`、`kf-core/`、`kf-engine/`、`command-input/` 等），i18n 文案真源 =
+> `config-ui-reactor/resources/i18n.json`。下面保留演化记录。
 
 ```
 bin/lib/
@@ -114,9 +120,10 @@ scripts/                                    (维护者脚本, 不随发布包出
 └── lanzou_client.py   蓝奏云上传 (make uploadLanZou 调用)
 ```
 
-**i18n.json 契约**：该文件属构建产物, 请勿手改 `bin/ui/Resources/i18n.json` (真源在 `config-ui-avalonia/Resources/i18n.json`)。
+**i18n.json 契约（历史·Avalonia 时代）**：该文件属构建产物, 请勿手改 `bin/ui/Resources/i18n.json` (当时真源在 `config-ui-avalonia/Resources/i18n.json`)。
 缺失/损坏时 UI 降级为回显裸键号 (不崩溃、不损坏 config.json、不影响热键运行时);
-恢复 = 重跑 `make buildClientAvalonia` + `make deploy`。
+当时恢复 = 重跑 `make buildClientAvalonia` + `make deploy`（该目标已随 Avalonia 面板退役删除）。
+现行真源 = `config-ui-reactor/resources/i18n.json`（`include_str!` 编译期内嵌，键数与语义由 cargo test 守护）。
 Makefile 已内置 SHA256 断言: publish 后自动校验产出与源一致, 不一致即 exit 1。
 
 ## 3. 核心接口
@@ -361,7 +368,12 @@ class ConfigProvider {
 
 **已落地(2026-09-18, 声明式设置 + 设置界面写入端, 随首个真实插件 everything_search)**:
 
-写入端在 **Go 后端**, AHK 侧只读 —— 单一写入者, 无跨进程写竞争:
+> 历史·已迁移（2026-10-06 Go 退役 / 2026-12-01 AHK 退场）：现行写入端 = Rust 后端
+> `config-ui-reactor/src/server/handlers_plugins.rs` + `settings_store.rs`；引擎侧只读 =
+> `kf-core/src/pluginconfig.rs`；声明校验 = `config-ui-reactor/src/generator/plugins.rs::validate_manifest_body`。
+> 下表 Go/AHK 落点为当时记录（写入端 Go 后端 / AHK 侧只读）。
+
+写入端当时在 **Go 后端**, AHK 侧只读 —— 单一写入者, 无跨进程写竞争:
 
 | 环节 | 落点 |
 |---|---|
@@ -410,8 +422,11 @@ class ConfigProvider {
   不自动重启, 与方案 CRUD 的「保存即重启」刻意区分, 避免连续增删的重启风暴)。
 - **一期边界**: 仅 builtin entry; script entry (编译期 Include + BehaviorRegistry,
   `BehaviorMain(ctx)` 对齐 §3.2 ActionContext) 与 zip 导入导出为二期, 格式预留。
-- 实现: `internal/behaviors/` (加载/覆盖/校验), `internal/server/behaviors.go` (API),
+- 实现（历史 Go 落点）: `internal/behaviors/` (加载/覆盖/校验), `internal/server/behaviors.go` (API),
   `internal/script/generators` 注入 `BehaviorCatalog` (渲染 + plan 镜像同步展开)。
+  现行 Rust: `config-ui-reactor/src/generator/behaviors.rs`（加载/覆盖/校验）、
+  `config-ui-reactor/src/server/handlers_behaviors.rs`（API）、
+  `config-ui-reactor/src/server/validate.rs`（覆盖校验）。
 
 ### 3.10 CommandInputHooks —— 命令框输入期拦截点(provider 契约)
 
@@ -450,8 +465,8 @@ provider 为实现以下方法的对象(类实例), **全部可选, 缺失即视
 2. provider 抛异常**只记日志并视为未消费**(错误隔离, 与 `PluginManager` 同策略), 不拖垮命令框,
    且**继续询问后续 provider**; 前序 provider 返回 true 则短路。
 
-回归守门人: `tools/command_input_hooks_test.ahk` + `make check-hooks`(已挂入 `make check`)。
-探针逐字 `#Include` 实现真身而非另写桩, 并把工作目录隔离到 `%TEMP%`(被测 `_log` 写相对路径
+回归守门人（历史·已退役）: 原 `tools/command_input_hooks_test.ahk` + `make check-hooks`(原挂入 `make check`)均已随 2026-12-01 AHK 退场删除。现行实现为 Rust:`command-input/`(独立 exe)+ `kf-engine` 输入分发与 `kf-core/src/imeguard.rs` / `imehost.rs`,守护测试为 `kf-core` / `kf-engine` 的 cargo test(`make check` 前置)。
+原探针逐字 `#Include` 实现真身而非另写桩, 并把工作目录隔离到 `%TEMP%`(被测 `_log` 写相对路径
 `logs\command_input_hooks.log`)。旧写法下 13 项红, 新写法下 23 项全绿; 2026-09-19 扩入
 `CommandDisplay` 白名单断言后为 49 项全绿。
 
@@ -543,7 +558,7 @@ class CommandDisplay {
    诊断: `make check-commandinput-patch` (只读, 报告部署树 exe 的 patch 状态)。
    patch 后 exe SHA 恒为 **`2aed3232…5fbe`**, 与原版差异**恰好 62 字节** (`0x1cca0–0x1cd1a`)。
 
-回归守门人: `tools/command_input_hooks_test.ahk` 第 11/12 组(白名单边界 12 项 + 抑制语义 9 项)。
+回归守门人（历史·已退役）: 原 `tools/command_input_hooks_test.ahk` 第 11/12 组(白名单边界 12 项 + 抑制语义 9 项)已随 AHK 退场删除;现行守护见 §3.12 末尾。
 
 ### 3.11.1 命令框字体 (2026-09-20 冻结, 同日数次改定)
 
@@ -905,15 +920,15 @@ SHA256 `e074b78c4e02cd80…b75963f023`, 17,042,900 B, 族名 `JetBrains Maple Mo
 插件据此**自动回落 es-cli 旧通道**, 行为与升级前一致 (新旧 exe 可混布)。
 
 **共享内存镜像** `Local\KeyFlux-CommandInput-Search-v1` (框写引擎读, 单写单读无锁;
-引擎仅在 0x40C 返回非 0 后读, 时序天然同步 —— AHK 线程在 SendMessage 期间不泵消息,
+引擎仅在 0x40C 返回非 0 后读, 时序天然同步 —— 旧 AHK 引擎线程在 SendMessage 期间不泵消息,
 故不能用回发消息携带数据): `[magic 'KFM1' u32][count u32]` + 每条
 `[flags u8 (bit0=目录)][nlen u32][name UTF-8][NUL][plen u32][path UTF-8][NUL]`
-(path = 完整路径; NUL 不计入长度 —— AHK `StrGet` 按指针读时以 NUL 停)。
+(path = 完整路径; NUL 不计入长度 —— 沿用旧 AHK `StrGet` 按 NUL 停的格式口径)。
 容量 256KiB, 超限截断; 引擎侧解析上限 100000 条 (双端同值)。
 
 **协议源文件** (逐字节格式由两端单测锁定): 框侧 `command-input/src/search/bridge.rs` +
-`results.rs::encode_payload`; 引擎侧 `plugins/examples/everything_search/src/EverythingHost.ahk`;
-探针 `tests/open_guard_probe.ahk` 组 15/19。
+`results.rs::encode_payload`; 引擎侧 `kf-engine/src/searchbridge.rs` + `kf-core/src/resultpayload.rs`
+(旧 AHK `EverythingHost.ahk` 与探针已随 AHK 退役删除)。
 
 ### 3.12 ImeInputHost —— 命令框透传模式开关 / 恒可见 hook (2026-09-19 v4.2 冻结, 焦点修复 + 缩写执行恢复)
 
@@ -991,7 +1006,7 @@ class ImeInputHost {                    ; 注册为 CommandInputHooks provider (
    的兜底通道, 必须与历史形态行为一致 (v4 旁路导致缩写失效)。搜索期不误触发的双保险:
    ① 词表 MatchList 是**全串精确**匹配, 检索词 Input 形如 `" se"` (带空格前缀) 永不
    等于 `"se"`; ② 插件消费字符后 DispatchChar 提前 return, Fuzzy 根本不进 (回归守门:
-   check-hooks 第 12 组两条断言)。
+   原 check-hooks 第 12 组两条断言, 历史·已退役)。
 4. **providers 派发在透传模式下保留** —— 插件 OnChar/OnKey 消费路径不受透传影响
    (内置插件均经 OnKey 触发, 无 OnChar 消费者)。v3 的「OnChar/OnKeyDown 顶部整体
    旁路」已废弃: 它会连 everything_search 的空格触发一起杀掉。
@@ -1004,15 +1019,16 @@ class ImeInputHost {                    ; 注册为 CommandInputHooks provider (
    落点: `EnterCapslockAbbr` 在 SHOW 与 MakeCapsHook 之间调用
    `CommandDisplay.ActivateCommandWindow()`, 返回 false ⇒ `SuppressKeycap := false`
    (降级历史形态)。`ActivateCommandWindow` 自身不得触碰 SuppressKeycap (单一职责,
-   check-hooks 第 13 组)。
+   原 check-hooks 第 13 组, 历史·已退役)。
 7. **已知局限 (语义正确, 非缺陷)**: IME 开启且**未按前置键**直接打拼音时, 拼音全串
    (MatchList) 或其任一后缀 (FuzzySuffixFire) 若恰好等于某缩写会触发执行 —— 用户裁决
    接受: 缩写全为英文字母, 中文输入只发生在前置键之后 (那时字符已被插件消费, 不进
    匹配层), 该场景概率极低; everything_search 的空格前置触发与 IME 选字键共用物理
    空格 —— 中文组合期按空格既选字也可能触发插件下拉 (接受, 边缘场景, Esc 可收起)。
-8. **check-ime 判据**: `tools/ime_input_test.ahk` 断言**无 V 时**收不到中文码点 ——
-   该事实仍成立且是本方案的理论基础 (故保留为回归闸门)。「断言变红 ⇒ 模块退役」的
-   旧判据作废: 变红说明 AHK 默认形态已透传 IME, 应改断言而非退役。
+8. **check-ime 判据**（历史·已退役）: 原 `tools/ime_input_test.ahk` 断言**无 V 时**收不到中文码点 ——
+   该事实仍成立且是本方案的理论基础。「断言变红 ⇒ 模块退役」的
+   旧判据作废: 变红说明 AHK 默认形态已透传 IME, 应改断言而非退役。现行对应关系为 Rust
+   `kf-core/src/imeguard.rs` / `imehost.rs` 的状态机与单元测试。
 9. 🔴 **命中的终止字符必须经 `EchoTerminalChar` 强制投递** (2026-09-20 用户实测缺陷)
    —— 命中这一击的字符**不会被原生显示** (会话就在这一击结束), 它是该字符唯一的显示来源;
    而透传模式下 `ShouldEcho` 恒 false ⇒ 若走 `EchoChar` 就等于不投递 ⇒ 用户看到「最后一个
@@ -1027,15 +1043,19 @@ class ImeInputHost {                    ; 注册为 CommandInputHooks provider (
    ⚠ 命中后的执行/隐藏**延后** `CommandInputHooks.FinishDelayMs`(现 30ms ≈ 2 帧) —— 让刚投递的
    字符先被绘制 (投完立刻执行+隐藏会把它吃掉)。首版取 150ms 被用户判为「太慢」, 已下调到
    感知上等同上屏瞬间执行; **勿改回当场执行, 也勿设 0** (≤1 帧有丢字符风险)。
-   回归守门: check-hooks 第 15 组 (终止字符两形态投递 + 与 EchoChar 的对照) 与第 14 组
+   回归守门（历史·已退役）: 原 check-hooks 第 15 组 (终止字符两形态投递 + 与 EchoChar 的对照) 与第 14 组
    (`TakePending` 一次性消费 / `BeginSession` 复位 / 延迟区间)。
 
-回归守门人: `tools/command_input_hooks_test.ahk` (75 项, 含 v4.2 恒跑/消费即停守卫 +
-v4.1 焦点降级语义 + 延后收尾状态 + 终止字符强制投递语义) + `tools/ime_input_test.ahk` +
-`make check-ime` (手动, 需退出 KeyFlux)。
-⚠ 透传端到端 (V → IME 组合 → 上屏 WM_CHAR) 无法在 AHK 探针内完整自动化, 由用户真机验证。
+回归守门人（历史·已退役）: 原 `tools/command_input_hooks_test.ahk` (75 项) + `tools/ime_input_test.ahk` +
+`make check-ime`(均已随 2026-12-01 AHK 退场删除)。现行守护为 `kf-core/src/imeguard.rs` / `imehost.rs` 的单元测试
+(含 `ime_host_then_guard_reproduces_production_registration_order` 等,`make check` 前置)。
+⚠ 透传端到端 (V → IME 组合 → 上屏 WM_CHAR) 无法在探针内完整自动化, 由用户真机验证。
 
 ### 3.13 EngineOnError —— 引擎级未捕获异常兑底 (2026-09-19 冻结)
+
+> 历史·已退役(2026-12-01 AHK 退场):下文的 `CommandInputHooks.ahk` / `type9_keyflux.ahk` /
+> `Functions.ahk` 实现已删除;现行 Rust 引擎的未捕获异常兜底见 `docs/LOGGING.md`
+> (`kf-log` 全局 panic hook)与 `kf-engine` 的线程边界错误处理。
 
 **背景**: 无 OnError 时, 热键/Timer 线程的未捕获异常 = 错误弹窗 + 线程死亡; 若发生在
 命令框会话中 (`StartInputHook` 已 `Suspend(true)` 而永远走不到恢复), **全部热键随线程
@@ -1061,9 +1081,10 @@ v4.1 焦点降级语义 + 延后收尾状态 + 终止字符强制投递语义) +
 
 > 🔴 **2026-10-02 订正**: 本节原样例与实现严重不符(旧文含 `runtime`/`provides` 字段、
 > `entry` 为字符串、`settings` 为对象表、示例 id 用连字符) —— 均系**设计期草稿**, 从未实现。
-> 以下为**实现真源**(`config-server/internal/plugins/plugins.go` 的 `Manifest` + 校验,
-> 与 `config-ui-reactor/src/generator/plugins.rs` 同构; 双端单测守护)。实现先于本订正,
-> 本节自 quick_switch 插件化 (P2-P5) 起即按此运作。
+> 以下为**实现真源**:生成端 = `config-ui-reactor/src/generator/plugins.rs` 的 `Manifest` +
+> `validate_manifest_body`;运行时解析 = `kf-core/src/pluginload.rs`(各自单测守护)。
+> 历史 Go 实现 `config-server/internal/plugins/plugins.go` 已于 2026-10-06 随 Go 后端退役删除。
+> 实现先于本订正,本节自 quick_switch 插件化 (P2-P5) 起即按此运作。
 
 `data/plugins/<id>/plugin.json`(真源 `plugins/examples/`, 部署到 `data/plugins/`):
 
@@ -1115,9 +1136,12 @@ v4.1 焦点降级语义 + 延后收尾状态 + 终止字符强制投递语义) +
   `IcoPathDark`/`IcoPathLight` 同向)。选路唯一实现 = `services::plugin_icon::select`(纯函数, 单测钉住四组合)。
   面板跟随系统深浅色, `config-ui-gpui/src/pages/plugins.rs` 以 `theme::is_dark()` 作为选路实参,
   `iconDark` 随当前主题生效。
-- `entry` 是**对象**: `kind` 当前仅支持 `"script"`(`{file, func}` 必填) —— 加载器对其他
-  kind 产 `[插件错误]` 并跳过。`late`(2026-10-02 P7a, 可选): 晚初始化函数名
-  (`^[A-Za-z_][A-Za-z0-9_]{0,63}$`), 生成端渲染进 `PLUGIN_LATE_INIT` 扩展点为**无参**调用
+- `entry` 是**对象**: `kind` 现行支持 `"builtin"`(随包 Rust 内建, `{file, func}` 必填)、
+  `"exe"`(第三方独立进程, `file` 以 `.exe` 结尾且要求 `runtime="rust"`、`protocol=1`);
+  `"lua"` 仅识别旧清单并在加载期拒绝(Lua 运行时 2026-12-12 移除); `"script"` 为 AHK 时代
+  历史,解析层映射为 `Builtin` 以兼容旧清单(见上方 2026-12-13 补记、`kf-core/src/pluginload.rs`
+  与 `config-ui-reactor/src/generator/plugins.rs`)。`late`(2026-10-02 P7a, 可选): 晚初始化函数名
+  (`^[A-Za-z_][A-Za-z0-9_]{0,63}$`), 历史生成端渲染进 `PLUGIN_LATE_INIT` 扩展点为**无参**调用
   (配置由插件运行时自取, P5 定式); 空省略 = 无晚初始化, 空块零字节。
   消费切换(P7b)后 quick_switch 的晚初始化特判将改走本声明。
 
@@ -1196,7 +1220,7 @@ v4.1 焦点降级语义 + 延后收尾状态 + 终止字符强制投递语义) +
 
   | 层 | 位置 | 做什么 |
   |---|---|---|
-  | 生成端 | `config-ui-reactor/src/generator/plugins.rs` 的 `validate_manifest_body` | 完整结构校验: `id` 词表 / `specVersion == 1` / `name` 非空 / `entry.kind == "script"` / `entry.late` 词表 / `settings` 自洽 / `provides` 自洽 |
+  | 生成端 | `config-ui-reactor/src/generator/plugins.rs` 的 `validate_manifest_body` | 完整结构校验: `id` 词表 / `specVersion == 1` / `name` 非空 / `entry.kind` 经 `EntryKind::parse`（`builtin`/`lua`/`exe`，旧 `script` 兼容映射到 `Builtin`）/ `entry.late` 词表 / `settings` 自洽 / `provides` 自洽 |
   | 运行时 | `kf-core/src/pluginmgr.rs` 的 `register` | 最后一道防线: `id` 非空 / `entry` 存在 / `permissions` 在词表内 |
 
   审计曾建议把 `validate_manifest_body` 下沉到 `kf-core`, 让两端共用一份。
@@ -1247,7 +1271,7 @@ v4.1 焦点降级语义 + 延后收尾状态 + 终止字符强制投递语义) +
   持此权限的插件可执行任意命令 ⇒ 可读写任意文件、可起子进程绕过内存与指令预算。
   **因此 `paths` / `fs` 等白名单在持 `run` 的插件面前不构成隔离**。
   权限系统的真实边界是「是否授予 `run`」，授予即等于声明完全信任。APIBridge 命名空间映射见
-  `bin/lib/plugins/APIBridge.ahk`(`settings -> config.*`)。
+  `kf-core/src/apibridge.rs`(`settings` 权限授予 `config` 命名空间;原 `bin/lib/plugins/APIBridge.ahk` 已删)。
 - `settings` 是**数组**(每项一个 `Setting`), 不是对象表; 类型词表(冻结):
   `char` / `text` / `number` / `file` / `bool`(2026-10-01 P1; 值域严格 `"true"`/`"false"`)。
   每项: `key`(^[A-Za-z][A-Za-z0-9_]{0,31}$, 插件内唯一) / `type` / `label`(必填) /
@@ -1255,15 +1279,16 @@ v4.1 焦点降级语义 + 延后收尾状态 + 终止字符强制投递语义) +
   整数闭区间) / `maxLength`(仅 text, 0=1024) / `multiline`(2026-10-02 P5, 仅 text:
   多行编辑器 + 换行分隔值)。
 - **存储**: 设置值独立存 `data/plugin-settings.json`(扁平字符串 KV, 键 `<pluginId>:<key>`;
-  唯一写入者 = 后端 GET/PUT `/api/plugins/:id/settings`; 引擎侧 `ConfigProvider.ahk`
-  只读同一文件, 契约 §3.8)。空串 = 未设置(回落 `default`)。
+  唯一写入者 = 后端 GET/PUT `/api/plugins/:id/settings`; 引擎侧 `kf-core/src/pluginconfig.rs`
+  只读同一文件, 契约 §3.8;原 `ConfigProvider.ahk` 已随 AHK 退场删除)。空串 = 未设置(回落 `default`)。
 - `provides`(2026-10-02 P7a, 可选): 能力提供块 `{actions: [...]}` —— 声明插件对外提供的
   **一等动作**(出现在主界面动作下拉)。每项: `id`(^[A-Za-z][A-Za-z0-9_]{0,31}$, 插件内唯一;
   全局动作 ID = `<pluginId>.<actionId>`, 与 ActionRegistry 键空间一致) / `label`(必填) /
   `labelEn` / `kind`(词表当前仅 `"plugin"`)。上限 32/插件; 声明空 `actions` 即拒绝。
   **P7b (同日) 消费切换**: 面板动作编辑器类型 9 分区**由目录 `provides.actions[]` 动态聚合**
   (核心零硬编码名单); 生成端 `callMap[9]` 改产出全局薄壳
-  `PluginAction("<pluginId>", "<actionId>")`(bin/lib/plugins/PluginManager.ahk)经动作注册表
+  `PluginAction("<pluginId>", "<actionId>")`(历史 AHK 实现 `bin/lib/plugins/PluginManager.ahk`
+  已随 AHK 退场删除;现行 Rust 对应 `kf-core/src/pluginaction.rs`)经动作注册表
   间接寻址 —— 核心层对具体插件/动作名零知识(机械验收: grep 零命中, 残余仅注释/测试/兼容层)。
 - `bundled`(2026-10-02 P7b, 可选 bool): **随包分发标记** —— 「内置/用户」判定的唯一真源
   (替代 P4 硬编码保留 ID 名单, 名单已删)。随包插件 manifest 携带; **导入 API
@@ -1282,6 +1307,10 @@ v4.1 焦点降级语义 + 延后收尾状态 + 终止字符强制投递语义) +
 
 ## 5. 生成端契约（Go → 2026-10-06 起由 config-ui-reactor 接管）
 
+> 本节为 Go 时代契约演化记录:Go 实现已于 2026-10-06 退役删除,现行生成器在
+> `config-ui-reactor/src/generator/`。Oracle 机制已随 AHK 退场退役(`tools/oracle.ps1` 已删),
+> 现行生成端门禁 = `make parity`(Go 冻结逐字节基线)+ `make check` 的 `abbr_reconcile` 对账。
+
 - 阶段 3 起,`config-server/internal/script/action.go` 的 `actionMap` 拆入
   `generators/` 目录,每个 TypeID 一文件;
   **已完成(阶段 3)**:数据模型在 `model/` 包,9 个 TypeID 渲染函数各一文件,
@@ -1298,33 +1327,40 @@ v4.1 焦点降级语义 + 延后收尾状态 + 终止字符强制投递语义) +
   阶段 3 已修复:`Preprocess` 导出,`GenerateAHK` 对齐运行时路径,
   修复后生成产物与部署运行产物**逐行完全一致**(已验证);
 - 遗留代码载荷(`ahkCode` / `ahk-expression:` / `ahk:` 行 / conditionType 5 表达式)
-  继续由 Go 编译,输出到 `compat/` 消费格式,直至用户迁移为插件。
+  在 Go 时代由 Go 编译输出到 `compat/` 消费格式(历史,Go 已退役);现由 `kf-core/src/expr.rs`
+  与 `config/migrate.rs` 兼容求值,识别出的内置动作映射见 `kf-core/src/actionplan.rs` /
+  `builtincode.rs`。
 
 ## 5.1 settings.exe `--headless` 模式契约(2026-08 冻结; 实现已由 Rust `server::run_headless` 接管)
 
-供 Avalonia 原生设置壳(`config-ui-avalonia/`)以子进程方式拉起后端,与既有模式共存:
+供原生设置壳(历史为 Avalonia,现为 GPUI `config-ui-gpui`)以子进程方式拉起后端,与既有模式共存:
 
 - **启动方式**:`settings.exe --headless`(工作目录约定与既有启动方式一致: 部署根目录, 与无参模式相同);
 - **端口通告**:stdout **首行**输出 `KEYFLUX_PORT=<数字>`(实际监听端口),无任何其他装饰输出;
   GUI 壳逐行读取并匹配 `KEYFLUX_PORT=` 前缀获取端口;
 - **端口回退**:默认尝试 12333,被占用时回退随机可用端口并**如实通告**(通告行永远反映真实监听端口);
 - **行为差异(仅此三项)**:跳过代码雨动画、跳过自动打开浏览器、不打印 "KeyFlux config server is running..." 装饰行;
-- **不变项**:全部 HTTP 路由与响应格式、配置写盘(仍由 Go 后端唯一负责, 写盘格式不变)、
-  无参 / `debug` / CLI 子命令(如 `DumpPlan`/`GenerateAHK`)行为完全不受影响。
+- **不变项**:全部 HTTP 路由与响应格式、配置写盘(现由 Rust 后端 `config-ui-reactor` 唯一负责, 写盘格式不变)、
+  无参 / `debug` / CLI 子命令(如 `DumpPlan`)行为完全不受影响。
 - **进程生命周期**:由 GUI 壳管理(命名 Mutex 单实例、Job Object 强杀兜底),后端自身无感知。
-- 实现:`config-server/cmd/settings/main.go`(模式判定/代码雨跳过) + `config-server/internal/server/server.go`(端口回退与 `KEYFLUX_PORT=` 通告);
-  入口:`bin/lib/core/Functions.ahk` 启动 `bin\ui\KeyFlux.Settings.exe`;
-  构建:`make buildClientAvalonia` → `bin/ui/`(`.gitignore` 忽略)。
+- 实现:`config-ui-reactor/src/bin/settings.rs`(`--headless` 参数分发) +
+  `config-ui-reactor/src/server/mod.rs` 的 `run_headless`(端口回退与 `KEYFLUX_PORT=` 通告);
+  历史 Go 实现 `config-server/cmd/settings/main.go` / `internal/server/server.go` 已随 Go 后端退役删除。
+  入口:设置面板 `bin/ui/KeyFlux.Settings.exe`(命令框 `se`、托盘或直接运行)启动后端;
+  构建:`make buildClientReactor` → `bin/ui/`(`.gitignore` 忽略)。
 - 部署实测(2026-08, beta33):GUI 打开/关闭/进程回收正常, 配置哈希不变。
 
-## 5.2 Go HTTP 层双轨 DTO 边界 (2026-09-03 登记)
+## 5.2 Go HTTP 层双轨 DTO 边界 (2026-09-03 登记; 历史·Go 已退役)
+
+> 历史记录:Go 后端已于 2026-10-06 退役删除;现行 DTO 在 `config-ui-reactor/src/server/dto.rs`,
+> 存储模型在 `config-ui-reactor/src/models/config.rs`。下表保留为契约演化记录。
 
 | 端点 | 序列化路径 | 备注 |
 |---|---|---|
 | `GET /config` | model → `ConfigToDTO` → DTO → gin JSON | DTO 排除 `json:"-"` 计算态字段 |
 | `PUT /config` | gin JSON → DTO → `DTOToConfig` → model → 校验 → 落盘 | 落盘仍走 model, 生成器输入不变 |
 | `POST /api/selected-action/test` | **直接序列化 model** (未经 DTO) | 方案 D 后仅剩模拟测试端点 (旧 action-schemes CRUD 六路由已移除, 存量配置读时一次性迁移为顶层 selectedAction) |
-| `POST /api/selected-action/play` | **直接序列化 model** (未经 DTO) | 彩蛋 (▶ 真实执行): 白名单校验 typeId → 原子写请求文件 `%TEMP%\kf_play_request.json`, 由 AHK 引擎轮询消费 (见 §5.2.1) |
+| `POST /api/selected-action/play` | **直接序列化 model** (未经 DTO) | 彩蛋 (▶ 真实执行): 白名单校验 typeId → 原子写请求文件 `%TEMP%\kf_play_request.json`, 由引擎轮询消费 (历史·AHK 轮询已退役, 现行见 §5.2.1) |
 | `GET /shortcuts` | 内联结构体, 无 model 依赖 | 无需 DTO |
 
 **改 json tag 须同时改两处**: `internal/script/model/types.go` (存储模型) 与 `internal/server/dto.go` (传输 DTO);
@@ -1344,10 +1380,15 @@ Go 侧 `server/dto_test.go` 的 `Test<X>RoundTrip` 锁 PUT→model→GET 往返�
 action-scheme 端点直接在 model 上设置该字段后序列化返回, 未经 DTO 转换;
 移除 model 侧定义需先将 action-scheme 端点 DTO 化, 属后续清理范围。
 
-### 5.2.1 彩蛋通道: `POST /api/selected-action/play` → 请求文件 → AHK 轮询 (2026-09-22 冻结)
+### 5.2.1 彩蛋通道: `POST /api/selected-action/play` → 请求文件 → 引擎轮询 (2026-09-22 冻结)
+
+> 现行实现(2026-12-19 核对):后端路由/处理 = `config-ui-reactor/src/server/handlers_selected_action.rs`
+> (`POST /api/selected-action/play`);引擎轮询 = `kf-engine/src/sampleplay.rs` + `kf-core/src/sampleplay.rs`
+> (每 250ms 消费请求文件)。原 AHK 轮询(`bin/lib/rules/SelectedAction.ahk`)与 Go 端点
+> (`internal/server/selectedaction_play.go`)均已随退役删除;下文文字为历史契约记录。
 
 「选中动作」页聚合卡头部的 ▶ 按钮 (XAML 绑定 `Detail.PlaySampleCommand`, Tooltip 用 i18n `990`)
-改造为**彩蛋**: 用该行类型真实配置的行为, 经本通道让 AHK 引擎**直接执行预设样例** (用户选定
+改造为**彩蛋**: 用该行类型真实配置的行为, 经本通道让引擎**直接执行预设样例** (用户选定
 「走引擎真实执行」这一最忠实方案, 而非前端模拟)。
 
 **数据流 (前端 ▶ → Go 端点 → 请求文件 → AHK 轮询 → `_Execute`)**:
@@ -1379,13 +1420,17 @@ action-scheme 端点直接在 model 上设置该字段后序列化返回, 未经
 
 - **仅白名单 typeId**: 后端 `resolvePlayTypeId` 拒绝一切非白名单值 (空串 / 未知串 / 不存在的 group/type 一律 400),
   引擎端 `PlaySample` 不接收任何来自请求文件之外的参数。
-- **样例硬编码**: 执行内容全程硬编码在 AHK 端, 请求文件只含 `typeId` + `seq`, **不含任何命令/路径参数** ⇒ 无注入面。
-- **执行后删文件**: `WatchPlayRequest` 无论成败都 `FileDelete`, 保证幂等、不残留、不被重复触发; 文件不存在时零开销返回。
+- **样例硬编码**: 执行内容全程硬编码在引擎端(历史为 AHK 端), 请求文件只含 `typeId` + `seq`, **不含任何命令/路径参数** ⇒ 无注入面。
+- **执行后删文件**: `WatchPlayRequest`(历史 AHK)/`kf-engine/src/sampleplay.rs` 无论成败都删除文件, 保证幂等、不残留、不被重复触发; 文件不存在时零开销返回。
 
-**部署提示**: 改 `bin/lib/rules/SelectedAction.ahk` ⇒ 定向 cp 到部署树 `…\KeyFlux-1.0-beta1\bin\lib\rules\SelectedAction.ahk`,
-且引擎需**重载** (托盘 Reload / `Alt+'`) 后彩蛋才生效; 后端改 Go ⇒ `make buildServer` + `settings.exe` 三处同步。
+**部署提示（历史·已退役）**: 原 AHK 时代需改 `bin/lib/rules/SelectedAction.ahk` 并定向 cp 到部署树后重载引擎;
+后端改 Go 需 `make buildServer`(均已删除)。现行改 `config-ui-reactor` 或 `kf-engine` 后跑 `make check` / `make deploy`。
 
-## 5.3 契约测试前置二进制契约 (2026-09-03 冻结)
+## 5.3 契约测试前置二进制契约 (2026-09-03 冻结; 历史·已退役)
+
+> 历史记录:`KeyFlux.Settings.Tests/` 随 WinUI/Avalonia 面板退役删除,`make buildServer` / `make check-cs`
+> 目标已不存在。现行面板/后端契约回归 = `config-ui-reactor` 与 `config-ui-gpui` 的 cargo test
+> (`make check` 前置)+ `make api-parity`。
 
 `KeyFlux.Settings.Tests/Infrastructure/SettingsTestServer.cs` 拉起 headless settings.exe 子进程,
 其前置二进制路径为:

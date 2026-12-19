@@ -10,8 +10,8 @@
 //!
 //! 🔴 BD-05（2026-11-29 审计）补的第三个：引擎产物原先不在检查范围，
 //! 实测出现过「`kf-engine.exe` 比命令框旧 6 分钟、两者不同批」而门禁照绿。
-//! 刻意**不含** `bin/KeyFlux-CommandInput.exe`（入库 ⇒ checkout 会盖 mtime）与
-//! `bin/AutoHotkey64.exe`（vendored，故意很旧）。缺失文件默认 skip；`-Strict` 则视为失败。
+//! 刻意**不含** `bin/KeyFlux-CommandInput.exe`（由 `make command-input` 收编，mtime
+//! 随构建刷新，不在默认集）。缺失文件默认 skip；`-Strict` 则视为失败。
 //!
 //! 退出码：0 = 每个在场产物都比 HEAD 新（或无 HEAD）；1 = 至少一个过期/（strict 下）缺失。
 //!

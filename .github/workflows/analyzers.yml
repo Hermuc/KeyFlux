@@ -15,7 +15,7 @@ name: analyzers
 # 2026-09-30 审计补口 (P1「防流程腐化」):
 #   - reactor-gates 不再内联 cargo 序列, 改为调用 tools/cargo-gates.ps1 (单一真源),
 #     否则「闸门在本地与 CI 各写一份」必然漂移;
-#   - 新增 lint / check-texttypes / api-parity 三个 job —— 这三个 make 目标此前在 CI
+#   - 新增 check-texttypes / api-parity 两个 job（lint 已于 2026-12-19 随 AHK 退场删除）—— 这两个 make 目标此前在 CI
 #     零引用: 其中 api-parity 是唯一同时覆盖「Go 基线漂移」与「Go/Rust 双实现分叉」的闸门,
 #     躺在仓库里没人跑 (Makefile 里也刚补上同名目标)。
 # 2026-10-06 Go 后端退役: parity-gate / api-parity 的 Go 构建腿 (setup-go + go build)
@@ -23,7 +23,7 @@ name: analyzers
 #   "Rust 实现 vs Go 时代冻结基线" 的单实现口径。
 #
 # 注: 本 workflow 假定 runner 自带 GNU make (windows-latest 镜像的 Build Tools 含 make),
-#   lint / check-texttypes / api-parity job 直接复用 Makefile 目标, 避免把配方抄第二份。
+#   check-texttypes / api-parity job 直接复用 Makefile 目标, 避免把配方抄第二份。
 #
 # 2026-12-19 A+ 分拆后补口:
 #   - reactor-gates 新增 vendor/kf-win-ffi (唯一 unsafe 载体, 19 sites 白名单只降不升);
@@ -126,35 +126,9 @@ jobs:
         shell: pwsh
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/unsafe-audit.ps1
 
-  # 标识符冲突静态闸门 = `make lint`。
-  #   AHK 大小写不敏感, 「局部变量遮蔽同名函数」是纯运行时崩溃, /Validate 查不出;
-  #   扫描 bin/lib 下全部 AHK 源, 有 ERROR 即非零退出。
-  lint:
-    runs-on: windows-latest
-    timeout-minutes: 15
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v5
-
-      # make lint 现走独立轻量 crate devtools/（原 tools/lint_ident.py 的 Rust 移植）⇒
-      # 本 job 需自带 Rust 工具链（此前依赖 runner 内置 Python，零 setup）。
-      - name: Setup Rust toolchain (channel = stable)
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache cargo registry & devtools target
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            devtools/target
-          key: devtools-${{ runner.os }}-${{ hashFiles('devtools/Cargo.lock') }}
-
-      - name: make lint
-        run: make lint
-
-  # 内置文本特征三端一致性闸门 = `make check-texttypes`。
-  #   Go 注册表 ⇄ AHK TextFeatureSpecs ⇄ 共享向量 (值/大小写/正则/顺序 + 运行时逐字提取)。
+  # 内置文本特征双端一致性闸门 = `make check-texttypes`。
+  #   面板镜像 services/selected_action.rs::TEXT_TYPES ⇄ 运行时 kf-core/src/textmatch.rs::SPECS
+  #   ⇄ 共享向量 testdata/text_types.json (值/大小写/正则/顺序 + 向量自洽；求值由 kf-core 单测覆盖)。
   check-texttypes:
     runs-on: windows-latest
     timeout-minutes: 20
@@ -162,7 +136,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      # 同 lint：make check-texttypes 现走 devtools crate（原 tools/texttype_conformance.py）。
+      # make check-texttypes 走独立轻量 crate devtools/（原 tools/texttype_conformance.py 的 Rust 移植）。
       - name: Setup Rust toolchain (channel = stable)
         uses: dtolnay/rust-toolchain@stable
 

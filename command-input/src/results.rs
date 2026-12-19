@@ -304,8 +304,9 @@ impl ResultsState {
     }
 }
 
-/// 0x406 载荷编码 (引擎侧 AHK 的 `ResultList.BuildPayload` 是本函数的镜像;
-/// 两端**逐字节**必须一致 —— 单测锁定格式)。
+/// 0x406 载荷编码 (现行引擎侧编码见 `kf-core/src/resultpayload.rs`；旧 AHK 的
+/// `ResultList.BuildPayload` 曾是本函数的镜像，已随 AHK 退役。两端**逐字节**必须一致
+/// —— 单测锁定格式)。
 ///
 /// 布局 (全小端):
 /// ```text
@@ -393,7 +394,7 @@ mod tests {
             .collect()
     }
 
-    /// 载荷往返: 项集/高亮/版式逐字节一致 (AHK 侧镜像的格式锁定)。
+    /// 载荷往返: 项集/高亮/版式逐字节一致 (与引擎侧格式锁定)。
     #[test]
     fn payload_round_trip() {
         let src = vec![

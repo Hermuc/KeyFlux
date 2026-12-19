@@ -90,10 +90,6 @@ impl HandlerHost for WinActionHost {
             Some(dir) => run_with_dir(target, dir),
         }
     }
-
-    fn write_text_file(&mut self, path: &str, content: &str) -> Result<(), String> {
-        std::fs::write(path, content).map_err(|e| format!("写 {path} 失败: {e}"))
-    }
 }
 
 impl ActionHost for WinActionHost {

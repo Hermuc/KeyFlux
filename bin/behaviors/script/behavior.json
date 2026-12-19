@@ -1,10 +1,10 @@
 {
   "id": "script",
-  "name": "AHK 脚本",
-  "nameEn": "Run AHK script",
+  "name": "自定义脚本",
+  "nameEn": "Run custom script",
   "version": "1.0.0",
   "specVersion": 1,
-  "description": "执行一段 AutoHotkey 脚本片段, %selected% 会替换为字符串字面量",
+  "description": "执行一段脚本片段, %selected% 会替换为字符串字面量（当前 Rust 引擎尚未支持该动作）",
   "appliesTo": [
     {
       "type": "textType",

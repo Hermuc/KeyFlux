@@ -31,7 +31,7 @@ pub enum ThemePreference {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiPrefs {
-    /// `true` = 毛玻璃（Acrylic 背板 + 表面稀释，策略见 `crate::platform::glass`）；
+    /// `true` = 毛玻璃（Acrylic 背板 + 表面稀释，GPUI 侧应用见 `config-ui-gpui/src/app.rs` 的 `acrylic` 分支）；
     /// `false` = 系统 Mica + 不透明表面（默认，与改动前一致）。字段名沿用首版
     /// 落盘键 `acrylic`（持久化兼容）。
     pub acrylic: bool,

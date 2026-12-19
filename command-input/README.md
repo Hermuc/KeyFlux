@@ -4,11 +4,11 @@ KeyFlux 命令输入框(窗口类 `MyKeymap_Command_Input`)的 Rust 重写。部
 `KeyFlux-CommandInput.exe` 即为引擎零改动的 drop-in 替换(判据 = 窗口类名 +
 exe 名 + 消息语义 + 标题 `" "`,spec.md:19)。
 
-- 行为规格:`D:\PortableApps\cmdinput-re\spec.md`(R1-R37,24 must)
-- 选定设计:方案 C(模块化优先:`RenderBackend` trait + GDI 首版落地 + DComp 渐进补齐),
-  `D:\PortableApps\cmdinput-re\design-C.md`
-- 皮肤数学移植源:`doc/reference/EverythingQueryEdit.ahk`(2026-10-04 自插件树收编的只读快照,
-  逐字节 = git `840ffe6^` 删除版; 行号引用仍有效, 详见 `doc/reference/README.md`)
+- 行为规格：开发期归档 `D:\PortableApps\cmdinput-re\spec.md`（R1-R37, 24 must；不在本仓库）
+- 选定设计：方案 C（模块化优先：`RenderBackend` trait + GDI 首版落地 + DComp 渐进补齐），
+  归档 `D:\PortableApps\cmdinput-re\design-C.md`
+- 皮肤数学移植源：`command-input/doc/reference/EverythingQueryEdit.txt`（只读快照，不参与构建；
+  内容为 AutoHotkey 语法，行号与 `skin.rs` 的 `:NN` 引用一一对应，详见该目录 README）
 - 日志(2026-12-15 起):部署态写 exe 上级目录的 `logs/command-input.log`(可用 `KF_LOG_DIR` 覆盖目录;
   级别走 `KF_LOG_LEVEL` 或 `<日志目录>/log-level.txt`; 轮转由 kf-log 管理)
 
@@ -21,12 +21,11 @@ exe 名 + 消息语义 + 标题 `" "`,spec.md:19)。
 rustc 的 VS 自动检测在本机失效(见 `config-ui-reactor/env.ps1` 头注),必须先 source 环境:
 
 ```powershell
-# 方式一:一键脚本
-powershell -NoProfile -ExecutionPolicy Bypass -File D:\PortableApps\cmdinput-re\build.ps1
-
-# 方式二:等价手工流程
-. D:\PortableApps\KeyFlux-main\config-ui-reactor\env.ps1
-cargo build --release --manifest-path D:\PortableApps\KeyFlux-main\command-input\Cargo.toml
+# 在仓库根执行
+. .\config-ui-reactor\env.ps1
+cargo build --release --manifest-path command-input\Cargo.toml
+# 或一键构建并收编到 bin\（等价于下面的复制步骤）
+make command-input
 ```
 
 产物:`target\release\keyflux-command-input.exe` → **复制并重命名为
@@ -36,8 +35,8 @@ cargo build --release --manifest-path D:\PortableApps\KeyFlux-main\command-input
 ## 测试
 
 ```powershell
-. D:\PortableApps\KeyFlux-main\config-ui-reactor\env.ps1
-cargo test --manifest-path D:\PortableApps\KeyFlux-main\command-input\Cargo.toml
+. .\config-ui-reactor\env.ps1
+cargo test --manifest-path command-input\Cargo.toml
 ```
 
 纯逻辑模块(config/skin/textbuf/geometry/easing/protocol/sound/results/badge/compose)不建窗口即可全量单测
@@ -57,7 +56,7 @@ src/
   geometry.rs      R11/R13/R28 几何公式(截断取整;125% 闭环)
   easing.rs        R15 Accelerate-Decelerate 0.5/0.5
   protocol.rs      R14-R19/R22 事件分派状态机(AppEvent -> Command)
-  results.rs       结果列表面板模型(Flow 双行 {title,subtitle}) + 0x406 'KFR2' 载荷编解码(纯逻辑; 与 AHK 侧逐字节对齐)
+  results.rs       结果列表面板模型(Flow 双行 {title,subtitle}) + 0x406 'KFR2' 载荷编解码(纯逻辑; 现行引擎侧见 kf-core/src/resultpayload.rs，旧 AHK 镜像已退役)
   badge.rs         搜索徽标(2026-10-04): 字形注册表 + 放大镜 SDF(解析式 AA; 插件只传编号)
   compose.rs       逐像素合成(圆角矩形 SDF/覆盖率 AA/高斯阴影/预乘/徽标叠色) —— 白边与填充各自 alpha
   sound.rs         R24 触发点枚举 + SoundBackend trait

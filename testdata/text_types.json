@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "description": "内置文本特征 (url/path/magnet/bilibili/plain) 的双端一致性向量: Go (config-server/internal/script) 与 AHK (bin/lib/rules/SelectedAction.ahk) 必须给出完全相同的命中集合。expectTypes = 该 content 下**全部**命中特征 (按 types 顺序排列); plain 为兜底特征 —— 其余具名特征全不命中时才命中。",
+  "description": "内置文本特征 (url/path/magnet/bilibili/plain) 的双端一致性向量: 面板镜像 config-ui-reactor/src/services/selected_action.rs::TEXT_TYPES 与运行时 kf-core/src/textmatch.rs::SPECS 必须给出完全相同的命中集合 (历史 Go/AHK 双端已随退役删除)。expectTypes = 该 content 下**全部**命中特征 (按 types 顺序排列); plain 为兜底特征 —— 其余具名特征全不命中时才命中。",
   "types": [
     "url",
     "path",

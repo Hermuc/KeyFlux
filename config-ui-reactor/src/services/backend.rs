@@ -1,4 +1,4 @@
-//! 后端会话：连接 `settings.exe`（Go 后端），并读取端口通告。
+//! 后端会话：连接 `settings.exe`（现行 Rust 后端），并读取端口通告。
 //!
 //! 严格对齐 `config-ui-avalonia/Services/BackendSession.cs`：
 //!

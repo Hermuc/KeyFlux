@@ -1,5 +1,10 @@
 # KeyFlux 内置动作库设计方案
 
+> **历史设计文档（2026-11-28）**：本文是动作库/变量系统的设计草案，「现状盘点 / 未移植 /
+> 待确认」只反映设计当时的状态（AHK 引擎尚在）。AHK 引擎、`bin/lib/**`、`tools/oracle.ps1`
+> 已于 2026-12-01 退场删除；`data/config.json` 现为活配置，`custom_functions.ahk` 已不在仓库。
+> 下文 AHK 源文件引用仅作历史溯源，**现行 Rust 实现位置见 §2.1 与文末「现行实现对照」**。
+>
 > 目标：用 Rust 内置动作库替代 `data/custom_functions.ahk` 的任意脚本能力，
 > 并借鉴 Quicker 的动作组合模型。
 >
@@ -38,18 +43,21 @@
 
 ## 二、现状盘点（实测）
 
-### 2.1 已有的能力
+### 2.1 能力现状（2026-12-19 核对；设计时原列「未移植」已全部落地）
 
-| 能力 | 位置 | 状态 |
+| 能力 | 原 AHK 位置（已删） | 现行 Rust 实现 |
 |---|---|---|
-| 步骤列表 + 窗口守卫 | `kf-core/src/commandresolver.rs` | ✅ 已移植，11 测试 |
-| 动作数据化（9 类） | `kf-core/src/actionplan.rs` | ✅ 已移植 |
-| 选中文本获取 | `bin/lib/context/SelectionContext.ahk` | ❌ **未移植**（56 行） |
-| 选中内容类型匹配 | `bin/lib/rules/SelectedAction/Matching.ahk` | ❌ 未移植（246 行） |
-| 选中动作菜单 | `bin/lib/rules/SelectedAction/Menu.ahk` | ❌ 未移植（283 行） |
-| 占位符替换 `{selected}` | `SelectionContext.ahk:43-55` | ❌ 未移植 |
+| 步骤列表 + 窗口守卫 | — | `kf-core/src/commandresolver.rs` |
+| 动作数据化（9 类） | — | `kf-core/src/actionplan.rs`（TypeID 1–9；TypeID 8 见 `kf-core/src/builtincode.rs`） |
+| 选中文本获取 | `bin/lib/context/SelectionContext.ahk` | `kf-core/src/selection.rs` + `selection_get.rs` + `selection_capture.rs` + `selection_platform.rs`（剪贴板全格式快照 `clipboard.rs` / `clipboard_win.rs`） |
+| 选中内容类型匹配 | `bin/lib/rules/SelectedAction/Matching.ahk` | `kf-core/src/textmatch.rs`（`match_text_type`）+ `textfeature.rs` + `sadispatch.rs` |
+| 选中动作菜单 | `bin/lib/rules/SelectedAction/Menu.ahk` | `kf-core/src/samenu.rs`（纯逻辑）+ `kf-engine/src/selectionhost.rs`（Win32 宿主） |
+| 占位符替换 `{selected}` | `SelectionContext.ahk:43-55` | `kf-core/src/execctx.rs` 的 `ExecContext::expand` |
 
-### 2.2 `SelectionContext.Get()` 的真实实现（19 行，`SelectionContext.ahk:16-35`）
+> 设计当时（2026-11-28）的盘点原文：选中文本获取、类型匹配、菜单与 `{selected}` 替换列为
+> 「❌ 未移植」。2026-12-19 复核已按上表位置全部实现；AHK 源文件均已删除。
+
+### 2.2 `SelectionContext.Get()` 的历史实现（19 行，`SelectionContext.ahk:16-35`，AHK 已删）
 
 ```ahk
 static Get(silent := true) {
@@ -67,7 +75,9 @@ static Get(silent := true) {
 }
 ```
 
-**关键事实**：它靠「发 Ctrl+C + 读剪贴板 + 恢复剪贴板」实现。
+**关键事实**：它靠「发 Ctrl+C + 读剪贴板 + 恢复剪贴板」实现。现行 Rust 移植见
+`kf-core/src/selection_get.rs` / `selection_platform.rs`（剪贴板完整快照与恢复在
+`kf-core/src/clipboard.rs` / `clipboard_win.rs`）。
 
 这意味着移植它需要：
 1. `ClipboardAll` 的等价物 —— 保存**全部**剪贴板格式，不只是文本
@@ -103,7 +113,10 @@ static Get(silent := true) {
 ### L1：内置动作库（把已有的整理好）
 
 **做什么**：把 TypeID 1-9 的 9 类动作整理成一份**带元数据的注册表**，供设置面板
-渲染成可选项，替代现在「用户手写 AHK 函数」的方式。
+渲染成可选项，替代当时「用户手写 AHK 函数」的方式。
+
+> 落地状态：未按本文草案名新建 `kf-core/src/actioncatalog.rs`；现行动作计划与执行在
+> `kf-core/src/actionplan.rs` / `builtincode.rs` / `action.rs` / `executor.rs`（详见 §2.1）。
 
 ```rust
 // kf-core/src/actioncatalog.rs（新增）
@@ -188,10 +201,10 @@ pub fn expand(template: &str, ctx: &ExecContext) -> Result<String, ExpandError>;
 | 转义 | `{{` → `{` | 与 KFR3 载荷的转义思路一致 |
 | 变量作用域 | 单次动作执行内 | 跨动作共享需要持久化，不在本轮 |
 
-**必须先做的前置**：移植 `SelectionContext::Get()`。
+**必须先做的前置**：移植 `SelectionContext::Get()`（现已落地，见 `kf-core/src/selection_get.rs` 等）。
 
 ```rust
-// kf-core/src/selection.rs（已存在 139 行，需扩展）
+// kf-core/src/selection.rs（设计时已存在 139 行；现行选中获取实现见 selection_get.rs）
 
 /// 获取当前选中内容。
 ///
@@ -334,7 +347,10 @@ L2 之后：
 
 ---
 
-## 八、我不确定的地方
+## 八、我不确定的地方（设计当时；下方为历史记录）
+
+> 2026-12-19 核对：AHK 源文件（`Matching.ahk` 等）已随 AHK 退场删除，下表待确认项已由
+> 现行 Rust 实现回答，位置见 §2.1 与 §十。
 
 | # | 项 | 状态 |
 |---|---|---|
@@ -350,6 +366,18 @@ L2 之后：
 - Quicker 官方介绍：https://getquicker.net/
 - Quicker 组合动作开发文档：https://docs.getquicker.net/v2/
 - 异次元软件介绍（模块清单）：https://www.iplaysoft.com/quicker.html
-- 本地代码：`bin/lib/context/SelectionContext.ahk`、`bin/lib/rules/SelectedAction/*.ahk`、
-  `kf-core/src/commandresolver.rs`、`kf-core/src/actionplan.rs`
+- 本地代码（现行）：`kf-core/src/selection.rs`、`selection_get.rs`、`textmatch.rs`、`sadispatch.rs`、
+  `samenu.rs`、`execctx.rs`、`commandresolver.rs`、`actionplan.rs`、`builtincode.rs`；
+  `kf-engine/src/selectionhost.rs`
+- 历史 AHK 代码（已随 2026-12-01 AHK 退场删除）：`bin/lib/context/SelectionContext.ahk`、
+  `bin/lib/rules/SelectedAction/*.ahk`
 - 本地配置：`D:\PortableApps\KeyFlux-compiled\data\config.json`
+
+## 十、现行实现对照（2026-12-19 核对）
+
+- 剪贴板全格式快照/恢复：`kf-core/src/clipboard.rs`、`clipboard_win.rs`
+- 选中文本获取：`kf-core/src/selection.rs`、`selection_get.rs`、`selection_capture.rs`、`selection_platform.rs`
+- 选中内容类型匹配：`kf-core/src/textmatch.rs`、`textfeature.rs`、`sadispatch.rs`、`sahandlers.rs`
+- 选中动作菜单 / 链式等待：`kf-core/src/samenu.rs`（纯逻辑）、`kf-engine/src/selectionhost.rs`（宿主）
+- 占位符展开（`{selected}` / `%selected%`）：`kf-core/src/execctx.rs`
+- 动作计划与执行：`kf-core/src/actionplan.rs`、`builtincode.rs`、`action.rs`、`executor.rs`

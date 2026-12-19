@@ -11,7 +11,7 @@
 | 文档 | 状态 | 一句话 |
 |---|---|---|
 | [CONTRACTS.md](./CONTRACTS.md) | **权威** | 行为契约：§0 总原则、约束 #1–#7、各模块接口与消息族（0x401–0x40C）。改动前先查它有没有被冻结 |
-| [pitfalls.md](./pitfalls.md) | **权威** | 踩过的坑与反直觉行为（AHK v2 语义、GDI 细节、竞态），改相关代码前扫一遍 |
+| [pitfalls.md](./pitfalls.md) | **权威** | 踩过的坑与反直觉行为（现行门禁/部署/robocopy、GDI 细节、竞态，以及已标注退役的 AHK 时代教训），改相关代码前扫一遍 |
 | [AI-DEV-WORKFLOW.md](./AI-DEV-WORKFLOW.md) | **权威** | AI 开发工作流：分层验证、门禁命令、**禁止新增 `unsafe`**（唯一 unsafe 载体 `vendor/kf-win-ffi` 19 sites 白名单，自有 crate 全 `forbid`；`make unsafe-audit` 基线只降不升） |
 | [CHANGELOG.md](./CHANGELOG.md) | 流水 | 逐条变更记录（174KB）。查「某天为什么改了这个」时用关键词搜，不要通读 |
 
@@ -43,7 +43,7 @@
 | 文档 | 覆盖内容 |
 |---|---|
 | [command-input/README.md](../command-input/README.md) | 命令框：构建、协议接线、渲染分层、部署注意 |
-| [command-input/doc/reference/README.md](../command-input/doc/reference/README.md) | 参考实现收编说明（`EverythingQueryEdit.ahk` 禁改约束） |
+| [command-input/doc/reference/README.md](../command-input/doc/reference/README.md) | 参考实现收编说明（`EverythingQueryEdit.txt` 只读移植源快照，禁改行号/行数） |
 | [config-ui-reactor/README.md](../config-ui-reactor/README.md) | 设置共享后端/控制器：分层、生成器、构建与闸门 |
 | [tools/parity/README.md](../tools/parity/README.md) | 生成端差分对账闸门：语料、基线、重录方法 |
 | [tools/api-parity/README.md](../tools/api-parity/README.md) | API 逐位对账：23 条路由的基线口径 |
@@ -91,7 +91,7 @@
 
 | 文档 | 移动后会发生什么 |
 |---|---|
-| `docs/design-ime-guard.md` 之外的 `config-ui-reactor/src/generator/template.rs:456` | 该行注释会被**生成进 `keyflux.ahk`**，改路径 ⇒ 生成物字节变化 ⇒ parity 4/4 基线漂移 |
+| `config-ui-reactor/src/generator/template.rs` | 渲染 `templates/CommandInputSkin.tmpl` ⇒ `bin/CommandInputSkin.txt`，字节口径由 `make parity` 的 `skin` 基线守护（原 `keyflux.ahk` 生成路径已随 AHK 退场删除） |
 | `plugins/examples/*/README.md` | 与 `data/plugins/*` 镜像比对；且随安装包分发到用户机器 |
 | `site-assets/config_doc.md` | 被 `i18n.json` / `guide.rs` 按路径读取 |
 | 各模块 `README.md` | 就近维护；多处代码注释以相对路径引用 |

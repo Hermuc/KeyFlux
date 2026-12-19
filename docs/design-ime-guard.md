@@ -1,6 +1,14 @@
 # 命令框 IME 强制英文锁 (CommandImeGuard) 设计说明
 
-- 状态: 已定案 (v2 布局切换, 2026-09-19 实证后修订)
+- 状态: **历史设计文档**（2026-09-19 AHK 时代 v2 设计）；AHK 实现已随 2026-12-01 退场删除，
+  现行 Rust 实现 = `kf-core/src/imeguard.rs`（`CommandImeGuard`）+ `kf-core/src/imehost.rs`
+  （`ImeInputHost`），由 `kf-engine/src/main.rs` 主循环驱动；搜索模式解锁见
+  `kf-engine/src/main.rs` 的 `ime_guard.unlock_for_search` 调用（`kf-core/src/imeguard.rs:375`）。
+- ⚠️ **与现行实现的差异（以源码为准）**：`kf-core/src/imeguard.rs` 头部明确记录，现行
+  实现并未采用本文 §4/§5 的「布局切换」（`LoadKeyboardLayout` / `PostMessage 0x0050`），
+  而是落地 v4「恢复历史形态」：`suppress_keycap := false` ⇒ hook 不建 `V` ⇒ 吞掉文本键，
+  IME 上下文收不到键，框内只出现引擎投递的英文字符。查阅实现请以 `kf-core/src/imeguard.rs`
+  的模块注释为准。
 - 日期: 2026-09-19
 - 关联 CHANGELOG / CONTRACTS: §3.10 (CommandInputHooks), §3.11 (CommandDisplay),
   §3.12 (ImeInputHost 透传)
@@ -54,8 +62,10 @@
 - 一切 provider `On*` 回调必须 `static`, 类引用用全名 (`ImeInputHost.` 式)。
 - provider 抛异常只记日志并视为未消费, 不拖垮命令框。
 - 透传会话必须显式激活命令框窗口 (`CommandDisplay.ActivateCommandWindow`), 失败降级。
-- 整个命令框输入发生在 `EnterCapslockAbbr()` (bin/lib/actions/builtins/type9_keyflux.ahk),
-  由 `CommandInputHooks.BeginSession()` / `EndSession()` 界定生命周期。
+- 整个命令框输入发生在 `EnterCapslockAbbr()` (历史 AHK: `bin/lib/actions/builtins/type9_keyflux.ahk`, 已删),
+  由 `CommandInputHooks.BeginSession()` / `EndSession()` 界定生命周期（历史 AHK 描述；
+  现行 Rust 引擎在 `kf-engine/src/main.rs` 的会话开始/结束路径调用
+  `imeguard.on_session_begin()` / `end_ime_session`）。
 
 ## 3. 架构定位 (模块化 / 插件无关)
 
@@ -63,6 +73,7 @@
 
 ```
 ┌──────────────────────────── 引擎 (主进程) ────────────────────────────┐
+│  历史 AHK 架构图（AHK 文件已删；现行 Rust 对应见顶部说明）             │
 │  CommandInputHooks (provider 分发, bin/lib/core/CommandInputHooks.ahk) │
 │     ├── ImeInputHost      : 透传开关 (SuppressKeycap, v4 既有)          │
 │     └── CommandImeGuard   : 【新增】IME 强制英文锁 (本设计)              │
@@ -83,11 +94,18 @@
   (命令框锁英文、退出恢复)。
 - **插件侧零引擎改动**: 插件只需在某一行调用 `UnlockForSearch()`, 插件缺失时该调用
   不存在, 对 `CommandImeGuard` 本体零影响。
-- **新文件**: `bin/lib/core/CommandImeGuard.ahk` (全 static, 自包含, 不新增全局碰撞)。
-- **挂载点**: `templates/keyflux.tmpl` 在 `CommandInputHooks.Register(ImeInputHost)`
+- **新文件（历史 AHK，已删）**: `bin/lib/core/CommandImeGuard.ahk` (全 static, 自包含, 不新增全局碰撞)。
+  现行 Rust 实现: `kf-core/src/imeguard.rs`。
+- **挂载点（历史 AHK，已删）**: `templates/keyflux.tmpl` 在 `CommandInputHooks.Register(ImeInputHost)`
   同区新增一行 `CommandInputHooks.Register(CommandImeGuard)`。
+  现行 Rust 挂载: `kf-engine/src/main.rs` 先建 `kf_core::imehost::ImeInputHost` 再建
+  `kf_core::imeguard::CommandImeGuard`（顺序由 `imeguard.rs` 单测
+  `ime_host_then_guard_reproduces_production_registration_order` 守护）。
 
-## 4. 具体行为时序 (v2 布局切换)
+## 4. 具体行为时序 (v2 布局切换 —— 历史设计，现行实现为 v4 恢复历史形态)
+
+> 下表描述 AHK 时代的 v2 设计（原 `CommandImeGuard.ahk` 实现）；现行 Rust 行为请以
+> `kf-core/src/imeguard.rs` 源码注释与测试为准（顶层已说明差异）。
 
 | 阶段 | 动作 | 落点 |
 |---|---|---|
@@ -97,7 +115,7 @@
 | 搜索模式 | 命令框线程布局中文 → 可拼音输入中文检索词 | `CommandImeGuard` |
 | 会话结束 (Esc/回车/匹配) | `OnSessionEnd`: 复位状态 (不做恢复——布局随命令框窗口线程, 隐藏即失效, 无泄漏) | `EndSession` 触发 |
 
-## 5. 技术要点 (v2)
+## 5. 技术要点 (v2 —— 历史设计，未在现行 Rust 实现落地)
 
 - 布局来源: `user32\LoadKeyboardLayout("00000409")` 动态加载英文布局 (无需语言预装), 返回
   稳定 HKL 句柄, 一次性持有; 中文同理 `"00000804"`。
@@ -116,13 +134,16 @@
 - TSF 主线程 DllCall (挂死/抛异常, 见 CONTRACTS §3.12)。
 - ~~拦截 Shift (v1)~~: 只防会话中途切换, 不解决「聚焦命令框即变中文」的根因, 已废弃为 v2 替换。
 
-## 7. 实现清单
+## 7. 实现清单（历史 AHK 落点，已删除；现行 Rust 对照见下）
 
-1. `bin/lib/core/CommandImeGuard.ahk` (全 static provider, 布局切换状态机)。
-2. `templates/keyflux.tmpl` 注册 `CommandImeGuard` (与 ImeInputHost 并排)。
-3. `plugins/examples/everything_search/src/EverythingSession.ahk` 触发键命中处调
-   `CommandImeGuard.UnlockForSearch()` (极薄, 插件可增删)。
-4. 同步 CHANGELOG / CONTRACTS 补一条新节。
+1. ~~`bin/lib/core/CommandImeGuard.ahk`~~ (历史 AHK，已删) → 现行 `kf-core/src/imeguard.rs`。
+2. ~~`templates/keyflux.tmpl`~~ (随 AHK 退场删除) → 现行挂载在 `kf-engine/src/main.rs`
+   （`ImeInputHost` + `CommandImeGuard` 注册顺序）。
+3. ~~`plugins/examples/everything_search/src/EverythingSession.ahk`~~ (已删；现行插件为
+   Rust builtin `plugins/examples/everything_search/plugin.json` 的 `entry.kind="builtin"`，
+   搜索模式解锁由 `kf-engine` 主循环调用 `ime_guard.unlock_for_search`（见
+   `kf-engine/src/main.rs` 与 `kf-engine/src/esearchcmd.rs`））。
+4. CHANGELOG / CONTRACTS 已记录（§3.12）。
 
 ## 8. 验收标准
 
@@ -131,3 +152,7 @@
 - [ ] 按空格进入搜索模式后: 可切中文 (如打中文检索词)。
 - [ ] 退出命令框 (Esc/回车): 不影响后续窗口输入 (布局随命令框窗口线程)。
 - [ ] 停用/移除 everything_search 插件: `CommandImeGuard` 仍工作, 无报错。
+
+> 现行验收（2026-12-19）：`kf-core/src/imeguard.rs` 与 `kf-core/src/imehost.rs` 的单元测试
+> 随 `make check` 的 `check-engine` 运行；原 AHK 探针（`tools/ime_input_test.ahk` /
+> `make check-ime`）已随 AHK 退场删除。

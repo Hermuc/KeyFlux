@@ -2,11 +2,9 @@ name: release
 
 # 打 tag (v*) 才构建并发布正式 Release; workflow_dispatch 用于手动验证构建 (可跳过发布)。
 # 产物: KeyFlux-<version>.7z (自包含, 解压即用)。
-# 注意: Oracle 对账脚本 (tools/oracle.ps1) 不在 CI 运行 —— 它需要 AutoHotkey 运行时 +
-#       一棵**活着的部署树** (被校验的实例不该在被覆盖时持有文件锁), 这两样 CI 都没有;
-#       生成契约由 golden 快照测试 + /Validate 覆盖。
-#       (2026-09-30: 该脚本内的本机硬编码路径已改为参数/环境变量, 默认值等价 —— 但它仍
-#        不属于 CI, 上 CI 需要先解决上面两条, 属独立议题。)
+# 历史说明: tools/oracle.ps1（依赖 AutoHotkey 运行时与活部署树）与 /Validate 已随 AHK
+#   退场删除（2026-12-01）；现行生成/接口/注册表契约由 make check 的 Rust 对账
+#   （abbr_reconcile / check-texttypes / parity / api-parity）覆盖。
 
 on:
   push:

@@ -65,7 +65,7 @@ pub struct LegacyAction {
     /// 窗口组 ID（实测全为 0 = 不使用窗口组）
     #[serde(default, rename = "windowGroupID")]
     pub window_group_id: i32,
-    /// 动作类型 1..=9，见 `config-ui-reactor/src/generator/actions.rs`
+    /// 动作类型 1..=9，见旧 AHK 生成器（actions.rs，已删）与 `kf-core/src/actionplan.rs`
     #[serde(default, rename = "actionTypeID")]
     pub action_type_id: i64,
     /// 动作子类型（TypeID 4 的鼠标方向、TypeID 2 的系统动作等）
@@ -93,7 +93,7 @@ pub struct LegacyAction {
     ///
     /// # 🔴 这个字段曾经缺失（2026-11-29 审计 T5-04）
     ///
-    /// 生成端 `model.rs:110` 与 `actions.rs:262-266` 用它二选一：
+    /// 旧 AHK 生成器的 `model.rs` 与 `actions.rs` 用它二选一（均已删）：
     ///
     /// ```text
     /// let func = if action.remap_in_hot_if { "RemapInHotIf" } else { "RemapKey" };
@@ -116,7 +116,7 @@ pub struct LegacyAction {
     ///
     /// # 🔴 这个字段曾经缺失（2026-11-29 审计 T9-01）
     ///
-    /// 生成端 `model.rs:90-91` 与 `actions.rs:407-417` 明确以它为**首选**判据：
+    /// 旧 AHK 生成器明确以它为**首选**判据（生成器已删）：
     /// 非空时渲染成 `PluginAction("<pluginId>", "<actionId>")`，`valueID` 只是
     /// 「这是插件动作」的旧式标记。
     ///

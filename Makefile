@@ -1,5 +1,4 @@
 version = 1.0-beta1
-ahkVersion = 2.0.19
 folder = KeyFlux-$(version)
 zip = $(folder).7z
 
@@ -18,8 +17,8 @@ else
 $(error make requires a POSIX sh on PATH (got cmd): run make from Git Bash, or add Git usr\bin to PATH -- see the comment above)
 endif
 
-# sync-templates: 模板资产 → bin/templates (运行时引擎读: Launcher.ahk 的
-# NeedsRegenerate 判定 + MiscTools.ahk 的计划任务模板)。模板真源 = 仓库根 templates/
+# sync-templates: 模板资产 → bin/templates (命令框皮肤模板 CommandInputSkin.tmpl +
+# 计划任务 XML 模板 KeyFlux-task.xml 的运行时真源)。模板真源 = 仓库根 templates/
 # (2026-10-06 自 config-server/templates 迁出, Go 后端同日退役)。
 # settings.exe 本体由 cargo 直接产出 (config-ui-reactor, bin 目标 settings),
 # 版本注入走 KEYFLUX_VERSION 环境变量 (见 tools/cargo-gates.ps1 -Version)。
@@ -131,7 +130,6 @@ createRelease:
 # 此处直接 cargo run（本目标是维护者发布路径、非常态 CI 闸门，reactor crate 此时已构建）。
 # lanzou_client.py 保留：依赖第三方 lanzou-api + 蓝奏云上传协议，非纯逻辑、不可离线验证。
 uploadLanZou:
-	pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path config-ui-reactor/Cargo.toml --bin build-tools -- checkForAHKUpdate $(ahkVersion)'
 	python scripts/lanzou_client.py $(zip) 2> share_link.json
 	pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path config-ui-reactor/Cargo.toml --bin build-tools -- updateShareLink $(version)'
 	rm -f share_link.json
@@ -163,9 +161,9 @@ DEPLOY_DIR := $(OUT_DIR)
 CHECK_CONFIG := $(DEPLOY_DIR)/data/config.json
 
 # check-deploy-tree: 「部署树已就绪」守卫。
-#   由来 (2026-09-30): check 直接读 $(CHECK_CONFIG) 生成 + /Validate, 但此前没有任何前置
-#   断言 —— 全新环境(make out 到临时 OUT_DIR、或 OUT_DIR 写错)会先跑完 sync-templates/lint/
-#   check-texttypes 才在 GenerateAHK 处报一句含糊的失败, 分不清是「部署树没
+#   由来 (2026-09-30): check 直接读 $(CHECK_CONFIG) 跑生成端门禁, 但此前没有任何前置
+#   断言 —— 全新环境(make out 到临时 OUT_DIR、或 OUT_DIR 写错)会先跑完 sync-templates/
+#   check-texttypes 才在生成器处报一句含糊的失败, 分不清是「部署树没
 #   就绪」还是「生成器坏了」。本目标把「缺什么、怎么补」提前说清楚。
 #   必须声明为 order-only (|) 前置: 它只做存在性断言、不产出任何文件, 不能参与时间戳比较。
 # ⚠️ 本目标的 recipe(含后面 api-parity)刻意只输出 ASCII: 本机 make 是 Windows 原生版, 它把
@@ -180,7 +178,7 @@ check-deploy-tree:
 #   断言 bin/settings.exe 与 bin/ui/KeyFlux.Settings.exe 的 mtime **晚于 HEAD** —— 二进制
 #   「被调包 / 没重建」时, check 会在**旧生成器**上假绿、release 会带**旧面板**; 本门禁把这种
 #   静默陈旧变成红灯。单一真源 = devtools check-freshness (原 tools/check-freshness.ps1, 2026-10-08 移植为 Rust; 默认只查 .gitignore 的构建产物;
-#   已入库的 KeyFlux-CommandInput.exe 与 vendor 的 AutoHotkey64.exe 刻意排除 —— 见脚本头「SCOPE」)。
+#   bin/KeyFlux-CommandInput.exe 由 make command-input 收编、不在默认集 —— 见脚本头「SCOPE」)。
 #   注: 正因如此 deploy 目标已改为「先 build 再 check」(否则本门禁会在 deploy 会自行重建的情况下
 #   先一步拦下), 详见 deploy 目标注释。
 check-freshness:
@@ -193,15 +191,11 @@ check-freshness:
 check-deps:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- check-deps'
 
-# lint: 标识符冲突静态闸门 (AHK 大小写不敏感, /Validate 查不出「局部变量遮蔽同名函数」类
-# 运行时崩溃; 详见阶段 0 §7.3)。扫描 bin/lib 下全部 AHK 源文件, 有 ERROR 即非零退出。
-# (原 tools/lint_ident.py 已移植为独立轻量 crate devtools/; env.ps1 仅本机需要 —— 钉的是本机
-#  MSVC 路径, CI 上 cargo 已在 PATH 故跳过, 见 analyzers.yml 的「刻意不传 -EnvScript」同理)
-# check-texttypes: 内置文本特征**三端一致性**闸门 (Rust 镜像 services/selected_action.rs
-# ::TEXT_TYPES ⇄ AHK TextFeatureSpecs ⇄ 共享向量 testdata/text_types.json)。
+# check-texttypes: 内置文本特征**双端一致性**闸门 (面板镜像 services/selected_action.rs
+# ::TEXT_TYPES ⇄ 运行时 kf-core/src/textmatch.rs::SPECS ⇄ 共享向量 testdata/text_types.json)。
 # 两层: ① 静态对账 (值/大小写开关/正则/顺序逐项比对, 兜底项唯一且居末);
-#       ② 运行时对账 (从 AHK 源逐字提取函数体跑向量全部用例 —— 2026-09-17 之前
-#          SelectedAction.ahk 声称由 match_ops.json 守护, 但该向量只有 Go 侧消费, 属无强制契约)。
+#       ② 向量自洽 (expectTypes 只引用已知特征、plain 不并列；命中求值由 kf-core 单测覆盖)。
+# env.ps1 仅本机需要 —— 钉的是本机 MSVC 路径, CI 上 cargo 已在 PATH 故跳过。
 check-texttypes:
 	pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- texttype-conformance'
 
@@ -246,17 +240,9 @@ deploy-panel:
 
 .PHONY: deploy-panel
 
-# check: 一键回归 = 标识符 lint + 文本特征一致性 + 命令框拦截点契约 + Go 单测 + 重新生成产物 + AHK 语法校验 + Oracle 运行时对账
-# (MSYS_NO_PATHCONV: 防止 Git Bash 把 /ErrorStdOut /Validate 等开关误转换为路径)
-# 2026-09-17 修「生成产物落点」缺陷 (原配方只要部署配置启用了插件就**必然**失败, 实测阻断 make deploy):
-#   生成器给插件入口发的是**相对输出文件所在目录**的 `#Include ../data/plugins/<id>/<file>`
-#   (generators/plugins.go renderPluginBlocks, 硬编码 ../data/plugins); 这套相对关系只在
-#   部署树成立 (bin/ 与 data/ 同级), 而仓库根根本没有 data/plugins ⇒ 产物写回 ./bin/KeyFlux.ahk
-#   后 /Validate 必然报 (26): #Include file "../data/plugins/sample_greeter/main.ahk" cannot be opened。
-#   修法: 主生成落点改为**部署树** bin/KeyFlux.ahk (相对关系正确, 且校验覆盖真实的插件注入路径),
-#         /Validate 校验这一份; 再复制一份回仓库 bin/ 供 oracle.ps1 用 (它硬编码读 $repo\bin\KeyFlux.ahk)。
-#   注: 生成幂等 (同一 config ⇒ 同一字节, 已用 SHA256 验证), 不改变运行时行为;
-#       唯一新增约束是校验期间实例不应正持锁写入同一文件 (deploy 流程本就要求先关窗)。
+# check: 一键回归 = 暂存产物新鲜度 + 文本特征一致性 + 插件镜像 + 各 crate fmt/clippy/test +
+#   缩写注册表对账 (AHK 引擎退场后，原 oracle 的 AHK 运行时注册表校验已由 abbr_reconcile
+#   经与引擎同一代码路径替代)。
 check: sync-templates check-freshness check-texttypes check-plugins-mirror check-kf-log check-kf-win-ffi check-kf-win check-command-input check-engine check-plugins-rust sync-plugins | check-deploy-tree $(OUT_DIR)
 	@mkdir -p "$(DEPLOY_DIR)/bin"
 	# 缩写注册表对账（替代 tools/oracle.ps1 的核心验证）。
@@ -277,14 +263,14 @@ check: sync-templates check-freshness check-texttypes check-plugins-mirror check
 
 # parity: 生成端差分对账闸门 (P0, 见 docs/plan-rust-migration.md)。
 #   用当前 bin/settings.exe 复现 tools/parity/reference 的逐字节基线 —— 守护「基准不漂移」；
-#   Rust 生成器接入后, 同一脚本即为 Go vs Rust 的等价性闸门 (迁移的切换许可证)。
+#   基线录制自已退役的 Go 后端（冻结契约），当前 Rust 实现逐字节复现基线。
 #   -Capture 仅在**有意的**生成规则变更后重新录制 reference。
 parity:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/parity/run_parity.ps1
 
 # api-parity: API 级差分对账闸门 (P0, 见 tools/api-parity/README.md)。
-#   对 bin/settings.exe (Rust) 复现 tools/api-parity/reference 基线 (2026-09-30 自 Go 版
-#   settings.exe 冻结录制 —— Go 后端已于 2026-10-06 退役, 基线即契约快照)。
+#   对 bin/settings.exe (Rust) 复现 tools/api-parity/reference 基线 (最初由 Go 版录制；
+#   2026-12-19 清理后 GET /config 与 GET /api/behaviors 两步已由 Rust 重录，其余 21 条仍来自 Go)。
 #   脚本末行 "API-PARITY: 23/23 PASS [CHECK]" (exit 0); FAIL (exit 1) = 端点行为漂移。
 #   ⚠️ bin/settings.exe 必须带 KEYFLUX_VERSION 构建 (option_env! 注入), 否则 GET /config 的
 #      keyfluxVersion 字段与基线不同字节 ⇒ step 2 报 MISMATCH。构建口径: KEYFLUX_VERSION=$(version)
@@ -342,7 +328,7 @@ check-command-input:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project command-input -EnvScript config-ui-reactor/env.ps1
 
 # sync-plugins: 把官方示例插件放到部署树 data/plugins。
-#   由来 (2026-09-18): 生成端只扫 `<config.json 同级>/plugins` (generators/plugins.go),
+# 由来 (2026-09-18): 生成端只扫 `<config.json 同级>/plugins` (config-ui-reactor/src/generator/plugins.rs),
 #   而 check 用**部署树**的 config.json 生成 + /Validate, 所以插件必须先落到
 #   $(OUT_DIR)/data/plugins 才在真实的插件注入路径上被校验到 —— 否则 check 会
 #   在「插件未部署」的空目录上假绿, 插件自身的语法错误要等运行时才炸。
@@ -393,7 +379,8 @@ sync-out: sync-plugins | check-deploy-tree $(OUT_DIR)
 	# 文件模式必须加引号: 否则在 make 工作目录(仓库根)被 shell 展开, *.exe 会变成根目录下的 KeyFlux.exe,
 	# 导致 bin/settings.exe 等永远同步不到部署目录 (历史遗留缺陷)
 	# 同步白名单: 只复制源码树里真实存在的产物类型。**不**含 *.ahk ——
-	# 仓库已无 AutoHotkey 源码，产物由 settings.exe GenerateAHK 直接在部署树生成。
+	# 仓库已无 AutoHotkey 源码；settings.exe GenerateAHK 只渲染 CommandInputSkin.tmpl
+	# 产出 CommandInputSkin.txt（*.txt 已在白名单内）。
 	# 🔴 `*.wav` 必须在内（2026-11-30 补）：命令框的四条音效在 `bin/sound/*.wav`，
 #   而 `sound_file()` 按 `exe 目录\sound\<name>` 解析。白名单漏了 wav ⇒
 #   整个 sound 目录不会被复制 ⇒ `SND_NODEFAULT` 下 PlaySoundW 静默失败 ⇒
@@ -536,4 +523,4 @@ deploy: buildClientReactor kf-engine launcher command-input check sync-out
 verify-deploy:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- verify-deploy'
 
-.PHONY: sync-templates buildClientReactor copyFiles upload build check check-texttypes check-plugins-mirror check-kf-log check-kf-win-ffi check-kf-win check-command-input check-engine sync-plugin-mirror analyzers unsafe-audit lint sync-out sync-plugins patch-commandinput check-commandinput-patch command-input kf-engine launcher out deploy verify-deploy check-freshness check-deps parity api-parity check-deploy-tree
+.PHONY: sync-templates buildClientReactor copyFiles upload build check check-texttypes check-plugins-mirror check-kf-log check-kf-win-ffi check-kf-win check-command-input check-engine sync-plugin-mirror analyzers unsafe-audit sync-out sync-plugins patch-commandinput check-commandinput-patch command-input kf-engine launcher out deploy verify-deploy check-freshness check-deps parity api-parity check-deploy-tree

@@ -72,7 +72,8 @@
 //! 搜索时再置 `true` + `KeyOpt V`（放开中文）。
 //!
 //! 两者都实现 `CommandInputHooks` provider 契约，**本模块必须注册在 `ImeInputHost`
-//! 之后**（后注册后生效）—— `templates/keyflux.tmpl:51-57` 就是这个顺序。
+//! 之后**（后注册后生效）—— 旧 `templates/keyflux.tmpl:51-57` 曾固定此顺序（模板已删）；
+//! 现行注册顺序见 `kf-engine/src/main.rs`。
 //! 顺序反了 ⇒ 本模块被覆盖 ⇒ 锁英文静默失效。
 //!
 //! **模块化 / 插件无关**：本模块只依赖 `CommandInputHooks` + `CommandDisplay`（core）。
@@ -253,7 +254,7 @@ impl SearchUnlock {
 /// `ImeInputHost` 有 `static Enabled`，未启用时所有回调返回 `None`。本模块
 /// （`CommandImeGuard.ahk:35-38`）只有两个状态字段，`OnSessionBegin` **无条件**生效。
 ///
-/// 所以「关掉锁英文」的唯一手段是**注释掉模板里的注册行**（`keyflux.tmpl:57`），
+/// 所以「关掉锁英文」的唯一手段是**移除注册调用**（旧实现注释掉 `keyflux.tmpl:57`；现行注册点见 `kf-engine/src/main.rs`），
 /// 不是调某个 `disable()`。这是有意为之：锁英文是命令框的**基础行为**，不该有第二个
 /// 开关让用户误配。移植时**不要好心补一个 `enabled` 字段** —— 那会改变默认行为
 /// （默认值若为 `false`，锁英文就静默失效了）。
@@ -294,7 +295,7 @@ impl CommandImeGuard {
     ///
     /// # 🔴 这个返回值会**覆盖** `ImeInputHost` 置的 `true`
     ///
-    /// 前提是本模块注册在 `ImeInputHost` **之后**（`templates/keyflux.tmpl:51-57`）。
+    /// 前提是本模块注册在 `ImeInputHost` **之后**（旧模板曾固定该顺序；现行注册见 `kf-engine/src/main.rs`）。
     /// 顺序反了 ⇒ 本模块的 `false` 被 `true` 覆盖 ⇒ 锁英文静默失效。
     pub fn on_session_begin(&mut self) -> SessionEffect {
         self.in_session = true;
@@ -628,11 +629,10 @@ mod tests {
 
     #[test]
     fn ime_host_then_guard_reproduces_production_registration_order() {
-        // 🔴 跨模块回归守门: 复现 templates/keyflux.tmpl:51-57 的注册顺序
+        // 🔴 跨模块回归守门: 复现旧模板 templates/keyflux.tmpl:51-57（已删）的注册顺序
         //    （ImeInputHost 先、CommandImeGuard 后 ⇒ 后者覆盖前者）。
-        //    顺序是「锁英文」能成立的**唯一前提**。若有人把模板里的注册行调换，
-        //    本测试不会红（它直接调函数），但会把正确语义钉在测试里，
-        //    与 keyflux.tmpl 的注释构成双重记录。
+        //    顺序是「锁英文」能成立的**唯一前提**；现行注册点见 kf-engine/src/main.rs。
+        //    本测试直接调函数，把正确语义钉在测试里。
         let mut host = ImeInputHost::new();
         host.enable();
         let mut guard = CommandImeGuard::new();

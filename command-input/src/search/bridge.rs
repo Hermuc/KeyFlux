@@ -7,10 +7,10 @@
 //! es.exe 旧通道，行为与升级前完全一致 (旧命令框 exe 同样不认识 'KFC1',
 //! 天然兼容混布)。
 //!
-//! 为什么用共享内存而不是回发消息: AHK 引擎线程在 `DllCall(SendMessage…)`
+//! 为什么用共享内存而不是回发消息: 旧 AHK 引擎线程在 `DllCall(SendMessage…)`
 //! 期间不泵消息，若本进程同步 SendMessage 回推会死锁; `PostMessage` 又不能
 //! 携带跨进程内存。引擎在 0x40C 调用**返回后**读本进程已写好的镜像段，
-//! 时序天然同步 (单写单读，无需锁)。
+//! 时序天然同步 (单写单读，无需锁; 现行引擎侧实现见 `kf-engine/src/searchbridge.rs`)。
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -96,15 +96,15 @@ pub fn decode_query(bytes: &[u8]) -> Option<QueryReq> {
     })
 }
 
-/// 镜像编码 (纯函数, 单测锁定格式; 引擎侧 AHK 镜像解析在 EverythingHost)。
+/// 镜像编码 (纯函数, 单测锁定格式; 旧 AHK 侧镜像解析在 EverythingHost，已随 AHK 退役)。
 /// 布局 (全小端):
 /// ```text
 ///   [0..4) 魔数 'KFM1'
 ///   [4..8) count u32
 ///   重复 count 次: [flags u8 (bit0=目录)][nlen u32][name UTF-8][NUL][plen u32][path UTF-8][NUL]
 /// ```
-/// 字符串各带一个不计入长度的 NUL —— 引擎侧 AHK `StrGet(指针, "UTF-8")` 按 NUL 停,
-/// 无长度参数可用 (这是两端格式的一部分, 不是可选项)。
+/// 字符串各带一个不计入长度的 NUL —— 旧 AHK 侧用 `StrGet(指针, "UTF-8")` 按 NUL 停,
+/// 无长度参数可用 (这是既有格式的一部分, 不是可选项)。
 /// 超出 [`MIRROR_CAP`] 时截断条目 (count 相应缩小) —— 条数策略本就由引擎的
 /// max_results 控制, 截断只是防御异常参数。
 pub fn encode_mirror(hits: &[Hit]) -> Vec<u8> {
@@ -138,8 +138,8 @@ pub fn encode_mirror(hits: &[Hit]) -> Vec<u8> {
 ///
 /// 为什么需要：0x40C 失败在引擎侧只表现为"回落 es-cli"——UI 看不出、引擎错误日志里
 /// 也没有，排查时无法区分"连不上 Everything"与"查询被服务器拒绝/超时"。
-/// 本函数把原因落到 `%TEMP%\kf-commandinput-ipc.log`，与 AHK 侧
-/// `kf-everything-channel.log` 对称（一边记谁在查，一边记查的时候出了什么错）。
+/// 本函数把原因落到 `%TEMP%\kf-commandinput-ipc.log`，与旧 AHK 侧
+/// `kf-everything-channel.log` 对称（该侧已退役；一边记谁在查，一边记查的时候出了什么错）。
 ///
 /// 为什么只在变化时写：命中失败时每一键都会重试一次，逐次写会刷爆文件。
 static LAST_STATE_DOWN: AtomicBool = AtomicBool::new(false);

@@ -588,7 +588,7 @@ impl SettingsWindow {
                 .textarea("ae.ahk", action.ahk_code.clone(), "", window, cx, |value| {
                     Message::EditField(ActionField::AhkCode(value))
                 });
-        let examples: Vec<String> = action_editor::AHK_EXAMPLES
+        let examples: Vec<String> = action_editor::BUILTIN_CODE_EXAMPLES
             .iter()
             .map(|code| (*code).to_string())
             .collect();

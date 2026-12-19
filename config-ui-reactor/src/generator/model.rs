@@ -15,14 +15,14 @@
 //! * `Action.RemapInHotIf` 在 Go 侧是 `json:"-"`（不落盘，渲染期由 `handle_key_remapping` 置位）；
 //! * `Config.KeyMapping` 同理（渲染期由 `handle_key_remapping` 生成）。
 //!
-//! 未在此实现的 Go 成员（留给后续单元）：`ParseConfig` 的默认值/迁移、渲染用字符串方法
-//! （`window_groups` / `custom_match_types` 的 AHK 片段）。
+//! AHK 渲染用字符串方法（Go 的 `window_groups` / `custom_match_types` 片段）已随
+//! AHK 退役删除；`ParseConfig` 的默认值/迁移实现见 `generator::config`。
 
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 
-use crate::generator::text::{ahk_string, not_blank_lines, to_ahk_func_arg};
+use crate::generator::text::not_blank_lines;
 
 /// Go `model.RemapKey`：重映射按键动作的 TypeID（生成端与渲染端共用）。
 pub const REMAP_KEY: i32 = 5;
@@ -400,7 +400,7 @@ pub fn config_from_json(raw: &str) -> serde_json::Result<Config> {
 
 /// 递归剔除**对象字段**里的 `null`（等价于"字段缺失" ⇒ 走 `#[serde(default)]` ⇒ 零值）。
 ///
-/// `pub(crate)`：`actions` 的夹具单测复用同一容错口径（Go 的 nil map/slice ⇒ JSON `null`）。
+/// `pub(crate)`：server 各 handler 在反序列化前统一复用（Go 的 nil map/slice ⇒ JSON `null`）。
 pub(crate) fn strip_null_fields(value: &mut serde_json::Value) {
     match value {
         serde_json::Value::Object(map) => {
@@ -519,15 +519,6 @@ impl Config {
         (r#""""#.to_string(), 0)
     }
 
-    /// Go `(*Config).GetHotkeyContext`。
-    pub fn get_hotkey_context(&self, action: &Action) -> String {
-        let (win_title, condition_type) = self.get_win_title(action);
-        if win_title == r#""""# && condition_type == 0 {
-            return String::new();
-        }
-        format!(", , {win_title}, {condition_type}")
-    }
-
     /// Go `hotifHeader`（非导出；被 `handle_key_remapping` 调用）。
     fn hotif_header(&self, action: &Action) -> String {
         let (win_title, condition_type) = self.get_win_title(action);
@@ -611,78 +602,6 @@ impl Config {
             .find(|g| g.name == name)
             .map(|g| &g.exts)
     }
-
-    /// Go `(*Config).WindowGroups`（AHK 片段）。
-    pub fn window_groups(&self) -> String {
-        let mut out = String::new();
-        for group in &self.options.window_groups {
-            add_group(&mut out, &group.value, group.id, None);
-        }
-        for km in &self.keymaps {
-            add_group(
-                &mut out,
-                &km.disable_at,
-                km.id,
-                Some("GROUP_DISABLE_KEYMAP_"),
-            );
-        }
-        out
-    }
-
-    /// Go `(*Config).CustomMatchTypes`（AHK 片段）；两者皆空 ⇒ 空串（零 golden 影响的落点）。
-    pub fn custom_match_types(&self) -> String {
-        if self.match_types.is_empty() && self.file_groups.is_empty() {
-            return String::new();
-        }
-        let mut out = String::from("global CustomMatchTypes := Map(\n");
-        let mut first = true;
-        let mut write_entry =
-            |out: &mut String, id: &str, kind: &str, exts: &[String], rules: &[MatchRule]| {
-                if !first {
-                    out.push_str(",\n");
-                }
-                first = false;
-                out.push_str("  ");
-                out.push_str(&ahk_string(id));
-                out.push_str(", {kind: ");
-                out.push_str(&ahk_string(kind));
-                if kind == "fileExt" {
-                    out.push_str(", exts: [");
-                    for (index, ext) in exts.iter().enumerate() {
-                        if index > 0 {
-                            out.push_str(", ");
-                        }
-                        out.push_str(&ahk_string(ext));
-                    }
-                    out.push_str("]}");
-                    return;
-                }
-                out.push_str(", rules: [");
-                for (index, rule) in rules.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str(", ");
-                    }
-                    out.push_str("{op: ");
-                    out.push_str(&ahk_string(&rule.op));
-                    out.push_str(", value: ");
-                    out.push_str(&ahk_string(&rule.value));
-                    out.push('}');
-                }
-                out.push_str("]}");
-            };
-
-        for mt in &self.match_types {
-            write_entry(&mut out, &mt.id, &mt.kind, &mt.exts, &mt.rules);
-        }
-        for group in &self.file_groups {
-            if self.find_match_type(&group.name).is_some() {
-                continue; // 同名已在 matchTypes 出现（防御手改配置）
-            }
-            write_entry(&mut out, &group.name, "fileExt", &group.exts, &[]);
-        }
-        out.push_str("\n)");
-        out
-    }
 }
 
 /// Go `hasAbbrTrigger` 的等价内联（两条 `CapslockAbbrEnabled` / `SemicolonAbbrEnabled` 共用）。
@@ -725,19 +644,6 @@ pub fn group_to_win_tile(group: &WindowGroup) -> String {
         format!("\"ahk_group {}\"", group_name(group.id, None))
     } else {
         format!("\"{}\"", group.value.trim())
-    }
-}
-
-/// Go `addGroup`：多行时逐行 `GroupAdd`（表达式直出的 `""` 跳过）。
-fn add_group(out: &mut String, value: &str, id: i32, prefix: Option<&str>) {
-    let lines = not_blank_lines(value);
-    if lines.len() > 1 {
-        for line in &lines {
-            let arg = to_ahk_func_arg(line);
-            if arg != r#""""# {
-                let _ = writeln!(out, "  GroupAdd(\"{}\", {})", group_name(id, prefix), arg);
-            }
-        }
     }
 }
 
@@ -869,12 +775,6 @@ mod tests {
         );
         // 未命中 ⇒ 与 WindowGroupID==0 同形
         assert_eq!(config.get_win_title(&action(99)), (r#""""#.to_string(), 0));
-        // GetHotkeyContext 在 ("" ,0) 时为空
-        assert_eq!(config.get_hotkey_context(&action(0)), "");
-        assert_eq!(
-            config.get_hotkey_context(&action(1)),
-            ", , \"steam.exe\", 1"
-        );
     }
 
     /// Go `GetKeymapDisableAt` 三分支。
@@ -1040,52 +940,5 @@ mod tests {
             "`*q` 应被 trim 成 `q`: {mapping:?}"
         );
         assert!(mapping.ends_with("\n#HotIf"), "{mapping:?}");
-    }
-
-    /// Go `CustomMatchTypes`：空 ⇒ ""（零 golden 影响）；文件名与 matchTypes 重名时跳过。
-    #[test]
-    fn custom_match_types_empty_and_dedupe() {
-        let empty = Config::default();
-        assert_eq!(empty.custom_match_types(), "");
-
-        let config = Config {
-            match_types: vec![MatchType {
-                id: "netdisk".into(),
-                kind: "text".into(),
-                rules: vec![MatchRule {
-                    op: "contains".into(),
-                    value: "pan.baidu.com".into(),
-                }],
-                ..Default::default()
-            }],
-            file_groups: vec![
-                FileGroup {
-                    name: "image".into(),
-                    label: "图片".into(),
-                    exts: vec!["jpg".into(), "png".into()],
-                },
-                FileGroup {
-                    name: "netdisk".into(),
-                    label: "重名".into(),
-                    exts: vec!["x".into()],
-                },
-            ],
-            ..Default::default()
-        };
-        let out = config.custom_match_types();
-        assert!(
-            out.starts_with("global CustomMatchTypes := Map(\n"),
-            "{out}"
-        );
-        assert!(out.contains("\"netdisk\", {kind: \"text\", rules: [{op: \"contains\", value: \"pan.baidu.com\"}]}"), "{out}");
-        assert!(
-            out.contains("\"image\", {kind: \"fileExt\", exts: [\"jpg\", \"png\"]}"),
-            "{out}"
-        );
-        assert!(
-            !out.contains("重名"),
-            "与 matchTypes 同名的分组应跳过: {out}"
-        );
-        assert!(out.ends_with("\n)"), "{out}");
     }
 }

@@ -219,8 +219,8 @@ pub static REMAP_ITEMS: &[&str] = &[
     "F12",
 ];
 
-/// 类型 8 的示例代码（复刻 `BuiltinFunction.vue` 的 `items`）。
-pub static AHK_EXAMPLES: &[&str] = &[
+/// 类型 8（自定义表达式/内置函数）的示例代码。
+pub static BUILTIN_CODE_EXAMPLES: &[&str] = &[
     "CenterAndResizeWindow(1600, 1000)",
     "ProcessExistSendKeyOrRun(\"WeChat.exe\", \"^!w\", \"shortcuts\\微信.lnk\")",
 ];
@@ -791,7 +791,7 @@ mod tests {
         assert_eq!(REMAP_ITEMS.len(), 55, "复刻 RemapKey.vue 的 items 数量");
         assert!(REMAP_ITEMS.contains(&"F12"));
         assert!(REMAP_ITEMS.contains(&"Media_Play_Pause"));
-        assert_eq!(AHK_EXAMPLES.len(), 2);
-        assert!(AHK_EXAMPLES[1].contains("ProcessExistSendKeyOrRun"));
+        assert_eq!(BUILTIN_CODE_EXAMPLES.len(), 2);
+        assert!(BUILTIN_CODE_EXAMPLES[1].contains("ProcessExistSendKeyOrRun"));
     }
 }

@@ -10,10 +10,9 @@
 //! | `CheckMagnetHandler` | 30-42 | [`check_magnet_handler`] | 读注册表（只读） |
 //! | `OpenRegistryKey` | 50-67 | [`open_registry_key`] | 写注册表 + 重启 regedit |
 //! | `RunReplaced` | 76-85 | [`run_replaced`] | 逐行启动命令 |
-//! | `RunScriptWithSelected` | 105-112 | [`run_script_with_selected`] | 写临时脚本 + 启动 AHK |
-//! | `ToAHKString` | 120-126 | [`to_ahk_string`] | 无（纯函数） |
 //!
 //! `QuoteIfSpace`（92-98 行）**不在本模块实现** —— 见下节。
+//! （`RunScriptWithSelected` / `ToAHKString` 已随 AHK 退役删除，不在上表。）
 //!
 //! # 复用的已有能力（重要：不要重写）
 //!
@@ -26,7 +25,7 @@
 //! | `magnet_no_handler` / `registry_open_failed` 文案 | `translation::Translation::get` | 本模块只产出**键名** |
 //!
 //! 本模块**只**实现 Handlers.ahk 独有的部分：首行提取、磁力链分发、
-//! 注册表定位、命令替换、脚本落地。
+//! 注册表定位、命令替换。
 //!
 //! # 与 `planexpand` 的分工（容易混淆）
 //!
@@ -41,7 +40,7 @@
 //!
 //! # 为什么没有 Win32
 //!
-//! 六个函数里有五个要碰系统（读注册表、杀进程、启动程序、写文件）。全部抽到
+//! 碰系统的部分（读/写注册表、进程检测与结束、启动程序、写文件）全部抽到
 //! [`HandlerHost`]，本模块只剩**决策**：
 //!
 //! ```text
@@ -108,7 +107,6 @@ pub const NOTICE_REGISTRY_OPEN_FAILED: &str = "registry_open_failed";
 /// | [`process_exists`](HandlerHost::process_exists) | `ProcessExist` |
 /// | [`close_process_and_wait`](HandlerHost::close_process_and_wait) | `ProcessClose` + `ProcessWaitClose` |
 /// | [`run`](HandlerHost::run) | `Run` |
-/// | [`write_text_file`](HandlerHost::write_text_file) | `FileOpen` 写模式 |
 pub trait HandlerHost {
     /// 读注册表字符串值（REG_SZ）。
     ///
@@ -143,12 +141,6 @@ pub trait HandlerHost {
 
     /// 运行程序 / URL / 完整命令行（AHK 的 `Run(target, working_dir)`）。
     fn run(&mut self, target: &str, working_dir: Option<&str>) -> Result<(), String>;
-
-    /// 覆盖写 UTF-8 文本文件。
-    ///
-    /// 🔴 **不负责 BOM** —— BOM 的有无是「这个文件给谁读」的知识，属于本模块，
-    /// 见 [`run_script_with_selected`]。
-    fn write_text_file(&mut self, path: &str, content: &str) -> Result<(), String>;
 }
 
 /// 处理器的结果。
@@ -237,48 +229,6 @@ pub fn split_selection_lines(content: &str) -> Vec<&str> {
         .split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
         .collect()
-}
-
-/// 把文本转义成 AHK v2 的**双引号字符串字面量**（含两端引号）。
-///
-/// # 转义规则（`Handlers.ahk:120-126`）
-///
-/// | 输入 | 输出 | 理由 |
-/// |---|---|---|
-/// | 反引号 | 两个反引号 | 反引号是 AHK 的转义符 |
-/// | 双引号 | 反引号 + 双引号 | 不转义会让字面量提前结束 |
-/// | LF | 反引号 + `n` | 🔴 见下 |
-/// | CR | 反引号 + `r` | 🔴 见下 |
-///
-/// # 🔴 为什么必须处理换行（AHK 漏了）
-///
-/// AHK 的 `ToAHKString` **不转义换行**。选中多行文字时，生成的脚本里字符串
-/// 字面量会跨行，而 AHK v2 的字符串字面量不允许跨行 ⇒ **语法错误** ⇒ 引擎弹出
-/// 模态错误框（见 `RULES.md` 的「`#Warn` / 语法错误都弹模态框（假挂）」）。
-///
-/// 也就是说这个 handler 在多行选中时**完全不可用**，而且表现为引擎卡死。
-/// 所以这里补上换行转义。
-///
-/// # 为什么一次遍历而不是两轮替换
-///
-/// AHK 的写法是「先翻倍反引号，再转义双引号」，**顺序不能反**：反了的话，
-/// 第二遍插入的「反引号 + 双引号」里的反引号会被再翻倍一次。
-/// 一次遍历逐字符判定，从结构上消除了顺序依赖。
-pub fn to_ahk_string(text: &str) -> String {
-    // 容量按最坏情况估：每个字符都可能翻倍，再加两个引号
-    let mut out = String::with_capacity(text.len() * 2 + 2);
-    out.push('"');
-    for c in text.chars() {
-        match c {
-            '`' => out.push_str("``"),
-            '"' => out.push_str("`\""),
-            '\n' => out.push_str("`n"),
-            '\r' => out.push_str("`r"),
-            other => out.push(other),
-        }
-    }
-    out.push('"');
-    out
 }
 
 /// 系统是否注册了 `magnet:` 协议的默认处理器。
@@ -468,7 +418,6 @@ mod tests {
         ProcessExists(String),
         CloseProcess(String, u64),
         Run(String, Option<String>),
-        WriteFile(String, String),
     }
 
     #[derive(Default)]
@@ -480,7 +429,6 @@ mod tests {
         running: Vec<String>,
         fail_write_registry: bool,
         fail_run: bool,
-        fail_write_file: bool,
     }
 
     impl MockHost {
@@ -573,15 +521,6 @@ mod tests {
             }
             Ok(())
         }
-
-        fn write_text_file(&mut self, path: &str, content: &str) -> Result<(), String> {
-            self.calls
-                .push(Call::WriteFile(path.to_string(), content.to_string()));
-            if self.fail_write_file {
-                return Err("disk full".into());
-            }
-            Ok(())
-        }
     }
 
     // ────────────────────────────────────────────────────────────
@@ -648,58 +587,6 @@ mod tests {
     fn split_lines_keeps_leading_and_trailing_spaces() {
         // 刻意不做 Trim：空格可能是用户选中内容的一部分
         assert_eq!(split_selection_lines(" a \n b "), vec![" a ", " b "]);
-    }
-
-    // ────────────────────────────────────────────────────────────
-    // AHK 字面量转义
-    // ────────────────────────────────────────────────────────────
-
-    #[test]
-    fn ahk_string_wraps_in_double_quotes() {
-        assert_eq!(to_ahk_string("abc"), "\"abc\"");
-        assert_eq!(to_ahk_string(""), "\"\"");
-    }
-
-    #[test]
-    fn ahk_string_doubles_backticks() {
-        // 反引号是 AHK 的转义符，必须翻倍（Handlers.ahk:122）
-        assert_eq!(to_ahk_string("`"), "\"``\"");
-        assert_eq!(to_ahk_string("a`b"), "\"a``b\"");
-    }
-
-    #[test]
-    fn ahk_string_escapes_double_quote() {
-        // 引号必须转义，否则字面量提前结束（Handlers.ahk:124）
-        // 期望值是 4 字符：引号 + 反引号 + 引号 + 引号
-        assert_eq!(to_ahk_string("\""), "\"`\"\"");
-        assert_eq!(to_ahk_string("say \"hi\""), "\"say `\"hi`\"\"");
-    }
-
-    #[test]
-    fn ahk_string_escape_order_is_correct() {
-        // 🔴 反引号与引号同时出现：顺序反了的话，第二遍插入的反引号会被再翻倍。
-        //    输入 2 字符（反引号 + 引号）→ 输出 6 字符：引号 + 两个反引号 + 反引号 + 引号 + 引号
-        let out = to_ahk_string("`\"");
-        let chars: Vec<char> = out.chars().collect();
-        assert_eq!(
-            chars,
-            vec!['"', '`', '`', '`', '"', '"'],
-            "反引号翻倍后紧跟转义引号，实际得到 {out:?}"
-        );
-    }
-
-    #[test]
-    fn ahk_string_escapes_newlines() {
-        // 🔴 AHK 的 ToAHKString 漏了换行，多行选中会生成跨行字符串 ⇒ 语法错误 ⇒
-        //    引擎弹模态错误框。这里必须转义成反引号 n / 反引号 r。
-        assert_eq!(to_ahk_string("a\nb"), "\"a`nb\"");
-        assert_eq!(to_ahk_string("a\r\nb"), "\"a`r`nb\"");
-    }
-
-    #[test]
-    fn ahk_string_leaves_other_chars_alone() {
-        // 中文、制表符、反斜杠都不是 AHK 转义符
-        assert_eq!(to_ahk_string("中文\tC:\\a"), "\"中文\tC:\\a\"");
     }
 
     // ────────────────────────────────────────────────────────────
@@ -965,8 +852,4 @@ mod tests {
         ));
         assert!(host.runs().is_empty(), "模板错时一行都不该执行");
     }
-
-    // ────────────────────────────────────────────────────────────
-    // 脚本落地
-    // ────────────────────────────────────────────────────────────
 }

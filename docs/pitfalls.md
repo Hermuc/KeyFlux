@@ -32,7 +32,7 @@
 
 ## A2. 主循环阻塞（热键全失效）
 
-引擎的按键循环是**单线程**：`invoke_action`（`main.rs:2426`）与热键分发跑在
+引擎的按键循环是**单线程**：`invoke_action`（`kf-engine/src/main.rs`）与热键分发跑在
 `main()` 的主循环里，没有 `thread::spawn` 包裹。任何一次同步阻塞的
 子进程调用，都会让**所有热键停摆**，用户只能杀进程。
 
@@ -55,7 +55,7 @@
   | 入口 | 是否主循环 | 阻塞影响 |
   |---|---|---|
   | `--brightness` 子命令（`subcommands.rs:9`） | ❌ 独立进程 | 只卡自己，进程退出即结束 |
-  | `--brightness-panel-test`（`main.rs:1735`） | ❌ 仅调试参数，生产不调用 | 同上 |
+  | `--brightness-panel-test`（`kf-engine/src/main.rs` 调试参数） | ❌ 仅调试参数，生产不调用 | 同上 |
   | `brightnesspanel` 窗口回调 | ❌ 生产路径不创建该窗口 | 不适用 |
 
   也就是说：**`run_pwsh` 无超时不会让主循环停摆**。
@@ -97,7 +97,7 @@
 | # | 症状 | 根因 | 防线 |
 |---|---|---|---|
 | D1 | make 报与真实原因无关的语法错误（如引号不配对） | 本机 make 是 Windows 原生版，把 recipe 经 **ANSI 代码页**转给 sh；UTF-8 中文被错位解码 | recipe **只写 ASCII**（中文只放注释） |
-| D2 | `make check-hooks` 报「`MSYS_NO_PATHCONV` 不是内部或外部命令」 | Windows 用 `cmd` 执行配方，不认 POSIX 的 `VAR=1 cmd` 前缀 | 用 Bash 直跑同款命令（CI 的 sh 不受影响） |
+| D2 | `make sync-out`（或 `make deploy-panel` 等含 `MSYS_NO_PATHCONV=1` 前缀的目标）报「`MSYS_NO_PATHCONV` 不是内部或外部命令」 | Windows 用 `cmd` 执行配方，不认 POSIX 的 `VAR=1 cmd` 前缀（历史示例 `make check-hooks` 已随 AHK 退场删除） | 用 Bash 直跑同款命令（CI 的 sh 不受影响） |
 | D3 | pwsh 收到被截断/展开的载荷 | `/bin/sh` 先展开了双引号里的 `$` | 用**单引号**包裹 pwsh 载荷，`$$` 折半后原样送入 |
 | D4 | `echo "-> $(OUT_DIR)"` 报 `Is a directory` | 裸写的 `->` 被 sh 当成**重定向** | echo 串加引号 |
 | D5 | 某个 `make` 目标静默停摆数天 | 说明行漏了行首 `#`，被 make 当成前置依赖 | `analyzers.yml` 的 `make-parse` job（`make -n check` 只解析） |
@@ -112,8 +112,8 @@
 
 | # | 症状 | 根因 | 防线 |
 |---|---|---|---|
-| E1 | `/Validate` 报 `#Include ../data/plugins/... cannot be opened` | 生成产物落点不在部署树 `bin/`（相对 `../data/plugins` 只在那里成立） | `check` 主落点 = 部署树 `bin/KeyFlux.ahk` |
-| E2 | oracle 对账缺模块 / 误报 | `oracle.ps1` 曾手抄一份 14 行 include 列表，已与模板漂移（漏 4 个命令框模块） | `Get-KfIncludeList` 从 `templates/keyflux.tmpl` **派生** |
+| E1 | `/Validate` 报 `#Include ../data/plugins/... cannot be opened`（历史·已退役） | 生成产物落点不在部署树 `bin/`（相对 `../data/plugins` 只在那里成立） | AHK 引擎与 `/Validate` 已随 2026-12-01 AHK 退场删除；现行等价前置 = `make check-deploy-tree`（先断言部署树 `data/config.json` 存在） |
+| E2 | oracle 对账缺模块 / 误报（历史·已退役） | 原 `tools/oracle.ps1`（已随 AHK 退场删除）曾手抄一份 14 行 include 列表，已与模板漂移（漏 4 个命令框模块） | 现行由 `kf-core/src/abbrreconcile.rs` 的 `abbr_reconcile`（已挂入 `make check`）走与引擎同一代码路径对账缩写注册表；原 `Get-KfIncludeList` 随 oracle 一并删除 |
 | E3 | 部署时用旧插件覆盖生产树 | `plugins/examples` 与 `data/plugins` 两棵官方插件树静默分叉 | `make check-plugins-mirror`；`make sync-plugin-mirror` 单向同步 |
 | E4 | 改一处、另一处仍旧行为 | 同一命令/常量抄多份，必然漂移（gate 复制 N 份尤其危险） | 单一真源：`kf-tools.ps1` / `cargo-gates.ps1` / `CONTRACTS.md` |
 | E5 | 文档与实现「各说各话」 | `CONTRACTS.md` §4 长期是**设计期草稿**（`runtime` / `entry` 字符串 / `provides{}` / `settings` map），与实现不符 | 2026-10-02 订正为**实现真源**；§4 顶部有横幅 |
@@ -127,10 +127,10 @@
 | # | 症状 | 根因 | 防线 |
 |---|---|---|---|
 | F1 | ~5800 行的 `command-input`（装着全部 Win32 `unsafe`）从未过 fmt/clippy，却产出正式发布的 `bin/KeyFlux-CommandInput.exe` | `cargo-gates.ps1` 硬编码 `config-ui-reactor`，CI 只调它一次 | `cargo-gates.ps1 -Project <dir>` 参数化；新增 `make check-command-input`（并入 `check` 前置、`command-input` 构建前置）；`make analyzers` 与 CI `reactor-gates` 都跑**两个** crate；`Cargo.toml` 加 `[lints.clippy] all + too_many_lines`（与 config-ui-reactor 同口径，不设 `unsafe_code`）——顺带把 `wndproc`/`draw` 拆到 <100 行、全库 66 处 unsafe 补 `// SAFETY:` |
-| F2 | 守卫"声称"覆盖 `bin/*.ahk` 与 `plugins/`，实际只扫 `bin/lib`（`.gitattributes` 为那几类声明了 `eol=lf` 却无人校验） | AHK 风格护栏（`devtools lint-ahk-style`）的扫描根只指向 `bin/lib` | 文本形态检查（bom/crlf/tab/spelling）扩到与 `.gitattributes` **逐一对应**的四类 scope；静默失败面仍限引擎核心 `bin/lib`；`MIN_EXPECTED_FILES` 提到 65 |
-| F3 | 基线 `spelling_drift_hits: 7` 与实际 `0` 漂移（批 O 修好后没重录） | 压债后未重录基线 | 重录基线（`--write-baseline`）⇒ 现值 0，回退到 7 即红灯 |
-| F4 | 换机器 / 换 clone 位置后 `OUT_DIR` 失效 | `OUT_DIR ?= D:/PortableApps/KeyFlux-compiled` 是绝对路径 | 默认改**相对** `../KeyFlux-compiled`（与仓库同级，本机同值） |
-| F5 | 注释称"固定 channel 保证 CI 一致"，值却是 `stable` | 注释与取值矛盾 | 按实情订正注释（channel = stable）；锁版需本机预装该工具链 + 同步 CI —— 本机 `toolchains/` 只有 stable，硬锁会联网拉取而失败（离线实测） |
+| F2 | 守卫"声称"覆盖 `bin/*.ahk` 与 `plugins/`，实际只扫 `bin/lib`（历史·已退役） | 原 AHK 风格护栏（`devtools lint-ahk-style`）的扫描根只指向 `bin/lib`，与 `.gitattributes` 的四类 `eol=lf` 声明不一致 | 该护栏与 `bin/lib` 已随 2026-12-01 AHK 退场删除；教训保留：扩展闸门时核对扫描范围与声明逐一对应。现行文本侧双端一致性防线 = `make check-texttypes`（`devtools texttype-conformance`） |
+| F3 | 基线 `spelling_drift_hits: 7` 与实际 `0` 漂移（历史·已退役） | 压债后未重录基线 | 原 `--write-baseline` 随 `lint-ahk-style` 删除；教训保留：压债后必须重录基线，否则回退无法变红 |
+| F4 | 换机器 / 换 clone 位置后 `OUT_DIR` 失效 | 历史：曾硬编码绝对路径，一度改为相对 `../KeyFlux-compiled` | 现行 `OUT_DIR ?= D:/PortableApps/KeyFlux-compiled`（仓库迁到 `D:\Repos\KeyFlux-source` 后相对默认会指向不存在的 `D:\Repos\KeyFlux-compiled`，故保留绝对默认值；换机器用 `make OUT_DIR=<路径>` 覆盖） |
+| F5 | 注释称"固定 channel 保证 CI 一致"，值却是 `stable`（历史） | 注释与取值矛盾 | 已按实情订正；现行根 `rust-toolchain.toml` 锁定 `channel = "1.98.1"`，`config-ui-gpui` 单独用 `1.100.1`（见其 `rust-toolchain.toml`） |
 | F6 | `make upload` 发不出去 | `createRelease` POST 到 `xianyukang/KeyFlux`，而 remote 是 `Hermuc/KeyFlux` | 仓库名改为 `Hermuc/KeyFlux` |
 | F7 | 新功能图省事直接写 `unsafe {}` / `unsafe fn`，或加 `#[allow(unsafe_code)]` / 调高基线来「过门」 | 平台调用没走 `kf-win` 安全封装；unsafe 面扩大后 UB 与句柄生命周期失守 | `make analyzers` → `tools/unsafe-audit.ps1`（自有 crate `src/` + `examples/` 的 blocks+fn+impl+extern 只降不升，基线 `tools/unsafe-baseline.json` 19 sites = 唯一白名单 `vendor/kf-win-ffi` 19（blocks 18 + fn 1）+ 其余 12 个 crate 全 0）；所有自有 crate（含 `kf-win` 安全封装层）均 `[lints.rust] unsafe_code = "forbid"` 且 0 sites；规则 = 后续开发禁止新增 unsafe，Win32 一律走 `kf-win` 安全封装，FFI 原语新增只允许经用户批准落在 `vendor/kf-win-ffi`（写 `// SAFETY:`，基线只降不升） |
 
@@ -146,9 +146,10 @@
 | `make api-parity` | B2、B4、E6 |
 | `make check-plugins-mirror` | E3 |
 | `make -n check`（CI `make-parse`） | D5 |
-| `make check-hooks` / `check-fuzzy` | 命令框 provider 分发 / 容错匹配（运行时契约） |
+| `make check-texttypes`（`check` 前置；`devtools texttype-conformance`） | 面板 `TEXT_TYPES` ⇄ `kf-core/src/textmatch.rs::SPECS` ⇄ `testdata/text_types.json` 双端一致（F2 所在文本侧现行防线） |
+| `make parity`（`tools/parity/run_parity.ps1`，基线冻结自 Go 后端） | 生成端逐字节基线（`bin/settings.exe` 复现 `tools/parity/reference`） |
 | `make check-command-input`（`check` 前置；`make analyzers` 双工程） | F1 |
-| `make lint-ahk-style`（`devtools lint-ahk-style`，原 `tools/lint_ahk_style.py`，2026-10-08 移植为 Rust） | F2、F3 |
+| ~~`make check-hooks` / `check-fuzzy` / `make lint-ahk-style`~~ | 已随 2026-12-01 AHK 退场删除（历史，见 F2、F3） |
 | `tools/deploy_panel.ps1` 内建门禁 | A5、A6 |
 | `tools/lib/kf-tools.ps1` | C1、E4（单一真源本身） |
 | `make unsafe-audit`（`make analyzers` 已含） | F7（唯一白名单 `vendor/kf-win-ffi` 19 sites；其余 crate + examples 全 0） |

@@ -501,11 +501,8 @@ impl Shell {
         self.exts_adding = None;
     }
 
-    /// 后缀新增入口的回车提交。
+    /// 后缀新增入口的提交（界面输入框提交时把当前文本传入）。
     ///
-    /// reactor 的 `TextBox` 没有键盘事件回调（详见 `selected_action_view` 里
-    /// `ext_add_tail` 的注释）：判回车的办法是把 TextBox 设成 `accepts_return(true)`，
-    /// 回车会以换行符进入文本，`on_text_changed` 里检测到 `\n` / `\r` 即视为提交。
     /// 这里先把换行符剥掉，再按逗号/空格/分号拆成多个后缀（支持一次粘贴一批）。
     fn sa_exts_add_submit(&mut self, context: &ComponentContext<Self>, index: usize, raw: String) {
         const SEPARATORS: [char; 5] = [',', ' ', ';', '，', '\r'];

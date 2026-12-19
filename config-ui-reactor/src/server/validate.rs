@@ -789,8 +789,8 @@ mod tests {
 
     /// has_control_char：只有 CR/LF 算控制字符，制表符不算。
     ///
-    /// 为什么只查 CR/LF：这些值会进生成的 AHK/Lua 源码，换行会截断语句；
-    /// 制表符在字符串字面量里无害，Go 版同样只查这两个。
+    /// 为什么只查 CR/LF：这些值会进生成产物中的字符串字面量，换行会截断语句；
+    /// 制表符在字符串字面量里无害，沿用旧实现口径只查这两个。
     #[test]
     fn has_control_char_detects_only_cr_and_lf() {
         assert!(has_control_char("a\nb"), "LF 应被识别");

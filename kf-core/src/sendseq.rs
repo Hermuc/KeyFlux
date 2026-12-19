@@ -255,7 +255,7 @@ pub fn parse_keys_to_send(s: &str) -> Result<Vec<SendStep>, SendParseError> {
         //
         // # 两侧原义
         //
-        // AHK 版（`config-ui-reactor/src/generator/actions.rs:282-285`）把
+        // 旧 AHK 生成器（actions.rs，已删）把
         // `keysToSend` 里以 `ahk:` 开头的行**直出**成 AHK 语句（不包 `Send`），
         // 也就是让用户在配置里写任意 AHK 代码。
         //

@@ -1,9 +1,7 @@
-//! 插件体系 —— Go **两处**源码的同名移植，合并在一个模块里:
+//! 插件体系 —— 管理面（目录加载/清单校验/目录快照）的 Rust 实现。
 //!
-//! 1. `internal/plugins/plugins.go`（管理面）: 目录加载 [`load_catalog`] / manifest 校验
-//!    [`validate_manifest`] / 目录快照 [`ManifestCatalog`]（仅移植生成端真正消费的部分）；
-//! 2. `internal/script/generators/plugins.go`（注入面）: 模板注入块
-//!    [`render_plugin_blocks`]（`PLUGIN_INCLUDES` / `PLUGIN_BOOTSTRAP`）。
+//! 原 Go `internal/plugins/plugins.go` 的同名移植；AHK 注入面
+//! （`render_plugin_blocks` / `PLUGIN_INCLUDES` / `PLUGIN_BOOTSTRAP`）已随 AHK 退役删除。
 //!
 //! 目录口径（与 [`crate::generator::behaviors`] 的插件贡献包一致）：插件根 = **config.json
 //! 同级** `plugins/`，每个子目录 = 一个插件包（目录名必须等于 manifest 的 `id`）。
@@ -12,10 +10,6 @@
 //! ⚠️ 与 Go 的**有意差异**：Go 用包级全局 `generators.PluginsDir` + 进程级缓存块 +
 //! `generators.Cfg` 读停用表；本移植一律**显式传参**（`plugins_dir` + `disabled`），
 //! 不引入进程级可变状态（迁移纪律）。
-//!
-//! 字节口径（易踩坑）：两块均以 `\n` **前导**（行尾拼接约定）—— 模板写作
-//! `...Plugins.ahk{{ PLUGIN_INCLUDES }}`，零插件时返回空串即可保证产物字节不变。
-//! 与 Go 的 `%q` / `%s` / `%d` 打印逐字对齐。
 
 use std::collections::HashSet;
 use std::path::Path;
@@ -88,7 +82,8 @@ impl EntryKind {
     /// 错误信息里展示的合法取值清单。
     ///
     /// 与 [`Self::parse`] 必须同步 —— 两者挨着放，改一处时会看到另一处。
-    pub const VALID: &'static str = "script / lua / exe";
+    /// 不再列 AHK 时代遗留写法 `"script"`（`parse` 仍兼容它，但清单只展示现行合法值）。
+    pub const VALID: &'static str = "builtin / lua / exe";
 }
 
 /// Go `plugins.Entry`：插件入口声明。
@@ -416,7 +411,7 @@ pub(crate) fn validate_manifest_body(manifest: &Manifest) -> Result<(), String> 
         Some(EntryKind::Builtin) => {
             if manifest.entry.file.trim().is_empty() || manifest.entry.func.trim().is_empty() {
                 return Err(format!(
-                    "插件「{}」的 script entry 缺少 file 或 func",
+                    "插件「{}」的 builtin entry 缺少 file 或 func",
                     manifest.id
                 ));
             }
@@ -969,8 +964,9 @@ mod tests {
             );
         }
 
-        // 反向：parse 认识的每个名字都应该在 VALID 里（否则用户不知道能写什么）。
-        for name in ["script", "lua"] {
+        // 反向：parse 认识的现行名字都应该在 VALID 里（否则用户不知道能写什么）。
+        // AHK 遗留写法 "script" 仍被 parse 兼容（见下一条测试），但不再列入对外清单。
+        for name in ["builtin", "lua", "exe"] {
             assert!(
                 EntryKind::VALID.contains(name),
                 "🔴 parse 接受 {name:?}，但 VALID 没列 —— 用户不知道这个写法合法"
@@ -1051,14 +1047,6 @@ mod tests {
         assert!(safe_plugin_rel_file("x..y.lua"), "名字里含两个点不算上跳");
     }
 
-    // ── ahk_string_lit（AHK 字符串字面量转义）──
-    //
-    // 生成物是 AHK 源码：引号或反引号没转义会截断语句，整份 KeyFlux.ahk 加载失败。
-
-    // ── render_late_init（插件晚初始化行）──
-    //
-    // 空块必须零字节：模板行尾拼接下多一个 \n 就会让基线漂移。
-
     // ── validate_settings / validate_provides（加载期坏包隔离）──
     //
     // 这两个是插件清单的「自洽性」校验：不合法就隔离该插件，不污染其他插件。
@@ -1075,7 +1063,7 @@ mod tests {
                 .map(|k| Setting {
                     key: (*k).to_string(),
                     // type 是必填项：空 type 会被 validate_settings 拒（只认
-                    // char/text/number/file/bool）。这里给合法值，让 key 的
+                    // char/text/number/file/bool/select）。这里给合法值，让 key 的
                     // 校验成为唯一的失败来源。
                     kind: "text".to_string(),
                     label: "L".to_string(),

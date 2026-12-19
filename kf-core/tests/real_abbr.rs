@@ -9,8 +9,8 @@
 //! 跨模块的接线错误 —— 比如建议层拿到的注册表格式不对、容错层的前缀守卫
 //! 看不到解析层的注册表 —— 在各测各的时候**完全看不出来**。
 //!
-//! 这里用 `D:\PortableApps\KeyFlux-compiled\bin\KeyFlux.ahk` 里
-//! 实际生成的 43 条 `CommandResolver.Register` 行作为数据源。
+//! 数据源是旧 AHK 部署版实际生成的 43 条 `CommandResolver.Register` 行（已转录为下方常量；
+//! 旧 `KeyFlux.ahk` 生成链已退役，保留此列表作为生产配置的快照）。
 //!
 //! # 实测得到的结构特征（写死为断言，改动会被发现）
 //!

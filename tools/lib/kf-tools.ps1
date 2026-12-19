@@ -6,14 +6,14 @@
 #   name, the SHA256 digest, and the "capture twice, refuse to record on drift"
 #   determinism gate. A gate copied N times drifts apart silently (the copy that is
 #   not updated keeps reporting green), so this file is the single source of truth
-#   for all of them. (drop-in-rust.ps1 was a consumer until it was removed together
-#   with the Go backend on 2026-10-06; consumers today include tools/cargo-gates.ps1,
-#   tools/deploy_panel.ps1, tools/oracle.ps1 and the two parity harnesses. The former
-#   tools/sync-plugins.ps1 was ported to Rust `devtools sync-plugins` on 2026-10-08.)
+#   for all of them. Consumers today include tools/cargo-gates.ps1,
+#   tools/deploy_panel.ps1, tools/unsafe-audit.ps1 and the two parity harnesses.
+#   (tools/oracle.ps1 was removed with the AHK engine; tools/sync-plugins.ps1 was
+#   ported to Rust `devtools sync-plugins` on 2026-10-08.)
 #
 # CONVENTION:
 #   ASCII-only on purpose -- `pwsh -File` and Windows PowerShell 5.1 misparse non-BOM
-#   UTF-8 (same rule as tools/oracle.ps1 and config-ui-reactor/env.ps1).
+#   UTF-8 (same rule as config-ui-reactor/env.ps1).
 #   Human-readable docs stay in English here; the Chinese docs live in the READMEs.
 #
 # USAGE:
@@ -29,8 +29,7 @@
 
 # Repository root, derived from THIS file's own location (tools/lib -> two levels up),
 # so it is correct no matter which script dot-sources the library and what the cwd is.
-# Order: -Path (explicit), $env:KEYFLUX_REPO_ROOT (user override, used by tools/oracle.ps1
-# to drop its hardcoded path), then this checkout.
+# Order: -Path (explicit), $env:KEYFLUX_REPO_ROOT (user override), then this checkout.
 function Get-KfRepoRoot {
   [CmdletBinding()]
   param([string]$Path)
@@ -143,34 +142,6 @@ function Assert-KfEngineStopped {
   $list = ($running | ForEach-Object { $_.ProcessName + '(' + $_.Id + ')' }) -join ', '
     throw ('engine is running: ' + $list + ' -- close it/them first (robocopy retries a locked ' +
            'exe forever, so the sync would hang instead of failing)')
-  }
-
-  # ---------------------------------------------------------------------------
-  # Template-derived include list
-  # ---------------------------------------------------------------------------
-
-  # Derive the engine's #Include order from templates/keyflux.tmpl -- the single source.
-  # Returns paths relative to the template's own directory (e.g. "lib/core/Functions.ahk").
-  # Lines carrying the plugin / custom-script placeholders are skipped (the generator fills
-  # those in, they are not hand-written includes).
-  # 2026-10-08 (batch K): tools/oracle.ps1 used to hand-maintain a 14-line copy of this list,
-  # which had ALREADY drifted from the template (it omitted the four command-box modules:
-  # CommandDisplay / ImeInputHost / CommandImeGuard / CommandInputHooks). Deriving it here
-  # keeps oracle in step automatically.
-  # NOTE: the AHK harnesses under tools/ keep their OWN subsets on purpose (each includes only
-  # the modules it exercises), so this helper is used by oracle.ps1 only.
-  function Get-KfIncludeList {
-    [CmdletBinding()]
-    param([Parameter(Mandatory)][string]$TemplatePath)
-    $out = @()
-    foreach ($ln in [IO.File]::ReadAllLines($TemplatePath, [Text.Encoding]::UTF8)) {
-      if ($ln -notmatch '^\s*#include\s') { continue }
-      if ($ln -match 'PLUGIN_INCLUDES' -or $ln -match 'CUSTOM_SCRIPT') { continue }
-      $m = [regex]::Match($ln, '^\s*#include\s+(.+?)\s*$',
-            [Text.RegularExpressions.RegexOptions]::IgnoreCase)
-      if ($m.Success) { $out += $m.Groups[1].Value }
-    }
-    return $out
   }
 
   # ---------------------------------------------------------------------------

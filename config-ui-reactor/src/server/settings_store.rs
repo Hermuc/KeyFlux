@@ -1,21 +1,21 @@
-//! 插件设置存储 —— Go `internal/plugins/store.go`（233 行）的移植。
+//! 插件设置存储（兼容既有 `plugin-settings.json` 格式；kf-engine 读同一份）。
 //!
-//! 文件形态（引擎侧 ConfigProvider.ahk 读同一份）：`{"<pluginId>:<key>": "<value>"}`
-//! 扁平键值，值一律字符串。两个必须守住的细节（store.go 文件头）：
-//! 1. **关闭 HTML 转义** —— AHK `_Unescape` 只认 `\\ \" \n \r \t` 五种序列，
+//! 文件形态：`{"<pluginId>:<key>": "<value>"}` 扁平键值，值一律字符串。
+//! 两个必须守住的细节：
+//! 1. **关闭 HTML 转义** —— 既有解析器只认 `\\ \" \n \r \t` 五种序列，
 //!    `\u003c` 会原样留在值里（路径里出现 `<`/`&` 的概率不为零）；
-//! 2. **原子落盘** —— 临时文件 + rename，AHK 每次触发全量读，非原子写会读到
+//! 2. **原子落盘** —— 临时文件 + rename，引擎每次触发全量读，非原子写会读到
 //!    半截 JSON 丢掉全部设置。
 //!
-//! 序列化口径：2 空格缩进 + 尾换行（Encoder.Encode 语义）；键按字典序输出；
-//! 空表特判为 `{}` + `\n`（Go `Encoder` 对 nil map 输出 `null`，源码刻意绕开）。
-//! 字符串转义自写 [`go_encode_string_no_html`]：与 Go `SetEscapeHTML(false)`
-//! 逐字对齐（`\b`/`\f` → `\u0008`/`\u000c`，与 serde_json 的 `\b`/`\f` 不同）。
+//! 序列化口径：2 空格缩进 + 尾换行；键按字典序输出；
+//! 空表特判为 `{}` + `\n`。
+//! 字符串转义自写 [`go_encode_string_no_html`]：保持既有格式的转义口径
+//! （`\b`/`\f` → `\u0008`/`\u000c`，与 serde_json 的 `\b`/`\f` 不同）。
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Go `plugins.SettingsFileName`：与 ConfigProvider.ahk 约定一致。
+/// 插件设置文件名（与引擎共享）。
 pub(crate) const SETTINGS_FILE_NAME: &str = "plugin-settings.json";
 
 /// Go `plugins.Key`：该插件名下的完整存储键 `"<pluginId>:<key>"`。

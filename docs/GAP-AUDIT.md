@@ -20,11 +20,16 @@
 4. `--collect-text` 建窗、收集两行文本、按空格写回剪贴板，标题变
    「已把收集到的 2 行挪入剪切板」。
 
-配置里**已无任何指向 `.ahk` 或 `AutoHotkey64.exe` 的动作**（用 JSON 递归遍历核实）。
+配置里**已无任何指向 `.ahk` 文件或 `AutoHotkey64.exe` 的动作**（AutoHotkey64 与 `.ahk`
+字符串均为 0 次，用 JSON 递归遍历核实）。⚠️ 2026-12-19 复核：`semicolon/dq` 与
+`semicolon/fz` 仍使用 `actionTypeID: 8` 的 `ahkCode` 字段（`"ahkCode":"AlignComment()"` /
+`"ahkCode":"CollectText()"`），这是内建动作的兼容写法，由 `kf-core/src/actionplan.rs`
+的 TypeID 8 分支经 `kf-core/src/builtincode.rs::parse_builtin_code` 识别为 `BuiltinCode`，
+不会调用 AHK；其余 TypeID 8 的 `ahkCode`（窗口居中、进程存在则激活否则启动）同样由
+`builtincode.rs` 识别（`expr.rs` 兼容 `ahk-expression:` 前缀与字段求值）。
 
-`bin\*.ahk` 七个文件仍在，按 G6 的定义「.ahk 可保留作参考，但引擎不再调用」——
-它们现在确实是纯参考物，删除与否不影响功能。其中 `Launcher` / `MiscTools` /
-`WindowSpy` 三个在配置里引用 **0 次**，也没有被其他 ahk 引用。
+`bin\*.ahk` 七个文件与 `bin\lib\**\*.ahk` 已于 2026-12-01 AHK 引擎退场时全部删除
+（本节以下 H1/L2/L3 文字保留 2026-11-28 审计当时的记录）。
 
 ## 分级标准
 
@@ -98,7 +103,9 @@ AHK 原实现是 `DlgJumpTo(hwnd, path)`，在对话框内跳转。
 它存在是为了记录「ScriptHost 不移植，能力已在 executor/execctx 里」这一结论，
 避免下一个人重新评估。**保留**。
 
-### L2 `bin/` 下仍有 7 个 AHK 脚本
+### L2（历史·已删除）`bin/` 下曾有 7 个 AHK 脚本
+
+> 2026-12-01 AHK 退场时全部删除；下表为当时清单。
 
 | 脚本 | 行数 | Rust 对应 |
 |---|---|---|
@@ -110,11 +117,13 @@ AHK 原实现是 `DlgJumpTo(hwnd, path)`，在对话框内跳转。
 | `MiscTools.ahk` | 100 | 无 |
 | `WindowSpy.ahk` | 177 | 无（调试工具，可保留） |
 
-### L3 插件目录仍是 AHK 实现
+### L3（历史·已迁移）插件目录曾是 AHK 实现
 
-`data/plugins/quick_switch/` 与 `everything_search/` 的 `.ahk` 源仍在生产树。
-`quick_switch` 的判别/历史/排序已移植到 Rust，但 `QuickSwitchUI.ahk`（236 行）
-对应的浮层还没接（见 H2）。
+审计当时 `data/plugins/quick_switch/` 与 `everything_search/` 的 `.ahk` 源仍在生产树。
+2026-12-19 复核：随包插件已全部迁为 Rust——`plugins/examples/*/plugin.json` 中除
+`hello_rust`（`entry.kind="exe"`，`bundled:false` 的 Rust 插件示例）外均为
+`entry.kind="builtin"`，`plugins/examples/`、`data/plugins/` 与全仓已无 `.ahk` 文件；
+`quick_switch` 浮层已在 `kf-engine/src/quickswitchoverlay.rs` 实现（见 H2）。
 
 ---
 
@@ -151,8 +160,11 @@ AHK 原实现是 `DlgJumpTo(hwnd, path)`，在对话框内跳转。
 | `semicolon/fz` 收集文本 | ✅ 已内建化 | `41ea2de` |
 
 两者都**没有改配置**：生产树的 `data/config.json` 是活真源，不属于本仓库
-可改写的东西。做法是让 `actionplan` 从既有配置里**识别**出这两个形态，
-映射到 `BuiltinCode`（见 `actionplan.rs:recognize_ahk_script_action`）。
+可改写的东西。现行配置里两者均为 `actionTypeID: 8` 的 `ahkCode`
+（`"ahkCode":"AlignComment()"` / `"ahkCode":"CollectText()"`），由
+`kf-core/src/actionplan.rs` 的 TypeID 8 分支经 `kf-core/src/builtincode.rs::parse_builtin_code`
+识别为 `BuiltinCode`；旧的 TypeID 1「`AutoHotkey64.exe` + `*.ahk`」形态仍由
+`actionplan.rs::recognize_ahk_script_action` 兼容识别（防旧配置失效），但现行出厂配置已不出现。
 
 CollectText 的实现要点（`kf-engine/src/collecttext.rs`）：
 
@@ -190,6 +202,10 @@ CollectText 的实现要点（`kf-engine/src/collecttext.rs`）：
 
 ## 六、AHK 退场决策（2026-11-29）
 
+> **历史决策记录**：下列退场步骤已于 2026-12-01 执行完成——`bin\lib\**\*.ahk`、
+> `bin\AutoHotkey64.exe`、`tools/oracle.ps1` 均已删除，`make check` 现由
+> `kf-core/src/abbrreconcile.rs` 的 `abbr_reconcile` 对账。以下保留当时的审计原文。
+
 ### 做了什么
 
 | 步骤 | 动作 | 依据 |
@@ -209,7 +225,7 @@ Makefile 的 `parity` 目标写明这些基线是「Go vs Rust 的等价性闸�
 删掉渲染代码 ⇒ 基线再也无法重新生成 ⇒ 「Rust 生成的 AHK 与 Go 一致」这个能力
 永久消失。将来若有人要修 `keyflux.tmpl` 的渲染规则，就没有任何东西能告诉他改对了没有。
 
-另外 `tools/parity/oracle.ps1:15` 直接读 `bin\KeyFlux.ahk`。
+另外 `tools/parity/oracle.ps1:15` 直接读 `bin\KeyFlux.ahk`（历史：这两个文件均已随 AHK 退场删除）。
 
 **结论：代码保留，但职责重新标注** —— 它是**等价性基线生成器**，不是产品代码。
 `scripts.rs` 的 `generate_scripts` 因此增加 `include_ahk` 参数：
@@ -220,7 +236,9 @@ Makefile 的 `parity` 目标写明这些基线是「Go vs Rust 的等价性闸�
 两条约束由 `scripts.rs` 的测试锁定，并做过负向对照（把 `false` 改成 `true`，
 `runtime_path_does_not_include_ahk` 精确变红）。
 
-### `bin\lib\**\*.ahk` 为什么还在（46 个文件）
+### `bin\lib\**\*.ahk` 为什么曾经还在（46 个文件；历史·已删除）
+
+> 2026-12-01 AHK 退场时已全部删除。以下为当时审计原文。
 
 它们是最后一个真正的 AHK 依赖，但**不是**死文件。
 
@@ -295,3 +313,8 @@ cargo run --quiet --offline --manifest-path kf-core/Cargo.toml --bin abbr_reconc
 
 判断：这件事的收益（删 46 个文件）与代价（失去语法校验）不成比例。
 `bin\lib` 保留，等将来真要清理发布包体积时再处理。
+
+**后续结果（2026-12-01）**：AHK 引擎退场完成——`bin\lib\**\*.ahk`、
+`bin\AutoHotkey64.exe`、`tools/oracle.ps1` 与 `make check` 里的 `/Validate` 步均已删除；
+生成端字节守卫由 `make parity` 承担，缩写注册表对账由 `kf-core/src/abbrreconcile.rs`
+（`make check` 内 `abbr_reconcile`）承担。

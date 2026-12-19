@@ -693,9 +693,6 @@ mod tests {
                 .push((target.to_string(), wd.map(|s| s.to_string())));
             Ok(())
         }
-        fn write_text_file(&mut self, _p: &str, _c: &str) -> Result<(), String> {
-            Ok(())
-        }
     }
 
     impl ActionHost for FakeHost {
@@ -729,9 +726,6 @@ mod tests {
         }
         fn run(&mut self, cmd: &str, wd: Option<&str>) -> Result<(), String> {
             self.0.run(cmd, wd)
-        }
-        fn write_text_file(&mut self, p: &str, c: &str) -> Result<(), String> {
-            self.0.write_text_file(p, c)
         }
     }
 

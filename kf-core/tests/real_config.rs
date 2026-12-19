@@ -164,7 +164,7 @@ fn all_action_type_ids_are_known() {
     }
     println!("出现的 actionTypeID: {seen:?}");
 
-    // 生成器只识别 1..=9（config-ui-reactor/src/generator/actions.rs:42）
+    // 动作类型只识别 1..=9（旧生成器口径；现行解析见 kf-core/src/actionplan.rs）
     for id in &seen {
         assert!(
             (1..=9).contains(id),

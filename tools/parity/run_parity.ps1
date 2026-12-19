@@ -12,7 +12,7 @@
 #   pwsh -File tools/parity/run_parity.ps1 -Capture        # (re)record reference from -Exe
 #
 # CONVENTION:
-#   ASCII-only on purpose -- `pwsh -File` misreads non-BOM UTF-8 (same rule as tools/oracle.ps1).
+#   ASCII-only on purpose -- `pwsh -File` misreads non-BOM UTF-8.
 #   Exit 0 = all pass, 1 = any mismatch/error. Final line is ASCII: "PARITY: n/n PASS [MODE]".
 #   Repo root, sandbox creation, SHA256 and the determinism gate come from
 #   tools/lib/kf-tools.ps1 (shared with run_api_parity.ps1 / cargo-gates.ps1).
@@ -21,11 +21,9 @@
 #   (the historical Go renderer had map-iteration nondeterminism for configs with ties; the corpus
 #   was kept free of those -- cf. golden_test.go, retired with the Go backend 2026-10-06 / 36ccb83).
 #
-# NOTE 2: artifacts per item are declared in manifest.json ("artifacts"). Both outputs of the
-#   runtime generation pipeline are covered: bin/KeyFlux.ahk (keyflux.tmpl) and
-#   bin/CommandInputSkin.txt (CommandInputSkin.tmpl) -- the latter is produced by
-#   script.GenerateScripts via a second template, so leaving it out would leave half of the
-#   generated artifacts unguarded.
+# NOTE 2: artifacts per item are declared in manifest.json ("artifacts"): plan (DumpPlan) and
+#   skin (bin/CommandInputSkin.txt via CommandInputSkin.tmpl). The AHK artifact was removed
+#   when the AHK engine was retired (2026-12-01).
 
 param(
   [string]$Exe = '',
@@ -46,7 +44,6 @@ if ([string]::IsNullOrEmpty($Exe)) { $Exe = Join-Path $repo 'bin\settings.exe' }
 if (!(Test-Path $Exe)) { Write-Host "PARITY: 0/0 FAIL [exe not found: $Exe]"; exit 1 }
 
 $manifest = Get-Content -Raw -Encoding UTF8 (Join-Path $here 'manifest.json') | ConvertFrom-Json
-$template = Join-Path $repo $manifest.template
 $skinTemplate = Join-Path $repo $manifest.skinTemplate
 $refDir = Join-Path $here 'reference'
 # Unique work dir per run (New-KfSandbox): two concurrent invocations must not clobber

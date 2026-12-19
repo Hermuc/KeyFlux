@@ -1,15 +1,17 @@
-//! `settings.exe` 的 Rust 版（**drop-in 替代**，P3）—— 已实现全部子命令：DumpPlan / GenerateAHK / GenerateScripts / ChangeVersion。
+//! `settings.exe` —— 设置面板共享后端 / CLI（Rust 实现）。
+//!
+//! 子命令：`DumpPlan` / `GenerateAHK`（仅接受 `CommandInputSkin.tmpl`，产出
+//! `CommandInputSkin.txt`）/ `GenerateScripts` / `ChangeVersion` / `Call` / `--headless`。
 //!
 //! 契约（**逐字不变**，见 `docs/plan-rust-migration.md` §2）：
-//! * 二进制名最终必须叫 `settings.exe`（`tools/oracle.ps1` /
-//!   面板均按名调用）；
-//! * 子命令与参数序号与 Go 的 `os.Args` 一致：`settings.exe <Command> <a> <b> …`
-//!   （Go 用 `os.Args[2]`、`os.Args[3]`… 取参数，故 `args[1]` 是子命令）；
-//! * 相对路径口径同 Go：`builtin behaviors` 取**可执行文件目录**下的 `behaviors/`，
-//!   用户包/插件包取 **config.json 所在目录** —— 故本地验证时须把 `bin/behaviors`
+//! * 二进制名必须叫 `settings.exe`（面板与引擎按名拉起）；
+//! * 子命令与参数序号沿用 Go 的 `os.Args` 口径：`settings.exe <Command> <a> <b> …`
+//!   （`args[1]` 是子命令）；
+//! * 相对路径口径：`builtin behaviors` 取**可执行文件目录**下的 `behaviors/`，
+//!   用户包/插件包取 **config.json 所在目录** —— 本地验证时须把 `bin/behaviors`
 //!   拷到本二进制旁边（部署时天然满足：`settings.exe` 与 `behaviors/` 同在 `bin/`）。
 //!
-//! 本 bin 是 P3 的增量产物：未实现的子命令**显式报错退出 2**，绝不静默成功。
+//! 未知子命令**显式报错退出 2**，绝不静默成功。
 
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -133,19 +135,16 @@ fn dump_plan(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// Go `command.GenerateAHK`：`GenerateAHK <config.json> <template> <output>`。
+/// `GenerateAHK <config.json> <template> <output>`（命令名沿用兼容契约）。
 ///
-/// **模板路径是参数**（`tools/parity` 正是这样调的：`ahk` 用 `keyflux.tmpl`、`skin` 用
-/// `CommandInputSkin.tmpl`），故必须**按模板文件名分派**到对应渲染器；不认识的文件名
-/// **显式报错退出 2**（绝不静默用错渲染器 → 产出错字节）。
-///
-/// 与 Go `SaveAHK` 的字节口径一致：行尾统一 CRLF、`keyflux.tmpl` 产物带 UTF-8 BOM
-/// （模板首字符）；这些都在 `generator::template` 内完成。
+/// 目前仅支持 `CommandInputSkin.tmpl` → `CommandInputSkin.txt`（`tools/parity` 的
+/// `skin` 产物走此路径）；不认识的文件名**显式报错退出 2**（绝不静默用错渲染器）。
+/// 行尾统一 CRLF（无 BOM），口径在 `generator::template` 内完成。
 fn generate_ahk(args: &[String]) -> ExitCode {
     // Go 用 os.Args[2]/[3]/[4]，故 len(os.Args) < 5 即报错（args[0]=exe, args[1]=子命令）。
     if args.len() < 5 {
         eprintln!(
-            "GenerateAHK requires 3 arguments, for example: GenerateAHK ./config.json ./templates/script.ahk ./output.ahk"
+            "GenerateAHK requires 3 arguments, for example: GenerateAHK ./config.json ./templates/CommandInputSkin.tmpl ./output.txt"
         );
         kf_log::log_error!(target: "settings", "GenerateAHK 缺参数");
         return ExitCode::from(2);

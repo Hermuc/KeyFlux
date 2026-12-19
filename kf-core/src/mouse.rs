@@ -1,6 +1,6 @@
 //! 鼠标动作类型（`actionTypeID == 4`）。
 //!
-//! 映射依据：`config-ui-reactor/src/generator/actions.rs:189-244`（`mouse_actions4`）。
+//! 映射依据：旧 AHK 生成器的 `mouse_actions4`（actions.rs，已删）。
 //! 实测生产配置共 **13 处**使用，覆盖 **12 种**动作类型。
 //!
 //! ## 键位设计（实测配置）

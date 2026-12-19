@@ -1,7 +1,7 @@
-//! AHK 文本层原语 —— Go `model/methods.go` + `generators/generators.go` 的同名移植。
+//! 动作字符串/文本层原语 —— 旧 Go 生成器同名移植，现服务于 `plan` 基线与兼容解析。
 //!
 //! 这些函数跨越 Go/Rust 两端后必须**逐字节相同**：转义顺序、浮点格式、trim 语义的任一
-//! 差异都会让 `KeyFlux.ahk` 字节不等。故除 `substr` / `contains_only_modifier`
+//! 差异都会让 `plan` 产物或动作字符串漂移。故除 `substr` / `contains_only_modifier`
 //! （Go 侧未导出，取不到参考值）外，全部由 `tests/fixtures/text_primitives.json`
 //! 对账 —— 该夹具 = **Go 冻结契约快照**（Go 后端 2026-10-06 退役, 36ccb83；不再有再生成入口,
 //! 溯源: `git show 36ccb83^:config-server/internal/script/`）。

@@ -2,14 +2,13 @@
 //!
 //! 独立轻量 crate（仅 `regex`、`serde_json`、`sha2`）：逻辑在各模块（带单测），
 //! 本 bin 是**薄壳**，只做 argv → 退出码映射。刻意与 config-ui-reactor 分离，令
-//! CI 闸门 job（`make lint` / `check-texttypes` / `lint-ahk-style`）秒级构建。
+//! CI 闸门 job（`check-texttypes` 等）秒级构建。
 //!
 //! 用法（cwd 必须是**仓库根** —— 各子命令用仓库相对路径，与原脚本一致）：
 //! ```text
 //! devtools patch-command-input <exe> [--check] [--revert]
-//! devtools lint-ident <file.ahk>...
-//! devtools texttype-conformance [--repo <p>] [--ahk <p>] [--static-only]
-//! devtools lint-ahk-style [--repo <p>] [--report] [--write-baseline] [--verbose]
+//! devtools texttype-conformance [--static-only]
+//! devtools check-freshness | check-deps | sync-plugins | list-plugin-dirs | check-plugin-mirror | verify-deploy
 //! ```
 
 mod check_deps;
@@ -22,7 +21,7 @@ mod verify_deploy;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: devtools <patch-command-input|lint-ident|texttype-conformance|lint-ahk-style|verify-deploy|check-freshness|check-deps|sync-plugins|list-plugin-dirs|check-plugin-mirror> [args...]";
+const USAGE: &str = "usage: devtools <patch-command-input|texttype-conformance|verify-deploy|check-freshness|check-deps|sync-plugins|list-plugin-dirs|check-plugin-mirror> [args...]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();

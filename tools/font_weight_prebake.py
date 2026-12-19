@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """把一份 glyf 字体预烘焙成 5 个字重档位文件, 供运行时按用户所选字重直接选用。
 
-为什么是"预烘焙"而不是"运行时现算": 生成端 (settings.exe) 是 Go 程序, 仓库里
+为什么是"预烘焙"而不是"运行时现算": 生成端 (settings.exe) 现为 Rust 程序
+(config-ui-reactor/src/generator/font.rs; 历史为 Go 程序), 仓库里
 没有也无法引入轮廓布尔运算库; 而调用外部 Python 会把部署树绑死在
 「目标机器必须装有 Python + fontTools + skia-pathops」上 —— 破坏可移植性。
 预烘焙把这一步彻底移到**构建期**, 运行时只按档位名挑一个现成文件复制, 于是:
-  - 模块化: Go 侧只认「档位 -> 候选文件名」映射, 不掺任何几何算法
+  - 模块化: 生成端只认「档位 -> 候选文件名」映射, 不掺任何几何算法
   - 可移植: 部署树零外部依赖 (纯数据文件)
   - 可维护: 算法只在 tools/ 一处, 复用 font_embolden 的真布尔并集/差集实现
   - 稳定性: 运行时零计算, 无超时/无失败面
@@ -34,7 +35,8 @@
    · 腐蚀上限 = 该字体最细笔画的半宽。过大则细笔画先锯齿、后断裂 (整段消失)。
    换字体后必须重新出预览确认, 不要盲目沿用。
 
-🔴 变体命名必须与 Go 侧 `script.VariantPath` 完全一致:
+🔴 变体命名必须与生成端 `config-ui-reactor/src/generator/font.rs::variant_path` 完全一致
+   (历史 Go 侧 `script.VariantPath` 已随 Go 后端退役删除):
    `<源文件名去扩展名>.<档位><扩展名>`, 例如源 `A.ttf` 的粗体变体是 `A.bold.ttf`。
    生成端按"源字体同目录 + 该命名"去找变体, 名字对不上就会静默回落源字体
    (表现为"选了字重没变化")。
@@ -72,7 +74,9 @@ from font_embolden import transform_path  # noqa: E402
 from fontTools.pens.ttGlyphPen import TTGlyphPen  # noqa: E402
 from fontTools.ttLib import TTFont  # noqa: E402
 
-# 档位名 -> 半径。与 Go 侧 script.FontWeightVariants / 设置面板的 5 个档位一一对应。
+# 档位名 -> 半径。与生成端 FONT_WEIGHT_VARIANTS
+# (config-ui-reactor/src/generator/font.rs; 历史 Go 侧 script.FontWeightVariants)
+# 及设置面板的 5 个档位一一对应。
 # 负数 = 腐蚀 (减细), 正数 = 膨胀 (加粗), 0 = 源字体本体。
 WEIGHT_RADII = {
     "thin": -20,
@@ -299,7 +303,8 @@ def _source_modified(src):
 
 
 def variant_name(src, weight):
-    """按 Go 侧 VariantPath 的约定推导变体文件名: <去扩展名>.<档位><扩展名>。"""
+    """按生成端 variant_path（历史 Go 侧 VariantPath）的约定推导变体文件名:
+    <去扩展名>.<档位><扩展名>。"""
     base, ext = os.path.splitext(os.path.basename(src))
     return f"{base}.{weight}{ext}"
 

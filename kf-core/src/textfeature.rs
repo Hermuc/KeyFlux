@@ -3,7 +3,7 @@
 //! # 重要纠偏
 //!
 //! 早期我按名字以为这 85 处都依赖「选中文本」，所以整类都标成未实现。
-//! 读 `config-ui-reactor/src/generator/actions.rs:310-382` 才发现：
+//! 读旧 AHK 生成器（actions.rs，已删）才发现：
 //!
 //! | 类别 | 数量（生产配置） | 真实行为 |
 //! |---|---|---|
@@ -16,11 +16,11 @@
 //!
 //! # 权威映射
 //!
-//! `actions.rs:341-358`（`remap_value`）与 `actions.rs:361-382`（`send_value`）。
+//! 旧 AHK 生成器的 `remap_value` 与 `send_value`（actions.rs，已删）。
 //! 生成器是「改写字段后转交 TypeID 5/6 的渲染函数」，这里照搬同一策略：
 //! 解析阶段直接变成对应的计划变体，执行期不再区分来源。
 
-/// `valueID` → remap 目标键（`actions.rs:341-358`）。
+/// `valueID` → remap 目标键。
 pub fn remap_value(value_id: i64) -> Option<&'static str> {
     Some(match value_id {
         1 => "up",
@@ -39,7 +39,7 @@ pub fn remap_value(value_id: i64) -> Option<&'static str> {
     })
 }
 
-/// `valueID` → 要发送的按键串（`actions.rs:361-382`）。
+/// `valueID` → 要发送的按键串。
 pub fn send_value(value_id: i64) -> Option<&'static str> {
     Some(match value_id {
         7 => "{blind}^{left}",

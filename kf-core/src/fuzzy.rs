@@ -35,8 +35,8 @@ pub struct FuzzyOptions {
     ///
     /// # 为什么默认关
     ///
-    /// AHK 的 `FuzzyStrategy.ahk:354` 有一行「载入即挂接」：
-    /// `CommandResolver.Strategy := FuzzyStrategy`，但**部署用的 `KeyFlux.ahk`
+    /// 旧 AHK 的 `FuzzyStrategy.ahk:354` 有一行「载入即挂接」：
+    /// `CommandResolver.Strategy := FuzzyStrategy`，但**旧部署用的 `KeyFlux.ahk`（已删）
     /// 从来没有 `#Include FuzzyStrategy.ahk`** —— 于是 `CommandResolver.Strategy`
     /// 一直是 `""`（未挂接），模糊层**完全不跑**。
     ///

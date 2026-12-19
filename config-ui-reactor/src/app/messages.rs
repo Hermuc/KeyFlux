@@ -172,7 +172,7 @@ pub fn unique_mode_name(keymaps: &[Keymap], raw: &str, exclude: Option<i32>) -> 
 /// 导航条目。
 #[derive(Clone, Debug)]
 pub struct NavEntry {
-    /// 稳定 tag（`NavigationView` 选中匹配 + 重建后保持选中）。
+    /// 稳定 tag（侧栏导航选中匹配 + 重建后保持选中）。
     pub tag: String,
     pub label: String,
     pub kind: PageKind,
@@ -234,7 +234,7 @@ pub fn build_nav(keymaps: &[Keymap]) -> Vec<NavEntry> {
         }
         let label = if keymap.id == 4 {
             // id=4（设置页入口）标题固定取 i18n：config 里的 name 是数据字段
-            // （会被 generators.go 写进生成的 AHK），改它会连带 golden/oracle 与用户 live config。
+            // （会被生成器写入生成产物），改它会影响冻结基线与用户 live config。
             i18n::t("2581")
         } else {
             // TODO(Phase 3b): 移植 `NavBadge.EffectiveHotkey`（含窗口分组/修饰键推导），
@@ -284,7 +284,7 @@ pub enum Message {
     RenameCommit,
     /// 重命名输入框程序化聚焦（延后一拍发出，见 `add_mode`）。
     RenameFocus,
-    /// 点选键格 / 缩写条目（复刻 `Key.vue` click；禁用键已在状态层拦住）。
+    /// 点选键格 / 缩写条目（禁用键已在状态层拦住）。
     SelectKey(String),
     /// 键位/缩写页右侧备注汇总折叠 ⇄ 展开（布局优先保证键盘网格完整显示）。
     /// 导航窗格浮层展开态回写（LeftCompact 模式下汉堡切换；驱动页脚窄轨/完整切换）。

@@ -185,8 +185,9 @@ pub fn join_errors(errors: Option<&Vec<String>>) -> Option<String> {
 
 // 2026-10-02 P6 收口：QuickSwitch 专用配置对话框（draft_from/commit_draft/
 // MIN_HISTORY/清空历史）随「配置迁 plugin-settings.json」一并移除 —— quick_switch
-// 的设置项走通用声明式编辑器（plugins_view::setting_row）。已知代价：清空历史
-// 入口暂缺（可作插件动作/工具项后续回归）；history.tsv 手工可清。
+// 的设置项走通用声明式编辑器（`config-ui-gpui/src/pages/plugins.rs` 的
+// `plugin_setting_row`）。已知代价：清空历史入口暂缺（可作插件动作/工具项后续回归）；
+// history.tsv 手工可清。
 
 /// 把插件声明的 `filter`（如 `"everything.exe"`）转成 Win32 `GetOpenFileNameW` 的
 /// 双 NUL 过滤器串（复刻旧 `PluginSettingsDialogWindow.axaml.cs:102-107` 的 `ExtOf`）：

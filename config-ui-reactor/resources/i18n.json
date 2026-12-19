@@ -736,12 +736,12 @@
     "en": "This key does not support Remap. Use \"Send Keys\" instead."
   },
   "955": {
-    "zh": "(1) 自定义函数可放到 data\\custom_functions.ahk，然后在此处调用",
-    "en": "(1) Put custom functions in data\\custom_functions.ahk, then call them here."
+    "zh": "(1) 此处填写内置表达式或函数调用，例如 CenterAndResizeWindow(1600, 1000)",
+    "en": "(1) Enter a built-in expression or function call here, e.g. CenterAndResizeWindow(1600, 1000)"
   },
   "956": {
-    "zh": "(2) 复杂的脚本推荐做成独立的 ahk 文件，然后用 KeyFlux 启动那个 ahk 文件",
-    "en": "(2) For complex scripts, make a standalone .ahk file and let KeyFlux launch it."
+    "zh": "(2) 复杂脚本请使用「插件动作」或「运行程序」实现",
+    "en": "(2) For complex scripts, use a plugin action or a Run Program action instead."
   },
   "957": {
     "zh": "此处修改",

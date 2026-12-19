@@ -40,12 +40,12 @@ config-ui-reactor/
 ├── src/
 │   ├── app.rs / app/          共享控制器：状态、消息、事件胶水与 handlers/
 │   ├── services/              HTTP/CLI API 客户端、配置存取、保存流水线、插件/缩写/选中动作等服务
-│   ├── generator/             生成器（config/plan/actions/behaviors/plugins/font/template/text）
+│   ├── generator/             生成器（config/plan/behaviors/plugins/font/template/text/scripts）
 │   ├── models/                配置、契约、插件与行为模型
 │   ├── server/                内嵌 localhost HTTP 服务、DTO、校验与请求处理器
 │   ├── platform/              Win32 平台层（委托 kf-win 安全封装；elevation/file_dialog/job/keyhook/process/shell/task/window_picker）
 │   ├── bin/
-│   │   ├── settings.rs        settings.exe：后端 / CLI 入口（DumpPlan、GenerateAHK、GenerateScripts、ChangeVersion）
+│   │   ├── settings.rs        settings.exe：后端 / CLI 入口（DumpPlan、GenerateAHK、GenerateScripts、ChangeVersion、Call、--headless）
 │   │   └── build_tools.rs     build-tools.exe：发布运维 CLI
 │   ├── ids.rs                 契约 ID / 名称词表
 │   └── lib.rs                 库入口

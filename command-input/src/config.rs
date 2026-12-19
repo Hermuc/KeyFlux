@@ -45,7 +45,8 @@ pub const WM_IME_END: u32 = 0x010E;
 // 向下延伸** (Flow Launcher / uTools 形态), 而不是框下另挂的独立组件。命令框因此
 // 自身具备「长高 + 绘制列表」的能力, 插件只负责把数据推过来。
 // 载荷 = WM_COPYDATA + 自定义 dwData 魔数 (见 `results::PAYLOAD_MAGIC`), 逐字节
-// 定义在 `results::encode_payload`; AHK 侧镜像 = `EverythingHost.BuildResultsPayload`。
+// 定义在 `results::encode_payload`; 现行引擎侧编解码见 `kf-core/src/resultpayload.rs`
+// (旧 AHK 侧镜像已退役)。
 /// 0x406 = 设置结果列表: **WM_COPYDATA**(0x004A), dwData = 载荷魔数,
 /// lpData/cbData = `results::decode_payload` 载荷。wParam = 发送方窗口 (回推目标)。
 pub const APP_RESULTS_DATA: u32 = 0x004A;
@@ -304,7 +305,7 @@ mod tests {
         assert_eq!(CHAR_SPACE, 0x20);
     }
 
-    /// 结果列表面板协议: 消息值与载荷魔数逐字节锁定 (AHK 侧 ResultList / EverythingHost 镜像)。
+    /// 结果列表面板协议: 消息值与载荷魔数逐字节锁定 (现行引擎侧见 kf-core/src/resultpayload.rs；旧 AHK 镜像已退役)。
     #[test]
     fn results_protocol_values_are_locked() {
         assert_eq!(APP_RESULTS_DATA, 0x004A); // WM_COPYDATA

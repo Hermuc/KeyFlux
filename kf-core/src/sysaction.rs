@@ -2,10 +2,10 @@
 //!
 //! # 权威映射
 //!
-//! - TypeID 2：`config-ui-reactor/src/generator/actions.rs:122-142`
-//! - TypeID 9：`actions.rs:401-431`
+//! - TypeID 2：旧 AHK 生成器 actions.rs（已删）的系统动作映射
+//! - TypeID 9：旧 AHK 生成器 actions.rs（已删）的 KeyFlux 自身动作映射
 
-/// TypeID 2 系统动作（`actions.rs:123-135`）。
+/// TypeID 2 系统动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SystemAction {
     /// valueID 1 —— `SystemLockScreen()`
@@ -113,7 +113,7 @@ impl SystemAction {
     }
 }
 
-/// TypeID 9 KeyFlux 自身动作（`actions.rs:419-431`）。
+/// TypeID 9 KeyFlux 自身动作。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyfluxAction {
     /// valueID 1 —— `KeyFluxToggleSuspend()`（免疫 suspend）
@@ -150,7 +150,7 @@ impl KeyfluxAction {
         })
     }
 
-    /// 是否免疫 `Suspend`（`actions.rs:438` 给 valueID 1/2 补 `S` 选项）。
+    /// 是否免疫 `Suspend`（旧生成器给 valueID 1/2 补 `S` 选项）。
     pub fn immune_to_suspend(&self) -> bool {
         matches!(self, Self::ToggleSuspend | Self::Reload)
     }
@@ -253,7 +253,7 @@ mod tests {
 
     #[test]
     fn only_toggle_suspend_and_reload_are_suspend_immune() {
-        // actions.rs:438 —— valueID 1/2 注册时补 "S" 选项
+        // 旧生成器 —— valueID 1/2 注册时补 "S" 选项
         for v in 1..=8 {
             let a = KeyfluxAction::from_value_id(v).unwrap();
             let want = v == 1 || v == 2;

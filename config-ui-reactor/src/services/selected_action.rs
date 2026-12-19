@@ -19,9 +19,9 @@ pub const MATCH_FILE_EXT: &str = "fileExt";
 /// matchType 分区值：文本特征。
 pub const MATCH_TEXT_TYPE: &str = "textType";
 
-/// 内置文本特征 —— 注册表真源（2026-10-06 Go 后端退役后由本镜像承载；
-/// 原 Go 真源 `textfeatures.go` 的 value/顺序由此继承。自定义走 `Config.MatchTypes`。
-/// 与 AHK TextFeatureSpecs 的对账由 `devtools texttype-conformance` 强制）。
+/// 内置文本特征 —— 注册表镜像（值/顺序继承自 Go 时代的 `textfeatures.go`；自定义走
+/// `Config.MatchTypes`）。与运行时 `kf-core/src/textmatch.rs::SPECS` 及共享向量
+/// `testdata/text_types.json` 的对账由 `devtools texttype-conformance` 强制。
 /// 顺序 = 界面 toggle 顺序，**兜底特征 plain 恒居末位**（TextFeatureRegistryConsistencyTests 钉死）。
 pub const TEXT_TYPES: [(&str, &str); 5] = [
     ("url", "1059"),
@@ -34,7 +34,7 @@ pub const TEXT_TYPES: [(&str, &str); 5] = [
 /// 兜底特征值（注册表末位）。
 pub const FALLBACK_TEXT_TYPE: &str = "plain";
 
-/// 引擎级无参基础动作集（对齐 AHK `ExecuteActionRule` 分支；不随用户包增减）。
+/// 引擎级无参基础动作集（与旧版 `ExecuteActionRule` 分支对齐；不随用户包增减）。
 pub const BASE_ACTION_NO_VALUE: [&str; 4] =
     ["open_url", "open_path", "open_folder", "magnet_download"];
 

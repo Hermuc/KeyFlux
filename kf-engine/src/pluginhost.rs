@@ -14,13 +14,11 @@
 //! 本模块不知道 `PluginManager` 内部怎么存；插件也不知道宿主是谁。
 //! 将来换方案 B（动态库），只需把 `dispatch` 换成 `LoadLibrary`，上层不动。
 //!
-//! # 🔴 当前入口是**最小实现**，不是完整业务
+//! # 🔴 内置插件入口已接上实际业务
 //!
-//! 两个真实插件的业务逻辑在 `main.ahk` + `src/*.ahk` 里（Everything 搜索、
-//! 对话框历史）。本轮只建立**机制**：入口能被执行、动作能注册、错误能隔离。
-//! 业务逻辑移植是独立的工作量，不在本轮范围。
-//!
-//! 入口函数现在只做两件事：记录自己被执行了、注册它提供的动作。
+//! 内置入口按名称分派：`EverythingSearchMain`（Everything 搜索桥）与
+//! `QuickSwitchMain`（对话框历史 / QuickSwitch）均在 `kf-engine` 内实现；
+//! 外部 Rust 插件经下方 `PluginSupervisor` 拉起。
 
 use kf_core::apibridge::ApiView;
 use kf_core::pluginmgr::{EntryKind, PendingAction, PluginEntry, PluginHost, PluginManager};

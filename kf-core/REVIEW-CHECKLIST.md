@@ -13,10 +13,10 @@
 
 | 判断 | 必须指向 |
 |---|---|
-| 动作类型分派 | `config-ui-reactor/src/generator/actions.rs` 的 `typeN` 函数 |
-| 热键语义 | `bin/lib/core/KeymapManager.ahk` 或实测探针 |
-| 窗口匹配 | AHK `SetTitleMatchMode` 实测值（已测：Mode=2 子串、Fast 不区分大小写） |
-| 时序 | `KeymapManager.ahk` 的具体行（如 450ms 在 `:339`） |
+| 动作类型分派 | `kf-core/src/actionplan.rs`（旧生成器 `typeN` 已删） |
+| 热键语义 | `kf-core/src/hotkey.rs` / `kf-core/src/commandresolver.rs` 或实测探针 |
+| 窗口匹配 | `kf-core/src/commandresolver.rs` 窗口条件 + 引擎窗口探针（旧 AHK `SetTitleMatchMode` 实测口径：Mode=2 子串、Fast 不区分大小写） |
+| 时序 | 现行实现与实测探针（旧 `KeymapManager.ahk` 已删） |
 
 **凭记忆的一律标注「待确认」并实测。** Round 4 我凭记忆以为 AHK 默认区分大小写，
 实测 `A_TitleMatchMode=2` + `Fast` 才确认是不区分。

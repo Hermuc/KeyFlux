@@ -1,17 +1,10 @@
-//! KeyFlux Rust 引擎 —— 阶段 1：**影子记录器**。
+//! KeyFlux Rust 引擎（`kf-engine.exe`）。
 //!
-//! # 这个程序做什么
+//! # 职责
 //!
-//! 1. 加载真实 `config.json`，用 `kf-core` 建热键表
-//! 2. 装 `WH_KEYBOARD_LL` 全局低级键盘钩子
-//! 3. **只记录，绝不拦截** —— 钩子回调永远返回 `CallNextHookEx`
-//! 4. 把「按键 + 热键表判定结果」写入日志，供与 AHK 实际行为比对
-//!
-//! # 安全保证（阶段 1 的全部意义就在于此）
-//!
-//! - 回调内**零阻塞**：只推无锁 channel，不查配置、不做 IO、不加锁
-//! - 回调**永远** `CallNextHookEx`：即使判定命中也只记录，不吞键
-//! - 进程退出即卸载钩子（系统自动回收），不会残留
+//! 加载 `config.json`，安装键盘/鼠标低级钩子，维护热键/缩写/选中动作规则，执行内置动作与
+//! 插件动作，并承载命令框、搜索桥、QuickSwitch、提示面板、亮度/音量面板等运行时 UI 与托盘。
+//! 各子系统职责与约束见对应模块文件头（`actionhost` / `commandbox` / `pluginhost` / `searchbridge` 等）。
 //!
 //! # 用法
 //!
@@ -20,12 +13,6 @@
 //! ```
 //!
 //! 默认 config = 当前目录的 `../data/config.json`。
-//!
-//! # 已知限制（刻意为之）
-//!
-//! - 不处理鼠标钩子（`MouseKeymap` 相关本轮不验证）
-//! - 不实现窗口条件（`winTitle` / `windowGroupID`）——判定只看 vk + 修饰符
-//! - 不执行动作，只报告「会命中哪个动作」
 
 // 🔴 双击启动不能弹黑窗：release 用 windows 子系统（无控制台）。
 //
@@ -748,7 +735,7 @@ mod win_impl {
                             return CallNextHookEx(None, ncode, wparam, lparam);
                         }
 
-                        // 🔴 挂起时只放行免疫动作（actions.rs:438 给 valueID 1/2 补 S）。
+                        // 🔴 挂起时只放行免疫动作（旧生成器给 valueID 1/2 补 S；actions.rs 已删）。
                         //    否则用户按下挂起键后就再也按不到它，无法恢复。
                         if hosts::is_suspended() {
                             // 免疫集合在启动时算好（钩子回调里不能碰配置）
@@ -1412,7 +1399,7 @@ fn build_abbr_tables(
             .map(|(idx, _)| CommandStep {
                 action: StepAction::Custom(format!("{scope}:{cmd}:{idx}")),
                 // 守卫条件当前配置里不存在（全配置 windowGroupID 全 0），
-                // 生成端 actions.rs 也只在 window_group_id != 0 时才写守卫。
+                // 旧生成端也只在 window_group_id != 0 时才写守卫（actions.rs 已删）。
                 win_title: String::new(),
                 condition: ConditionType::None,
             })

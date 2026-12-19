@@ -11,7 +11,7 @@
 
 | ID | 问题 | 影响 | 现状证据 |
 |---|---|---|---|
-| TD-01 | `Monitor.ahk` 色彩校准未移植：对比度、Gamma Ramp、RGB Drive/Gain（12 个方法）、显示区尺寸位置（4 个方法） | **当前用户不可见** —— 生产配置对这些能力的引用为 0（实测搜 `对比度`/`gamma`/`RGB`/`校准` 均 0 次）。但将来要加「调对比度」这类热键时无从接 | `kf-engine/src/brightness.rs` 只覆盖亮度读写；全仓搜 `SetDeviceGammaRamp` 零命中 |
+| TD-01 | `Monitor.ahk` 色彩校准未移植（原 AHK 源已随 2026-12-01 退场删除）：对比度、Gamma Ramp、RGB Drive/Gain（12 个方法）、显示区尺寸位置（4 个方法） | **当前用户不可见** —— 生产配置对这些能力的引用为 0（实测搜 `对比度`/`gamma`/`RGB`/`校准` 均 0 次）。但将来要加「调对比度」这类热键时无从接 | `kf-engine/src/brightness.rs` 只覆盖亮度读写；全仓搜 `SetDeviceGammaRamp` 零命中（2026-12-19 复核） |
 
 ---
 
@@ -22,8 +22,8 @@
 
 | ID | 内容 | 为什么不处理 |
 |---|---|---|
-| TD-N1 | `type7` 三个函数未实现：`changeTextStyle` / `WrapSelectedText` / `PasteToPrograms` | 生产 `config.json` 中这三个名字出现 **0 次**，是 AHK 侧死代码，无配置入口能触达。`kf-core/src` 搜三名字零命中 |
-| TD-N2 | `type7` 的 `InsertSpaceBetweenZHAndEn` 有实现但生产未使用 | 同上，生产配置 0 次。实现保留是因为 valueID 29 会调它 |
+| TD-N1 | `type7` 三个函数未实现：`changeTextStyle` / `WrapSelectedText` / `PasteToPrograms` | 生产 `config.json` 中这三个名字出现 **0 次**，是历史 AHK 侧死代码（AHK 源已删），无配置入口能触达。`kf-core/src` 搜三名字零命中 |
+| TD-N2 | `type7` 的 `InsertSpaceBetweenZHAndEn` 有实现但生产未使用 | 同上（历史 AHK 侧，已删），生产配置 0 次。实现保留是因为 valueID 29 会调它 |
 
 ---
 
@@ -31,10 +31,10 @@
 
 | ID | 问题 | 解决方式 | 证据 |
 |---|---|---|---|
-| TD-S1 | `CompleteProgramPath` 四级路径补全曾缺第 ③（PATH）与第 ④（App Paths 注册表）级 | 新增 `kf-engine/src/programpath.rs`，四级顺序照抄 AHK；`runenv.rs` 改为调用它 | `programpath.rs` 含 `ProgramSource::AppPaths` 与对应测试 |
-| TD-S2 | `DialogInspector` 跳转时缺 `SendText` 后的 80ms 等待 —— 会在路径未输完时发 Enter，落到错误目录 | 补 `sleep_ms(80)`，注释标注来源 `DialogInspector.ahk:187` | `dialoginspector.rs:547`；`CONTRACTS.md` DI-01 已登记 |
+| TD-S1 | `CompleteProgramPath` 四级路径补全曾缺第 ③（PATH）与第 ④（App Paths 注册表）级 | 新增 `kf-core/src/programpath.rs`，四级顺序照抄 AHK；`runenv.rs` 改为调用它 | `kf-core/src/programpath.rs` 含 `ProgramSource::AppPaths` 与对应测试 |
+| TD-S2 | `DialogInspector` 跳转时缺 `SendText` 后的 80ms 等待 —— 会在路径未输完时发 Enter，落到错误目录 | 补 `sleep_ms(80)`，注释标注历史来源 `DialogInspector.ahk:187`（AHK 已删） | `kf-engine/src/dialoginspector.rs`；`CONTRACTS.md` DI-01 已登记 |
 | TD-S3 | 提示窗位置不夹紧，鼠标贴屏幕右下角时窗口跑出屏幕 | `place_near` 夹紧到屏幕内 | `CONTRACTS.md` ST-05 已登记 |
-| TD-S4 | 亮度切显示器：**AHK 原实现有越界 bug** —— `currentIndex` 从 1 起、`monCount` 是数量，当 `currentIndex == monCount`（已在最后一个）时条件仍成立，索引变成 `monCount + 1` 读越界元素。且到头就停，用户以为按键坏了 | 改为取模循环：索引恒在 `[0, count)` 内，两个键能遍历全部显示器。**这是有意不照抄**，不是遗漏 | `kf-core/src/brightness.rs` 的 `next_monitor`/`prev_monitor` 文档写明理由；`CONTRACTS.md:1111` HK-23 已登记 |
+| TD-S4 | 亮度切显示器：**AHK 原实现有越界 bug** —— `currentIndex` 从 1 起、`monCount` 是数量，当 `currentIndex == monCount`（已在最后一个）时条件仍成立，索引变成 `monCount + 1` 读越界元素。且到头就停，用户以为按键坏了 | 改为取模循环：索引恒在 `[0, count)` 内，两个键能遍历全部显示器。**这是有意不照抄**，不是遗漏 | `kf-core/src/brightness.rs` 的 `next_monitor`/`prev_monitor` 文档写明理由；`CONTRACTS.md` HK-23 已登记 |
 
 ---
 
@@ -42,7 +42,8 @@
 
 来自 `REPLICATION-AUDIT-2026-11-30.md` 的 §0，值得保留：
 
-> 「每一行代码都是复刻」在**结构上不可能成立**。AHK 版 67 文件 / 12,502 行，
+> 「每一行代码都是复刻」在**结构上不可能成立**。AHK 版 67 文件 / 12,502 行
+> （历史统计，AHK 源码已随 2026-12-01 退场删除），
 > Rust 版三个核心 crate 138 文件 / 66,855 行，行数比 5.3 倍 —— 多出来的是单元测试、
 > 类型定义、文档注释，以及 AHK 无法表达的东西（借用检查、显式错误类型、平台层抽象）。
 >

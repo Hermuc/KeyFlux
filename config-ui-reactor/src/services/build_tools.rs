@@ -4,8 +4,7 @@
 //! `clippy -D warnings` 的 `dead_code`（与 `Cargo.toml` 里 generator 的既有理由同源）。
 //! CLI 层（`src/bin/build_tools.rs`）只负责 argv → 退出码映射。
 //!
-//! **逐字契约**（Go 版行为，`:make_uploadLanZou` 两行调用；勿改）：
-//! * `check_for_ahk_update`：GET 线上版本号，与入参**整串比较（不 trim）**，不等即"过期"；
+//! **逐字契约**（Go 版行为，`:make_uploadLanZou` 调用；勿改）：
 //! * `update_share_link`：读 cwd 的 `share_link.json`（`{url,password}`，任一为空即错），
 //!   把 `readme.md` 中**含「提取码」的行**改写为分享链接行；站点文档路径取第 2 参数或
 //!   环境变量 `KEYFLUX_SITE_DOC`（都缺则跳过，不算错）；
@@ -14,24 +13,15 @@
 
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde::Deserialize;
 
-use super::http::platform_agent;
-
-/// AHK 线上版本号地址（与 Go 版同址）。
-pub const AHK_VERSION_URL: &str = "https://www.autohotkey.com/download/2.0/version.txt";
-/// 网络超时（对齐 Go 版 `http.Client{Timeout: 5s}`）。
-const AHK_TIMEOUT: Duration = Duration::from_secs(5);
 /// 需要改写的行的判别标记（与 Go 版同）。
 const SHARE_MARKER: &str = "提取码";
 /// 分享链接 JSON 的文件名（由 `scripts/lanzou_client.py` 产出，相对 cwd）。
 pub const SHARE_LINK_FILE: &str = "share_link.json";
 /// 站点文档路径的环境变量名（Go 版同）。
 pub const SITE_DOC_ENV: &str = "KEYFLUX_SITE_DOC";
-/// 版本过期的**稳定**错误文案（bin 依此映射 exit 1，见 CLI 层）。
-pub const OUTDATED: &str = "outdated ahk version";
 
 /// `share_link.json` 的结构（Go `ShareLink`）。
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -51,40 +41,6 @@ impl ShareLink {
         }
         Ok(self)
     }
-}
-
-/// 拉取 AHK 线上版本号（**不 trim**：Go 版逐字比较，换行/空白都算不匹配）。
-pub fn fetch_ahk_version() -> Result<String, String> {
-    let agent = platform_agent(AHK_TIMEOUT);
-    let mut response = agent
-        .get(AHK_VERSION_URL)
-        .call()
-        .map_err(|error| error.to_string())?;
-    let status = response.status().as_u16();
-    let text = response
-        .body_mut()
-        .read_to_string()
-        .map_err(|error| error.to_string())?;
-    if !(200..300).contains(&status) {
-        return Err(format!("HTTP {status}"));
-    }
-    Ok(text)
-}
-
-/// 版本比较口径：**逐字相等**（Go 版直接比较读出内容，**不 trim** ——
-/// 线上文件若带换行/空白，Go 也判过期）。拆成独立函数是为了可单测（网络部分不参与单测）。
-pub fn version_is_outdated(online: &str, current: &str) -> bool {
-    online != current
-}
-
-/// 校验 AHK 是否过期。`Err(OUTDATED)` = 版本不匹配（CLI 映射为 exit 1）；
-/// 其余 `Err` = 网络/IO 失败（CLI 映射为 exit 2，对齐 Go 的 panic）。
-pub fn check_for_ahk_update(current: &str) -> Result<(), String> {
-    let online = fetch_ahk_version()?;
-    if version_is_outdated(&online, current) {
-        return Err(OUTDATED.to_string());
-    }
-    Ok(())
 }
 
 /// 分享链接行（`with_prefix` = 站点文档用的「下载地址: 」前缀版）。
@@ -282,15 +238,6 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// 版本比较**不 trim**（Go 口径）：线上内容带换行/空白即判过期。
-    #[test]
-    fn version_compare_is_verbatim() {
-        assert!(!version_is_outdated("2.0.29", "2.0.29"));
-        assert!(version_is_outdated("2.0.29\n", "2.0.29"));
-        assert!(version_is_outdated("2.0.19", "2.0.29"));
-        assert!(version_is_outdated("", "2.0.29"));
     }
 
     /// 两条格式化串逐字（Go 的 `format` 两张：readme / 站点文档）。

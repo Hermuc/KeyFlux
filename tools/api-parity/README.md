@@ -16,7 +16,9 @@
 | `-Capture` | `pwsh -File tools/api-parity/run_api_parity.ps1 -Capture [-Exe <path>]` | 在 `%TEMP%` 建**两个独立沙箱**各按固定顺序跑完 23 步，两遍逐字节一致才写 reference（防非确定输出）；不一致则 FAIL 且不落盘 |
 | `-Check` | `pwsh -File tools/api-parity/run_api_parity.ps1 -Check -Exe <path>` | 建**一个**沙箱按同序重放，与基线逐字节比对。候选 exe 未实现的端点 → `MISSING_ENDPOINT`；其后依赖沙箱状态的步骤 → `SKIPPED_STATE`（两者都**不算工具失败**，exit 0）；字节不一致 → `MISMATCH`（exit 1） |
 
-`-Exe` 缺省为仓库 `bin/settings.exe`（Go）。末行输出 ASCII 摘要
+`-Exe` 缺省为仓库 `bin/settings.exe`（现行 Rust 构建产物；Go 后端已于 2026-10-06
+退役，冻结 reference 中 21 条仍来自 Go 录制，2 条为 2026-12-19 清理后重录——见文末）。
+末行输出 ASCII 摘要
 `API-PARITY: <pass>/<total> PASS [MODE]`。
 
 ### 沙箱部署树（每次运行独立，位于 `%TEMP%\kfapiparity-<guid>`，用后删除）
@@ -26,22 +28,25 @@
 <sandbox>/bin/behaviors/        # 内置行为包（来自仓库 bin/behaviors/）
 <sandbox>/bin/templates/        # 模板（来自仓库 bin/templates/）
 <sandbox>/data/config.json      # 出厂样例（来自仓库 data/config.json）
-<sandbox>/data/plugins/         # 出厂插件（everything_search）
-<sandbox>/KeyFlux.exe           # 空操作 stub（运行期用 .NET Framework csc 现编；见下）
+<sandbox>/data/plugins/         # 出厂插件（当前随包插件为 Rust builtin，目录形态不变）
+<sandbox>/KeyFlux.exe           # 空操作 stub（提交资产 assets/KeyFlux-stub.exe；见下）
 ```
 
-**cwd 恒为 `<sandbox>/bin/`**（Go 侧依赖相对 `../data`、`./behaviors`、`./templates`，
-（Go 传输入口随 2026-10-06 Go 后端退役；Rust 端为 `config-ui-reactor/src/server/bridge.rs`）。传输统一走 `Call` 子命令
-（进程内 gin，不开 socket，免端口管理）：`Call <METHOD> <PATH> <out-file> [--body f]
-[--content-type ct]`，stdout 末行契约 `KEYFLUX_CALL status=<n>`，响应原始字节写
-`<out-file>`。`%TEMP%` 路径含空格也可跑（`ProcessStartInfo` 逐参数加引号，不经 shell）。
+**cwd 恒为 `<sandbox>/bin/`**（后端依赖相对 `../data`、`./behaviors`、`./templates`；
+现行 Rust 端为 `config-ui-reactor/src/server/bridge.rs`，与 Go 时代同口径）。传输统一走 `Call` 子命令
+（现行 `bin/settings.exe Call`，进程内 dispatch，不开 socket、免端口管理；Go 时代称进程内 gin）：
+`Call <METHOD> <PATH> <out-file> [--body f] [--content-type ct]`，stdout 末行契约
+`KEYFLUX_CALL status=<n>`，响应原始字节写 `<out-file>`。`%TEMP%` 路径含空格也可跑
+（`ProcessStartInfo` 逐参数加引号，不经 shell）。
 
 **stub KeyFlux.exe 的作用**：`PUT /config` 与 `POST /api/behaviors/apply` 会
-`proc.ExecCmd("./KeyFlux.exe")` 拉起引擎；沙箱无引擎时 Go 回退 `explorer.exe` 中转
-（`proc.FallbackExecCmd`）——返回值相同（`restartFailed=false`）但会向真实桌面拉起
-一个指向即将删除的沙箱路径的 explorer（可能弹错误对话框）。放一个立即退出的空
-stub exe 让 `ExecCmd` 走 breakaway 快速路径，**响应字节两种情形完全一致**，
-只是避免 QA 机器桌面噪音；csc 不可用时自动跳过 stub，不影响基线字节。
+经 `proc::exec_cmd("./KeyFlux.exe")` 拉起引擎（现行 `config-ui-reactor/src/server/proc.rs`；
+Go 时代 `proc.ExecCmd` 同口径）；沙箱无引擎时回退 `explorer.exe` 中转
+（Rust `fallback_exec_cmd` / Go `proc.FallbackExecCmd`）——返回值相同（`restartFailed=false`）
+但会向真实桌面拉起一个指向即将删除的沙箱路径的 explorer（可能弹错误对话框）。放一个
+立即退出的空 stub exe 让 `ExecCmd` 走 breakaway 快速路径，**响应字节两种情形完全一致**，
+只是避免 QA 机器桌面噪音。stub 是**提交的静态资产** `assets/KeyFlux-stub.exe`（15 KB，
+源码 `assets/keyflux_stub.c`；脚本按该路径要求它存在，缺失即 `FAIL`，不再运行期现编）。
 
 ### 基线产物
 
@@ -75,9 +80,9 @@ stub exe 让 `ExecCmd` 走 breakaway 快速路径，**响应字节两种情形�
 | 8 | `POST /api/selected-action/test` | 自定义 textType `type:` 命中样本 | 200，`matched:true` |
 | 9 | `POST /api/selected-action/test` | 不命中样本 | 200，`{"matched":false}` |
 
-副作用场景（10-23，顺序即状态依赖；沙箱每轮重建，Go 实际执行并录响应）：
+副作用场景（10-23，顺序即状态依赖；沙箱每轮重建；下表为 Go 录制时的实际行为，冻结参考）：
 
-| step | 请求 | corpus | Go 实际行为（已实录） |
+| step | 请求 | corpus | Go 冻结基线行为（2026-10-06 前实录） |
 |---|---|---|---|
 | 10 | `PUT /config` | body = GET /config 基线字节做**确定微改**（首个 `"comment":"label:36"` → `"label:36|parity"`，原文手术式替换，非 JSON 重序列化） | 校验通过 → 覆盖写 `../data/config.json`；沙箱 stub 引擎启动成功 → 200 `{"message":"ok","restartFailed":false}` |
 | 11-13 | `POST /server/command/2` | — | 白名单分发：WindowSpy 经 breakaway 直启 stub（吞参数即退）→ 恒 200 `{}` |
@@ -102,13 +107,21 @@ explorer 中转）只要进程能 `Start` 即返回 true；沙箱里 stub（或�
 ## 如何复现
 
 ```powershell
-# 1) 重新采集（覆盖 reference/，内部双跑确定性门禁）
+# 1) 重新采集（覆盖 reference/，内部双跑确定性门禁；仅在有意的契约变更后才做）
 pwsh -File tools/api-parity/run_api_parity.ps1 -Capture
-# 2) Go 自比对（应 100% PASS）
+# 2) 现行 Rust 后端比对（应 23/23 PASS；默认 exe = 仓库 bin/settings.exe）
 pwsh -File tools/api-parity/run_api_parity.ps1 -Check
-# 3) Rust 就绪后
-pwsh -File tools/api-parity/run_api_parity.ps1 -Check -Exe <rust>/bin/settings.exe
+# 3) 指定候选 exe
+pwsh -File tools/api-parity/run_api_parity.ps1 -Check -Exe <path>/settings.exe
+# 4) 或经 Makefile（bin/settings.exe 必须带 KEYFLUX_VERSION 构建）
+make api-parity
 ```
+
+> 冻结基线最初录制自 Go `settings.exe`（2026-10-06 前）；2026-12-19 清理时只对有意变更的
+> `GET /config`（出厂配置两条动作迁为 `ahkCode`）与 `GET /api/behaviors`（`script` 行为包
+> 去掉 AHK 文案）用现行 Rust `bin/settings.exe` 重录，其余 21 条逐字节仍与 Go 基线一致；
+> `manifest.json::sourceExeSha256` 记录当前基线来源。`-Capture` 默认同样取
+> `bin/settings.exe` —— 无意的契约变更不要重录，否则冻结基线就不再是稳定的契约快照。
 
 ## 行尾 / 编码注意
 
@@ -146,7 +159,7 @@ gin `c.JSON` 默认 HTML 转义（`<`→`\u003c`、`>`→`\u003e`、`&`→`\u002
 - `POST /api/selected-action/test`（url 样本，content 含 `<a>&tag=x`）：
   `"preview":"用默认浏览器打开: https://example.com/搜索?k=KeyFlux\u003ca\u003e\u0026tag=x"`。
 
-## Go 行为备忘（如实记录，不改 Go）
+## Go 冻结基线行为备忘（历史记录；现行 Rust 逐字节复现，不改冻结 reference）
 
 1. **`options.startup` 是环境依赖字段**：`GET /config` 会 spawn
    `schtasks /query /tn KeyFlux` 回填开机自启显示态（`handlers.go:19-29`）。
@@ -182,6 +195,9 @@ tools/api-parity/
 ├── .gitattributes                  # reference/** 与 corpus/** 标 -text
 ├── README.md                       # 本文件
 ├── run_api_parity.ps1              # Capture / Check 双模式脚本（ASCII-only）
+├── assets/
+│   ├── KeyFlux-stub.exe            # 提交的空操作 stub（15 KB 静态 exe）
+│   └── keyflux_stub.c              # stub 源码（可用任意 C 编译器重建）
 ├── corpus/
 │   ├── test_selected-action_url_hit.json
 │   ├── test_selected-action_textfeature_hit.json

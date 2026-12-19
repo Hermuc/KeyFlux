@@ -28,7 +28,7 @@
 //!   镜像 = [magic 'KFM1'][count u32] + count × [flags u8][nlen u32][name][NUL][plen u32][path][NUL]
 //! ```
 //!
-//! 🔴 **为什么镜像走共享内存而不是回发消息**（`EverythingHost.ahk:151-153`）：
+//! 🔴 **为什么镜像走共享内存而不是回发消息**（旧 AHK 版 `EverythingHost.ahk:151-153` 的约束，已退役）：
 //! AHK 线程在 `DllCall(SendMessage)` 期间不泵消息，命令框若同步 `SendMessage` 回推会死锁；
 //! `PostMessage` 又不能携带跨进程内存。命令框在返回非 0 前已写好镜像段，
 //! 时序天然同步（单写单读，无需锁）。

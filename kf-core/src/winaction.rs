@@ -2,7 +2,7 @@
 //!
 //! # 权威映射来源
 //!
-//! `config-ui-reactor/src/generator/actions.rs:160-176`（`window_actions3`）：
+//! 旧 AHK 生成器的 `window_actions3`（actions.rs，已删）：
 //!
 //! | valueID | AHK 调用 |
 //! |---|---|
@@ -382,12 +382,12 @@ mod tests {
     #[test]
     fn five_actions_send_system_hotkeys() {
         use WindowActionId::*;
-        // 依据 type3_window.ahk:199-213 与 actions.rs:154 —— 这五个就是 Send() 一行。
+        // 依据旧 AHK 实现（均已删）—— 这五个就是 Send() 一行。
         assert!(GoToLastWindow.sends_system_hotkey());
         assert!(PrevDesktop.sends_system_hotkey());
         assert!(NextDesktop.sends_system_hotkey());
         assert!(MoveToNextMonitor.sends_system_hotkey());
-        // actions.rs:154: `km.Map("{hotkey}", _ => Send("^!{{tab}}"), taskSwitch{ctx})`
+        // 旧生成器对应 `km.Map("{hotkey}", _ => Send("^!{{tab}}"), taskSwitch{ctx})`
         assert!(TaskSwitch.sends_system_hotkey());
         for a in [
             Minimize,

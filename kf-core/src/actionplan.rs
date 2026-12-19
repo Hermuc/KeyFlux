@@ -29,8 +29,8 @@ use crate::config::migrate::{resolve_field, WinMatch};
 use crate::expr::Host;
 use crate::mouse::MouseAction;
 
-/// 动作执行计划。每个变体对应 `config-ui-reactor/src/generator/actions.rs` 的一个
-/// `typeN_*.rs` 渲染函数。
+/// 动作执行计划。每个变体对应旧 AHK 生成器（actions.rs，已随 AHK 退役删除）中
+/// `typeN_*` 渲染函数所代表的运行时语义。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActionPlan {
     /// TypeID 1：激活或运行程序/路径。
@@ -128,7 +128,7 @@ pub enum ActionPlan {
     ///
     /// # 与 [`ActionPlan::RemapKey`] 的区别
     ///
-    /// 生成端 `actions.rs:262-266` 二选一：
+    /// 旧 AHK 生成器二选一：
     ///
     /// ```text
     /// let func = if action.remap_in_hot_if { "RemapInHotIf" } else { "RemapKey" };
@@ -153,8 +153,8 @@ pub enum ActionPlan {
     SendKeys { keys: String },
     /// TypeID 7 的 `remap` 子类（45/85 处）：本质是按键重映射。
     ///
-    /// 生成器 `actions.rs:312-316` 的做法是「改写 `remapToKey` 后转交
-    /// `remap_key5`」，所以这里直接落成 [`ActionPlan::RemapKey`]，不单列变体。
+    /// 旧 AHK 生成器的做法是「改写 `remapToKey` 后转交 `remap_key5`」（生成器已删），
+    /// 所以这里直接落成 [`ActionPlan::RemapKey`]，不单列变体。
     /// TypeID 7 的 `send` 子类（35/85 处）同理落成 [`ActionPlan::SendKeys`]。
     /// 只有真正的函数（5/85 处）保留为下面的 `TextFeature`。
     TextFeature {
@@ -176,7 +176,7 @@ pub enum ActionPlan {
     },
     /// TypeID 9 的插件动作分支（`actionId` 非空）。
     ///
-    /// 生成端 `actions.rs:411` 渲染 `PluginAction("<pluginId>", "<actionId>")`；
+    /// 旧 AHK 生成器渲染 `PluginAction("<pluginId>", "<actionId>")`（生成器已删）；
     /// 运行时由 `kf-engine` 的动作注册表寻址。
     ///
     /// 🔴 T9-01（2026-11-29 审计）：此前没有这个变体，`actionId` 字段也不存在 ⇒
@@ -333,7 +333,7 @@ impl ActionPlan {
                     .ok_or(PlanError::MissingField("remapToKey"))?;
                 // 🔴 T5-04（2026-11-29 审计）：`remapInHotIf` 决定走哪个变体。
                 //
-                // 生成端 `actions.rs:262-266` 就是这么分的：为真写
+                // 旧 AHK 生成器就是这么分的：为真写
                 // `km.RemapInHotIf(...)`，否则 `km.RemapKey(...)`。
                 // 字段曾经完全没建模 ⇒ 勾选后静默按 RemapKey 执行。
                 if action.remap_in_hot_if {
@@ -354,7 +354,7 @@ impl ActionPlan {
                 let vid = action
                     .action_value_id
                     .ok_or(PlanError::MissingField("actionValueID"))?;
-                // 生成器优先级（actions.rs:312-322）：先 remap，再 send，最后 func
+                // 旧 AHK 生成器优先级：先 remap，再 send，最后 func
                 if let Some(target) = crate::textfeature::remap_value(vid) {
                     return Ok(ActionPlan::RemapKey {
                         target: target.to_string(),
@@ -381,7 +381,7 @@ impl ActionPlan {
             9 => {
                 // 🔴 T9-01（2026-11-29 审计）：`actionId` 是 type9 的**首选**判据。
                 //
-                // 生成端 `actions.rs:407-417` 的逻辑是：`actionId` 非空 ⇒ 渲染
+                // 旧 AHK 生成器的逻辑是：`actionId` 非空 ⇒ 渲染
                 // `PluginAction("<pluginId>", "<actionId>")`；只有它为空时才回落到
                 // `valueID` 查 `KeyFluxToggleSuspend()` 这类内置动作。
                 //
@@ -546,7 +546,7 @@ mod tests {
 
     /// 🔴 T9-01（2026-11-29 审计）：`actionId` 是 type9 的**首选**判据。
     ///
-    /// 生成端 `actions.rs:407-417` 的逻辑：`actionId` 非空 ⇒ 渲染
+    /// 旧 AHK 生成器的逻辑：`actionId` 非空 ⇒ 渲染
     /// `PluginAction("<pluginId>", "<actionId>")`，`valueID` 只是旧式标记。
     ///
     /// 历史缺陷：`LegacyAction` 没有 `actionId` 字段 ⇒ serde 静默丢弃 ⇒ 只剩 valueID 9
