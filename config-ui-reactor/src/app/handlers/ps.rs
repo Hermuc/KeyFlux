@@ -80,10 +80,9 @@ impl Shell {
             return;
         }
         // 本地即时校验（保存管线提交时后端仍是权威；失败 → 弹窗保持打开供修正）
-        let english = matches!(i18n::language(), i18n::Lang::En);
         for (setting, value) in &self.ps_rows {
             if let Some(reason) = plugins::validate_setting(setting, value) {
-                let label = plugins::setting_label(setting, english);
+                let label = plugins::setting_label(setting);
                 self.ps_error = Some(format!("{}: {label}: {reason}", i18n::t("2585")));
                 self.ps_open = true;
                 return;

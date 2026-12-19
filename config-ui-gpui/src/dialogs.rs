@@ -877,7 +877,6 @@ impl SettingsWindow {
     }
 
     fn dialog_market(&self, cx: &mut Context<Self>) -> AnyElement {
-        let english = matches!(i18n::language(), i18n::Lang::En);
         let mut body = div().flex().flex_col().gap(px(10.0)).w_full();
         if let Some(status) = self.shell.market_status.clone() {
             body = body.child(widgets::banner(status, false));
@@ -916,7 +915,7 @@ impl SettingsWindow {
                             div()
                                 .text_size(px(13.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .child(entry.display_name(english)),
+                                .child(entry.display_name()),
                         )
                         .child(widgets::pill(entry.version_text(), false)),
                 )

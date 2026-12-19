@@ -40,14 +40,8 @@ pub struct PluginCard {
 }
 
 impl PluginCard {
-    /// 显示名（复刻 `DisplayName`：英文界面优先 `nameEn`）。
-    pub fn display_name(&self, english: bool) -> String {
-        if english
-            && let Some(name_en) = &self.name_en
-            && !name_en.is_empty()
-        {
-            return name_en.clone();
-        }
+    /// 显示名（面板仅中文：取 `name`；`nameEn` 仅保留在模型里兼容清单数据）。
+    pub fn display_name(&self) -> String {
         self.name.clone()
     }
 
@@ -252,25 +246,17 @@ pub fn is_select(setting: &PluginSetting) -> bool {
     setting.setting_type == "select" && !setting.options.is_empty()
 }
 
-/// 选择器的选项：`(落盘值, 显示文本)`。英文界面优先 `labelEn`。
-pub fn select_options(setting: &PluginSetting, english: bool) -> Vec<(String, String)> {
+/// 选择器的选项：`(落盘值, 显示文本)`（仅中文：取 `label`）。
+pub fn select_options(setting: &PluginSetting) -> Vec<(String, String)> {
     setting
         .options
         .iter()
         .map(|o| {
-            let text = if english {
-                o.label_en
-                    .clone()
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or_else(|| o.label.clone())
-            } else {
-                o.label.clone()
-            };
             // 两个都空时至少显示值本身，免得出现空白选项
-            let text = if text.is_empty() {
+            let text = if o.label.is_empty() {
                 o.value.clone()
             } else {
-                text
+                o.label.clone()
             };
             (o.value.clone(), text)
         })
@@ -315,14 +301,8 @@ pub fn max_length(setting: &PluginSetting) -> usize {
     DEFAULT_MAX_LENGTH
 }
 
-/// Pick 语义（复刻 `PluginSettingRowVm.Pick`）：英文界面优先英文；中文缺失回退英文；再回退空串。
-fn pick(zh: &str, en: &Option<String>, english: bool) -> String {
-    if english
-        && let Some(en) = en
-        && !en.is_empty()
-    {
-        return en.clone();
-    }
+/// 中文显示文本：取 `zh`，中文缺失回退英文，再回退空串。
+fn pick(zh: &str, en: &Option<String>) -> String {
     if !zh.is_empty() {
         return zh.to_string();
     }
@@ -330,17 +310,13 @@ fn pick(zh: &str, en: &Option<String>, english: bool) -> String {
 }
 
 /// 标签（数据驱动，非 i18n 键）。
-pub fn setting_label(setting: &PluginSetting, english: bool) -> String {
-    pick(&setting.label, &setting.label_en, english)
+pub fn setting_label(setting: &PluginSetting) -> String {
+    pick(&setting.label, &setting.label_en)
 }
 
 /// 提示。
-pub fn setting_hint(setting: &PluginSetting, english: bool) -> String {
-    pick(
-        setting.hint.as_deref().unwrap_or(""),
-        &setting.hint_en,
-        english,
-    )
+pub fn setting_hint(setting: &PluginSetting) -> String {
+    pick(setting.hint.as_deref().unwrap_or(""), &setting.hint_en)
 }
 
 /// 数字项的上下限说明（无边界为空；复刻 `RangeHint`）。
@@ -545,17 +521,10 @@ mod tests {
     }
 
     #[test]
-    fn display_name_prefers_english_only_when_english() {
+    fn display_name_uses_chinese_name() {
         let config = Config::default();
         let card = card_from(&config, &manifest("a", "中文名", None, 0));
-        assert_eq!(card.display_name(false), "中文名");
-        assert_eq!(card.display_name(true), "中文名-EN");
-
-        let mut no_en = card.clone();
-        no_en.name_en = None;
-        assert_eq!(no_en.display_name(true), "中文名", "无 nameEn 时回退原名");
-        no_en.name_en = Some(String::new());
-        assert_eq!(no_en.display_name(true), "中文名", "空 nameEn 同样回退");
+        assert_eq!(card.display_name(), "中文名", "面板仅中文，忽略 nameEn");
     }
 
     #[test]
@@ -719,7 +688,7 @@ mod tests {
     }
 
     #[test]
-    fn labels_prefer_english_and_fall_back() {
+    fn labels_use_chinese_and_fall_back_to_english() {
         let setting = PluginSetting {
             key: "k".to_string(),
             label: "中文".to_string(),
@@ -727,16 +696,15 @@ mod tests {
             hint_en: Some("Hint".to_string()),
             ..Default::default()
         };
-        assert_eq!(setting_label(&setting, false), "中文");
-        assert_eq!(setting_label(&setting, true), "English");
-        assert_eq!(setting_hint(&setting, false), "Hint", "中文缺失回退英文");
+        assert_eq!(setting_label(&setting), "中文", "面板仅中文，忽略 labelEn");
+        assert_eq!(setting_hint(&setting), "Hint", "中文缺失回退英文");
 
         let bare = PluginSetting {
             key: "k".to_string(),
             label: "中文".to_string(),
             ..Default::default()
         };
-        assert_eq!(setting_hint(&bare, true), "", "双语皆缺为空串");
+        assert_eq!(setting_hint(&bare), "", "双语皆缺为空串");
     }
 
     #[test]

@@ -36,14 +36,8 @@ pub struct MarketEntry {
 }
 
 impl MarketEntry {
-    /// 显示名（英文界面优先 `nameEn`，与插件页卡同口径）。
-    pub fn display_name(&self, english: bool) -> String {
-        if english
-            && let Some(name_en) = &self.name_en
-            && !name_en.is_empty()
-        {
-            return name_en.clone();
-        }
+    /// 显示名（面板仅中文：取 `name`，与插件页卡同口径）。
+    pub fn display_name(&self) -> String {
         self.name.clone()
     }
 
@@ -192,8 +186,7 @@ mod tests {
         let entries = build_entries(&catalog, &[]);
         let entry = &entries[0];
 
-        assert_eq!(entry.display_name(false), "中文名");
-        assert_eq!(entry.display_name(true), "English");
+        assert_eq!(entry.display_name(), "中文名", "面板仅中文，忽略 nameEn");
         assert_eq!(entry.version_text(), "v1.0");
 
         let mut no_version = entry.clone();

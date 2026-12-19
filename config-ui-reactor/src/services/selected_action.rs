@@ -57,21 +57,11 @@ impl SaCatalog {
         self.packs().find(|pack| pack.id == id)
     }
 
-    /// 行为显示名：en 语境优先 `nameEn`；未知 ID 回退原值（脏值恒可见口径）。
+    /// 行为显示名：取 `name`；未知 ID 回退原值（脏值恒可见口径）。
     pub fn label_for(&self, id: &str) -> String {
         match self.find(id) {
             None => id.to_string(),
-            Some(pack) => {
-                if i18n::language() == i18n::Lang::En {
-                    pack.name_en
-                        .as_deref()
-                        .filter(|text| !text.is_empty())
-                        .map(str::to_string)
-                        .unwrap_or_else(|| pack.name.clone())
-                } else {
-                    pack.name.clone()
-                }
-            }
+            Some(pack) => pack.name.clone(),
         }
     }
 
@@ -335,14 +325,12 @@ pub struct TypeToggle {
     pub label: String,
 }
 
-/// 自定义匹配类型的显示标签：en 语境优先 labelEn，否则 label；二者皆空回退 id（用户数据不进 i18n）。
-fn custom_type_label(id: &str, label: &str, label_en: &str) -> String {
-    if i18n::language() == i18n::Lang::En && !label_en.is_empty() {
-        label_en.to_string()
-    } else if !label.is_empty() {
-        label.to_string()
-    } else {
+/// 自定义匹配类型的显示标签：取 label；为空回退 id（用户数据不进 i18n）。
+fn custom_type_label(id: &str, label: &str) -> String {
+    if label.is_empty() {
         id.to_string()
+    } else {
+        label.to_string()
     }
 }
 
@@ -372,7 +360,7 @@ pub fn build_toggles(config: &Config, match_type: &str) -> Vec<TypeToggle> {
         for mt in config.match_types.iter().filter(|mt| mt.kind == "text") {
             toggles.push(TypeToggle {
                 id: format!("type:{}", mt.id),
-                label: custom_type_label(&mt.id, &mt.label, &mt.label_en),
+                label: custom_type_label(&mt.id, &mt.label),
             });
         }
     } else {
@@ -385,7 +373,7 @@ pub fn build_toggles(config: &Config, match_type: &str) -> Vec<TypeToggle> {
         for mt in config.match_types.iter().filter(|mt| mt.kind == "fileExt") {
             toggles.push(TypeToggle {
                 id: format!("type:{}", mt.id),
-                label: custom_type_label(&mt.id, &mt.label, &mt.label_en),
+                label: custom_type_label(&mt.id, &mt.label),
             });
         }
     }
@@ -529,14 +517,14 @@ pub fn add_type_options(config: &Config) -> Vec<AddTypeOption> {
         options.push(AddTypeOption {
             match_type: MATCH_TEXT_TYPE.to_string(),
             id: format!("type:{}", mt.id),
-            label: custom_type_label(&mt.id, &mt.label, &mt.label_en),
+            label: custom_type_label(&mt.id, &mt.label),
         });
     }
     for mt in config.match_types.iter().filter(|mt| mt.kind == "fileExt") {
         options.push(AddTypeOption {
             match_type: MATCH_FILE_EXT.to_string(),
             id: format!("type:{}", mt.id),
-            label: custom_type_label(&mt.id, &mt.label, &mt.label_en),
+            label: custom_type_label(&mt.id, &mt.label),
         });
     }
     options
@@ -917,9 +905,9 @@ mod tests {
     }
 
     #[test]
-    fn label_for_respects_language_and_falls_back_to_raw() {
+    fn label_for_takes_chinese_name_and_falls_back_to_raw() {
         let catalog = sample_catalog();
-        // 当前语言（zh）：取 name
+        // 面板仅中文：始终取 name
         assert_eq!(catalog.label_for("open_url"), "行为 open_url");
         // 未知 ID：原样返回
         assert_eq!(catalog.label_for("ghost"), "ghost");

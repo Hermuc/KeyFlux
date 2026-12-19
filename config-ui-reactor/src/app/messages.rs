@@ -607,7 +607,6 @@ pub enum OptEdit {
     SchemeDeleteById(i32),
     SchemeDelay(usize, String),
     HideMatrix(bool),
-    Language(usize),
     CustomHotkey(usize, String),
     CustomHotkeyAdd,
     CustomHotkeyRemove(usize),

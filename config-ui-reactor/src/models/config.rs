@@ -292,7 +292,7 @@ pub struct MatchType {
     #[serde(default)]
     pub label: String,
 
-    /// 可选英文显示名。
+    /// 可选英文显示名（面板仅中文，不再显示）。
     #[serde(default)]
     pub label_en: String,
 
@@ -400,6 +400,7 @@ pub struct Options {
     #[serde(default)]
     pub startup: bool,
 
+    /// 兼容字段（旧版界面语言码）：面板已固定中文、不再读写，原样透传以保 Go 字节契约。
     #[serde(default)]
     pub language: String,
 

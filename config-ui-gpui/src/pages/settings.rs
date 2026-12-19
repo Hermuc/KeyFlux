@@ -202,24 +202,19 @@ impl SettingsWindow {
         Input::new(&state).small().w(px(width)).into_any_element()
     }
 
-    /// 505 其他设置：开机自启 / 隐藏矩阵 / 界面主题 / 毛玻璃 / 语言 / 引擎日志。
+    /// 505 其他设置：开机自启 / 隐藏矩阵 / 界面主题 / 毛玻璃 / 引擎日志。
     fn settings_section_other(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (startup, hide_matrix, language, acrylic) = match self.shell.config.as_ref() {
+        let (startup, hide_matrix, acrylic) = match self.shell.config.as_ref() {
             Some(config) => (
                 config.options.startup,
                 config.options.hide_matrix,
-                if config.options.language.eq_ignore_ascii_case("en") {
-                    1
-                } else {
-                    0
-                },
                 self.shell.acrylic,
             ),
-            None => (false, false, 0, self.shell.acrylic),
+            None => (false, false, self.shell.acrylic),
         };
 
         let startup_control = widgets::toggle("settings-startup", startup).on_change(cx.listener(
@@ -243,29 +238,6 @@ impl SettingsWindow {
         let acrylic_row = widgets::setting_row(i18n::t("2593"), None, acrylic_control);
         let theme_row = self.theme_preference_row(window, cx);
 
-        let languages = vec!["中文".to_string(), "English".to_string()];
-        let language_state = self.ui.select(
-            "settings-language",
-            languages,
-            Some(language),
-            "",
-            vec![
-                Message::Opt(OptEdit::Language(0)),
-                Message::Opt(OptEdit::Language(1)),
-            ],
-            Some(Message::Opt(OptEdit::Language(0))),
-            window,
-            cx,
-        );
-        let language_row = widgets::setting_row(
-            i18n::t("781"),
-            None,
-            Select::new(&language_state)
-                .small()
-                .w(px(160.0))
-                .placeholder("选择语言"),
-        );
-
         // 引擎可观测性入口：路径是产物字面量（非文案），不占 i18n 键。
         let log_row = widgets::setting_row(
             i18n::t("2600"),
@@ -282,7 +254,6 @@ impl SettingsWindow {
             hide_matrix_row,
             theme_row,
             acrylic_row,
-            language_row,
             log_row,
         ])
     }
@@ -294,13 +265,8 @@ impl SettingsWindow {
             ThemePreference::Dark => 1,
             ThemePreference::System => 2,
         };
-        let lang_tag = if matches!(i18n::language(), i18n::Lang::En) {
-            "en"
-        } else {
-            "zh"
-        };
         let theme_state = self.ui.select(
-            &format!("settings-theme-{lang_tag}"),
+            "settings-theme",
             vec![i18n::t("2638"), i18n::t("2639"), i18n::t("2640")],
             Some(theme_selected),
             "",
@@ -354,12 +320,6 @@ impl SettingsWindow {
             .iter()
             .map(|key| i18n::t(key))
             .collect();
-        // 条件文案随语言切换而变：把语言并入缓存 key，避免旧语言标签快照匹配失败。
-        let lang_tag = if matches!(i18n::language(), i18n::Lang::En) {
-            "en"
-        } else {
-            "zh"
-        };
 
         let mut rows = div().flex().flex_col().gap(px(6.0)).w_full();
         for (row, (name, value, condition)) in groups.iter().enumerate() {
@@ -383,7 +343,7 @@ impl SettingsWindow {
                 .map(|index| Message::Opt(OptEdit::GroupCondition(row, index)))
                 .collect();
             let condition_state = self.ui.select(
-                &format!("settings-group-condition-{lang_tag}-{row}"),
+                &format!("settings-group-condition-{row}"),
                 condition_labels.clone(),
                 Some(*condition),
                 "",

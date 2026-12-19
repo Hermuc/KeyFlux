@@ -23,13 +23,13 @@ use crate::theme;
 use crate::widgets;
 
 /// 插件是否匹配当前搜索词（与旧页一致：空词放行，按显示名/描述做大小写不敏感子串匹配）。
-fn plugin_matches_filter(card: &PluginCard, english: bool, needle: &str) -> bool {
+fn plugin_matches_filter(card: &PluginCard, needle: &str) -> bool {
     let needle = needle.trim();
     if needle.is_empty() {
         return true;
     }
     let needle = needle.to_lowercase();
-    let name = card.display_name(english).to_lowercase();
+    let name = card.display_name().to_lowercase();
     let desc = card.description.to_lowercase();
     name.contains(&needle) || desc.contains(&needle)
 }
@@ -84,7 +84,7 @@ fn setting_group_header(title: &str) -> Div {
 /// 只走 `plugin_icon::check` 的 `fs::metadata`（普通文件 + 非空 + 扩展名白名单），
 /// 不在渲染线程读取图像内容。SVG 通过 GPUI `svg().external_path` 异步读取并作为
 /// alpha mask 着色，因此插件自带的描边色不参与显示，深浅色主题自动使用可读的墨色。
-fn plugin_icon_element(card: &PluginCard, english: bool, plugins_dir: Option<&Path>) -> Div {
+fn plugin_icon_element(card: &PluginCard, plugins_dir: Option<&Path>) -> Div {
     let declaration = plugin_icon::select(
         card.icon.as_deref(),
         card.icon_dark.as_deref(),
@@ -119,7 +119,7 @@ fn plugin_icon_element(card: &PluginCard, english: bool, plugins_dir: Option<&Pa
             .child(glyph);
     }
     let initial = card
-        .display_name(english)
+        .display_name()
         .trim()
         .chars()
         .next()
@@ -165,7 +165,6 @@ impl SettingsWindow {
             .as_deref()
             .map(|root| root.join("data").join("plugins"));
 
-        let english = matches!(i18n::language(), i18n::Lang::En);
         let filter = self.shell.plugins_filter.clone();
         let status = self.shell.plugin_status.clone();
         let action_error = self.shell.plugins_action_error.clone();
@@ -272,12 +271,12 @@ impl SettingsWindow {
         let mut list = div().flex().flex_col().gap(px(10.0)).w_full();
         let mut visible_cards = 0usize;
         for (index, card) in cards.iter().enumerate() {
-            if !plugin_matches_filter(card, english, &filter) {
+            if !plugin_matches_filter(card, &filter) {
                 continue;
             }
             visible_cards += 1;
             let expanded = ps_open && ps_id.as_deref() == Some(card.id.as_str());
-            let icon = plugin_icon_element(card, english, plugins_dir.as_deref());
+            let icon = plugin_icon_element(card, plugins_dir.as_deref());
 
             let toggle_id = card.id.clone();
             let card_is_builtin = card.is_builtin;
@@ -328,7 +327,7 @@ impl SettingsWindow {
                         .text_size(px(14.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(theme::ink())
-                        .child(card.display_name(english)),
+                        .child(card.display_name()),
                 );
             let version = card.version_text();
             if !version.is_empty() {
@@ -378,13 +377,7 @@ impl SettingsWindow {
                 meta = meta.child(div().flex_1());
                 if card.can_configure {
                     let configure_id = card.id.clone();
-                    let label = if expanded {
-                        if english { "Collapse" } else { "收起" }
-                    } else if english {
-                        "Configure"
-                    } else {
-                        "配置"
-                    };
+                    let label = if expanded { "收起" } else { "配置" };
                     meta = meta.child(
                         widgets::secondary_button(("plugin-configure", index), label)
                             .icon(IconName::SlidersHorizontal)
@@ -421,7 +414,6 @@ impl SettingsWindow {
                 let panel = self.plugin_settings_panel(
                     &card.id,
                     index,
-                    english,
                     &ps_rows,
                     ps_loading,
                     ps_error.as_deref(),
@@ -445,11 +437,7 @@ impl SettingsWindow {
         {
             page = page.child(empty_plugins_state());
         } else if visible_cards == 0 && !filter.trim().is_empty() {
-            page = page.child(widgets::empty_state(if english {
-                "No matching plugins"
-            } else {
-                "没有匹配的插件"
-            }));
+            page = page.child(widgets::empty_state("没有匹配的插件"));
         }
 
         // 页尾说明（保留旧页两行文案）。
@@ -478,7 +466,6 @@ impl SettingsWindow {
         &mut self,
         plugin_id: &str,
         card_index: usize,
-        english: bool,
         rows: &[(PluginSetting, String)],
         loading: bool,
         error: Option<&str>,
@@ -521,9 +508,8 @@ impl SettingsWindow {
                 }
                 last_group = group;
             }
-            panel = panel.child(
-                self.plugin_setting_row(plugin_id, index, setting, value, english, window, cx),
-            );
+            panel =
+                panel.child(self.plugin_setting_row(plugin_id, index, setting, value, window, cx));
         }
 
         let save = widgets::primary_button(cx, ("ps-save", card_index), i18n::t("610"))
@@ -551,13 +537,12 @@ impl SettingsWindow {
         index: usize,
         setting: &PluginSetting,
         value: &str,
-        english: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let label = plugins::setting_label(setting, english);
+        let label = plugins::setting_label(setting);
         let hint = {
-            let hint = plugins::setting_hint(setting, english);
+            let hint = plugins::setting_hint(setting);
             let range = plugins::range_hint(setting);
             match (hint.is_empty(), range.is_empty()) {
                 (false, false) => Some(format!("{hint} · {range}")),
@@ -581,7 +566,7 @@ impl SettingsWindow {
         }
 
         if plugins::is_select(setting) {
-            let options = plugins::select_options(setting, english);
+            let options = plugins::select_options(setting);
             let labels: Vec<String> = options.iter().map(|(_, text)| text.clone()).collect();
             let messages: Vec<Message> = options
                 .iter()

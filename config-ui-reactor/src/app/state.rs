@@ -355,7 +355,7 @@ impl Shell {
             | OptEdit::GroupCondition(..)
             | OptEdit::GroupAdd
             | OptEdit::GroupRemove(..) => self.apply_opt_groups(edit),
-            OptEdit::HideMatrix(..) | OptEdit::Language(..) => self.apply_opt_global(edit),
+            OptEdit::HideMatrix(..) => self.apply_opt_global(edit),
         }
     }
 
@@ -597,20 +597,13 @@ impl Shell {
         }
     }
 
-    /// 选项编辑：全局项（隐藏矩阵 / 语言）。语言变更需重建导航。
+    /// 选项编辑：全局项（隐藏矩阵）。
     fn apply_opt_global(&mut self, edit: OptEdit) {
         let Some(config) = self.config.as_mut() else {
             return;
         };
-        match edit {
-            OptEdit::HideMatrix(value) => config.options.hide_matrix = value,
-            OptEdit::Language(index) => {
-                let value = ["zh", "en"][index.min(1)];
-                config.options.language = value.to_string();
-                i18n::apply_config_language(value);
-                self.rebuild_nav();
-            }
-            _ => {}
+        if let OptEdit::HideMatrix(value) = edit {
+            config.options.hide_matrix = value;
         }
     }
 

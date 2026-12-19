@@ -1,12 +1,12 @@
-//! 双语文案表（沿用旧版 `Resources/i18n.json` 的**格式与语义**）。
+//! 中文文案表（沿用旧版 `Resources/i18n.json` 的键与格式，**仅支持中文**）。
 //!
-//! 契约（逐字对齐 `config-ui-avalonia/Services/I18n.cs`）：
+//! 契约：
 //! * 表结构：`{ "<key>": { "zh": "...", "en": "..." } }`，键为字符串（数字键 + 5 个非数字键
 //!   `301err` / `301hint` / `1102_deleted` / `1103_only` / `1104_any`）；
-//! * `t(key)`：空 key → `""`；剥掉 `label:` 前缀；按当前语言取值，为空则回退另一语言，
+//! * `t(key)`：空 key → `""`；剥掉 `label:` 前缀；取 `zh`，缺失时回退 `en`（如 62-70 按键名），
 //!   仍为空则**原样返回 key**；
 //! * `t_fmt(key, args)`：占位符 `{0}` `{1}`…；**占位符不匹配不抛异常**，回退未填充模板；
-//! * 语言：`"en"`（忽略大小写）→ English，其余一律中文。
+//! * 面板与后端固定中文，不提供切换语言入口。
 //!
 //! 与旧版差异：旧版因 Avalonia `AssetLoader` 的限制必须做成**松散资源**（运行期探测路径）；
 //! Rust 侧改用 `include_str!` **编译期内嵌**，既免路径探测，也让守卫测试可直接对账。
@@ -16,32 +16,9 @@
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-/// 编译期内嵌的双语文案表（唯一真源：`resources/i18n.json`）。
+/// 编译期内嵌的中文文案表（唯一真源：`resources/i18n.json`）。
 const I18N_JSON: &str = include_str!("../../resources/i18n.json");
-
-/// 当前语言。
-#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
-pub enum Lang {
-    #[default]
-    Zh,
-    En,
-}
-
-impl Lang {
-    pub const ZH: &'static str = "zh";
-    pub const EN: &'static str = "en";
-
-    /// 对齐旧版 `ApplyConfigLanguage`：`"en"`（忽略大小写）→ En，其余 → Zh。
-    pub fn from_config(value: &str) -> Self {
-        if value.eq_ignore_ascii_case(Self::EN) {
-            Self::En
-        } else {
-            Self::Zh
-        }
-    }
-}
 
 /// 一条文案（任一侧可为 `null`，旧版模型即 `(string? Zh, string? En)`）。
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -64,66 +41,21 @@ pub fn key_count() -> usize {
     table().len()
 }
 
-/// 当前语言是否为英文。
-static IS_EN: AtomicBool = AtomicBool::new(false);
-
-pub fn language() -> Lang {
-    if IS_EN.load(Ordering::Relaxed) {
-        Lang::En
-    } else {
-        Lang::Zh
-    }
-}
-
-pub fn set_language(lang: Lang) {
-    IS_EN.store(lang == Lang::En, Ordering::Relaxed);
-}
-
-/// 依据 config 的 `options.language` 设置语言。
-pub fn apply_config_language(config_language: &str) {
-    set_language(Lang::from_config(config_language));
-}
-
-/// 翻译。查不到当前语言时回退另一语言，仍查不到则原样返回 key。
+/// 翻译（仅中文）。`zh` 缺失时回退 `en`（如 62-70 按键名），仍查不到则原样返回 key。
 pub fn t(key: &str) -> String {
     if key.is_empty() {
         return String::new();
     }
     let k = key.strip_prefix("label:").unwrap_or(key);
     if let Some(entry) = table().get(k) {
-        let (primary, fallback) = match language() {
-            Lang::Zh => (entry.zh.as_deref(), entry.en.as_deref()),
-            Lang::En => (entry.en.as_deref(), entry.zh.as_deref()),
-        };
-        if let Some(text) = primary.filter(|s| !s.is_empty()) {
+        if let Some(text) = entry.zh.as_deref().filter(|s| !s.is_empty()) {
             return text.to_string();
         }
-        if let Some(text) = fallback.filter(|s| !s.is_empty()) {
+        if let Some(text) = entry.en.as_deref().filter(|s| !s.is_empty()) {
             return text.to_string();
         }
     }
     k.to_string()
-}
-
-/// 双语同时取出（生成期落盘用）。返回 `(zh, en)`：
-/// 某侧缺失时回退另一侧；两侧都缺则原样返回 key（去掉 `label:`）。
-///
-/// 为什么不是连调两次 [`t`] 并切换当前语言：生成物要**同时**带上两种语言
-/// （切界面语言不触发重新生成），而 `t` 依赖全局语言标记，来回切换会污染
-/// 同期其它调用方。
-pub fn both(key: &str) -> (String, String) {
-    if key.is_empty() {
-        return (String::new(), String::new());
-    }
-    let k = key.strip_prefix("label:").unwrap_or(key);
-    let Some(entry) = table().get(k) else {
-        return (k.to_string(), k.to_string()); // 纯文本备注（非 label: 键）两侧同文
-    };
-    let zh = entry.zh.clone().filter(|s| !s.is_empty());
-    let en = entry.en.clone().filter(|s| !s.is_empty());
-    let zh = zh.or_else(|| en.clone()).unwrap_or_else(|| k.to_string());
-    let en = en.unwrap_or_else(|| zh.clone());
-    (zh, en)
 }
 
 /// 翻译 + 占位符填充（`{0}` `{1}`…）。占位符缺失或数量不匹配时**不抛异常**，
@@ -143,10 +75,6 @@ pub fn t_fmt(key: &str, args: &[&str]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    /// 语言是全局状态，测试默认并行 ⇒ 触碰语言的用例串行化，避免相互干扰。
-    static TEST_LOCK: Mutex<()> = Mutex::new(());
 
     /// 守卫：文案键数与真源一致（变更文案表必须同步此断言，并在注释里写明缘由）。
     #[test]
@@ -173,7 +101,8 @@ mod tests {
         // 2026-12-18：补 2636「命令」/「Command」（中文界面的 Command 方案显示名）⇒ 374。
         // 2026-12-19：补 2637「界面主题」/2638「浅色」/2639「深色」/2640「跟随系统」⇒ 378；
         // 同日 2594 泛化为「界面偏好设置无法保存」（ui-prefs 含 acrylic + themeMode）。
-        assert_eq!(key_count(), 378, "i18n 键数变化时必须同步本断言");
+        // 同日删 781「切换语言」（选项页语言行移除，面板仅中文）⇒ 377。
+        assert_eq!(key_count(), 377, "i18n 键数变化时必须同步本断言");
     }
 
     #[test]
@@ -199,33 +128,16 @@ mod tests {
     }
 
     #[test]
-    fn language_switch_and_fallback() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        set_language(Lang::En);
-        assert_eq!(t("1"), "Close");
-        let en = t("1");
-        set_language(Lang::Zh);
-        let zh = t("1");
-        assert!(!zh.is_empty());
-        assert_ne!(zh, en, "中英应不同（键 1 两侧均已翻译）");
+    fn texts_are_chinese_with_english_fallback() {
+        assert_eq!(t("1"), "关闭窗口");
+        assert_eq!(t("62"), "Esc", "zh 缺失的按键名回退 en");
     }
 
     #[test]
     fn fill_placeholders_and_keep_template_on_mismatch() {
-        let _guard = TEST_LOCK.lock().unwrap();
-        set_language(Lang::Zh);
         assert_eq!(t_fmt("1", &[]), t("1"), "无参数时返回模板");
         let out = t_fmt("1", &["x"]);
         assert!(!out.is_empty());
         assert_eq!(out, t("1"), "模板无占位符时保持原样，不抛异常");
-    }
-
-    #[test]
-    fn lang_from_config_is_case_insensitive() {
-        assert_eq!(Lang::from_config("EN"), Lang::En);
-        assert_eq!(Lang::from_config("en"), Lang::En);
-        assert_eq!(Lang::from_config("zh"), Lang::Zh);
-        assert_eq!(Lang::from_config(""), Lang::Zh);
-        assert_eq!(Lang::from_config("fr"), Lang::Zh);
     }
 }

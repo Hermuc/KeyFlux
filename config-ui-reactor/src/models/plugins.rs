@@ -14,7 +14,7 @@ pub struct PluginManifest {
     pub id: String,
     #[serde(default)]
     pub name: String,
-    /// 英文显示名（英文界面优先使用）。
+    /// 英文显示名（清单数据；面板仅中文，不再显示）。
     #[serde(default)]
     pub name_en: Option<String>,
     #[serde(default)]
@@ -196,7 +196,7 @@ pub struct SettingOption {
     /// 界面显示文本（中文）。
     #[serde(default)]
     pub label: String,
-    /// 界面显示文本（英文）；缺省回落 `label`。
+    /// 界面显示文本（英文）；中文缺失时作为回退。
     #[serde(default)]
     pub label_en: Option<String>,
 }

@@ -647,10 +647,6 @@
     "zh": "一般推荐设为 0，让模式立刻生效。",
     "en": "If delay > 0, you need long press to use the keymap."
   },
-  "781": {
-    "zh": "切换语言",
-    "en": "Change Language"
-  },
   "902": {
     "zh": "隐藏悬浮按键矩阵窗口 (headless 场景/低打扰需求)",
     "en": "Hide the floating key-matrix window"

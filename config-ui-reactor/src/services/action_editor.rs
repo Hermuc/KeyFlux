@@ -474,16 +474,7 @@ pub fn plugin_action_label(catalog: Option<&PluginListResponse>, behavior: &str)
         .actions
         .iter()
         .find(|action| action.id == action_id)?;
-    if i18n::language() == i18n::Lang::En {
-        action
-            .label_en
-            .as_deref()
-            .filter(|text| !text.is_empty())
-            .map(str::to_string)
-            .or_else(|| Some(action.label.clone()))
-    } else {
-        Some(action.label.clone())
-    }
+    Some(action.label.clone())
 }
 
 /// 从插件目录聚合 type 9 的动态组：**每个声明了 `provides.actions` 的插件一组**

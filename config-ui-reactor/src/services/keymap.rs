@@ -318,25 +318,16 @@ pub fn change_hotkey(keymap: &mut Keymap, old_hotkey: &str, new_hotkey: &str) ->
 }
 
 /// 界面显示名（侧栏条目 / 页面顶部标题 / 上层信息 / 删除菜单）：
-/// 空名回退触发键；内置 `Command` 方案（id=2）在中文界面显示「命令」。
+/// 空名回退触发键；内置 `Command` 方案（id=2）显示「命令」。
 ///
 /// 只改显示、不改数据：`keymap.name` 会写回配置并参与生成，必须保持原值；
 /// 且仅在 name 仍是默认 `Command` 时本地化，用户自定义改名后原样显示。
 pub fn display_name(keymap: &Keymap) -> String {
-    display_name_in(keymap, i18n::language())
-}
-
-/// [`display_name`] 的语言显式版（测试可传语言，不依赖全局语言状态）。
-fn display_name_in(keymap: &Keymap, lang: i18n::Lang) -> String {
     if keymap.name.is_empty() {
         return keymap.hotkey.clone();
     }
     if keymap.id == 2 && keymap.name == "Command" {
-        let (zh, en) = i18n::both("2636");
-        return match lang {
-            i18n::Lang::Zh => zh,
-            i18n::Lang::En => en,
-        };
+        return i18n::t("2636");
     }
     keymap.name.clone()
 }
@@ -504,27 +495,14 @@ mod tests {
     #[test]
     fn display_name_localizes_command_in_zh_only() {
         let command = keymap(2, "Command", "capslockAbbr", true);
-        assert_eq!(display_name_in(&command, i18n::Lang::Zh), "命令");
-        assert_eq!(display_name_in(&command, i18n::Lang::En), "Command");
+        assert_eq!(display_name(&command), "命令");
 
         let renamed = keymap(2, "我的命令", "capslockAbbr", true);
-        assert_eq!(
-            display_name_in(&renamed, i18n::Lang::Zh),
-            "我的命令",
-            "自定义名不覆盖"
-        );
+        assert_eq!(display_name(&renamed), "我的命令", "自定义名不覆盖");
         let other = keymap(5, "Command", "capslockAbbr", true);
-        assert_eq!(
-            display_name_in(&other, i18n::Lang::Zh),
-            "Command",
-            "其它方案同名不动"
-        );
+        assert_eq!(display_name(&other), "Command", "其它方案同名不动");
         let empty = keymap(2, "", "capslockAbbr", true);
-        assert_eq!(
-            display_name_in(&empty, i18n::Lang::Zh),
-            "capslockAbbr",
-            "空名回退触发键"
-        );
+        assert_eq!(display_name(&empty), "capslockAbbr", "空名回退触发键");
     }
 
     #[test]
