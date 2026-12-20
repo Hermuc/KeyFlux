@@ -15,7 +15,6 @@
 //! 每个窗口一份 Box<Ui>，指针存进 GWLP_USERDATA；不再用全局单例，
 //! 同时打开多个翻译窗口也不会互相串内容。
 
-mod bridge;
 mod layout;
 mod model;
 mod paint;
@@ -46,13 +45,14 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, EN_CHANGE, ES_AUTOVSCROLL, ES_MULTILINE, HTCAPTION,
     HTCLIENT, HWND_NOTOPMOST, HWND_TOPMOST, IDC_ARROW, MINMAXINFO, MSG, SWP_NOMOVE, SWP_NOSIZE,
-    SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
+    SW_SHOW, WINDOW_EX_STYLE, WINDOW_STYLE, WM_APP, WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLOREDIT,
     WM_DESTROY, WM_GETMINMAXINFO, WM_IME_CHAR, WM_KEYDOWN, WM_LBUTTONUP, WM_MOUSEMOVE,
     WM_MOUSEWHEEL, WM_NCHITTEST, WM_PAINT, WM_SETFONT, WM_SYSCHAR, WM_TIMER, WNDCLASSW, WS_CHILD,
     WS_EX_TOPMOST, WS_POPUP, WS_VISIBLE,
 };
 
-use bridge::WM_RETRANSLATED;
+/// 译文回填完成：窗口线程收到后从 pending 槽取结果。
+const WM_RETRANSLATED: u32 = WM_APP + 1;
 
 const CLASS_NAME: &str = "KeyFlux_TranslateWindow";
 const WIN_W: i32 = 640;
@@ -65,8 +65,8 @@ const TIMER_COPY: usize = 1;
 const TIMER_RETRY: usize = 2;
 /// 重译超时：到点还没结果就复位，避免窗口永远停在「翻译中…」。
 ///
-/// 取 30 秒：原生路径的 HTTP 超时是配置里的 timeout_ms（默认 15s 量级），
-/// 插件路径是 Lua 侧传的 `timeout = 15000`。30 秒足够覆盖正常请求。
+/// 取 30 秒：HTTP 超时是配置里的 timeout_ms（默认 15s 量级），
+/// 30 秒足够覆盖正常请求。
 const RETRY_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// `EM_SETSEL`：windows crate 没有生成这个常量，按 Win32 标准值自定义。
@@ -364,7 +364,7 @@ fn start_retranslate(hwnd: HWND, ui: &mut model::Ui) {
     let _ = SetTimer(Some(hwnd), TIMER_RETRY, 1000, None);
 
     if let Some(callback) = ui.retranslate.clone() {
-        // 原生路径：后台线程同步调用回调，结果写回 pending 槽。
+        // 后台线程同步调用回调，结果写回 pending 槽。
         let pending = Arc::clone(&ui.pending);
         let hwnd_raw = hwnd.0 as isize;
         std::thread::spawn(move || {
@@ -375,13 +375,9 @@ fn start_retranslate(hwnd: HWND, ui: &mut model::Ui) {
             let target = HWND(hwnd_raw as *mut std::ffi::c_void);
             let _ = PostMessageW(Some(target), WM_RETRANSLATED, WPARAM(0), LPARAM(0));
         });
-    } else if !bridge::request(ui.win_id, &original) {
-        // 插件路径：Lua 回调只能在主循环跑、且插件 HTTP 是异步的，
-        // 所以只投递请求，译文由 `kf.ui.translate_update` 回填。
+    } else {
         ui.retranslating = false;
         ui.retry_deadline = None;
-        ui.translated = "翻译未发起：翻译窗口未注册或已关闭".to_string();
-        ui.scroll = 0;
     }
     let _ = InvalidateRect(Some(hwnd), None, false);
 }
@@ -606,7 +602,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 let _ = KillTimer(Some(hwnd), TIMER_COPY);
             }
             if wparam.0 == TIMER_RETRY {
-                // 🔴 超时兜底：插件/Lua 侧没回填时，别让窗口永远停在「翻译中…」。
+                // 🔴 超时兜底：回调没回填时，别让窗口永远停在「翻译中…」。
                 let expired = ui
                     .retry_deadline
                     .map(|t| Instant::now() >= t)
@@ -727,8 +723,6 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
         WM_DESTROY => {
             let _ = KillTimer(Some(hwnd), TIMER_COPY);
             let _ = KillTimer(Some(hwnd), TIMER_RETRY);
-            // 注销桥：之后的 kf.ui.translate_update 找不到窗口，不会写野槽
-            bridge::unregister(ui.win_id);
             // 🔴 释放 GDI 对象：漏一个就是每开一次窗泄漏一个句柄
             if ui.edit_font != 0 {
                 let _ = DeleteObject(HFONT(ui.edit_font as *mut std::ffi::c_void).into());
@@ -878,43 +872,10 @@ pub fn show_result_with_lang(
         target_lang,
         on_lang_change,
         dark,
-        false,
     ));
 }
 
-/// 插件路径（`kf.ui.translate`）：重译走主循环桥，返回窗口编号。
-///
-/// 🔴 与 `show_result_with_lang` 的唯一差别是 `bridge_retry = true`：
-/// Lua 回调只能在主线程跑、且插件的 HTTP 是异步的，窗口没法自己同步重译 ——
-/// 提交后把请求投给主循环，译文由 `kf.ui.translate_update` 回填。
-pub fn show_result_bridged(
-    original: String,
-    translated: String,
-    provider_label: &str,
-    target_lang: Option<String>,
-    on_lang_change: Option<model::LangChange>,
-    dark: Option<bool>,
-) -> u64 {
-    let ui = make_ui(
-        original,
-        translated,
-        provider_label,
-        None,
-        target_lang,
-        on_lang_change,
-        dark,
-        true,
-    );
-    let id = ui.win_id;
-    spawn_window(ui);
-    id
-}
-
 /// 构造窗口状态（不创建窗口）。
-#[expect(
-    clippy::too_many_arguments,
-    reason = "窗口构造参数：每项都是独立输入，凑成结构体反而多一层间接"
-)]
 fn make_ui(
     original: String,
     translated: String,
@@ -923,12 +884,8 @@ fn make_ui(
     target_lang: Option<String>,
     on_lang_change: Option<model::LangChange>,
     dark: Option<bool>,
-    bridge_retry: bool,
 ) -> Box<model::Ui> {
     let pending: Arc<Mutex<Option<Result<String, String>>>> = Arc::new(Mutex::new(None));
-    // 🔴 编号在这里就分配：调用方（主线程）要立刻把它返回给 Lua，
-    //    而窗口在另一个线程创建，句柄由窗口线程用 `set_hwnd` 补上。
-    let win_id = bridge::register(Arc::clone(&pending));
     Box::new(model::Ui {
         original,
         translated,
@@ -952,8 +909,6 @@ fn make_ui(
         edit_orig_proc: 0,
         edit_font: 0,
         edit_brush: 0,
-        win_id,
-        bridge_retry,
         src_dirty: false,
         retry_queued: None,
         retry_deadline: None,
@@ -1027,13 +982,10 @@ fn spawn_window(ui: Box<model::Ui>) {
             None,
             None,
         );
-        let win_id = ui.win_id;
         let Ok(hwnd) = hwnd else {
-            bridge::unregister(win_id);
             return;
         };
         if hwnd.0.is_null() {
-            bridge::unregister(win_id);
             return;
         }
         // 编辑框在绑定状态前创建：CreateWindowExW 会向父窗口同步发送
@@ -1042,7 +994,6 @@ fn spawn_window(ui: Box<model::Ui>) {
         let ui_ptr = &mut *ui as *mut model::Ui;
         bind_window_state(hwnd, ui_ptr.cast());
         let _state_binding = StateBinding(hwnd);
-        bridge::set_hwnd(win_id, hwnd.0 as isize);
         // 圆角交给 DWM（见 dwmround.rs：区域裁剪与分层窗口都在
         // 微软「永远不给圆角」的名单里）。
         crate::dwmround::apply_round_corners(hwnd);
@@ -1080,26 +1031,6 @@ fn spawn_window(ui: Box<model::Ui>) {
             DispatchMessageW(&msg);
         }
     });
-}
-
-// ── 给 Lua 宿主用的桥入口 ──────────────────────────────────────────────
-//
-// `bridge` 模块是窗口私有的；Lua 宿主（主线程）只需要这三个入口。
-
-/// 取走排队中的重译请求（主循环每轮调用）。
-pub fn take_retry_requests() -> Vec<(u64, String)> {
-    bridge::take_requests()
-}
-
-/// 回填译文（`kf.ui.translate_update`，主线程调用）。窗口已关闭时返回 false。
-pub fn deliver_translation(win_id: u64, result: Result<String, String>) -> bool {
-    bridge::deliver(win_id, result)
-}
-
-/// 窗口是否还活着（主循环用它决定要不要清理 Lua 回调）。
-#[allow(dead_code)] // 原用于清理 Lua 回调；Lua 已移除
-pub fn is_window_alive(win_id: u64) -> bool {
-    bridge::is_alive(win_id)
 }
 
 /// 服务显示名（窗口标题用）。

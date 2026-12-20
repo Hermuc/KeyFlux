@@ -106,10 +106,10 @@
 
 | 插件 | AHK 行 | 当前实现 |
 |---|---|---|
-| `everything_search` | 2,192 | ✅ **已完整实现为 Lua**（`main.lua` + `lua/{actions,channel,results}.lua`）：实时刷新候选、`es.exe` 查询、自动拉起 Everything、通道三级回落 |
-| `quick_switch` | 1,495 | ✅ **已完整实现为 Lua**（`main.lua` + `lua/{actions,config,history,rank}.lua`）：文件夹历史、候选浮层、自动跳转 |
+| `everything_search` | 2,192 | ✅ **已实现为 builtin 插件**（`EverythingSearchMain` + `builtinquery` / `esearchcmd`）：实时刷新候选、`es.exe` 查询、自动拉起 Everything、通道三级回落 |
+| `quick_switch` | 1,495 | ✅ **已实现为 builtin 插件**（`QuickSwitchMain`）：文件夹历史、候选浮层、自动跳转 |
 
-> 上表的「AHK 行」是历史规模；两个插件的 AHK 源码已删除，功能由 Lua 版 1:1 承担。
+> 上表的「AHK 行」是历史规模；两个插件的 AHK 源码已删除，功能由 Rust builtin 插件承担（Lua 运行时已于 2026-12-12 移除）。
 
 ## 五、结论
 

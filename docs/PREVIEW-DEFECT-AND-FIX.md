@@ -1,5 +1,8 @@
 # KeyFlux 命令框预览：缺陷实测与修复方案
 
+> 🔴 **历史文档**：文中提到的 `main.lua` / `preview.lua` 已随 Lua 运行时移除；现行插件架构见
+> [PLUGIN-ARCHITECTURE.md](./PLUGIN-ARCHITECTURE.md)。
+
 > 2026-12-06｜全部结论附实测数据或源码行号
 > 本文档回答：预览到底坏在哪、同类产品怎么做、该怎么修
 

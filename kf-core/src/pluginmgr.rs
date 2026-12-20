@@ -134,7 +134,7 @@ pub trait PluginHost {
     /// # 🔴 为什么收 `&PluginEntry` 而不是入口名
     ///
     /// 旧签名只收 `&str`，于是清单里的 `entry.kind` / `entry.file` 永远到不了
-    /// 宿主 —— Lua 入口无法被分派（`run_entry` 里根本写不出 `match kind`）。
+    /// 宿主 —— 入口无法被分派（`run_entry` 里根本写不出 `match kind`）。
     /// 传整个 entry 是把「入口怎么解释」交给宿主，而不是让核心替它猜。
     fn run_entry(
         &mut self,
@@ -155,11 +155,11 @@ pub struct PluginEntry {
     pub kind: EntryKind,
     /// 入口函数名（builtin 用）。空串 = 用 [`DEFAULT_ENTRY_FUNC`]。
     pub func: String,
-    /// 入口文件（lua 脚本或 exe，相对插件目录）。builtin 为空。
+    /// 入口文件（exe 相对插件目录；旧 lua 清单为脚本路径）。builtin 为空。
     pub file: String,
-    /// 插件运行时。外部 exe 插件固定为 Rust；lua 只用于过渡期。
+    /// 插件运行时。外部 exe 插件固定为 Rust；lua 仅为兼容解析旧清单。
     pub runtime: PluginRuntime,
-    /// 外部插件协议主版本；builtin/lua 为 0。
+    /// 外部插件协议主版本；builtin/旧 lua 清单为 0。
     pub protocol: u32,
     /// 外部插件在 provides.actions 里声明的动作。
     pub actions: Vec<PluginActionDecl>,
@@ -171,7 +171,7 @@ pub enum PluginRuntime {
     /// 编译进主程序的 Rust 入口。
     #[default]
     Builtin,
-    /// 过渡期的 Lua 脚本。
+    /// 已移除的 Lua 脚本（仅兼容解析旧清单，注册时拒绝）。
     Lua,
     /// 独立进程的 Rust exe。
     Rust,
@@ -204,7 +204,7 @@ pub enum EntryKind {
     /// 编译进主程序的 Rust 入口函数。
     #[default]
     Builtin,
-    /// 过渡期的 Lua 脚本。
+    /// 已移除的 Lua 脚本（仅兼容解析旧清单，注册时拒绝）。
     Lua,
     /// 独立进程的 Rust exe。
     Exe,
@@ -241,20 +241,6 @@ impl PluginEntry {
         }
     }
 
-    /// 构造 Lua 脚本入口（`kind = Lua`）。
-    ///
-    /// `file` 是相对插件目录的路径，如 `"main.lua"`。
-    pub fn lua(file: impl Into<String>) -> Self {
-        Self {
-            kind: EntryKind::Lua,
-            func: String::new(),
-            file: file.into(),
-            runtime: PluginRuntime::Lua,
-            protocol: 0,
-            actions: Vec::new(),
-        }
-    }
-
     /// 构造独立进程的 Rust exe 入口。
     pub fn exe(file: impl Into<String>, protocol: u32) -> Self {
         Self {
@@ -272,7 +258,7 @@ impl PluginEntry {
     /// 对应 AHK：`fnName := (IsObject(e) && e.Has("func") && e["func"] != "")
     /// ? e["func"] : "Register"`。
     ///
-    /// 🔴 只对 [`EntryKind::Builtin`] 有意义。Lua 入口用 [`Self::file`]，
+    /// 🔴 只对 [`EntryKind::Builtin`] 有意义。exe / 旧 lua 入口用 [`Self::file`]，
     ///    不经过这里 —— 宿主按 `kind` 分流后再决定读 `func` 还是 `file`。
     pub fn resolved_func(&self) -> &str {
         if self.func.is_empty() {
@@ -601,7 +587,7 @@ impl PluginManager {
             self.record_error(id, "LoadEntry rejected: plugin not registered", host, bus);
             return false;
         };
-        // 错误信息里要报「哪个入口」：builtin 报函数名，lua 报文件名。
+        // 错误信息里要报「哪个入口」：builtin 报函数名，exe / 旧 lua 清单报文件名。
         let entry_desc = match entry.kind {
             EntryKind::Builtin => entry.resolved_func().to_string(),
             EntryKind::Lua | EntryKind::Exe => entry.file.clone(),
@@ -861,7 +847,7 @@ mod tests {
             entry: &PluginEntry,
             api: &ApiView,
         ) -> Result<Vec<PendingAction>, String> {
-            // 记下「哪个入口被拉起」：builtin 记函数名，lua 记文件名。
+            // 记下「哪个入口被拉起」：builtin 记函数名，exe / 旧 lua 清单记文件名。
             let desc = match entry.kind {
                 EntryKind::Builtin => entry.resolved_func().to_string(),
                 EntryKind::Lua | EntryKind::Exe => entry.file.clone(),

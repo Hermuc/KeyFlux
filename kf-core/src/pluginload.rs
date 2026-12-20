@@ -159,7 +159,7 @@ pub fn parse_manifest(text: &str, dir: &str) -> Result<ParsedPlugin, ParseError>
         })
         .unwrap_or_default();
 
-    // httpHosts：与 permissions 同样保留原始字符串，由 httpclient 校验时精确匹配。
+    // httpHosts：与 permissions 同样保留原始字符串，供宿主侧 HTTP 能力做精确匹配。
     // 缺省为空 = 一个地址都不允许（fail-closed）。
     let http_hosts: Vec<String> = v
         .get("httpHosts")

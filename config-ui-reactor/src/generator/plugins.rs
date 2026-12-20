@@ -51,7 +51,7 @@ const SETTING_TYPES: [&str; 6] = ["char", "text", "number", "file", "bool", "sel
 ///
 /// 这个字符串此前散落在 `default_kind()`、本文件的 `match`、以及若干测试字面量里。
 /// 2026-12-03 的「entry.kind "lua" 不合法」故障正是这种散落的代价：
-/// `kf-core` 早已支持 `lua`（`EntryKind::parse` 同样认 `"lua"`），
+/// `kf-core` 解析层认 `"lua"`（`EntryKind::parse` 同样认 `"lua"`），
 /// 但生成端校验还在硬拒，两边字符串没有一处能对齐。
 ///
 /// 现在所有 kind 判断都走 [`EntryKind::parse`]，加新 kind 只改这里。
@@ -59,7 +59,7 @@ const SETTING_TYPES: [&str; 6] = ["char", "text", "number", "file", "bool", "sel
 pub enum EntryKind {
     /// 编译进主程序的 Rust 入口（AHK 时代的写法 `"script"` 也归到这里）。
     Builtin,
-    /// 过渡期的 Lua 脚本。
+    /// 已移除的 Lua 脚本（仅兼容解析旧清单，引擎注册时会拒绝）。
     Lua,
     /// 独立进程的 Rust exe。
     Exe,
@@ -82,8 +82,9 @@ impl EntryKind {
     /// 错误信息里展示的合法取值清单。
     ///
     /// 与 [`Self::parse`] 必须同步 —— 两者挨着放，改一处时会看到另一处。
-    /// 不再列 AHK 时代遗留写法 `"script"`（`parse` 仍兼容它，但清单只展示现行合法值）。
-    pub const VALID: &'static str = "builtin / lua / exe";
+    /// 不列兼容旧写法 `"script"` 与已移除的 `"lua"`（`parse` 仍认它们，
+    /// 但清单只展示现行合法值）。
+    pub const VALID: &'static str = "builtin / exe";
 }
 
 /// Go `plugins.Entry`：插件入口声明。
@@ -178,7 +179,7 @@ pub struct Manifest {
     pub description: String,
     pub author: String,
     pub entry: ManifestEntry,
-    /// 插件运行时：builtin / lua / rust（缺省空 = 旧清单，按 entry.kind 推导）。
+    /// 插件运行时：builtin / rust（旧 lua 清单兼容解析，缺省空 = 旧清单，按 entry.kind 推导）。
     pub runtime: String,
     /// 外部插件协议主版本（0 = 非 exe）。
     pub protocol: i32,
@@ -405,7 +406,7 @@ pub(crate) fn validate_manifest_body(manifest: &Manifest) -> Result<(), String> 
     //    不在这里写字符串 match。
     //
     //    历史教训（2026-12-03）：这里曾经是 `match manifest.entry.kind.as_str()`，
-    //    `kf-core` 早已支持 `lua`，但生成端仍硬拒 —— 两边字符串没有一处能对齐，
+    //    `kf-core` 解析层认 `lua`，但生成端仍硬拒 —— 两边字符串没有一处能对齐，
     //    用户看到「entry.kind "lua" 不合法 (当前仅支持 script)」。
     match EntryKind::parse(&manifest.entry.kind) {
         Some(EntryKind::Builtin) => {
@@ -422,11 +423,11 @@ pub(crate) fn validate_manifest_body(manifest: &Manifest) -> Result<(), String> 
                 ));
             }
         }
-        // Lua 插件：入口是磁盘脚本，不走 AHK 生成。
-        // （Lua 运行时已于 2026-12-12 移除，此分支只用于识别旧清单并拒绝。）
-        // 🔴 与 script 的关键差别：
-        //   - 不需要 entry.func（那是 AHK 函数名）
-        //   - 不需要 entry.late（晚初始化是 AHK 概念）
+        // 旧 Lua 清单：入口是磁盘脚本。Lua 运行时已于 2026-12-12 移除，
+        // 此分支保留解析与路径安全校验，好让面板把旧清单列出来（引擎注册时会拒绝）。
+        // 🔴 与 builtin 的关键差别：
+        //   - 不需要 entry.func（那是 builtin 函数名）
+        //   - 不需要 entry.late（晚初始化是 builtin 概念）
         //   - 只需要 entry.file，且必须存在
         Some(EntryKind::Lua) => {
             // 🔴 生成端 ManifestEntry.file 是 String（缺省空串），不是 Option。
@@ -918,13 +919,12 @@ mod tests {
         assert!(catalog.errors.is_empty());
     }
 
-    /// 注入块：示例插件各产出 1 行 Include + Register/LoadEntry。
-    /// 🔴 M1.5 验收：lua 入口必须被接受（此前被硬拒「仅支持 script」）。
+    /// 旧 lua 清单仍能被面板解析（好让用户看到旧插件），引擎注册时会拒绝。
     ///
-    /// 这条测试守护的是「面板保存 Lua 插件清单不会被拒」——
-    /// 没有它，M1.5 的改动会在下次重构中静默回退。
+    /// 守护的是「面板读取旧清单不会直接报错」—— 没有它，旧插件会在列表里
+    /// 变成一条解析错误，而不是可见的条目。
     #[test]
-    fn accepts_lua_entry_kind() {
+    fn accepts_legacy_lua_entry_kind() {
         let m = Manifest {
             id: "lua_plug".to_string(),
             name: "Lua 插件".to_string(),
@@ -948,7 +948,7 @@ mod tests {
     ///
     /// # 守的是什么
     ///
-    /// 2026-12-03 的故障：`kf-core` 支持 `lua`，但生成端 `match` 硬拒，
+    /// 2026-12-03 的故障：`kf-core` 解析层认 `lua`，但生成端 `match` 硬拒，
     /// 用户看到「entry.kind "lua" 不合法 (当前仅支持 script)」。
     /// 根因是 kind 字符串散落在多处，没有一处能对齐。
     ///
@@ -965,8 +965,9 @@ mod tests {
         }
 
         // 反向：parse 认识的现行名字都应该在 VALID 里（否则用户不知道能写什么）。
-        // AHK 遗留写法 "script" 仍被 parse 兼容（见下一条测试），但不再列入对外清单。
-        for name in ["builtin", "lua", "exe"] {
+        // 兼容旧写法 "script" 与已移除的 "lua" 仍被 parse 认（见下一条测试），
+        // 但不再列入对外清单。
+        for name in ["builtin", "exe"] {
             assert!(
                 EntryKind::VALID.contains(name),
                 "🔴 parse 接受 {name:?}，但 VALID 没列 —— 用户不知道这个写法合法"
@@ -983,7 +984,7 @@ mod tests {
         assert_eq!(EntryKind::parse("nonsense"), None);
     }
 
-    /// lua 入口缺 file 必须被拒（脚本路径是唯一必需信息）。
+    /// 旧 lua 清单缺 file 必须被拒（脚本路径是唯一必需信息）。
     #[test]
     fn rejects_lua_entry_without_file() {
         let m = Manifest {
@@ -1002,7 +1003,7 @@ mod tests {
         assert!(err.contains("file"), "错误应指出缺 file，实际: {err}");
     }
 
-    /// lua 入口的 file 同样要过路径安全校验（防插件把引擎指向任意文件）。
+    /// 旧 lua 清单的 file 同样要过路径安全校验（防插件把引擎指向任意文件）。
     #[test]
     fn rejects_lua_entry_with_unsafe_file() {
         let m = Manifest {

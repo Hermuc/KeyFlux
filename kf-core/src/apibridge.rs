@@ -80,8 +80,8 @@ pub enum Permission {
     /// 对外网络请求。**对应 `network` 命名空间**。
     ///
     /// 🔴 这是唯一能让数据**离开本机**的权限，所以它单独成项、从零授予：
-    /// 光有它还不够 —— 插件还必须在 manifest 里列 `httpHosts`，
-    /// 运行时只允许访问那些 host（见 `httpclient::validate`）。
+    /// 光有它还不够 —— 插件还必须在 manifest 里列 `httpHosts`（当前随包插件
+    /// 不走宿主 HTTP 代理，白名单字段保留给后续宿主侧 HTTP 能力）。
     Network,
 }
 

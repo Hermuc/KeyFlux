@@ -901,7 +901,7 @@ impl GdiBackend {
     /// 但口径若真错(格式位不同/字体异常), 累加会把文字推出右缘、与下一段重叠。
     /// 所以偏差超过 2px 就**静默回退整串绘制** —— 宁可没有高亮, 也不能让标题糊掉。
     fn paint_title_highlighted(&self, hdc: HDC, state: &FrameState, item: &Item, rect: RECT) {
-        // 🔴 优先用桥的实际查询词（0x40C 路径下可能被 Lua 插件改写），
+        // 🔴 优先用桥的实际查询词（0x40C 路径下可能被查询桥改写），
         //   回退到用户输入（0x406 引擎推送路径）。
         let query = String::from_utf16_lossy(state.highlight_query.unwrap_or(state.text));
         let spans = crate::search::highlight::spans(&item.title, &query);

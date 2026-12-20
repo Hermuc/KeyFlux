@@ -197,7 +197,7 @@ impl RunEnv for RealRunEnv {
     /// `RunEnv` 由 `runpolicy` 的策略层持有，拿不到主循环的
     /// `tip`/`tip_renderer`（那两个实例被主循环独占）。
     /// `tiptqueue` 就是为这种「回调里拿不到 UI 句柄」设计的通道，
-    /// Lua 插件的 `kf.ui.tip` 走的是同一条路（见 `main.rs:3503` 注释）。
+    /// 翻译失败提示等也走同一条路。
     ///
     /// 主循环每轮取走并显示，5 秒后自动隐藏。
     fn tip(&mut self, msg: &str) {
@@ -235,7 +235,7 @@ mod tests {
     /// 又把 `take` 的清空语义一并钉住。
     ///
     /// `take` 必须清空：若改成「读而不清」，同一条提示会在主循环每轮（5ms）
-    /// 重复推送，去重逻辑（`LAST_LUA_TIP`）虽能挡住重绘，但队列会无限增长。
+    /// 重复推送，去重逻辑（`LAST_TIP`）虽能挡住重绘，但队列会无限增长。
     #[test]
     fn tip_goes_to_the_visible_queue_and_is_drained() {
         // 清掉可能残留的条目（同进程其它测试可能推过）

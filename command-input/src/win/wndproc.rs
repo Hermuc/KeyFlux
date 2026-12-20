@@ -499,7 +499,7 @@ fn on_ipc_query(
     };
     // 🔴 记下桥的**实际查询词**供高亮用（2026-12-05 审查发现）：
     //   排序已用 req.text，高亮若仍用 state.text（用户输入）会在
-    //   Lua 插件改写查询时错配 —— 见 AppState::bridge_query 的文档。
+    //   查询桥改写查询时错配 —— 见 AppState::bridge_query 的文档。
     shell.state.bridge_query = Some(req.text.encode_utf16().collect());
 
     let cmds = on_event(

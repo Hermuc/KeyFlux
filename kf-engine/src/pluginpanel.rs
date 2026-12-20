@@ -17,8 +17,8 @@
 //!
 //! # 线程模型
 //!
-//! 与 `tiptqueue` / `selection_capture` 同构：Lua 只把面板数据投进队列，
-//! 主循环取走后开独立线程建窗口。Lua 回调拿不到 `HWND`，也不需要。
+//! 与 `tiptqueue` 同构：插件调用方只把面板数据投进队列，
+//! 主循环取走后开独立线程建窗口。调用方拿不到 `HWND`，也不需要。
 //!
 //! # 当前能力边界（有意的最小实现）
 //!
@@ -339,49 +339,7 @@ fn paint(hwnd: HWND, st: &mut PanelState) {
     let clip = CreateRectRgn(PAD, body_top, rc.right - PAD, body_bottom);
     let _ = SelectClipRgn(mem, Some(clip));
 
-    if st.panel.nodes.is_empty() {
-        let mut body_rc = RECT {
-            left: PAD,
-            top: body_top - st.scroll,
-            right: rc.right - PAD,
-            // 高度给足，让 DrawTextW 知道可用宽度；超出视口的部分由裁剪区挡掉
-            bottom: body_top + 20000 + st.scroll,
-        };
-        let body_font = make_font(14, 400);
-        let old_bf = SelectObject(mem, body_font.into());
-        text_block(
-            mem,
-            &st.panel.body,
-            &mut body_rc,
-            TEXT,
-            DT_WORDBREAK | DT_NOPREFIX,
-        );
-        let _ = SelectObject(mem, old_bf);
-        let _ = DeleteObject(body_font.into());
-
-        // 计算滚动上界：正文总高 - 视口高
-        let view_h = body_bottom - body_top;
-        let mut measure = RECT {
-            left: PAD,
-            top: 0,
-            right: rc.right - PAD,
-            bottom: 20000,
-        };
-        let mf = make_font(14, 400);
-        let om = SelectObject(mem, mf.into());
-        let mut w: Vec<u16> = st.panel.body.encode_utf16().collect();
-        DrawTextW(
-            mem,
-            &mut w,
-            &mut measure,
-            DT_WORDBREAK | DT_NOPREFIX | windows::Win32::Graphics::Gdi::DT_CALCRECT,
-        );
-        let _ = SelectObject(mem, om);
-        let _ = DeleteObject(mf.into());
-        st.max_scroll = (measure.bottom - measure.top - view_h).max(0);
-    } else {
-        paint_nodes(mem, st, PAD, rc.right - PAD, body_top, body_bottom);
-    }
+    paint_nodes(mem, st, PAD, rc.right - PAD, body_top, body_bottom);
 
     // 🔴 必须先把 clip 从 DC 里摘掉，再删 GDI 对象。
     let _ = SelectClipRgn(mem, None);
@@ -635,13 +593,11 @@ pub fn show(panel: Panel) {
 /// 一个待显示的面板。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Panel {
-    /// 所属插件；Lua 旧面板为空。
+    /// 所属插件；无归属面板为空。
     pub plugin_id: String,
     /// 标题（单行，超出截断）。
     pub title: String,
-    /// 旧版纯文本正文（Lua 兼容；nodes 非空时忽略）。
-    pub body: String,
-    /// 通用节点树（Rust 插件 / 新版面板）。
+    /// 通用节点树。
     pub nodes: Vec<PanelNode>,
 }
 
@@ -687,13 +643,11 @@ mod tests {
         push(Panel {
             plugin_id: String::new(),
             title: "T".into(),
-            body: "B".into(),
             nodes: Vec::new(),
         });
         let got = take();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].title, "T");
-        assert_eq!(got[0].body, "B");
         assert!(take().is_empty());
     }
 
@@ -728,7 +682,6 @@ mod tests {
             push(Panel {
                 plugin_id: String::new(),
                 title: format!("t{i}"),
-                body: String::new(),
                 nodes: Vec::new(),
             });
         }

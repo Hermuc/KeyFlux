@@ -553,13 +553,13 @@ mod tests {
     use super::*;
     use crate::translatewin::model::Ui;
 
-    /// 主按钮文案必须跟着「能不能重译」走，两条路（原生回调 / 插件桥）都算数。
+    /// 主按钮文案必须跟着「能不能重译」走。
     #[test]
     fn main_label_follows_can_retry() {
         let mut ui = Ui::for_test();
         assert_eq!(main_label(&ui), "复制译文", "没有重译能力时是复制");
-        ui.bridge_retry = true;
-        assert_eq!(main_label(&ui), "重新翻译", "插件桥路径也要显示重新翻译");
+        ui.retranslate = Some(std::sync::Arc::new(|s: &str| Ok(s.to_string())));
+        assert_eq!(main_label(&ui), "重新翻译", "有回调时显示重新翻译");
         ui.retranslating = true;
         assert_eq!(main_label(&ui), "翻译中…");
     }
@@ -569,7 +569,7 @@ mod tests {
     fn hint_label_is_honest() {
         let mut ui = Ui::for_test();
         assert!(hint_label(&ui).contains("不能重新翻译"));
-        ui.bridge_retry = true;
+        ui.retranslate = Some(std::sync::Arc::new(|s: &str| Ok(s.to_string())));
         assert_eq!(hint_label(&ui), "原文已修改 · 回车重新翻译");
     }
 

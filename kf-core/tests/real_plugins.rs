@@ -23,7 +23,7 @@ use kf_core::pluginload::{parse_manifest, ParseError};
 // 而源码树里的清单一个字节都没动。
 //
 // 测试要守的是「仓库里的真实清单能被解析」，不是「当前部署的是什么入口」。
-// 部署态由 kf-engine 的 lua_port_tests 覆盖。
+// 部署态由 kf-engine 的 real_plugin_tests 覆盖。
 const PLUGINS_DIR: &str = concat!(env!("CARGO_MANIFEST_DIR"), "\\..\\data\\plugins");
 
 fn read_plugin(id: &str) -> Option<(String, String)> {

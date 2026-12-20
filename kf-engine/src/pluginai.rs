@@ -192,20 +192,9 @@ impl HostApi for EngineHostApi {
                         code: -32602,
                         message: format!("invalid panel: {e}"),
                     })?;
-                let body = panel
-                    .nodes
-                    .iter()
-                    .filter_map(|node| match node {
-                        kf_plugin_protocol::PanelNode::Text { text } => Some(text.clone()),
-                        kf_plugin_protocol::PanelNode::Markdown { text } => Some(text.clone()),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n");
                 crate::pluginpanel::push(crate::pluginpanel::Panel {
                     plugin_id: plugin_id.to_string(),
                     title: panel.title,
-                    body,
                     nodes: panel.nodes,
                 });
                 Ok(json!({ "panelId": "default" }))

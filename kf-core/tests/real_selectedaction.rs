@@ -58,10 +58,9 @@ fn production_config_parses_all_rules() {
     // 逐条核对 behavior（顺序 = 配置顺序 = 匹配优先级）
     //
     // 🔴 最后一条是 `plugin:translate:translate` 而不是 `translate`：
-    //    划词翻译在 T66 从「引擎内置动作」改成了「Lua 插件动作」
-    //    （动作 id 形如 `plugin:<插件id>:<动作id>`）。本测试读的是**真实
-    //    生产配置**，期望值必须跟着配置走 —— 写死旧的 `translate` 会在
-    //    插件化之后恒红，而它本该是「生产配置能解析」的护栏。
+    //    划词翻译已改为插件动作（动作 id 形如 `plugin:<插件id>:<动作id>`）。
+    //    本测试读的是**真实生产配置**，期望值必须跟着配置走 —— 写死旧的
+    //    `translate` 会在插件化之后恒红，而它本该是「生产配置能解析」的护栏。
     let behaviors: Vec<&str> = rules.iter().map(|r| r.action.as_str()).collect();
     assert_eq!(
         behaviors,

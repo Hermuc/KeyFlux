@@ -14,7 +14,7 @@ pub type Retranslate = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>
 /// 目标语言变更回调：新语言 → 是否已成功持久化。
 ///
 /// 用回调是为了让窗口层不依赖「插件设置存在哪」—— 窗口只负责选，
-/// 谁来落盘由调用方决定（Lua 插件路径 = 引擎写 plugin-settings.json）。
+/// 谁来落盘由调用方决定（引擎写 plugin-settings.json）。
 pub type LangChange = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// 单个窗口的完整状态。每个窗口一份，不再使用全局单例（多窗口互不干扰）。
@@ -71,13 +71,6 @@ pub struct Ui {
     pub edit_font: isize,
     /// EDIT 背景画刷；主题切换时重建，旧的在重建时释放。
     pub edit_brush: isize,
-    /// 窗口编号（注册进 `bridge`，供 `kf.ui.translate_update` 回填译文）。
-    pub win_id: u64,
-    /// 重译走「主循环桥」（插件路径）：提交后不阻塞，结果由 Lua 侧回填。
-    ///
-    /// 🔴 为什么不能复用 `retranslate`：它是**同步**回调（后台线程调用后
-    ///    立刻拿结果），而 Lua 回调只能在主线程跑、且插件的 HTTP 是异步的。
-    pub bridge_retry: bool,
     /// 编辑框内容与「已提交的原文」不一致（决定是否画「回车重新翻译」提示）。
     pub src_dirty: bool,
     /// 翻译进行中时用户又提交了一次：排队等当前请求结束后自动重发。
@@ -129,8 +122,6 @@ impl Ui {
             edit_orig_proc: 0,
             edit_font: 0,
             edit_brush: 0,
-            win_id: 0,
-            bridge_retry: false,
             src_dirty: false,
             retry_queued: None,
             retry_deadline: None,
@@ -140,12 +131,10 @@ impl Ui {
 }
 
 impl Ui {
-    /// 这个窗口能不能重新翻译。
-    ///
-    /// 两条路：原生路径给同步回调（`retranslate`），插件路径走主循环桥（`bridge_retry`）。
-    /// 主按钮文案与回车提交都看这个，而不是只看 `retranslate`。
+    /// 这个窗口能不能重新翻译（有同步回调即可）。
+    /// 主按钮文案与回车提交都看这个。
     pub fn can_retry(&self) -> bool {
-        self.retranslate.is_some() || self.bridge_retry
+        self.retranslate.is_some()
     }
 }
 
@@ -254,16 +243,13 @@ mod submit_tests {
         assert_eq!(normalize_submit("  你好 😀  ").as_deref(), Some("你好 😀"));
     }
 
-    /// 主按钮与回车提交都看 `can_retry`，两条路都要算数。
+    /// 主按钮与回车提交都看 `can_retry`。
     #[test]
-    fn can_retry_covers_both_paths() {
+    fn can_retry_requires_callback() {
         let mut ui = Ui::for_test();
-        assert!(!ui.can_retry(), "两条路都没接 = 不能重译");
-        ui.bridge_retry = true;
-        assert!(ui.can_retry(), "插件桥接路径也算能重译");
-        ui.bridge_retry = false;
+        assert!(!ui.can_retry(), "没有回调 = 不能重译");
         ui.retranslate = Some(std::sync::Arc::new(|s: &str| Ok(s.to_string())));
-        assert!(ui.can_retry(), "原生同步回调路径");
+        assert!(ui.can_retry(), "有同步回调 = 能重译");
     }
 }
 

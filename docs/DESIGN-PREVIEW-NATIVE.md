@@ -1,5 +1,8 @@
 # KeyFlux 文件预览：自建独立窗口方案
 
+> 🔴 **历史文档**：文中提到的 `.lua` 插件文件已随 Lua 运行时移除；现行插件架构见
+> [PLUGIN-ARCHITECTURE.md](./PLUGIN-ARCHITECTURE.md)。
+
 > 2026-12-06｜放弃 QuickLook，自建预览窗
 > 每处技术判断附实测或源码证据
 

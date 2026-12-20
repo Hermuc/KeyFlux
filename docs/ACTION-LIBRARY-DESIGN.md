@@ -51,7 +51,7 @@
 | 动作数据化（9 类） | — | `kf-core/src/actionplan.rs`（TypeID 1–9；TypeID 8 见 `kf-core/src/builtincode.rs`） |
 | 选中文本获取 | `bin/lib/context/SelectionContext.ahk` | `kf-core/src/selection.rs` + `selection_get.rs` + `selection_capture.rs` + `selection_platform.rs`（剪贴板全格式快照 `clipboard.rs` / `clipboard_win.rs`） |
 | 选中内容类型匹配 | `bin/lib/rules/SelectedAction/Matching.ahk` | `kf-core/src/textmatch.rs`（`match_text_type`）+ `textfeature.rs` + `sadispatch.rs` |
-| 选中动作菜单 | `bin/lib/rules/SelectedAction/Menu.ahk` | `kf-core/src/samenu.rs`（纯逻辑）+ `kf-engine/src/selectionhost.rs`（Win32 宿主） |
+| 选中动作菜单 | `bin/lib/rules/SelectedAction/Menu.ahk` | `kf-core/src/samenu.rs`（纯逻辑）+ `kf-engine/src/menusurface.rs` / `actionhost.rs`（Win32 宿主） |
 | 占位符替换 `{selected}` | `SelectionContext.ahk:43-55` | `kf-core/src/execctx.rs` 的 `ExecContext::expand` |
 
 > 设计当时（2026-11-28）的盘点原文：选中文本获取、类型匹配、菜单与 `{selected}` 替换列为
@@ -368,7 +368,7 @@ L2 之后：
 - 异次元软件介绍（模块清单）：https://www.iplaysoft.com/quicker.html
 - 本地代码（现行）：`kf-core/src/selection.rs`、`selection_get.rs`、`textmatch.rs`、`sadispatch.rs`、
   `samenu.rs`、`execctx.rs`、`commandresolver.rs`、`actionplan.rs`、`builtincode.rs`；
-  `kf-engine/src/selectionhost.rs`
+  `kf-engine/src/actionhost.rs`、`menusurface.rs`
 - 历史 AHK 代码（已随 2026-12-01 AHK 退场删除）：`bin/lib/context/SelectionContext.ahk`、
   `bin/lib/rules/SelectedAction/*.ahk`
 - 本地配置：`D:\PortableApps\KeyFlux-compiled\data\config.json`
@@ -378,6 +378,6 @@ L2 之后：
 - 剪贴板全格式快照/恢复：`kf-core/src/clipboard.rs`、`clipboard_win.rs`
 - 选中文本获取：`kf-core/src/selection.rs`、`selection_get.rs`、`selection_capture.rs`、`selection_platform.rs`
 - 选中内容类型匹配：`kf-core/src/textmatch.rs`、`textfeature.rs`、`sadispatch.rs`、`sahandlers.rs`
-- 选中动作菜单 / 链式等待：`kf-core/src/samenu.rs`（纯逻辑）、`kf-engine/src/selectionhost.rs`（宿主）
+- 选中动作菜单 / 链式等待：`kf-core/src/samenu.rs`（纯逻辑）、`kf-engine/src/menusurface.rs` + `actionhost.rs`（宿主）
 - 占位符展开（`{selected}` / `%selected%`）：`kf-core/src/execctx.rs`
 - 动作计划与执行：`kf-core/src/actionplan.rs`、`builtincode.rs`、`action.rs`、`executor.rs`

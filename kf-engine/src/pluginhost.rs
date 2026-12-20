@@ -82,7 +82,7 @@ impl EnginePluginHost {
         self
     }
 
-    /// 把面板点击事件转发给对应外部插件（Lua 面板 plugin_id 为空，跳过）。
+    /// 把面板点击事件转发给对应外部插件（无归属面板 plugin_id 为空，跳过）。
     pub fn send_panel_event(&mut self, plugin_id: &str, event: serde_json::Value) {
         if plugin_id.is_empty() {
             return;
@@ -130,39 +130,15 @@ impl PluginHost for EnginePluginHost {
         entry: &PluginEntry,
         api: &ApiView,
     ) -> Result<Vec<PendingAction>, String> {
-        // 按 kind 分流：Lua 入口暂时明确报「未实现」，而不是掉进 builtin 的
+        // 按 kind 分流：Lua 入口明确报「已移除」，而不是掉进 builtin 的
         // 「未知插件入口」—— 两者原因不同，混在一起会误导排查。
+        // （正常路径在 `PluginManager::register` 就已被拒绝，这里是第二层兜底。）
         match entry.kind {
-            EntryKind::Lua => {
-                if entry.file.is_empty() {
-                    return Err("Lua 入口缺少 entry.file".to_string());
-                }
-                // 脚本路径有两种形态：
-                //   ① 目录插件：<plugins>/<id>/<file>（如 quick_switch/main.lua）
-                //   ② 单文件插件：<plugins>/<file>（如 hello.lua，file 即文件名）
-                //
-                // 🔴 先试单文件路径，再回落目录路径。单文件分支只接受
-                //    **纯文件名** —— 含分隔符 / `..` / 盘符的 entry.file
-                //    不允许走到这里，否则会变成任意文件读取。
-                let dir_script = self.plugins_dir.join(api.plugin_id()).join(&entry.file);
-                let direct = self.plugins_dir.join(&entry.file);
-                // 目录插件优先：避免根目录下的同名文件（如 plugins/main.lua）
-                // 抢走某个目录插件的入口。
-                let script = if dir_script.is_file() {
-                    dir_script
-                } else if is_plain_file_name(&entry.file) && direct.is_file() {
-                    direct
-                } else {
-                    dir_script
-                };
-                // Lua 运行时已移除（2026-12-12）：入口 kind=lua 明确拒绝，
-                // 而不是静默回落 —— 静默会让用户以为插件加载成功了。
-                Err(format!(
-                    "插件 {} 使用已移除的 Lua 入口（{}）；请改用 kind=builtin 或 kind=exe",
-                    api.plugin_id(),
-                    script.display()
-                ))
-            }
+            EntryKind::Lua => Err(format!(
+                "插件 {} 使用已移除的 Lua 入口（{}）；请改用 kind=builtin 或 kind=exe",
+                api.plugin_id(),
+                entry.file
+            )),
             EntryKind::Builtin => match entry.resolved_func() {
                 "EverythingSearchMain" => everything_search_main(api, &self.settings_path.clone()),
                 // 🔴 传目录：动作要读写自己的 `history.tsv`，而 `api` 只有权限信息。
@@ -364,9 +340,8 @@ impl ChannelInfo {
 /// # 🔴 为什么必须由引擎做，而不是插件
 ///
 /// 原来的唯一设置点是 `everything_search_main`（Rust 版插件入口，见
-/// 本文件 `ESEARCH.set(ch)`）。一旦该插件的入口切成 Lua
-/// （`plugin.json` 的 `entry.kind = "lua"`），Rust 入口就不再被调用，
-/// **通道永远是 None** ——
+/// 本文件 `ESEARCH.set(ch)`）。一旦该插件的入口被换掉（例如旧版切成 Lua），
+/// Rust 入口就不再被调用，**通道永远是 None** ——
 ///
 /// 后果：`esearchcmd::esearch_begin()` 第一行就 `return`，
 /// 会话建不起来，用户按空格进不了搜索模式。
@@ -1023,35 +998,6 @@ impl LoadReport {
 /// 这是错误隔离（`pluginmgr.rs` 模块文档的约束 4）：一个插件的清单写错
 /// 不该让其余插件全部不加载。
 ///
-/// 单文件插件 id 词表（与 `CONTRACTS.md §4` 的 id 规则一致）。
-///
-/// 单文件插件没有 `plugin.json` 可校验，文件名就是唯一元数据 ——
-/// 不合法时必须拒绝，而不是把任意文件名当插件 id（它会进入动作键空间）。
-fn is_valid_plugin_id(id: &str) -> bool {
-    let bytes = id.as_bytes();
-    if bytes.is_empty() || bytes.len() > 32 {
-        return false;
-    }
-    if !bytes[0].is_ascii_lowercase() {
-        return false;
-    }
-    bytes
-        .iter()
-        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || *b == b'_')
-}
-
-/// `entry.file` 是否是纯文件名（单文件插件用）。
-///
-/// 拒绝空串、`.` / `..`、目录分隔符与 Windows 盘符前缀。
-fn is_plain_file_name(name: &str) -> bool {
-    !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains('/')
-        && !name.contains('\\')
-        && !name.as_bytes().get(1).is_some_and(|b| *b == b':')
-}
-
 /// # 返回
 ///
 /// 无论成败都返回 `LoadReport` —— 调用方据此打印。
@@ -1098,60 +1044,7 @@ pub fn load_all(
 
     for dir in dirs {
         if !dir.is_dir() {
-            // 单文件插件：plugins/<id>.lua，零清单。
-            //
-            // 元数据从文件名推导（已删除的 Lua 设计文档里叫「3 行插件」）：
-            //   id = 文件名去 .lua；无权限（只能拿基础能力集）；
-            //   入口 = 该文件本身。
-            //
-            // 🔴 只认 .lua 后缀的**纯文件名**；目录里的普通文件会被跳过。
-            if dir.extension().and_then(|e| e.to_str()) != Some("lua") {
-                continue;
-            }
-            let file_name = match dir.file_name().and_then(|n| n.to_str()) {
-                Some(n) => n.to_string(),
-                None => continue,
-            };
-            let Some(id) = file_name.strip_suffix(".lua") else {
-                continue;
-            };
-            let id = id.to_string();
-            if !is_valid_plugin_id(&id) {
-                report.failed.push((
-                    id,
-                    "单文件插件文件名不是合法 id（要求 ^[a-z][a-z0-9_]{0,31}$）".to_string(),
-                ));
-                continue;
-            }
-            if host.is_plugin_disabled(&id) {
-                kf_log::try_log_owned(
-                    kf_log::Level::Info,
-                    module_path!(),
-                    format!("    · [plugin] 跳过已停用的插件 [{id}]"),
-                );
-                continue;
-            }
-            let manifest = kf_core::pluginmgr::PluginManifest {
-                id: id.clone(),
-                entry: Some(PluginEntry::lua(file_name)),
-                permissions: Vec::new(),
-                http_hosts: Vec::new(),
-                action_keywords: Vec::new(),
-            };
-            if !mgr.register(manifest, host, bus) {
-                report
-                    .failed
-                    .push((id, "注册被拒绝（见 plugin_error 事件）".to_string()));
-                continue;
-            }
-            if mgr.load_entry(&id, host, bus) {
-                for aid in mgr.action_ids_for(&id) {
-                    report.actions.push((id.clone(), aid));
-                }
-                report.loaded.push(id);
-            } else {
-                report.failed.push((id, "入口执行失败".to_string()));
-            }
+            // 单文件 .lua 插件已随 Lua 运行时移除，忽略根目录下的普通文件。
             continue;
         }
         let manifest_path = dir.join("plugin.json");
@@ -1192,14 +1085,12 @@ pub fn load_all(
             continue;
         }
 
-        // 🔴 目录名必须与 manifest.id 一致 —— 否则 Lua 入口找不到脚本。
+        // 🔴 目录名必须与 manifest.id 一致。
         //
         // # 为什么必须校验
         //
-        // `run_entry` 用 `plugins_dir.join(api.plugin_id()).join(entry.file)`
-        // 拼脚本路径，而 `api.plugin_id()` 来自 **manifest.id**（不是目录名）。
-        // 两者不一致时路径指向一个不存在的目录 ⇒ 插件静默失败，
-        // 用户只看到「插件没生效」，日志里只有一句「入口执行失败」。
+        // 插件目录与设置面板都按 manifest.id 定位插件；两者不一致时
+        // 插件静默失败，用户只看到「插件没生效」，日志里只有一句「入口执行失败」。
         //
         // 实测（2026-12-04）：目录 `dirname_probe/` + manifest id `different_id`：
         //   failed = [("different_id", "入口执行失败")]
@@ -1235,7 +1126,8 @@ pub fn load_all(
         // 拉起入口
         let before = mgr.action_count();
         if mgr.load_entry(&id, host, bus) {
-            // Lua 运行时已移除（2026-12-12）：前缀关键字登记随之取消。
+            // 查询型插件已改为内置 provider（builtinquery.rs），清单里的
+            // actionKeywords 不再在这里登记前缀。
             let _ = &action_keywords;
 
             // 记下这次新增了哪些动作 —— 从 manager 反查，不信入口自报
@@ -1679,43 +1571,10 @@ mod external_e2e_tests {
 }
 
 #[cfg(test)]
-mod nolua_env_test {
-    //! 验证「不装任何 Lua 环境」也能开发并运行插件。
+mod real_plugin_tests {
+    //! 仓库里的真实插件目录（plugins/examples/）：加载 + 注册动作 + 贡献检查。
     //!
-    //! 这个测试模拟用户的真实处境：机器上没有任何 lua 解释器，
-    //! 只把 .lua 文件丢进 plugins 目录，引擎就应该能跑起来。
-
-    use super::*;
-    use kf_core::eventbus::EventBus;
-    use kf_core::pluginmgr::PluginManager;
-
-    #[test]
-    fn plugin_runs_without_any_lua_interpreter() {
-        let root = std::env::temp_dir().join("kf-nolua-test");
-        let dir = root.join("hello");
-        if !dir.exists() {
-            return; // 由外部脚本准备，缺失则跳过
-        }
-
-        let mut mgr = PluginManager::new();
-        let mut host = EnginePluginHost::new().with_plugins_dir(root.clone());
-        let mut bus = EventBus::new();
-
-        let report = load_all(&root, &mut mgr, &mut host, &mut bus);
-        assert_eq!(report.loaded.len(), 1, "应加载 1 个插件: {report:?}");
-        assert_eq!(report.actions.len(), 1, "应注册 1 个动作");
-
-        let ok = mgr.invoke_action("hello", "hello", &mut host, &mut bus);
-        assert!(ok, "动作应可执行");
-    }
-}
-
-#[cfg(test)]
-mod lua_port_tests {
-    //! 两个随包插件的 Lua 版：加载 + 注册动作 + 模块 require。
-    //!
-    //! 🔴 这组测试跑的是**仓库里的真实插件目录**（data/plugins/），
-    //! 不是临时造的假插件 —— 它们要证明「1:1 还原」的 Lua 版真能加载。
+    //! 🔴 这组测试跑的是**仓库里的真实插件目录**，不是临时造的假插件。
 
     use super::*;
     use kf_core::eventbus::EventBus;
@@ -1747,8 +1606,7 @@ mod lua_port_tests {
     ///
     /// # 为什么必须是动态的
     ///
-    /// `luahost.rs` 的 `real_plugin_scripts_load_in_sandbox` 用 `include_str!` 硬编码了
-    /// 两个插件的文件名。新增插件**不会**被它覆盖 —— 这正是 2026-12-03
+    /// 硬编码插件名会让新增插件漏出覆盖 —— 正是 2026-12-03
     /// `sync-plugin-mirror` 硬编码 ID 的同类问题：新加的东西没人守。
     ///
     /// 本测试扫描目录，新增插件自动纳入覆盖，不需要改测试代码。
@@ -1759,12 +1617,8 @@ mod lua_port_tests {
     /// 加 `lib.rs` 会改动 crate 结构，超出本任务范围。
     #[test]
     fn every_real_plugin_loads_and_registers() {
-        // 🔴 必须串行：本测试断言「每个插件都注册了动作或策略回调」，
-        //    而策略回调存在**全局**的 `POLICY_CALLBACKS`（`luahost.rs:4204`）。
-        //    并行跑时，其它测试的 `clear_policy_callbacks()` 会在本测试
-        //    `load_all` 与本断言之间把它清空 —— 表现为**偶发**失败：
-        //    同一份代码连跑两次，一次 347 passed、一次 346 passed + 1 failed。
-        //    实测确认（2026-12-05）。
+        // 🔴 必须串行：本测试扫描真实插件目录并断言加载结果，
+        //    与其他会改插件全局状态的测试并行可能互相干扰。
         static SERIAL: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _guard = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
 
@@ -1800,28 +1654,16 @@ mod lua_port_tests {
         //
         // # 🔴 为什么不是「必须注册动作」
         //
-        // 原断言要求每个插件都有 `kf.action`。但 2026-12-04 加入
-        // `clip_policy`（策略层插件）后它失败了 —— 那个插件只注册
-        // `kf.clipboard.on_policy` 回调，**本来就不该有动作**：
-        // 它不产生候选、不在命令框里出现，只在剪贴板入库时被调用。
-        //
-        // 「有动作」是**命令框类插件**的特征，不是所有插件的必要条件。
-        // 正确的断言是「插件加载成功且没有静默什么都不做」——
-        // 前者已由上面的 loaded 检查覆盖，这里只排除「注册了 0 个动作
-        // 且 0 个回调」的完全空插件。
+        // 「有动作」是**命令框类插件**的特征，不是所有插件的必要条件：
+        // 查询型 provider（builtinquery.rs）由前缀路由直接产出候选，
+        // 不一定注册动作。正确的断言是「插件加载成功且没有静默什么都不做」——
+        // 前者已由上面的 loaded 检查覆盖，这里只排除「0 动作且无内置 provider」的空插件。
         for id in &ids {
             let has_action = report.actions.iter().any(|(pid, _)| pid == id);
-            let has_policy = false; // Lua 策略回调已移除（clip_policy 已内置）
-                                    // 🔴 第三类贡献：`kf.suggest.on_query` 回调。
-                                    //
-                                    // 2026-12-05 加入 `calculator`（第一个**纯 on_query** 插件）时暴露：
-                                    // 它不产生动作、不注册策略回调，只在检索词变化时投递候选。
-                                    // 原断言只查前两类 ⇒ 报「什么都没做」，其实是测试漏了一类。
-            let has_query = false; // Lua 查询回调已移除（查询插件已内置）
             let has_builtin = crate::builtinquery::has_provider(id) || id == "everything_search";
             assert!(
-                has_action || has_policy || has_query || has_builtin,
-                "插件 {id} 既没注册动作、也没注册策略/查询回调，等于加载后什么都不做。actions = {:?}",
+                has_action || has_builtin,
+                "插件 {id} 既没注册动作、也没有内置 provider，等于加载后什么都不做。actions = {:?}",
                 report.actions
             );
         }

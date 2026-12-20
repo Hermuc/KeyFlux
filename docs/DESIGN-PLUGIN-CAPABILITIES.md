@@ -1,7 +1,11 @@
 # 插件能力扩展设计方案：取词 / HTTP / 长文本 UI
 
+> 🔴 **历史文档**：Lua 运行时已于 2026-12-12 移除，文中 `luahost.rs` / `kf.*` /
+> `.lua` 插件路径均已不存在；现行插件架构见 [PLUGIN-ARCHITECTURE.md](./PLUGIN-ARCHITECTURE.md)
+> 与 [PLUGIN-MIGRATION.md](./PLUGIN-MIGRATION.md)。
+
 日期：2026-12-04
-状态：设计稿（未改代码）
+状态：历史设计稿（Lua 时代记录）
 目标：让划词翻译这类功能可以真正做成插件，同时不破坏现有架构的模块化与低耦合。
 
 ---

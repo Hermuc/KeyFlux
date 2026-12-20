@@ -43,7 +43,7 @@ pub struct FrameState<'a> {
     pub search_mode: bool,
     /// 匹配高亮用的查询词；`None` = 用 `text`（0x406 引擎推送路径）。
     ///
-    /// 0x40C 桥路径下查询词可能被 Lua 插件改写，与用户输入不同 ——
+    /// 0x40C 桥路径下查询词可能被查询桥改写，与用户输入不同 ——
     /// 见 `AppState::bridge_query` 的文档。
     pub highlight_query: Option<&'a [u16]>,
 }

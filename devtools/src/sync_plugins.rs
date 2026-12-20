@@ -428,7 +428,7 @@ mod tests {
     /// 嵌套目录：只认**第一层**子目录，不递归。
     ///
     /// 理由：插件目录是扁平的（`data/plugins/<id>/`），递归会把插件内部的
-    /// `lua/`、`bin/` 误当成插件。
+    /// `bin/` 等子目录误当成插件。
     #[test]
     fn does_not_recurse_into_nested_dirs() {
         let root = tmp_root("nested", &[("outer", true)]);

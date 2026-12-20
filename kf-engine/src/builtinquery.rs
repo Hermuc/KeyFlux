@@ -1,4 +1,4 @@
-//! 内置 Rust 查询 provider：替代查询型 Lua 插件的每键回调。
+//! 内置 Rust 查询 provider：查询型插件不再走每键回调。
 //!
 //! 当前：winsettings（s）、syscmd（>）。后续 unitconv/calculator 等按同一模式加入。
 //! 通过 kf_core::query::parse 做前缀路由，命中后直接把候选写进 suggest 的

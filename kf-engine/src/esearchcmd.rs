@@ -155,12 +155,6 @@ pub(crate) fn esearch_end() {
     QUERIED_THIS_TEXT.store(false, std::sync::atomic::Ordering::Relaxed);
     let _ = crate::commandbox::post(crate::commandbox::APP_RESULTS_CLEAR, 0, 0);
     let _ = crate::commandbox::post(crate::commandbox::APP_BADGE_HIDE, 0, 0);
-    // 预览窗随会话关闭：命令框没了，预览窗孤零零留着毫无意义，
-    // 而且它会挡住下面那个应用。
-    //
-    // 先通知插件「没有选中项」（让它可以收尾/清缓存），再关窗。
-    // 选中清空通知已随 Lua 运行时移除（2026-12-12）。
-
     // 关闭预览窗。命令框没了，预览窗孤零零留着毫无意义，还会挡住底下的应用。
     //
     // 🔴 换成自建窗时这里必须跟着改 —— 忘了改的后果是预览窗永远不关
@@ -324,14 +318,13 @@ pub(crate) fn esearch_handle_notify(row: usize, kind: i32) {
         }
         // 高亮变化 → 只对齐 index，不打开。
         2 => {
-            // 🔴 必须先 drop(g) 再派发：回调进 Lua 会去拿同一把锁。
+            // 🔴 必须先 drop(g) 再记日志：日志路径会拿 ESEARCH_HITS 锁。
             drop(g);
             kf_log::try_log_owned(kf_log::Level::Debug, module_path!(), format!(
                 "  · [preview] 悬浮回推到达 row={row} idx={idx} moved={moved} sel={now_sel} hits={} rc={}",
                 ESEARCH_HITS.lock().map(|h| h.len()).unwrap_or(0),
                 debug_result_count(),
             ));
-            // 选中变化只在这里记日志；派发目标（Lua on_select）已移除。
             let _ = (moved, now_sel);
         }
         // 未知类型：忽略（协议未来可能扩展）。
@@ -600,12 +593,10 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
         return;
     }
 
-    // 🔴 内置查询（Lua 插件回调已随运行时移除，2026-12-12）。
+    // 🔴 内置查询。
     //
-    // 顺序理由：插件可能完全接管这条链（例如自己查别的数据源），
-    // 也可能只是旁听。让它先跑，内置查询仍然照常 —— 两者互不阻塞。
-    //
-    // 回调执行在主循环线程上（esearch_poll 由主循环调用），
+    // 查询型插件已改为内置 provider（builtinquery.rs），在主循环线程上
+    // 直接产出候选（esearch_poll 由主循环调用）。
     // 不是键盘钩子回调里，所以同步执行是安全的。
     // 但插件若在回调里同步查 es.exe（约 130ms），会拖慢这一轮主循环 ——
     // 这一点在 suggest 模块的注释里有记录。
@@ -1091,7 +1082,6 @@ pub(crate) fn handle_esearch_key(vk: u16) -> bool {
                 .and_then(|g| g.as_ref().map(|s| s.selected()))
                 .unwrap_or(0);
             let _ = crate::commandbox::post(crate::commandbox::APP_RESULTS_SELECT, sel, 0);
-            // 派发给插件（原 kf.suggest.on_select）已随 Lua 运行时移除（2026-12-12）。
             true
         }
         kf_core::esession::Intent::OpenSelected => {

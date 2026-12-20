@@ -9,7 +9,7 @@
 //!
 //! # 指纹包含什么
 //!
-//! 只关心会被插件加载消费的文件：`*.lua` 与 `plugin.json`。
+//! 只关心会被插件加载消费的文件：`plugin.json`。
 //! 指纹 = (mtime_nanos, len)。mtime 分辨率不足时 len 变化兜底；
 //! 同长度同纳秒的改写理论上漏报，概率可忽略（保存动作通常换 mtime）。
 
@@ -82,7 +82,7 @@ fn walk(dir: &Path, out: &mut BTreeMap<PathBuf, (u64, u64)>) {
             continue;
         }
         let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-        if !(name.ends_with(".lua") || name == "plugin.json") {
+        if name != "plugin.json" {
             continue;
         }
         let mtime = meta
@@ -100,19 +100,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn detects_new_and_modified_lua_files() {
+    fn detects_new_and_modified_manifests() {
         let root = std::env::temp_dir().join(format!("kf-watch-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         let mut watch = PluginWatch::new(root.clone());
         assert!(!watch.poll(), "空目录首次扫描不应报变化");
 
-        let file = root.join("hello.lua");
-        std::fs::write(&file, "kf.log('a')").unwrap();
-        assert!(watch.poll(), "新增 .lua 应报变化");
+        let dir = root.join("hello");
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("plugin.json");
+        std::fs::write(&file, r#"{"id":"hello"}"#).unwrap();
+        assert!(watch.poll(), "新增 plugin.json 应报变化");
         assert!(!watch.poll(), "无变化时不应重复报");
 
-        std::fs::write(&file, "kf.log('bb')").unwrap();
+        std::fs::write(&file, r#"{"id":"hello","name":"x"}"#).unwrap();
         assert!(watch.poll(), "文件长度变化应报变化");
 
         let _ = std::fs::remove_dir_all(&root);

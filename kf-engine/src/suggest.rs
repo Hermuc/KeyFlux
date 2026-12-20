@@ -2,12 +2,9 @@
 //!
 //! # 为什么单独一个模块
 //!
-//! 这些类型原来住在 luahost.rs 里 —— 那时它们是「Lua 插件的输出」。
-//! 现在插件已全部内置为 Rust provider（builtinquery/clippolicy），
-//! Lua 运行时正在移除，而这些**数据结构本身与 Lua 无关**：
+//! 这些类型原先与插件宿主耦合；现在插件已内置为 Rust provider
+//! （builtinquery/clippolicy），而这些**数据结构本身与插件运行时无关**：
 //! 内置 provider 直接往队列里投递，引擎照旧消费。
-//!
-//! 留在 luahost 会让「删 Lua」变成「删掉生产数据通路」，所以先抽出来。
 
 use std::cell::{Cell, RefCell};
 

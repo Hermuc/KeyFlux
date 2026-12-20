@@ -90,7 +90,6 @@ pub mod fuzzy;
 pub mod gate;
 pub mod hotkey;
 pub mod hotkeyguard;
-pub mod httpclient;
 pub mod imeguard;
 pub mod imehost;
 pub mod inject;

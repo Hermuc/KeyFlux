@@ -61,7 +61,6 @@ mod esearchopen;
 mod folderdirs;
 mod gdi;
 mod hosts;
-mod httphost;
 mod keychar;
 
 mod menusurface;
@@ -82,7 +81,6 @@ mod quickswitchwinevent;
 mod regkey;
 mod sampleplay;
 mod searchbridge;
-mod selectionhost;
 mod selftest;
 mod subcommands;
 mod suggest;
@@ -1687,9 +1685,9 @@ fn main() {
 
     // 翻译窗样式演示（独立进程，与 --uilist-demo 同构）。
     //
-    // 🔴 为什么需要它：翻译窗在 `std::thread::spawn` 里创建（mod.rs:508），
-    // 主线程不等待。所以任何「跑完脚本就退出」的入口（--lua-run）都会把窗口
-    // 一起带走 —— 想截一张图调样式就必须让主线程活着。
+    // 🔴 为什么需要它：翻译窗在 `std::thread::spawn` 里创建，
+    // 主线程不等待。任何跑完就退出的入口都会把窗口一起带走 ——
+    // 想截一张图调样式就必须让主线程活着。
     //
     // `--hold` 保持 60 秒供截图/肉眼检查；不带则弹窗后立即返回。
     // 数据写死，不读配置、不碰全局 store，与 --uilist-demo 一致。
@@ -1700,42 +1698,9 @@ fn main() {
         let light = early_args.iter().any(|a| a == "--light");
         // 🔴 --retry：给一个假重译回调（同步路径），验证「编辑原文 → 回车 → 译文更新」。
         let retry = early_args.iter().any(|a| a == "--retry");
-        // 🔴 --bridge：走插件桥路径（异步回填），验证跨线程链路。
-        let bridge = early_args.iter().any(|a| a == "--bridge");
         // 语言切换回调：demo 里不落盘，点一下能验证列表交互即可。
         let on_lang: Option<crate::translatewin::LangChange> =
             Some(std::sync::Arc::new(|_lang: &str| true));
-
-        if bridge {
-            let win_id = crate::translatewin::show_result_bridged(
-                "len".to_string(),
-                "长度".to_string(),
-                "group/never-stuck",
-                Some("简体中文".to_string()),
-                on_lang,
-                Some(!light),
-            );
-            // 迷你主循环：扮演重译请求消费的角色
-            // （--lua-run 跑完脚本就退出，不跑主循环，桥路径只能在这里手动画一遍）。
-            let secs = if hold { 60 } else { 3 };
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(secs);
-            while std::time::Instant::now() < deadline {
-                for (id, text) in crate::translatewin::take_retry_requests() {
-                    if id == win_id {
-                        // 模拟 Lua 侧的异步 HTTP：延迟后回填译文
-                        std::thread::spawn(move || {
-                            std::thread::sleep(std::time::Duration::from_millis(150));
-                            crate::translatewin::deliver_translation(
-                                id,
-                                Ok(format!("【桥译】{text}")),
-                            );
-                        });
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(30));
-            }
-            std::process::exit(0);
-        }
 
         let retranslate: Option<crate::translatewin::Retranslate> = if retry {
             Some(std::sync::Arc::new(|s: &str| Ok(format!("【重译】{s}"))))
@@ -1768,7 +1733,7 @@ fn main() {
     //
     // 用法：`kf-engine --preview-demo <文件> [--hold]`
     //
-    // 🔴 与 `--lua-run` 同理：不装钩子、不读配置、不碰单实例锁，
+    // 🔴 与 `--translate-demo` 同理：不装钩子、不读配置、不碰单实例锁，
     //    主引擎常驻时也要能起得来。
     if let Some(path) = arg_value(&early_args, "--preview-demo") {
         let hold = early_args.iter().any(|a| a == "--hold");
@@ -2372,8 +2337,8 @@ fn main() {
     // 惰性建窗：构造时不创建任何窗口，首次 show 才建。
     let mut tip = kf_core::inputtip::TipState::new();
     let mut tip_renderer = tipwin::WinTipRenderer::with_defaults();
-    // Lua 提示的到期时间（None = 当前没有 Lua 提示在显示）。
-    let mut lua_tip_deadline: Option<std::time::Instant> = None;
+    // 屏幕提示的到期时间（None = 当前没有自动隐藏的提示在显示）。
+    let mut tip_deadline: Option<std::time::Instant> = None;
     // 🔴 T4-07：鼠标模式的跟随提示窗。
     //
     // 与上面那个**是两套独立实例**：命令框那个显示用户键入的内容，
@@ -2411,8 +2376,8 @@ fn main() {
     // ── Everything 搜索通道：**引擎自己**兜底
     //
     // 🔴 必须在插件加载**之前**做（见 `ensure_esearch_channel` 的文档）：
-    //    通道是搜索会话的前提，不能依赖某个可被替换成 Lua 的插件来设置。
-    //    实测症状（2026-11-30）：把 everything_search 切成 Lua 后，
+    //    通道是搜索会话的前提，不能依赖某个可能被换掉的插件来设置。
+    //    实测症状（2026-11-30）：everything_search 入口被切走后，
     //    命令框里按空格毫无反应 —— 因为 Rust 入口不再被调用，
     //    `ESEARCH` 永远是 None，`esearch_begin` 第一行就 return。
     pluginhost::ensure_esearch_channel(&settings_path);
@@ -2571,7 +2536,7 @@ fn main() {
     // QuickSwitch 前台变化钩子：把「前台窗口变了」变成即时轮询信号。
     // 失败（极少数受限环境）只是退回纯轮询，不影响功能。
     let _qs_winevent = quickswitchwinevent::install();
-    // 插件热重载：每 2 秒扫描一次插件目录的 .lua / plugin.json 指纹。
+    // 插件热重载：每 2 秒扫描一次插件目录的 plugin.json 指纹。
     // 用户在面板/资源管理器里改完插件，不必重启整个引擎。
     let mut plugin_watch = pluginwatch::PluginWatch::new(plugins_dir.clone());
     // 运行期日志级别文件轮询节流：每秒最多读一次 `<日志目录>/log-level.txt`。
@@ -3866,10 +3831,10 @@ fn main() {
         }
         kf_log::flush_if_due();
 
-        // 🔴 Lua 插件的 `kf.ui.tip` 出口。
+        // 屏幕提示出口（翻译结果、错误提示、策略提示等）。
         //
-        // 插件回调跑在本循环里，拿不到 `tip`/`tip_renderer`（都被这里持有），
-        // 所以它只往 tiptqueue 投递文本，由这里取走并画到屏幕上。
+        // 调用方可能不在主循环线程，拿不到 `tip`/`tip_renderer`（都被这里持有），
+        // 所以只往 tiptqueue 投递文本，由这里取走并画到屏幕上。
         //
         // 一次取走全部、逐条显示：show_tip 每次都整条替换，不会追加，
         // 所以用户最终看到的是最后一条 —— 提示表达「当前状态」，
@@ -3879,35 +3844,14 @@ fn main() {
         // TipState::show 内部**不去重** —— 同样的文本也会返回 TipAction::Show，
         // 每次都重新算位置（mouse_pos + screen_size 两次 Win32 调用）并重绘窗口。
         //
-        // 而插件的 kf.ui.tip 挂在 on_query 回调上：用户每敲一个字符触发一次
-        // （esession.rs:277 只在检索词**变了**时返回 Refresh），
-        // 失败信息相同却会重绘 N 次。输入 10 个字符 = 10 次无谓重绘。
-        //
         // 🔴 自动隐藏：这个提示窗**没有别的代码会 hide 它**。
-        //
-        // 历史教训（见本文件 `take_close` 相关注释）：早先每输入一个字母就无条件 show_tip，
-        // 「跟随鼠标的窗口挂在屏幕上、也没人收」，用户实测反馈
-        // 「天蓝色列表什么鬼，AHK 版根本没有」。
-        //
-        // 我给 Lua 提示接上 show_tip 时差点重演：on_query 每变一个字符触发一次，
-        // 提示显示后没人收 —— 用户输完屏幕上永久挂着一句「Everything 正忙」，
-        // 比不显示更糟（会以为程序卡住）。
-        //
-        // 所以：显示后记一个到期时间，超时自动 hide。
-        // 5 秒是折中：够看清一句话，又不至于挡视线。
-        const LUA_TIP_TTL: Duration = Duration::from_secs(5);
-        // 取词：先把排队中的请求派发到后台线程，再取回已完成的结果调 Lua 回调。
-        //
-        // 🔴 顺序固定：先 pump 再 drain —— 同一轮里刚派发的请求不可能已经完成
-        //    （取词至少 10ms），所以 drain 拿到的一定是更早的结果。
-        //    反过来写会让新请求的结果延迟一轮。
-        let _ = crate::selectionhost::pump_requests();
-        let _ = crate::httphost::pump_requests();
+        // 显示后记一个到期时间，超时自动 hide；5 秒够看清一句话，又不至于挡视线。
+        const TIP_TTL: Duration = Duration::from_secs(5);
         // 插件面板：取走排队的面板并开独立窗口显示。
         for panel in crate::pluginpanel::take() {
             crate::pluginpanel::show(panel);
         }
-        // 面板点击事件：转发给对应外部插件（plugin_id 为空的是 Lua 旧面板）。
+        // 面板点击事件：转发给对应外部插件（无归属面板 plugin_id 为空）。
         for event in crate::pluginpanel::take_events() {
             let kind = match &event.kind {
                 crate::pluginpanel::PanelEventKind::Button(id) => {
@@ -3922,17 +3866,16 @@ fn main() {
                 serde_json::json!({ "title": event.title, "kind": kind }),
             );
         }
-        // 选中项变化 → 插件 on_select：随 Lua 运行时移除（2026-12-12）。
         // 自建预览窗不需要主循环 pump（2026-12-06 改版）：
         // 内容在 `kf.ui.preview` 调用时同步加载，窗口由自己的消息循环驱动。
         for text in crate::tiptqueue::take() {
-            let mut last = LAST_LUA_TIP.lock().unwrap_or_else(|e| e.into_inner());
+            let mut last = LAST_TIP.lock().unwrap_or_else(|e| e.into_inner());
             if last.as_deref() == Some(text.as_str()) {
                 continue;
             }
             tipflow::show_tip(&mut tip, &mut tip_renderer, &text);
             *last = Some(text);
-            lua_tip_deadline = Some(std::time::Instant::now() + LUA_TIP_TTL);
+            tip_deadline = Some(std::time::Instant::now() + TIP_TTL);
         }
         // 🔴 到期前先确认「当前显示的仍是我那条」。
         //
@@ -3942,21 +3885,18 @@ fn main() {
         // 提示也收掉 —— 那是别的功能正在显示的内容。
         //
         // 所以比对文本：只有当前文本等于我上次显示的那条，才由我负责隐藏。
-        if let Some(deadline) = lua_tip_deadline {
+        if let Some(deadline) = tip_deadline {
             if std::time::Instant::now() >= deadline {
-                let mine = LAST_LUA_TIP
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .clone();
+                let mine = LAST_TIP.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if mine.as_deref() == Some(tip.text()) {
                     let action = tip.hide();
                     kf_core::inputtip::apply(&mut tip_renderer, &action, tip.text());
                 }
                 // 无论是否由我隐藏，TTL 都到此结束：
                 // 若已被别人覆盖，我这条的展示期已经过去了。
-                lua_tip_deadline = None;
+                tip_deadline = None;
                 // 清掉去重记录：下次同样的提示应该能再显示一次。
-                *LAST_LUA_TIP.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                *LAST_TIP.lock().unwrap_or_else(|e| e.into_inner()) = None;
             }
         }
         std::thread::sleep(Duration::from_millis(5));
@@ -4520,8 +4460,8 @@ struct QuickSwitchCfg<'a> {
     excluded: &'a [String],
 }
 
-/// 上一次成功显示过的 Lua 提示文本（用于去重，见主循环里的注释）。
-static LAST_LUA_TIP: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+/// 上一次成功显示过的提示文本（用于去重，见主循环里的注释）。
+static LAST_TIP: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 struct TipPair<'a> {
     state: &'a mut kf_core::inputtip::TipState,
@@ -4878,22 +4818,6 @@ fn arg_value(args: &[String], flag: &str) -> Option<String> {
         .cloned()
 }
 
-/// `--lua-run <脚本>`：把 kf.* 能力层搭起来，执行一个 Lua 脚本。
-///
-/// # 用途
-///
-/// 端到端验证插件：脚本里调 `kf.ui.list.show(...)` 会**真正弹出浮层**，
-/// 而不是像 `--uilist-demo` 那样只渲染写死的样例。
-///
-/// # 为什么是独立进程
-///
-/// 与 `--clip-show` 同理由：不装热键钩子、不读生产配置、不碰单实例锁。
-/// 主引擎常驻时也要能起得来，否则无法在开发机上验证。
-///
-/// # 权限
-///
-/// 给全权限（`--lua-run` 是开发工具，不是生产路径）。生产路径的权限
-/// 由 `plugin.json` 的 `permissions` 决定。
 /// `--preview-demo` 的实现：验证自建预览窗。
 ///
 /// # 用法

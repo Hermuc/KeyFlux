@@ -1063,9 +1063,9 @@ pub fn desktop_path() -> String {
 /// # 为什么放在 winexec 而不是调用点
 ///
 /// 这里全是 Win32 调用（`EnumWindows`/`GetWindowTextW`/`OpenProcess`），
-/// 与 `foreground_window_info`、`process_exe_name` 同一层。能力层只做
-/// 「Lua 值 ↔ Rust 值」的转换与权限判定，不直接碰 Win32 —— 这条分工让
-/// 窗口枚举能在本模块内被单元测试，也让 Lua 层保持薄。
+/// 与 `foreground_window_info`、`process_exe_name` 同一层。调用方只做
+/// 权限判定与业务分发，不直接碰 Win32 —— 这条分工让
+/// 窗口枚举能在本模块内被单元测试。
 ///
 /// # 过滤规则（与 `loop_related_windows` 保持一致）
 ///
@@ -1073,7 +1073,7 @@ pub fn desktop_path() -> String {
 /// - 跳过没有标题的窗口（大量隐藏的工具窗、IME 窗都有句柄但无标题）
 /// - 跳过 `exe` 为空的（进程已退出或权限不足，取不到进程名）
 /// - `limit` 是硬上限：`EnumWindows` 在桌面窗口多的机器上可能枚举上百个，
-///   全量跨进 Lua 会撑爆一次调用；超出直接截断，由调用方决定够不够用。
+///   全量返回会撑爆一次调用；超出直接截断，由调用方决定够不够用。
 pub fn list_visible_windows(limit: usize) -> Vec<kf_core::WindowInfo> {
     use kf_win::api::EnumWindows;
     use windows::core::BOOL;
