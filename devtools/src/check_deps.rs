@@ -15,8 +15,40 @@ use std::process::Command;
 
 use crate::util::repo_root;
 
-/// 仓库内全部 cargo 工程（各自独立 Cargo.lock）。
-const CRATES: &[&str] = &["config-ui-reactor", "command-input", "devtools"];
+/// 扫描仓库内所有带独立 `Cargo.lock` 的工程目录（跳过 `target` 与发布镜像 `data/plugins`）。
+fn locked_projects(repo: &Path) -> Vec<String> {
+    fn walk(dir: &Path, repo: &Path, out: &mut Vec<String>) {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return;
+        };
+        let mut children: Vec<_> = entries.flatten().map(|e| e.path()).collect();
+        children.sort();
+        for path in children {
+            if !path.is_dir() {
+                continue;
+            }
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
+            if name == "target" || name == ".git" {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(repo)
+                .map(|p| p.to_string_lossy().replace('\\', "/"))
+                .unwrap_or_default();
+            if rel == "data/plugins" || rel.starts_with("data/plugins/") {
+                continue;
+            }
+            if path.join("Cargo.lock").is_file() {
+                out.push(rel);
+            }
+            walk(&path, repo, out);
+        }
+    }
+    let mut out = Vec::new();
+    walk(repo, repo, &mut out);
+    out.sort();
+    out
+}
 
 /// 工具是否在 PATH（尝试 `--version`；spawn 失败 = 未安装）。
 fn tool_present(name: &str) -> bool {
@@ -60,8 +92,17 @@ pub fn run(args: &[String]) -> i32 {
         return 1;
     }
 
+    let projects = locked_projects(&repo);
+    if projects.is_empty() {
+        println!(
+            "[FAIL] no cargo project with Cargo.lock under {}",
+            repo.display()
+        );
+        return 1;
+    }
+
     let mut failed = 0i32;
-    for krate in CRATES {
+    for krate in &projects {
         let dir = repo.join(krate);
         if !dir.join("Cargo.lock").is_file() {
             if skip_unlocked {
@@ -106,10 +147,43 @@ mod tests {
         assert!(!tool_present("definitely-not-a-real-tool-xyz"));
     }
 
+    fn repo_from_manifest() -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .expect("devtools 应在仓库根下一级")
+            .to_path_buf()
+    }
+
+    /// 动态扫描必须覆盖全仓所有独立工程（这是审计不漏 crate 的唯一保证）。
     #[test]
-    fn crates_include_devtools() {
-        assert!(CRATES.contains(&"devtools"));
-        assert!(CRATES.contains(&"config-ui-reactor"));
-        assert!(CRATES.contains(&"command-input"));
+    fn locked_projects_cover_all_independent_crates() {
+        let repo = repo_from_manifest();
+        let projects = locked_projects(&repo);
+        for expected in [
+            "command-input",
+            "config-ui-gpui",
+            "config-ui-reactor",
+            "devtools",
+            "kf-core",
+            "kf-core/tests/kfr3cross",
+            "kf-engine",
+            "kf-log",
+            "kf-plugin-host",
+            "kf-plugin-protocol",
+            "kf-plugin-sdk",
+            "kf-win",
+            "launcher",
+            "plugins",
+            "vendor/kf-win-ffi",
+        ] {
+            assert!(
+                projects.iter().any(|p| p == expected),
+                "依赖审计漏掉独立工程 {expected}（扫描结果: {projects:?}）"
+            );
+        }
+        assert!(
+            !projects.iter().any(|p| p.starts_with("data/plugins")),
+            "发布镜像目录不应被当作独立工程审计: {projects:?}"
+        );
     }
 }

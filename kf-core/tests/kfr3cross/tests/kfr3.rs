@@ -89,9 +89,11 @@ fn candidate_payload_uses_inline_style() {
     let bytes = kf_core::resultpayload::candidates_to_payload(&cands, 0);
     let (got, sel, style) = cmdinput::results::decode_payload(&bytes).expect("必须可解码");
     assert_eq!(got.len(), 2);
-    assert_eq!(got[0].title, "cw");
+    // HK-02：候选标题按显示契约转 ASCII 大写（`resultpayload.rs` 的
+    // `candidates_to_payload`），原始小写命令留在 Candidate 里供执行查表。
+    assert_eq!(got[0].title, "CW");
     assert_eq!(got[0].subtitle, "关闭窗口");
-    assert_eq!(got[1].title, "kzm");
+    assert_eq!(got[1].title, "KZM");
     assert_eq!(sel, 0);
     assert_eq!(style.as_u32(), 1, "缩写候选必须是单行版式");
 }

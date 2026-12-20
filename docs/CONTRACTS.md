@@ -476,7 +476,8 @@ provider 为实现以下方法的对象(类实例), **全部可选, 缺失即视
 > 部署名不变，窗口类仍为 `MyKeymap_Command_Input` 以做 drop-in）。下列「上游 exe 绘制约束 /
 > 数据 patch」记述保持原样作为**契约演化记录**，但两点已变：
 > * **八角 keycap 抑制 patch 对 Rust 版不适用**（Rust 版自绘结果列表，无 `0x1CCA0` 白名单）
->   —— `devtools patch-command-input`（原 `tools/patch_command_input.py`，2026-10-08 移植为 Rust）自动识别并跳过（exit 0）；
+>   —— 历史工具 `devtools patch-command-input`（原 `tools/patch_command_input.py`）对其自动识别并跳过（exit 0）；
+>   **该工具与 Makefile `patch-commandinput` / `check-commandinput-patch` 目标已于 2026-12-20 退役**；
 > * `make sync-out` 自 2026-10-07 起以 `/XF KeyFlux-CommandInput.exe` 排除命令框，**不再调用**
 >   keycap patch（原先「白名单 `'*.exe'` 覆盖部署树 ⇒ 须重施」的路径已消失）；
 >   `bin/KeyFlux-CommandInput.exe` 现由 `make command-input` 收编（release.yml 的 `cp -r bin` 依赖它）。
@@ -557,6 +558,8 @@ class CommandDisplay {
    下次唤起命令框时引擎重建)。**不再需要人工记忆这一步**。
    诊断: `make check-commandinput-patch` (只读, 报告部署树 exe 的 patch 状态)。
    patch 后 exe SHA 恒为 **`2aed3232…5fbe`**, 与原版差异**恰好 62 字节** (`0x1cca0–0x1cd1a`)。
+   > ⚠️ 2026-12-20 更新：`patch-commandinput` / `check-commandinput-patch` 目标与
+   > `devtools patch-command-input` 已退役（对自研命令框恒 not_applicable、`sync-out` 也不再调用）。
 
 回归守门人（历史·已退役）: 原 `tools/command_input_hooks_test.ahk` 第 11/12 组(白名单边界 12 项 + 抑制语义 9 项)已随 AHK 退场删除;现行守护见 §3.12 末尾。
 

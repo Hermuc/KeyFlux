@@ -5,21 +5,19 @@
 //! 本模块**只做解析**：读文件 → 得到 [`PluginManifest`] + 原始入口字段。
 //! 不注册、不执行、不碰 `PluginManager`。
 //!
-//! # 🔴 `entry` 的形态在 Rust 版里必然改变
+//! # 现行与兼容形态
 //!
-//! 真实配置里 `entry` 长这样：
+//! 现行清单是 `builtin`（编译进主程序的入口）或 `exe`（独立进程插件）：
 //!
 //! ```json
-//! {"kind": "script", "file": "main.ahk", "func": "EverythingSearchMain"}
-//! {"kind": "script", "file": "main.ahk", "func": "QuickSwitchMain", "late": "InitQuickSwitch"}
+//! {"kind": "builtin", "file": "builtin", "func": "EverythingSearchMain"}
+//! {"kind": "exe", "file": "bin/hello_rust.exe"}
 //! ```
 //!
-//! `kind = "script"` 意味着入口是**一个 AHK 脚本文件**。
-//! 而 C6 要求「AHK 必须完全退场」，所以这个形态不可能原样保留。
-//!
-//! 本模块把 `kind` / `file` / `late` **如实解析出来**，不硬塞进
-//! [`PluginEntry`]（那个类型只有 `func`）。调用方拿到完整信息后自行决定
-//! 怎么映射 —— 那是架构决策，不是解析层该猜的。
+//! AHK 时代的 `"kind": "script", "file": "main.ahk"` 与已移除的
+//! `"kind": "lua"` 仍会被**如实解析**（`entry_kind` / `entry_file` /
+//! `entry_late` 保留原文）：面板靠它列出旧清单，引擎注册时再映射或拒绝 ——
+//! 拒绝与否是调用方的事，不是解析层的。
 
 use serde_json::Value;
 
@@ -401,7 +399,7 @@ mod tests {
         }
     }
 
-    /// 用**真实生产清单**的形态测（`everything_search`）。
+    /// 用**现行真实清单**的形态测（`data/plugins/everything_search/plugin.json`）。
     #[test]
     fn parses_the_everything_search_manifest() {
         let json = r#"
@@ -410,7 +408,7 @@ mod tests {
           "name": "Everything 搜索",
           "version": "1.0.1",
           "specVersion": 1,
-          "entry": {"kind": "script", "file": "main.ahk", "func": "EverythingSearchMain"},
+          "entry": {"kind": "builtin", "file": "builtin", "func": "EverythingSearchMain"},
           "permissions": ["selection", "run", "settings"]
         }
         "#;
@@ -420,13 +418,44 @@ mod tests {
             p.manifest.entry.as_ref().unwrap().func,
             "EverythingSearchMain"
         );
-        assert_eq!(p.entry_kind, "script");
-        assert_eq!(p.entry_file, "main.ahk");
+        assert_eq!(p.entry_kind, "builtin");
+        assert_eq!(p.entry_file, "builtin");
         assert_eq!(p.entry_late, "", "该插件没有 late 字段");
         assert_eq!(p.manifest.permissions, vec!["selection", "run", "settings"]);
     }
 
-    /// `quick_switch` 有 `late` 字段 —— 必须解析出来。
+    /// AHK 时代的 `kind=script` / `main.ahk` 旧清单仍可解析（面板要能列出旧插件）。
+    #[test]
+    fn parses_legacy_script_manifest() {
+        let json = r#"
+        {"id": "everything_search",
+         "entry": {"kind": "script", "file": "main.ahk", "func": "EverythingSearchMain"},
+         "permissions": ["selection", "run", "settings"]}
+        "#;
+        let p = parse_manifest(json, r"D:\plugins\everything_search").unwrap();
+        assert_eq!(p.entry_kind, "script");
+        assert_eq!(p.entry_file, "main.ahk");
+        assert_eq!(p.manifest.entry.as_ref().unwrap().kind, EntryKind::Builtin);
+    }
+
+    /// 已移除的 Lua 旧清单仍可解析（`kind=lua` 映射到 `EntryKind::Lua` / `PluginRuntime::Lua`）；
+    /// 注册阶段会拒绝它（见 `pluginmgr` 的测试）。
+    #[test]
+    fn parses_legacy_lua_manifest() {
+        let json = r#"
+        {"id": "lua_plug",
+         "entry": {"kind": "lua", "file": "main.lua"},
+         "permissions": []}
+        "#;
+        let p = parse_manifest(json, r"D:\plugins\lua_plug").unwrap();
+        assert_eq!(p.entry_kind, "lua");
+        assert_eq!(p.entry_file, "main.lua");
+        let entry = p.manifest.entry.as_ref().unwrap();
+        assert_eq!(entry.kind, EntryKind::Lua);
+        assert_eq!(entry.runtime, PluginRuntime::Lua);
+    }
+
+    /// 旧清单的 `late` 字段被如实解析（兼容保留；引擎不消费它）。
     #[test]
     fn parses_the_late_field() {
         let json = r#"

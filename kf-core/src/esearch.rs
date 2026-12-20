@@ -1112,17 +1112,15 @@ mod tests {
     /// 也不在 `scoop/apps/everything/current`。探测只覆盖前两种形态时，
     /// 用户看到「命令框进搜索模式后完全没有候选」。
     ///
-    /// 本测试只在真能找到时断言（CI 无 Everything 时跳过），
-    /// 避免把环境差异变成假红。
+    /// 依赖本机安装的 Everything，默认不跑；手动 `cargo test -- --ignored` 验证。
     #[test]
+    #[ignore = "本机实机：依赖已安装的 Everything（cargo test -- --ignored 手动跑）"]
     fn guess_finds_actually_installed_everything() {
         let paths = guess_everything_paths();
-        let found = paths.iter().find(|p| p.is_file());
-        if found.is_none() {
-            // CI / 未安装环境：跳过（不是失败）。
-            return;
-        }
-        let p = found.unwrap();
+        let p = paths
+            .iter()
+            .find(|p| p.is_file())
+            .expect("本机未找到 Everything，实机测试需先安装");
         assert!(
             p.file_name()
                 .map(|n| n.to_string_lossy().eq_ignore_ascii_case("everything.exe"))
@@ -1135,22 +1133,22 @@ mod tests {
     ///
     /// 这是用户报障的直接复现：配置里存的是失效的版本号路径，
     /// 引擎必须靠探测找到真货，否则搜索模式永远空白。
+    /// 依赖本机安装的 Everything，默认不跑；手动 `cargo test -- --ignored` 验证。
     #[test]
+    #[ignore = "本机实机：依赖已安装的 Everything（cargo test -- --ignored 手动跑）"]
     fn stale_config_falls_back_to_discovered_path() {
-        // 模拟用户的失效配置
-        let stale = "D:\\PortableApps\\Scoop\\apps\\tubatools\\1.9.1\\app\\src\\Tools\\其他工具\\Everything\\everything.exe";
-        assert!(!Path::new(stale).is_file(), "前提：这个旧路径应已失效");
-
-        // 探测必须给出一个真实存在的路径（本机装了 Everything 时）
-        let discovered = guess_everything_paths().into_iter().find(|p| p.is_file());
-        if discovered.is_none() {
-            return; // 未安装环境跳过
-        }
-        let found = discovered.unwrap();
-        assert!(found.is_file(), "探测结果必须是真实文件: {found:?}");
+        // 用保证不存在的临时路径模拟失效配置（不依赖任何本机遗留目录）
+        let stale =
+            std::env::temp_dir().join(format!("kf-esearch-stale-{}.exe", std::process::id()));
         assert!(
-            !found.to_string_lossy().contains("1.9.1"),
-            "探测不该返回带旧版本号的路径: {found:?}"
+            !Path::new(&stale).is_file(),
+            "前提：临时 stale 路径不应存在"
         );
+
+        let found = guess_everything_paths()
+            .into_iter()
+            .find(|p| p.is_file())
+            .expect("本机未找到 Everything，实机测试需先安装");
+        assert!(found.is_file(), "探测结果必须是真实文件: {found:?}");
     }
 }

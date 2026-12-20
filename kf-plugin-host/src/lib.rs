@@ -336,6 +336,16 @@ impl PluginProcess {
     }
 }
 
+/// 子进程是否已退出（`try_wait` 非阻塞：活着 `Ok(None)`，退出 `Ok(Some(_))`，
+/// 查询失败按已死处理）。
+fn child_is_stale(child: &mut Child) -> bool {
+    match child.try_wait() {
+        Ok(None) => false,
+        Ok(Some(_)) => true,
+        Err(_) => true,
+    }
+}
+
 /// 一个极简的宿主监督器：按 id 管理插件进程。
 pub struct PluginSupervisor {
     specs: HashMap<String, PluginSpec>,
@@ -385,11 +395,7 @@ impl PluginSupervisor {
         // try_wait 是非阻塞的：活着返回 Ok(None)，已退出返回 Ok(Some(_))。
         // 已退出就丢掉旧记录、重新拉起。
         let stale = match self.processes.get_mut(id) {
-            Some(process) => match process.child.try_wait() {
-                Ok(None) => false,   // 还活着
-                Ok(Some(_)) => true, // 已退出
-                Err(_) => true,      // 查不到状态 ⇒ 当作已死
-            },
+            Some(process) => child_is_stale(&mut process.child),
             None => true, // 压根没启动过
         };
         if !stale {
@@ -468,16 +474,45 @@ mod tests {
         assert_eq!(spec.timeout, Duration::from_secs(5));
     }
 
-    /// 插件进程已退出后，`ensure_started` 必须识别出来并重新拉起。
+    /// 子进程存活/退出判定：`ensure_started` 的 stale 分支。
     ///
-    /// 这条守的是 2026-12-12 修的缺陷：原实现只判 `processes.contains_key(id)`，
-    /// 插件自己退出后记录仍在，引擎会一直向死进程发请求，每次等满超时才失败。
-    ///
-    /// 用真实 exe 验证：起一个立刻退出的进程，第二次调用必须能重新拉起
-    /// （而不是拿到旧记录）。
+    /// 2026-12-12 修的缺陷：原实现只判 `processes.contains_key(id)`，
+    /// 插件自己退出后记录仍在，引擎会一直向死进程发请求。`ensure_started`
+    /// 现在用 `try_wait` 判 stale —— 这里直接验证该判定的两种结果。
     #[cfg(windows)]
     #[test]
-    fn dead_process_is_detected_and_restarted() {
+    fn child_is_stale_distinguishes_alive_and_exited_processes() {
+        // 已退出：cmd /c exit 立刻结束，轮询等它退出
+        let mut dead = Command::new("cmd")
+            .args(["/c", "exit"])
+            .spawn()
+            .expect("spawn cmd");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !child_is_stale(&mut dead) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(child_is_stale(&mut dead), "已退出的子进程必须判 stale");
+        let _ = dead.wait();
+
+        // 存活：ping 自己 10 秒（不依赖 timeout.exe 的交互/权限行为）
+        let mut alive = Command::new("cmd")
+            .args(["/c", "ping", "-n", "10", "127.0.0.1"])
+            .stdout(Stdio::null())
+            .spawn()
+            .expect("spawn ping");
+        assert!(!child_is_stale(&mut alive), "存活子进程不应判 stale");
+        let _ = alive.kill();
+        let _ = alive.wait();
+    }
+
+    /// 握手失败（无法完成协议的进程）必须返回错误而不挂住，且可重复调用。
+    ///
+    /// 注意：`handshake` 失败时进程不会写入 `processes`（见 `ensure_started`），
+    /// 所以这条只覆盖「握手失败不挂住」；已握手进程退出后的 stale 判定由
+    /// `child_is_stale_distinguishes_alive_and_exited_processes` 覆盖。
+    #[cfg(windows)]
+    #[test]
+    fn handshake_failure_returns_error_without_hanging() {
         // 用 cmd /c exit 做一个「起来就退」的插件。
         let mut spec = PluginSpec::new("flaky", "cmd.exe");
         spec.args = vec!["/c".to_string(), "exit".to_string()];

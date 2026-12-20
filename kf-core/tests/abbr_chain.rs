@@ -1,18 +1,16 @@
-//! 用**真实生产配置**的缩写表跑完整链路。
+//! 缩写三层链路回归（固定命令集夹具）。
 //!
-//! ⚠️ 容错层默认**关闭**（`FuzzyOptions::enabled`，对齐 AHK 部署版未
-//! `#Include FuzzyStrategy.ahk`）。验容错层的用例会显式打开它。
+//! 用一组 43 条命令的**静态夹具**（旧 AHK 部署版生成的 `CommandResolver.Register`
+//! 快照）覆盖 abbrchain / abbrsuggest / commandresolver 的三层交互：
+//! 精确层 / 建议层 / 容错层。
 //!
-//! # 为什么必须有这个文件
+//! # 这不是「真实配置」测试
 //!
-//! 三个模块各自的单元测试都通过了，但那只证明「各自内部逻辑对」。
-//! 跨模块的接线错误 —— 比如建议层拿到的注册表格式不对、容错层的前缀守卫
-//! 看不到解析层的注册表 —— 在各测各的时候**完全看不出来**。
+//! 实时配置与引擎注册表的一致性由 `kf-core::abbrreconcile` +
+//! `make deploy` 的 ABBR RECONCILE 守护；本文件只保证三层交互在固定
+//! 命令集上不回归，因此不读任何配置文件。
 //!
-//! 数据源是旧 AHK 部署版实际生成的 43 条 `CommandResolver.Register` 行（已转录为下方常量；
-//! 旧 `KeyFlux.ahk` 生成链已退役，保留此列表作为生产配置的快照）。
-//!
-//! # 实测得到的结构特征（写死为断言，改动会被发现）
+//! # 夹具的结构特征（写死为断言，改动会被发现）
 //!
 //! - 43 条命令，全部在 `capslock` 域
 //! - 全部单步骤、无窗口守卫
@@ -23,8 +21,8 @@ use kf_core::abbrsuggest::{RegisteredCommand, SuggestOptions};
 use kf_core::commandresolver::{CommandStep, CommandTable, ConditionType, StepAction};
 use kf_core::fuzzy::FuzzyOptions;
 
-/// 生产配置里实际注册的 43 条 capslock 缩写。
-const PROD_COMMANDS: &[&str] = &[
+/// 旧部署版实际注册的 43 条 capslock 缩写（静态快照夹具）。
+const FIXTURE_COMMANDS: &[&str] = &[
     "cw", "dl", "dm", "edge", "et", "ex", "fc", "fe", "gd", "hm", "jsq", "jy", "ka", "kg", "kp",
     "kzm", "ls", "ly", "mb", "me", "mm", "nv", "os", "pd", "pp", "qd", "qq", "rb", "rd", "re",
     "rm", "sd", "se", "sl", "st", "tb", "tg", "tm", "tu", "we", "wt", "wx", "xhh",
@@ -33,7 +31,7 @@ const PROD_COMMANDS: &[&str] = &[
 fn build() -> (CommandTable, Vec<RegisteredCommand>) {
     let mut table = CommandTable::new();
     let mut reg = Vec::new();
-    for c in PROD_COMMANDS {
+    for c in FIXTURE_COMMANDS {
         table.register(
             "capslock",
             c,
@@ -53,18 +51,18 @@ fn build() -> (CommandTable, Vec<RegisteredCommand>) {
 }
 
 #[test]
-fn real_config_has_43_commands() {
-    // 数量变了说明生成器或配置变了，值得看一眼
-    assert_eq!(PROD_COMMANDS.len(), 43);
+fn fixture_has_43_commands() {
+    // 数量变了说明夹具本身被改了，值得看一眼
+    assert_eq!(FIXTURE_COMMANDS.len(), 43);
     let (t, _) = build();
     assert_eq!(t.len(), 43);
 }
 
 #[test]
-fn every_real_command_hits_the_exact_layer() {
+fn every_fixture_command_hits_the_exact_layer() {
     // 43 条命令逐个输入，全部必须走精确层（不是建议层、不是容错层）
     let (t, reg) = build();
-    for cmd in PROD_COMMANDS {
+    for cmd in FIXTURE_COMMANDS {
         match decide(
             &t,
             &reg,
@@ -82,12 +80,12 @@ fn every_real_command_hits_the_exact_layer() {
 }
 
 #[test]
-fn no_real_command_is_a_prefix_of_another() {
-    // 实测结论：43 条里没有前缀关系。这条断言把该事实固定下来 ——
-    // 若将来配置里出现 "c" 与 "cw"，建议层与精确层的交互会变复杂，
+fn fixture_commands_have_no_prefix_relation() {
+    // 43 条里没有前缀关系。这条断言把夹具性质固定下来 ——
+    // 若将来夹具里出现 "c" 与 "cw"，建议层与精确层的交互会变复杂，
     // 这个测试会失败提醒重新审视。
-    for a in PROD_COMMANDS {
-        for b in PROD_COMMANDS {
+    for a in FIXTURE_COMMANDS {
+        for b in FIXTURE_COMMANDS {
             if a != b {
                 assert!(
                     !b.starts_with(a),
@@ -99,7 +97,7 @@ fn no_real_command_is_a_prefix_of_another() {
 }
 
 #[test]
-fn typing_a_prefix_of_a_real_command_goes_to_suggest_layer() {
+fn typing_a_prefix_of_a_fixture_command_goes_to_suggest_layer() {
     // 打 "kz" 是 "kzm" 的前缀但自身不是命令 → 建议层接管（不执行）
     let (t, reg) = build();
     match decide(
@@ -177,6 +175,6 @@ fn unknown_scope_yields_nothing() {
             FuzzyOptions::default(),
         ),
         AbbrOutcome::Nothing,
-        "生产配置没有 semicolon 域命令"
+        "夹具没有 semicolon 域命令"
     );
 }

@@ -762,7 +762,7 @@ mod tests {
         let raw = r#"{
             "id": "quick_switch", "name": "快速切换", "nameEn": "Quick Switch",
             "version": "1.0.0", "specVersion": 1, "description": "内置",
-            "entry": {"kind": "script", "file": "main.ahk", "func": "QuickSwitchMain"},
+            "entry": {"kind": "builtin", "file": "builtin", "func": "QuickSwitchMain"},
             "permissions": ["window"]
         }"#
         .as_bytes();

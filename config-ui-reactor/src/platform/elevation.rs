@@ -48,7 +48,7 @@ mod tests {
     #[test]
     fn quote_arg_wraps_whitespace_only() {
         assert_eq!(quote_arg("/script"), "/script");
-        assert_eq!(quote_arg("./bin/MiscTools.ahk"), "./bin/MiscTools.ahk");
+        assert_eq!(quote_arg("./bin/MiscTools.exe"), "./bin/MiscTools.exe");
         assert_eq!(quote_arg(""), "\"\"");
         assert_eq!(quote_arg("a b"), "\"a b\"");
         assert_eq!(quote_arg("a\"b"), "\"a\\\"b\"");

@@ -243,7 +243,7 @@ deploy-panel:
 # check: 一键回归 = 暂存产物新鲜度 + 文本特征一致性 + 插件镜像 + 各 crate fmt/clippy/test +
 #   缩写注册表对账 (AHK 引擎退场后，原 oracle 的 AHK 运行时注册表校验已由 abbr_reconcile
 #   经与引擎同一代码路径替代)。
-check: sync-templates check-freshness check-texttypes check-plugins-mirror check-kf-log check-kf-win-ffi check-kf-win check-command-input check-engine check-plugins-rust sync-plugins | check-deploy-tree $(OUT_DIR)
+check: sync-templates check-freshness check-texttypes check-plugins-mirror check-kf-log check-kf-win-ffi check-kf-win check-command-input check-engine check-kfr3cross check-plugins-rust sync-plugins | check-deploy-tree $(OUT_DIR)
 	@mkdir -p "$(DEPLOY_DIR)/bin"
 	# 缩写注册表对账（替代 tools/oracle.ps1 的核心验证）。
 	#
@@ -354,7 +354,8 @@ sync-plugins: rust-plugins | $(OUT_DIR)
 #   🔴 命令框 exe 例外 (/XF, 2026-10-07): `bin/KeyFlux-CommandInput.exe` **不参与**本步同步。
 #      它是自研 Rust 产物 (command-input/, 开源), 由 `make command-input` 收编到仓库供打包;
 #      部署树那一份是同一源码的构建, 由人工复制。此前白名单里的 '*.exe' 会用仓库副本覆盖
-#      部署树 (实测把部署树命令框回退), 且随后 `patch-commandinput` 必失败 (哨兵不符, 见下)
+#      部署树 (实测把部署树命令框回退), 且随后 `patch-commandinput` 必失败 (哨兵不符;
+#      该历史工具与目标已于 2026-12-20 退役)
 #      ⇒ make 在**破坏之后**才中断。/XF 后该路径整体消失, keycap patch 亦无重施必要。
 sync-out: sync-plugins | check-deploy-tree $(OUT_DIR)
 	# 🔴 先停掉**面板与后端**（2026-12-13 补）：
@@ -414,22 +415,10 @@ sync-out: sync-plugins | check-deploy-tree $(OUT_DIR)
 	#   只告警不失败：sync-out 的职责确实不含命令框，让整条部署因它中断反而逼人绕过。
 	@pwsh -NoProfile -Command '$$b="bin/KeyFlux-CommandInput.exe"; $$t="command-input/target/release/keyflux-command-input.exe"; if ((Test-Path $$t) -and (Test-Path $$b) -and ((Get-FileHash $$b).Hash -ne (Get-FileHash $$t).Hash)) { Write-Host "[warn] command-input staged != built -- run: make command-input (release.yml packs bin/ as-is)" }'
 
-# patch-commandinput: 对**闭源上游**命令框 exe 重施「抑制八角 keycap」数据 patch (契约 §3.11)。
-# 🔴 现状 (2026-10-07): 命令框已是自研 Rust 产物 (command-input/), 不含上游那段 0x1CCA0
-#    keycap 白名单 ⇒ 本 patch 对它**不适用**; devtools patch-command-input 会自动识别并跳过
-#    (exit 0)。该目标保留为诊断/还原工具 (对历史上游 exe 仍有效), 但 **sync-out 不再调用它**。
-# 历史背景 (回归上游 exe 时仍适用): 该 patch 曾必须放在 sync-out **之后** —— 白名单 robocopy
-#    的 '*.exe' 会用仓库未 patch 的副本覆盖部署树, keycap 每次被冲掉 (2026-09-21 实测:
-#    sync-out 后部署树 exe SHA 退回 f14bba71… = 官方原版)。2026-10-07 起 sync-out 已用
-#    /XF KeyFlux-CommandInput.exe 排除命令框 ⇒ 该回退路径整体消失, 故无需再重施。
-# 🔴 运行中的 exe 自锁不可写 ⇒ 先结束命令框进程 (懒加载, 引擎会在下次唤起时重建)。
-patch-commandinput: | $(OUT_DIR)
-	@pwsh -NoProfile -Command 'Stop-Process -Name KeyFlux-CommandInput -Force -ErrorAction SilentlyContinue; Start-Sleep -Milliseconds 400'
-	MSYS_NO_PATHCONV=1 pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- patch-command-input "$(OUT_DIR)/bin/KeyFlux-CommandInput.exe"'
-
-# check-commandinput-patch: 断言部署树 exe 的 keycap patch 在位 (只读, 供诊断/CI 用)。
-check-commandinput-patch:
-	MSYS_NO_PATHCONV=1 pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- patch-command-input "$(OUT_DIR)/bin/KeyFlux-CommandInput.exe" --check'
+# 历史注记: 闭源上游命令框的 keycap 数据 patch 工具（devtools patch-command-input）及
+#    Makefile 目标 `patch-commandinput` / `check-commandinput-patch` 已于 2026-12-20 退役：
+#    命令框早已是自研 Rust 产物（不含 0x1CCA0 白名单），工具对它恒 not_applicable exit 0，
+#    sync-out 也不再调用。历史背景见契约 §3.11。
 
 # command-input: 构建自研 Rust 命令框并**收编到仓库 bin/** (仓库随包携带)。
 # 🔴 release.yml 不做 command-input 构建, 打包段是 `cp -r bin` ⇒ 仓库这份**必须**是当前
@@ -483,6 +472,11 @@ check-engine:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project kf-core -EnvScript config-ui-reactor/env.ps1
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project kf-engine -EnvScript config-ui-reactor/env.ps1
 
+# kfr3cross: kf-core 编码 → command-input 解码的跨 crate 载荷契约（独立 Cargo 工程）。
+# 此前不在任何门禁里（测试从未自动运行）；2026-12-20 接入 make check 与 CI。
+check-kfr3cross:
+	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project kf-core/tests/kfr3cross -EnvScript config-ui-reactor/env.ps1
+
 # out: 只编译并把产物落到 OUT_DIR (不跑回归、不重启实例, 便于验证输出目录配置)
 # ⚠️ 配方里的 echo 串必须带引号: 裸写的 `-> $(OUT_DIR)` 会被 sh 解析成**重定向**
 #    (`-` 后跟 `>`), 报 "D:/...: Is a directory" 并让 make 以 Error 1 收尾 —— 依赖链已全部执行完,
@@ -523,4 +517,4 @@ deploy: buildClientReactor kf-engine launcher command-input check sync-out
 verify-deploy:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- verify-deploy'
 
-.PHONY: sync-templates buildClientReactor copyFiles upload build check check-texttypes check-plugins-mirror check-kf-log check-kf-win-ffi check-kf-win check-command-input check-engine sync-plugin-mirror analyzers unsafe-audit sync-out sync-plugins patch-commandinput check-commandinput-patch command-input kf-engine launcher out deploy verify-deploy check-freshness check-deps parity api-parity check-deploy-tree
+.PHONY: sync-templates buildClientReactor copyFiles upload build check check-texttypes check-plugins-mirror check-kf-log check-kf-win-ffi check-kf-win check-command-input check-engine check-kfr3cross sync-plugin-mirror analyzers unsafe-audit sync-out sync-plugins command-input kf-engine launcher out deploy verify-deploy check-freshness check-deps parity api-parity check-deploy-tree

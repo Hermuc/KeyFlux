@@ -179,10 +179,13 @@ mod tests {
     /// —— 提示里必须有期望路径，否则用户不知道去哪找。
     #[test]
     fn resolve_engine_log_falls_back_to_first_candidate() {
-        let exe_dir = std::path::Path::new("D:/root/bin/ui");
-        let cwd = std::path::Path::new("D:/root/bin");
-        let (path, exists) = resolve_engine_log(exe_dir, cwd);
-        assert!(!exists, "测试环境不存在 D:/root，应报告不存在");
+        // 用本次进程专属的临时路径（保证不存在），不依赖宿主机的某个目录
+        let root = std::env::temp_dir().join(format!("kf-no-such-root-{}", std::process::id()));
+        assert!(!root.exists(), "前提：临时根目录不应存在");
+        let exe_dir = root.join("bin").join("ui");
+        let cwd = root.join("bin");
+        let (path, exists) = resolve_engine_log(&exe_dir, &cwd);
+        assert!(!exists, "临时路径不存在，应报告不存在");
         let normalized = path.to_string_lossy().replace('\\', "/");
         assert!(
             normalized.ends_with("logs/engine_error.log"),

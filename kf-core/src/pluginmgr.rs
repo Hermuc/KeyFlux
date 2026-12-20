@@ -880,6 +880,32 @@ mod tests {
         PluginManifest::new(id)
     }
 
+    /// 已移除的 Lua 入口必须被注册拒绝（解析层放行给面板展示，注册层拒绝）。
+    #[test]
+    fn register_rejects_legacy_lua_entry() {
+        let mut mgr = PluginManager::new();
+        let mut host = FakeHost::default();
+        let mut bus = EventBus::new();
+        let manifest = manifest("lua_legacy").with_entry(PluginEntry {
+            kind: EntryKind::Lua,
+            file: "main.lua".to_string(),
+            runtime: PluginRuntime::Lua,
+            ..Default::default()
+        });
+        assert!(
+            !mgr.register(manifest, &mut host, &mut bus),
+            "Lua 入口注册必须被拒绝"
+        );
+        assert_eq!(mgr.plugin_count(), 0);
+        assert!(
+            mgr.errors()
+                .iter()
+                .any(|e| e.message.contains("Lua 运行时已移除")),
+            "错误应说明 Lua 运行时已移除: {:?}",
+            mgr.errors()
+        );
+    }
+
     // ------------------------------------------------------------ 注册
 
     /// 🔴 入口产出的动作必须被 `load_entry` 真正注册。

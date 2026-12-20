@@ -64,9 +64,10 @@ jobs:
             kf-log/target
             devtools/target
             kf-core/target
+            kf-core/tests/kfr3cross/target
             kf-engine/target
             vendor/kf-win-ffi/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('config-ui-reactor/Cargo.lock', 'config-ui-gpui/Cargo.lock', 'command-input/Cargo.lock', 'devtools/Cargo.lock', 'kf-core/Cargo.lock', 'kf-engine/Cargo.lock', 'launcher/Cargo.lock', 'kf-log/Cargo.lock', 'vendor/kf-win-ffi/Cargo.lock') }}
+          key: cargo-${{ runner.os }}-${{ hashFiles('config-ui-reactor/Cargo.lock', 'config-ui-gpui/Cargo.lock', 'command-input/Cargo.lock', 'devtools/Cargo.lock', 'kf-core/Cargo.lock', 'kf-core/tests/kfr3cross/Cargo.lock', 'kf-engine/Cargo.lock', 'launcher/Cargo.lock', 'kf-log/Cargo.lock', 'vendor/kf-win-ffi/Cargo.lock') }}
 
       - uses: ./.github/actions/fetch-fonts
       # kf-log = 零依赖日志底座，是 kf-engine/command-input/launcher/config-ui-reactor 的
@@ -108,6 +109,12 @@ jobs:
       - name: 'Cargo gates (fmt + clippy + test) -- kf-core (same single source)'
         shell: pwsh
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project kf-core
+
+      # kfr3cross = kf-core 编码 → command-input 解码的跨 crate 载荷契约（独立工程）。
+      # 此前不在 make check / CI 里，测试从未自动运行；2026-12-20 接入。
+      - name: 'Cargo gates (fmt + clippy + test) -- kfr3cross (same single source)'
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project kf-core/tests/kfr3cross
 
       - name: 'Cargo gates (fmt + clippy + test) -- kf-engine (same single source)'
         shell: pwsh

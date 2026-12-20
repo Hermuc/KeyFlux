@@ -70,8 +70,9 @@ impl Shell {
 mod tests {
     use super::*;
 
-    /// 打开对话框的换行契约：文档源全是 LF，草稿仍统一归一为 CRLF
-    /// （历史契约，源起旧 WinUI TextBox 不认裸 LF；GPUI 前端已能处理两种换行）。
+    /// 打开对话框的换行契约：文档源全是 LF，草稿统一归一为 CRLF
+    /// （源起旧 WinUI TextBox 不认裸 LF；GPUI 前端两种换行都能处理，
+    /// 这里保留统一格式避免草稿换行风格漂移）。
     #[test]
     fn guide_edit_open_normalizes_lf_to_crlf() {
         let mut shell = Shell {

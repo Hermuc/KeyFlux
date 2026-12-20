@@ -6,14 +6,12 @@
 //!
 //! 用法（cwd 必须是**仓库根** —— 各子命令用仓库相对路径，与原脚本一致）：
 //! ```text
-//! devtools patch-command-input <exe> [--check] [--revert]
 //! devtools texttype-conformance [--static-only]
 //! devtools check-freshness | check-deps | sync-plugins | list-plugin-dirs | check-plugin-mirror | verify-deploy
 //! ```
 
 mod check_deps;
 mod check_freshness;
-mod patch_command_input;
 mod sync_plugins;
 mod texttype;
 mod util;
@@ -21,7 +19,7 @@ mod verify_deploy;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: devtools <patch-command-input|texttype-conformance|verify-deploy|check-freshness|check-deps|sync-plugins|list-plugin-dirs|check-plugin-mirror> [args...]";
+const USAGE: &str = "usage: devtools <texttype-conformance|verify-deploy|check-freshness|check-deps|sync-plugins|list-plugin-dirs|check-plugin-mirror> [args...]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -32,7 +30,6 @@ fn main() -> ExitCode {
     let rest = &args[2..];
 
     let code = match command {
-        "patch-command-input" => patch_command_input::run(rest),
         "texttype-conformance" => texttype::run(rest),
         "verify-deploy" => verify_deploy::run(rest),
         "check-freshness" => check_freshness::run(rest),

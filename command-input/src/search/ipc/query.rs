@@ -542,11 +542,13 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "需要运行中的 Everything 1.5（命名管道）；探测不到时静默跳过"]
+    #[ignore = "需要运行中的 Everything 1.5（命名管道）且测试进程为管理员；cargo test -- --ignored 手动跑"]
     fn live_search_against_running_everything() {
         let client = match Client::connect() {
             Ok(client) => client,
-            Err(Error::NotRunning) => return, // 未运行，或普通权限被管道 ACL 拒绝
+            Err(Error::NotRunning) => panic!(
+                "Everything IPC 不可用：需要 Everything 1.5 正在运行，且当前测试进程为管理员（普通权限会被管道 ACL 拒绝）"
+            ),
             Err(e) => panic!("connect: {e}"),
         };
         assert!(client.is_db_loaded().expect("is_db_loaded"));
@@ -578,8 +580,8 @@ mod tests {
 
         // RUN_COUNT 属性（排序权重来源，2026-10-27）：服务器若回显了额外的属性项而
         // 解析没跟着走，path/name 会立刻错位 —— 上面的 keyflux 断言就是错位探测器。
-        // ⚠️ 本测试只在**提升权限**的进程里真正执行：实测普通权限连接
-        // `\\.\pipe\Everything IPC` 会得到 ERROR_ACCESS_DENIED（管道 ACL 只放行
-        // 提升进程），此时 connect 失败，本函数在上面就 return 了。
+        // ⚠️ 本测试需在**提升权限**的进程里运行（手动 `cargo test -- --ignored`）：
+        //    实测普通权限连接 `\\.\pipe\Everything IPC` 会得到 ERROR_ACCESS_DENIED
+        //    （管道 ACL 只放行提升进程），此时本测试会明确失败，而不是静默通过。
     }
 }

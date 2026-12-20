@@ -196,21 +196,27 @@ mod tests {
         assert!(err.contains("abbr.capslock"), "应指出缺哪个字段: {err}");
     }
 
-    /// 🔴 用真实部署配置验证：引擎侧与 DumpPlan 侧必须同为 42 条。
+    /// factory 语料上的对账闭环：engine_commands → DumpPlan 形状 → declared/reconcile。
     ///
-    /// 这个数字来自实测（`kf-engine` 启动打印「缩写命令: 42 条」，
-    /// `DumpPlan` 的 `abbr.capslock` 也是 42 条）。
-    ///
-    /// 测试用 `include_str!` 会把配置内容固化进二进制 —— 配置变了这条会红，
-    /// 那正是我们要的：它逼人确认「新配置下引擎注册数仍等于声明数」。
+    /// 守护两件事：语料的 Command 模式能构建出固定条目的引擎集合（30 条），
+    /// 且 `declared_commands` / `reconcile` 的解析路径与引擎集合一致。
+    /// 真实 `settings.exe DumpPlan` 的比对由 `make deploy` 的 DumpPlan +
+    /// ABBR RECONCILE 步骤完成（需要部署产物，不宜放进单测）。
     #[test]
-    fn real_config_engine_matches_declared() {
+    fn factory_corpus_engine_commands_reconcile_round_trip() {
         let cfg = include_str!("../../tools/parity/corpus/factory/config.json");
         let set = engine_commands(cfg).expect("factory 语料应可解析");
-        assert!(
-            !set.is_empty(),
-            "factory 语料应能建出非空的缩写集合（否则这条测试是假绿）"
-        );
+        assert_eq!(set.len(), 30, "factory 语料的 Command 模式有 30 条命令");
+        let items = set
+            .iter()
+            .map(|a| format!(r#"{{"abbr": "{a}"}}"#))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let plan = format!(r#"{{"abbr": {{"capslock": [{items}]}}}}"#);
+        let r = reconcile(cfg, &plan).expect("应能对账");
+        assert!(r.is_consistent(), "engine 与 declared 应一致");
+        assert_eq!(r.engine, set);
+        assert_eq!(r.declared, set);
     }
 
     /// 空配置 + 空 plan 视为一致（都 0 条）。

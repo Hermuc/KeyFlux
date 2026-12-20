@@ -118,7 +118,7 @@
 | E4 | 改一处、另一处仍旧行为 | 同一命令/常量抄多份，必然漂移（gate 复制 N 份尤其危险） | 单一真源：`kf-tools.ps1` / `cargo-gates.ps1` / `CONTRACTS.md` |
 | E5 | 文档与实现「各说各话」 | `CONTRACTS.md` §4 长期是**设计期草稿**（`runtime` / `entry` 字符串 / `provides{}` / `settings` map），与实现不符 | 2026-10-02 订正为**实现真源**；§4 顶部有横幅 |
 | E6 | 面板连不上后端 | `KEYFLUX_PORT=<n>` 必须是 stdout **第一行**且**无任何装饰输出** | `server::run_headless` + `services::backend::parse_port_line` 同源解析 |
-| E7 | 命令框八角 keycap 又冒出来 | 上游命令框的 keycap 数据 patch 被 `sync-out` 的 `'*.exe'` 覆盖冲掉 | 现为自研命令框（不含该白名单）；历史路径见 `patch-commandinput` 注释 |
+| E7 | 命令框八角 keycap 又冒出来 | 上游命令框的 keycap 数据 patch 被 `sync-out` 的 `'*.exe'` 覆盖冲掉 | 现为自研命令框（不含该白名单）；`patch-commandinput` 目标与工具已于 2026-12-20 退役，历史背景见契约 §3.11 |
 
 ---
 

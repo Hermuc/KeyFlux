@@ -272,8 +272,9 @@ pub fn parse_ahk_hotkey(s: &str) -> Result<ParsedHotkey, String> {
 mod tests {
     use super::*;
 
+    /// 旧生产配置里的 11 个热键形态快照（本测试不读配置文件，只钉住解析器覆盖）。
     #[test]
-    fn parses_every_real_hotkey_from_config() {
+    fn parses_real_hotkeys_snapshot() {
         let real = [
             "*.",
             "*3",

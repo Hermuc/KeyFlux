@@ -258,7 +258,7 @@ mod tests {
     }
 
     #[test]
-    fn manifest_deserializes_go_payload() {
+    fn manifest_deserializes_builtin_payload() {
         let raw = r#"{
             "id": "my_plug",
             "name": "我的插件",
@@ -267,7 +267,7 @@ mod tests {
             "specVersion": 1,
             "description": "描述",
             "author": "me",
-            "entry": { "kind": "script", "file": "main.ahk" },
+            "entry": { "kind": "builtin", "file": "builtin", "func": "MyPlugMain" },
             "permissions": ["clipboard"],
             "settings": [{ "key": "x" }]
         }"#;
@@ -275,8 +275,9 @@ mod tests {
         assert_eq!(manifest.id, "my_plug");
         assert_eq!(manifest.name_en.as_deref(), Some("My Plug"));
         assert_eq!(manifest.spec_version, 1);
-        assert_eq!(manifest.entry.kind, "script");
-        assert_eq!(manifest.entry.file.as_deref(), Some("main.ahk"));
+        assert_eq!(manifest.entry.kind, "builtin");
+        assert_eq!(manifest.entry.file.as_deref(), Some("builtin"));
+        assert_eq!(manifest.entry.func.as_deref(), Some("MyPlugMain"));
         assert_eq!(manifest.settings.as_ref().map(Vec::len), Some(1));
     }
 
@@ -316,7 +317,9 @@ mod tests {
         let manifest: PluginManifest =
             serde_json::from_str(r#"{"id":"a","name":"A"}"#).expect("最简载荷也应可解析");
         assert_eq!(manifest.version, None);
-        assert_eq!(manifest.entry.kind, "script", "entry 缺省 kind=script");
+        // 缺省值 "script" 是 AHK 词表兼容（EntryKind::parse 中与 builtin 等价），
+        // 缺 kind 的旧清单仍可读；不是当前清单的推荐写法。
+        assert_eq!(manifest.entry.kind, "script", "旧清单兼容默认 kind=script");
         assert_eq!(manifest.settings, None);
     }
 
