@@ -23,6 +23,11 @@ enum SidebarNavRow {
     Entry(usize, config_ui_reactor::app::NavEntry),
 }
 
+/// 侧栏固定宽度（DIP）；侧栏始终展开。
+const SIDEBAR_WIDTH: f32 = 208.0;
+/// 侧栏菜单项行高；重命名输入框复用同一数值，保证编辑态与普通项同高。
+const SIDEBAR_NAV_ROW_HEIGHT: f32 = 36.0;
+
 pub struct SettingsWindow {
     pub shell: Shell,
     pub ui: UiState,
@@ -382,14 +387,12 @@ impl SettingsWindow {
         }
     }
 
-    #[allow(clippy::too_many_lines, clippy::collapsible_if)]
+    #[allow(clippy::too_many_lines)]
     fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let expanded = self.shell.pane_overlay_open;
-        let width = if expanded { 208.0 } else { 64.0 };
         let p = theme::palette();
         let mut sidebar = div()
             .id("sidebar")
-            .w(px(width))
+            .w(px(SIDEBAR_WIDTH))
             .h_full()
             .flex()
             .flex_col()
@@ -398,58 +401,38 @@ impl SettingsWindow {
             .border_color(theme::line())
             .bg(theme::sidebar_bg());
 
-        let mut brand = div()
+        let brand = div()
             .h(px(48.0))
-            .px(px(if expanded { 14.0 } else { 10.0 }))
+            .px(px(14.0))
             .flex()
             .items_center()
             .gap(px(8.0))
             .border_b_1()
-            .border_color(theme::line_soft());
-        brand = brand.child(
-            gpui_kit::component::Icon::new(IconName::Settings)
-                .small()
-                .text_color(theme::accent()),
-        );
-        if expanded {
-            brand = brand
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .child(
-                            div()
-                                .text_size(px(14.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(theme::ink())
-                                .child("KeyFlux"),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.5))
-                                .text_color(theme::muted())
-                                .child("Settings"),
-                        ),
-                )
-                .child(
-                    widgets::icon_button(
-                        ("collapse-pane", 0usize),
-                        IconName::PanelLeft,
-                        "折叠侧栏",
+            .border_color(theme::line_soft())
+            .child(
+                gpui_kit::component::Icon::new(IconName::Settings)
+                    .small()
+                    .text_color(theme::accent()),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .child(
+                        div()
+                            .text_size(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::ink())
+                            .child("KeyFlux"),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.dispatch(Message::PaneOverlay(false), cx);
-                    })),
-                );
-        } else {
-            brand = brand.child(
-                widgets::icon_button(("expand-pane", 0usize), IconName::PanelLeft, "展开侧栏")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.dispatch(Message::PaneOverlay(true), cx);
-                    })),
+                    .child(
+                        div()
+                            .text_size(px(10.5))
+                            .text_color(theme::muted())
+                            .child("Settings"),
+                    ),
             );
-        }
         sidebar = sidebar.child(brand);
 
         let mut nav_list = div()
@@ -488,6 +471,7 @@ impl SettingsWindow {
             match row {
                 SidebarNavRow::Group(group) => {
                     let label = i18n::t(group.label_key());
+                    let collapsed = self.shell.nav_group_collapsed[group.index()];
                     let mut group_row = div()
                         .id(("nav-group", group.index()))
                         .h(px(28.0))
@@ -499,10 +483,8 @@ impl SettingsWindow {
                         .items_center()
                         .text_size(px(11.0))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(theme::muted());
-                    if expanded {
-                        let collapsed = self.shell.nav_group_collapsed[group.index()];
-                        group_row = group_row.child(
+                        .text_color(theme::muted())
+                        .child(
                             div()
                                 .id(("nav-group-toggle", group.index()))
                                 .flex()
@@ -530,27 +512,16 @@ impl SettingsWindow {
                                 )
                                 .child(div().flex_1().min_w(px(0.0)).truncate().child(label)),
                         );
-                        if matches!(group, NavGroup::KeyboardModes) {
-                            group_row = group_row.child(
-                                widgets::icon_button(
-                                    ("add-mode", group.index()),
-                                    IconName::Plus,
-                                    "新增模式",
-                                )
-                                .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        this.dispatch(Message::AddMode, cx);
-                                    },
-                                )),
-                            );
-                        }
-                    } else {
+                    if matches!(group, NavGroup::KeyboardModes) {
                         group_row = group_row.child(
-                            Icon::new(match group {
-                                NavGroup::KeyboardModes => IconName::Keyboard,
-                                NavGroup::MouseModes => IconName::Mouse,
-                            })
-                            .xsmall(),
+                            widgets::icon_button(
+                                ("add-mode", group.index()),
+                                IconName::Plus,
+                                "新增模式",
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.dispatch(Message::AddMode, cx);
+                            })),
                         );
                     }
                     nav_list = nav_list.child(group_row);
@@ -558,8 +529,7 @@ impl SettingsWindow {
                 SidebarNavRow::Entry(index, entry) => {
                     // 重命名中的条目即使所在组折叠也要渲染输入框，避免延迟聚焦指向不存在的元素。
                     let renaming = matches!(entry.kind, PageKind::Keymap(id) if Some(id) == self.shell.renaming);
-                    if expanded
-                        && !renaming
+                    if !renaming
                         && entry
                             .group
                             .is_some_and(|g| self.shell.nav_group_collapsed[g.index()])
@@ -573,10 +543,18 @@ impl SettingsWindow {
                     let icon = self.sidebar_icon(&entry);
                     let enabled = entry.enabled;
                     let is_group_child = entry.group.is_some();
-
-                    if renaming {
+                    let text_color = if !enabled {
+                        theme::faint()
+                    } else if selected {
+                        theme::ink()
+                    } else {
+                        theme::ink_soft()
+                    };
+                    // 重命名输入框共用同一套行外壳（行高 / 缩进 / 圆角 / 图标 / 文字起点），
+                    // 只把标签区换成无自身边框的 Input，编辑态与普通菜单项同高同形。
+                    let rename_input = if renaming {
                         let value = self.shell.rename_text.clone();
-                        let input = self.ui.input_ex(
+                        Some(self.ui.input_ex(
                             "rename",
                             value,
                             "模式名称",
@@ -588,39 +566,20 @@ impl SettingsWindow {
                                     text.trim_end_matches(['\r', '\n']).to_string(),
                                 )
                             })),
-                        );
-                        nav_list = nav_list.child(
-                            div()
-                                .w_full()
-                                .flex_shrink_0()
-                                .pl(px(if expanded && is_group_child {
-                                    12.0
-                                } else {
-                                    0.0
-                                }))
-                                .child(Input::new(&input).w_full()),
-                        );
-                        continue;
-                    }
-
-                    let text_color = if !enabled {
-                        theme::faint()
-                    } else if selected {
-                        theme::ink()
+                        ))
                     } else {
-                        theme::ink_soft()
+                        None
                     };
                     let mut row = div()
                         .id(("nav-item", index))
                         .w_full()
-                        .h(px(36.0))
+                        .h(px(SIDEBAR_NAV_ROW_HEIGHT))
                         .flex_shrink_0()
                         .px(px(10.0))
                         .flex()
                         .items_center()
                         .gap(px(9.0))
                         .rounded(px(10.0))
-                        .cursor_pointer()
                         .text_size(px(13.0))
                         .text_color(text_color)
                         .when(selected, |this| {
@@ -631,11 +590,18 @@ impl SettingsWindow {
                         })
                         .when(!selected, |this| {
                             this.hover(|style| style.bg(theme::palette().nav_hover))
-                        })
+                        });
+                    // 点击整行（含重命名中的输入框）都走同一条选中路径：Input 只在
+                    // mouse_down 聚焦并 prevent_default，不阻止父级 click 事件冒泡。
+                    row = row
+                        .cursor_pointer()
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.dispatch(Message::Nav(Some(tag.clone())), cx);
                         }));
-                    if is_group_child && matches!(entry.kind, PageKind::Keymap(_)) {
+                    if rename_input.is_none()
+                        && is_group_child
+                        && matches!(entry.kind, PageKind::Keymap(_))
+                    {
                         let label_for_delete = label.clone();
                         row = row.on_mouse_down(
                             MouseButton::Right,
@@ -669,10 +635,32 @@ impl SettingsWindow {
                         theme::muted()
                     };
                     row = row.child(Icon::new(icon).small().text_color(icon_color));
-                    if expanded {
+                    if let Some(input) = rename_input {
+                        // Input 的 inherent `h()` 只作用于多行模式；这里用 Styled 的高度
+                        // 覆盖，padding 清零让文字起点与普通项的标签同列。
+                        let editor = Styled::h(Input::new(&input), px(SIDEBAR_NAV_ROW_HEIGHT))
+                            .appearance(false)
+                            .bordered(false)
+                            .focus_bordered(false)
+                            .w_full()
+                            .min_w(px(0.0))
+                            .px(px(0.0))
+                            .py(px(0.0))
+                            .text_size(px(13.0))
+                            .text_color(text_color);
+                        row = row.child(
+                            div()
+                                .flex_1()
+                                .min_w(px(0.0))
+                                .h_full()
+                                .flex()
+                                .items_center()
+                                .child(editor),
+                        );
+                    } else {
                         row = row.child(div().flex_1().min_w(px(0.0)).truncate().child(label));
                     }
-                    if is_group_child && expanded {
+                    if is_group_child {
                         // 用 wrapper 的 padding 做缩进；直接给 w_full 行加 ml 会额外占宽，
                         // 把右边缘顶到侧栏边框外（实测选中胶囊右侧贴边/被裁）。
                         nav_list = nav_list.child(
@@ -695,20 +683,18 @@ impl SettingsWindow {
             .flex()
             .flex_col()
             .gap(px(8.0))
-            .p(px(if expanded { 12.0 } else { 8.0 }))
+            .p(px(12.0))
             .border_t_1()
             .border_color(theme::line_soft());
         if let Some(notice) = self.shell.notice.clone() {
-            if expanded {
-                let color = if self.shell.notice_error {
-                    theme::danger()
-                } else {
-                    theme::success()
-                };
-                footer = footer.child(div().text_size(px(11.5)).text_color(color).child(notice));
-            }
+            let color = if self.shell.notice_error {
+                theme::danger()
+            } else {
+                theme::success()
+            };
+            footer = footer.child(div().text_size(px(11.5)).text_color(color).child(notice));
         }
-        if expanded && self.shell.has_unsaved_mode_changes() {
+        if self.shell.has_unsaved_mode_changes() {
             footer = footer.child(
                 div()
                     .text_size(px(11.0))
@@ -716,38 +702,27 @@ impl SettingsWindow {
                     .child(i18n::t("2632")),
             );
         }
-        if expanded {
-            let save_label = i18n::t("507");
-            let save = widgets::primary_button(cx, ("save", 0usize), save_label.clone())
-                .icon(IconName::Save)
-                .tooltip(format!("{save_label} (Ctrl+S)"))
+        let save_label = i18n::t("507");
+        let save = widgets::primary_button(cx, ("save", 0usize), save_label.clone())
+            .icon(IconName::Save)
+            .tooltip(format!("{save_label} (Ctrl+S)"))
+            .w_full()
+            .on_click(cx.listener(|this, _, _, cx| this.dispatch(Message::Save, cx)));
+        footer = footer.child(
+            div()
+                .flex()
+                .flex_row()
+                .gap(px(6.0))
                 .w_full()
-                .on_click(cx.listener(|this, _, _, cx| this.dispatch(Message::Save, cx)));
-            footer = footer.child(
-                div()
-                    .flex()
-                    .flex_row()
-                    .gap(px(6.0))
-                    .w_full()
-                    .items_center()
-                    .child(
-                        widgets::icon_button(("undo", 0usize), IconName::Undo2, "撤销 (Ctrl+Z)")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.dispatch(Message::Undo, cx);
-                            })),
-                    )
-                    .child(div().flex_1().child(save)),
-            );
-        } else {
-            footer = footer.child(
-                widgets::icon_button(
-                    ("save", 0usize),
-                    IconName::Save,
-                    format!("{} (Ctrl+S)", i18n::t("507")),
+                .items_center()
+                .child(
+                    widgets::icon_button(("undo", 0usize), IconName::Undo2, "撤销 (Ctrl+Z)")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.dispatch(Message::Undo, cx);
+                        })),
                 )
-                .on_click(cx.listener(|this, _, _, cx| this.dispatch(Message::Save, cx))),
-            );
-        }
+                .child(div().flex_1().child(save)),
+        );
         sidebar = sidebar.child(footer);
         sidebar.into_any_element()
     }

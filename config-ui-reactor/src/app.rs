@@ -153,12 +153,9 @@ pub struct Shell {
     pub sa_add: Option<SaAddDraft>,
     /// 选项页「界面主题」偏好（浅/深/跟随系统；持久化于 `data/ui-prefs.json`）。
     pub theme_preference: crate::services::ui_prefs::ThemePreference,
-    /// 导航窗格是否展开（true = Left 模式带文字并推开内容；false = LeftCompact 图标窄轨）。
-    /// 默认 true（保持原有「展开带文字」的默认观感），汉堡点击后由事件回写翻转。
-    pub pane_overlay_open: bool,
     /// 侧栏分组折叠状态；下标由 [`NavGroup::index`] 给出（0 = 键盘模式组，1 = 鼠标模式组）。
     ///
-    /// 纯 UI 状态：不进入配置、撤销栈与保存队列；折叠仅在侧栏展开态生效。
+    /// 纯 UI 状态：不进入配置、撤销栈与保存队列。
     pub nav_group_collapsed: [bool; 2],
     /// 「管理匹配类型」对话框是否打开。
     pub mt_dialog: bool,
@@ -302,7 +299,6 @@ impl Shell {
             sa_status: None,
             sa_add: None,
             theme_preference: crate::services::ui_prefs::ThemePreference::System,
-            pane_overlay_open: true,
             nav_group_collapsed: [false; 2],
             mt_dialog: false,
             exts_edit: None,
@@ -393,7 +389,6 @@ impl Shell {
             | RenameFocus
             | SchemeHotkeyCaptureStart(..)
             | SchemeHotkeyCaptured(..)
-            | PaneOverlay(..)
             | NavGroupToggle(..)
             | ThemePreferenceChanged(..)
             | SelectKey(..)
@@ -778,6 +773,53 @@ mod tests {
         assert!(
             shell.nav.iter().all(|entry| entry.tag != "keymap-9"),
             "导航不应再含已删项"
+        );
+    }
+
+    /// 重命名中的新模式可被点击选中；此时按 Esc 撤销该临时项，当前页必须回首页，
+    /// 不能保留指向已消失条目的 `page_index`（否则会指向错位项或越界）。
+    #[test]
+    fn rename_cancel_returns_home_when_selected_new_mode_is_removed() {
+        let ctx: ComponentContext<Shell> = ComponentContext::default();
+        let mut shell = Shell {
+            config: Some(Config {
+                keymaps: vec![keymap(5, "CapsLock 模式", "*CapsLock", true)],
+                ..Default::default()
+            }),
+            ..Shell::default()
+        };
+
+        shell.apply(Message::AddMode, &ctx);
+        let new_id = shell
+            .config
+            .as_ref()
+            .unwrap()
+            .keymaps
+            .iter()
+            .find(|km| km.is_new)
+            .expect("AddMode 应追加临时模式")
+            .id;
+        shell.apply(Message::Nav(Some(format!("keymap-{new_id}"))), &ctx);
+        assert_eq!(
+            shell.nav.get(shell.page_index).map(|entry| &entry.kind),
+            Some(&PageKind::Keymap(new_id)),
+            "点击重命名行应能选中新追加的模式"
+        );
+
+        shell.apply(Message::RenameCancel, &ctx);
+
+        assert_eq!(shell.page_index, 0, "撤销当前页模式后应切回首页");
+        assert!(
+            shell
+                .nav
+                .iter()
+                .all(|entry| entry.kind != PageKind::Keymap(new_id)),
+            "Esc 应移除临时模式条目"
+        );
+        assert_eq!(
+            shell.nav.get(shell.page_index).map(|entry| &entry.kind),
+            Some(&PageKind::Guide),
+            "当前页应为首页而非错位条目"
         );
     }
 

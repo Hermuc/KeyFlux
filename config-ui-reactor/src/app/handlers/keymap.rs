@@ -36,7 +36,6 @@ impl Shell {
             }
             // 禁用键的判断已在状态层完成，这里再兜一道（复刻 `KeymapEditorCore.SelectKey` 的
             // 空值/禁用键 guard：键盘网格页与未来入口共用该消息）
-            Message::PaneOverlay(open) => self.pane_overlay_open = open,
             Message::NavGroupToggle(group) => {
                 self.nav_group_collapsed[group.index()] ^= true;
             }
@@ -251,6 +250,18 @@ impl Shell {
         let Some(id) = self.renaming.take() else {
             return;
         };
+        // 重命名行可被点击选中，当前页可能正是这个未提交的新模式；删项前先切回
+        // 首页，理由同 `delete_mode` 的收尾 ①（否则 `rebuild_nav` 按已消失的
+        // tag 保持时 `page_index` 会指向错位项或越界）。
+        let cancelling_current = matches!(
+            self.nav.get(self.page_index).map(|entry| entry.kind),
+            Some(PageKind::Keymap(current)) if current == id
+        );
+        if cancelling_current {
+            self.page_index = 0;
+            self.selected_hotkey = None;
+            self.cmd_text.clear();
+        }
         if let Some(config) = self.config.as_mut() {
             config.keymaps.retain(|km| km.id != id);
         }

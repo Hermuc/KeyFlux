@@ -1,14 +1,8 @@
-//! 缩写命令页的**纯逻辑**（零 UI 依赖）——本 crate 内缩写逻辑的**唯一实现**。
+//! 缩写命令页的**纯逻辑**（零 UI 依赖）——本 crate 内缩写逻辑的**唯一实现**：
+//! chips 构造、`formatSpace` 空格外显、`del `/`rn ` 命令解析、备注汇总（键文本走
+//! `formatSpace`），以及按显示字符数分组的 chip 格宽（[`grouped_chip_widths`]）。
 //!
-//! 逐项复刻 `config-ui-avalonia/ViewModels/AbbrPageViewModel.cs`（123 行）：
-//! chips 构造、`formatSpace` 空格外显、`del `/`rn ` 命令解析、备注汇总（键文本走 `formatSpace`）。
-//!
-//! 页面构成：缩写 chips（**无绿色绑定态**，选中=Sand / 其余=Ivory）+ 命令框 + 动作编辑面板 + 备注汇总。
-//!
-//! > 合并说明（2026-09-28）：`services::keymap` 中曾并存一套等价实现，已删除；
-//! > 其中两处设计优于本节初版，**予以吸收**：
-//! > 1. [`SPACE_MARK`] 用单色 `□` 而非旧版 `◻️`（走 emoji 回退会被渲染成彩色方块）；
-//! > 2. [`chip_item_width`] 按最长标签估算统一格宽，而非写死常数。
+//! 页面构成：缩写 chips（**无绿色绑定态**，选中=accent / 其余=control）+ 命令框 + 动作编辑面板 + 备注汇总。
 
 use std::collections::{HashMap, HashSet};
 
@@ -21,12 +15,18 @@ use crate::services::keymap::{self, CommentEntry};
 /// （Avalonia 侧同样踩过 emoji 回退坑，见迁移知识库）⇒ 改用单色 `□`（U+25A1）。
 pub const SPACE_MARK: char = '\u{25a1}';
 
-/// chip 格宽下限（旧 `MinWidth=53`）。
-pub const CHIP_MIN_WIDTH: f64 = 53.0;
-/// chip 格宽上限（防止单个超长缩写把整片布局拉爆）。
-pub const CHIP_MAX_WIDTH: f64 = 160.0;
-/// chip 高度（旧 44）。
-pub const CHIP_HEIGHT: f64 = 44.0;
+/// 缩写 chip 的格宽下限（DIP）。
+pub const CHIP_MIN_WIDTH: f64 = 48.0;
+/// 缩写 chip 的左右内边距（DIP）。
+pub const CHIP_PADDING_X: f64 = 12.0;
+/// 缩写 chip 的左右边框宽度（DIP）。
+pub const CHIP_BORDER_X: f64 = 1.0;
+/// 缩写 chip 的固定高度（DIP）。
+pub const CHIP_HEIGHT: f64 = 38.0;
+/// 缩写 chip 的字号（DIP）。
+pub const CHIP_TEXT_SIZE: f64 = 14.0;
+/// 固定格宽相对实测文本宽的安全余量（DIP），避免亚像素/字形边界导致折行。
+const CHIP_WIDTH_SLACK: f64 = 1.0;
 
 /// 复刻 `formatSpace`：尾部**逐个空格**显式为 [`SPACE_MARK`]（缩写键常以空格结尾，否则不可见）。
 pub fn format_space(hotkey: &str) -> String {
@@ -35,22 +35,37 @@ pub fn format_space(hotkey: &str) -> String {
     format!("{trimmed}{}", SPACE_MARK.to_string().repeat(spaces))
 }
 
-/// 单条标签的文本宽度估算（字号 17 的 Segoe UI 近似）。
-fn estimate_text_width(label: &str) -> f64 {
-    label
-        .chars()
-        .map(|character| if character.is_ascii() { 9.0 } else { 17.0 })
-        .sum()
-}
-
-/// chip 格宽估算：`VariableSizedWrapGrid` 是**统一格宽**布局，故按最长标签取宽，
-/// 结果夹在 [`CHIP_MIN_WIDTH`, `CHIP_MAX_WIDTH`]（两侧内边距共 20px）。
-pub fn chip_item_width<'a>(labels: impl IntoIterator<Item = &'a str>) -> f64 {
-    let widest = labels
-        .into_iter()
-        .map(estimate_text_width)
-        .fold(0.0, f64::max);
-    (widest + 20.0).clamp(CHIP_MIN_WIDTH, CHIP_MAX_WIDTH)
+/// 按显示字符数分组，计算每个缩写 chip 的统一格宽（DIP）。
+///
+/// 组键为 [`str::chars`] 的字符数（数字、符号与 `□` 各计 1）；组宽取组内最宽标签的
+/// `measure` 值向上取整，加上左右内边距、左右边框与 1 DIP 余量，以
+/// [`CHIP_MIN_WIDTH`] 兜底、不设上限。返回值与 `labels` 一一对应。
+pub fn grouped_chip_widths<'a, I, F>(labels: I, mut measure: F) -> Vec<f64>
+where
+    I: IntoIterator<Item = &'a str>,
+    F: FnMut(&str) -> f64,
+{
+    let labels: Vec<&str> = labels.into_iter().collect();
+    let mut widest_by_char_count: HashMap<usize, f64> = HashMap::new();
+    for label in &labels {
+        let char_count = label.chars().count();
+        let width = measure(label);
+        widest_by_char_count
+            .entry(char_count)
+            .and_modify(|widest| *widest = widest.max(width))
+            .or_insert(width);
+    }
+    labels
+        .iter()
+        .map(|label| {
+            let widest = widest_by_char_count
+                .get(&label.chars().count())
+                .copied()
+                .unwrap_or(0.0);
+            (widest.ceil() + 2.0 * CHIP_PADDING_X + 2.0 * CHIP_BORDER_X + CHIP_WIDTH_SLACK)
+                .max(CHIP_MIN_WIDTH)
+        })
+        .collect()
 }
 
 /// 缩写条目。
@@ -207,20 +222,42 @@ mod tests {
     }
 
     #[test]
-    fn chip_width_clamps_to_bounds() {
-        assert_eq!(chip_item_width(["a"]), CHIP_MIN_WIDTH, "短标签取下限");
-        assert!(
-            chip_item_width(["address"]) > CHIP_MIN_WIDTH,
-            "长于下限的标签按估算取宽"
-        );
+    fn grouped_chip_widths_are_equal_within_char_count_groups() {
+        let labels = ["cw", "qq", "302", "jsq", "edge", "中文"];
+        let widths = grouped_chip_widths(labels, |label| label.chars().count() as f64 * 8.0);
+        let base = 2.0 * CHIP_PADDING_X + 2.0 * CHIP_BORDER_X + CHIP_WIDTH_SLACK;
+
+        assert_eq!(widths[0], widths[1], "同为 2 字符 ⇒ 等宽");
+        assert_eq!(widths[0], CHIP_MIN_WIDTH, "2 字符组由下限兜底");
+        assert_eq!(widths[2], widths[3], "同为 3 字符 ⇒ 等宽");
+        assert_eq!(widths[2], 3.0 * 8.0 + base, "3 字符组按组内最宽文本撑开");
+        assert_eq!(widths[4], 4.0 * 8.0 + base, "4 字符组按组内最宽文本撑开");
+        assert_eq!(widths[5], widths[0], "中文按 2 字符分组，与 ASCII 同组等宽");
+        assert!(widths[2] > widths[0], "组间允许不同");
+        assert!(widths[4] > widths[2]);
+    }
+
+    #[test]
+    fn grouped_chip_widths_group_by_chars_not_bytes() {
+        let widths = grouped_chip_widths(["中文", "ab"], |label| label.len() as f64 * 8.0);
+        assert_eq!(widths[0], widths[1], "中文与 ab 同为 2 字符组");
+        assert!(widths[0] > CHIP_MIN_WIDTH, "组宽按组内最宽的字节测量值撑开");
+    }
+
+    #[test]
+    fn grouped_chip_widths_have_no_upper_bound_and_allow_empty() {
+        let long = "x".repeat(120);
+        let widths =
+            grouped_chip_widths([long.as_str()], |label| label.chars().count() as f64 * 8.0);
         assert_eq!(
-            chip_item_width([std::iter::repeat_n('x', 60).collect::<String>().as_str()]),
-            CHIP_MAX_WIDTH,
-            "超长标签夹到上限"
+            widths[0],
+            120.0 * 8.0 + 2.0 * CHIP_PADDING_X + 2.0 * CHIP_BORDER_X + CHIP_WIDTH_SLACK,
+            "不设上限"
         );
-        assert_eq!(chip_item_width(std::iter::empty::<&str>()), CHIP_MIN_WIDTH);
-        // CJK 比 ASCII 宽：同样 2 字符，CJK 更宽
-        assert!(chip_item_width(["中文"]) > chip_item_width(["ab"]));
+        assert!(
+            grouped_chip_widths(std::iter::empty::<&str>(), |_| 0.0).is_empty(),
+            "空输入返回空"
+        );
     }
 
     #[test]

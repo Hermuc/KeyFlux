@@ -1,6 +1,6 @@
 # kf-core —— KeyFlux Rust 重构的纯逻辑层。
 #
-# 设计约束（见 D:\Repos\KeyFlux-source-refactor-plan.md §4.4）：
+# 设计约束（kf-core 分层原则）：
 #   1. **零 Win32 依赖的模块必须能在任何平台单测**（expr / hotkey_state / config）
 #   2. Win32 相关（Currently: Known Folder 解析）隔离在 `#[cfg(windows)]` 后，
 #      非 Windows 平台自动降级，保证 CI 可在 Linux 上跑纯逻辑测试

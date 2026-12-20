@@ -13,6 +13,24 @@ use crate::pages::keymap::{board_frame, comments_column};
 use crate::theme;
 use crate::widgets;
 
+/// 缩写 chip 标签的实测宽度（MiSans 14px SEMIBOLD，与选中态的最粗字重一致）。
+fn abbr_label_width(window: &Window, label: &str) -> f64 {
+    let label_font = Font {
+        weight: FontWeight::SEMIBOLD,
+        ..font("MiSans")
+    };
+    let runs = [TextRun {
+        len: label.len(),
+        font: label_font,
+        ..Default::default()
+    }];
+    window
+        .text_system()
+        .layout_line(label, px(abbr::CHIP_TEXT_SIZE as f32), &runs, None)
+        .width
+        .as_f32() as f64
+}
+
 impl SettingsWindow {
     #[allow(clippy::too_many_lines)]
     pub fn page_abbr(
@@ -37,6 +55,12 @@ impl SettingsWindow {
         let entries = abbr::build_comment_entries(keymap, config);
         let display_name = keymap::display_name(keymap);
         let parent_info = keymap::parent_info(keymap, config);
+        let chip_widths = {
+            let window = &*window;
+            abbr::grouped_chip_widths(chips.iter().map(|chip| chip.label.as_str()), |label| {
+                abbr_label_width(window, label)
+            })
+        };
 
         let header = div()
             .w_full()
@@ -62,11 +86,16 @@ impl SettingsWindow {
                 .w_full();
             for (index, chip) in chips.iter().enumerate() {
                 let hotkey = chip.hotkey.clone();
+                let chip_width = chip_widths
+                    .get(index)
+                    .copied()
+                    .unwrap_or(abbr::CHIP_MIN_WIDTH);
                 let mut chip_el = div()
                     .id(("abbr-chip", id as usize * 10000 + index))
-                    .h(px(38.0))
-                    .min_w(px(48.0))
-                    .px(px(12.0))
+                    .w(px(chip_width as f32))
+                    .h(px(abbr::CHIP_HEIGHT as f32))
+                    .px(px(abbr::CHIP_PADDING_X as f32))
+                    .whitespace_nowrap()
                     .flex()
                     .flex_shrink_0()
                     .items_center()
@@ -74,7 +103,7 @@ impl SettingsWindow {
                     .rounded(px(8.0))
                     .border_1()
                     .border_b_2()
-                    .text_size(px(14.0))
+                    .text_size(px(abbr::CHIP_TEXT_SIZE as f32))
                     .font_weight(if chip.selected {
                         FontWeight::SEMIBOLD
                     } else {

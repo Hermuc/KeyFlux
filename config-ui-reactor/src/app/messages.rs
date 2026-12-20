@@ -32,18 +32,6 @@ impl PageKind {
             Self::Abbr(_) | Self::Keymap(_) => String::new(),
         }
     }
-
-    /// 导航图标（Segoe Fluent Icons 字形；折叠窄轨仅显示图标，展开浮层图标+文字）。
-    pub fn glyph(self) -> &'static str {
-        match self {
-            Self::Guide => "\u{E8E9}",          // Read（使用指南）
-            Self::SelectedAction => "\u{E73E}", // CheckMark（选中动作）
-            Self::Plugins => "\u{E8C8}",        // Puzzle（插件）
-            Self::Settings => "\u{E713}",       // Setting（选项）
-            Self::Abbr(_) => "\u{E8C1}",        // Link（缩写）
-            Self::Keymap(_) => "\u{E765}",      // Keyboard（按键矩阵）
-        }
-    }
 }
 
 /// 导航分组（`Some` ⇒ 该项在侧栏收进对应分组的**可展开父项**）。
@@ -182,19 +170,6 @@ pub struct NavEntry {
     pub enabled: bool,
 }
 
-impl NavEntry {
-    /// 侧栏条目图标：鼠标模式组用 Mouse（`E962`），其余沿用页面种类字形。
-    ///
-    /// 子项 `kind` 仍是 `Keymap(id)`，只有分组信息能区分键盘/鼠标模式；
-    /// `PageKind::glyph` 的契约测试不受影响。
-    pub fn glyph(&self) -> &'static str {
-        match self.group {
-            Some(NavGroup::MouseModes) => "\u{E962}", // Mouse（鼠标模式）
-            _ => self.kind.glyph(),
-        }
-    }
-}
-
 /// 导航构建（复刻 `MainViewModel.BuildNav`）：
 /// 使用指南 + 选中动作 + 插件 + `id != 1` 的 keymap：
 /// **「键盘模式」/「鼠标模式」组成员无论启用与否都进导航**（禁用只在侧栏灰显，不消失），其余方案仍只收启用的。
@@ -286,13 +261,9 @@ pub enum Message {
     RenameFocus,
     /// 点选键格 / 缩写条目（禁用键已在状态层拦住）。
     SelectKey(String),
-    /// 键位/缩写页右侧备注汇总折叠 ⇄ 展开（布局优先保证键盘网格完整显示）。
-    /// 导航窗格浮层展开态回写（LeftCompact 模式下汉堡切换；驱动页脚窄轨/完整切换）。
-    PaneOverlay(bool),
     /// 侧栏导航分组折叠 ⇄ 展开（`KeyboardModes` / `MouseModes`，下标见 [`NavGroup::index`]）。
     ///
-    /// 纯 UI 状态：不改 `config`、不入撤销栈与保存队列；折叠仅在侧栏展开态生效，
-    /// 窄轨（64px）仍显示全部子项。
+    /// 纯 UI 状态：不改 `config`、不入撤销栈与保存队列；折叠后隐藏该组成员。
     NavGroupToggle(NavGroup),
     /// 选项页「界面主题」偏好：立即生效并随保存配置持久化到 `ui-prefs.json`。
     ThemePreferenceChanged(crate::services::ui_prefs::ThemePreference),
@@ -665,48 +636,6 @@ pub enum ActionField {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// 批 W（2026-10-08）：静态页的字形映射是导航折叠窄轨的契约 —— 字形改错会静默
-    /// 渲染成方框（字体缺字形），/Validate 与现有 UI 测试都看不见，故逐值锁定。
-    #[test]
-    fn page_kind_glyphs_are_the_nav_contract() {
-        use PageKind::*;
-        assert_eq!(Guide.glyph(), "\u{E8E9}"); // Read（使用指南）
-        assert_eq!(SelectedAction.glyph(), "\u{E73E}"); // CheckMark（选中动作）
-        assert_eq!(Plugins.glyph(), "\u{E8C8}"); // Puzzle（插件）
-        assert_eq!(Settings.glyph(), "\u{E713}"); // Setting（选项）
-        assert_eq!(Abbr(2).glyph(), "\u{E8C1}"); // Link（缩写）
-        assert_eq!(Keymap(5).glyph(), "\u{E765}"); // Keyboard（按键矩阵）
-    }
-
-    /// 鼠标模式组成员用 Mouse 字形（E962），键盘模式组与其它页仍用页面种类字形。
-    #[test]
-    fn nav_entry_glyph_uses_mouse_icon_for_mouse_modes() {
-        let mouse = NavEntry {
-            tag: "keymap-16".to_string(),
-            label: "鼠标右键".to_string(),
-            kind: PageKind::Keymap(16),
-            group: Some(NavGroup::MouseModes),
-            enabled: true,
-        };
-        let keyboard = NavEntry {
-            tag: "keymap-5".to_string(),
-            label: "CapsLock 模式".to_string(),
-            kind: PageKind::Keymap(5),
-            group: Some(NavGroup::KeyboardModes),
-            enabled: true,
-        };
-        let plain = NavEntry {
-            tag: "keymap-9".to_string(),
-            label: "其它".to_string(),
-            kind: PageKind::Keymap(9),
-            group: None,
-            enabled: true,
-        };
-        assert_eq!(mouse.glyph(), "\u{E962}"); // Mouse
-        assert_eq!(keyboard.glyph(), "\u{E765}"); // Keyboard
-        assert_eq!(plain.glyph(), "\u{E765}");
-    }
 
     /// 标题契约：静态页走 i18n（非空）；键位/缩写页标题为空（标题由页内热键名提供）。
     /// 隐性验证：i18n 词表在测试环境下可加载（CWD = crate 根）。
