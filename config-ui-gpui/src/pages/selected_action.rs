@@ -357,11 +357,7 @@ impl SettingsWindow {
                     Message::SaExtsAddSubmit(group_index, text)
                 })),
             );
-            token_row = token_row.child(
-                div()
-                    .w(px(150.0))
-                    .child(Input::new(&state).small().w_full()),
-            );
+            token_row = token_row.child(div().w(px(150.0)).child(Input::new(&state).w_full()));
             token_row = token_row.child(
                 widgets::icon_button(
                     gpui_kit::SharedString::from(format!("sa-ext-cancel-{group_index}")),
@@ -470,7 +466,7 @@ impl SettingsWindow {
                             .child(
                                 div().flex_1().min_w(px(0.0)).child(
                                     Select::new(&behavior_state)
-                                        .small()
+                                        .large()
                                         .w_full()
                                         .placeholder("切换行为…"),
                                 ),
@@ -564,7 +560,7 @@ impl SettingsWindow {
                             .flex_col()
                             .gap(px(4.0))
                             .child(widgets::caption(i18n::t("1012")))
-                            .child(Input::new(&value_state).small().w_full()),
+                            .child(Input::new(&value_state).large().w_full()),
                     );
                 }
                 let wd_key = format!("sa.entry.{match_type}.{index}.wd");
@@ -586,7 +582,7 @@ impl SettingsWindow {
                         .flex_col()
                         .gap(px(4.0))
                         .child(widgets::caption("工作目录"))
-                        .child(Input::new(&wd_state).small().w_full()),
+                        .child(Input::new(&wd_state).large().w_full()),
                 );
                 root = root.child(row);
             }
@@ -646,7 +642,7 @@ impl SettingsWindow {
             .child(
                 div().flex_1().min_w(px(0.0)).child(
                     Select::new(&add_select)
-                        .small()
+                        .large()
                         .w_full()
                         .placeholder("选择行为…"),
                 ),
@@ -658,6 +654,7 @@ impl SettingsWindow {
                     i18n::t("1106"),
                 )
                 .icon(IconName::Plus)
+                .h_11()
                 .when(!can_add, |button| {
                     button
                         .bg(theme::chip())

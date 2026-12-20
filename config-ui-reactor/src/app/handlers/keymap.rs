@@ -40,7 +40,6 @@ impl Shell {
             Message::NavGroupToggle(group) => {
                 self.nav_group_collapsed[group.index()] ^= true;
             }
-            Message::AcrylicToggle(value) => self.acrylic_toggle(value),
             Message::ThemePreferenceChanged(mode) => self.set_theme_preference(mode),
             Message::SchemeHotkeyCaptureStart(id) => self.scheme_hotkey_capture_start(id, context),
             Message::SchemeHotkeyCaptured(id, chord) => self.scheme_hotkey_captured(id, chord),
@@ -259,18 +258,6 @@ impl Shell {
         self.rebuild_nav();
     }
 
-    fn acrylic_toggle(&mut self, value: bool) {
-        // 视觉即时生效（玻璃策略随渲染派生）；持久化入队 —— 只有
-        // 「保存配置」成功后才写 `data/ui-prefs.json`（保存策略统一咽喉）。
-        self.acrylic = value;
-        self.pending.push(save_pipeline::PendingChange::UiPrefs(
-            crate::services::ui_prefs::UiPrefs {
-                acrylic: value,
-                theme_mode: self.theme_preference,
-            },
-        ));
-    }
-
     fn set_theme_preference(&mut self, mode: crate::services::ui_prefs::ThemePreference) {
         // 视觉即时生效（theme::sync 按偏好解析）；持久化入队，随「保存配置」统一落盘。
         if self.theme_preference == mode {
@@ -278,10 +265,7 @@ impl Shell {
         }
         self.theme_preference = mode;
         self.pending.push(save_pipeline::PendingChange::UiPrefs(
-            crate::services::ui_prefs::UiPrefs {
-                acrylic: self.acrylic,
-                theme_mode: mode,
-            },
+            crate::services::ui_prefs::UiPrefs { theme_mode: mode },
         ));
     }
 
@@ -384,7 +368,6 @@ impl Shell {
         ui_prefs: crate::services::ui_prefs::UiPrefs,
         context: &ComponentContext<Self>,
     ) {
-        self.acrylic = ui_prefs.acrylic;
         self.theme_preference = ui_prefs.theme_mode;
         self.nav = build_nav(&config.keymaps);
         self.saved_enable = config.keymaps.iter().map(|km| (km.id, km.enable)).collect();

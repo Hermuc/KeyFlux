@@ -181,7 +181,7 @@ impl SettingsWindow {
             .child(
                 div().flex_1().min_w(px(150.0)).max_w(px(240.0)).child(
                     Select::new(&group_state)
-                        .small()
+                        .large()
                         .w_full()
                         .icon(IconName::FolderOpen)
                         .placeholder("窗口分组")
@@ -191,7 +191,7 @@ impl SettingsWindow {
             .child(
                 div().flex_1().min_w(px(150.0)).max_w(px(280.0)).child(
                     Select::new(&type_state)
-                        .small()
+                        .large()
                         .w_full()
                         .icon(IconName::Zap)
                         .placeholder("动作类型")
@@ -248,7 +248,9 @@ impl SettingsWindow {
         let pick_button = Button::new(("ae.pick", 0usize))
             .icon(IconName::Crosshair)
             .secondary()
-            .small()
+            .large()
+            .h_11()
+            .w_11()
             .tooltip(i18n::t("1080"))
             .disabled(picking)
             .on_click(cx.listener(|this, _, _, cx| this.dispatch(Message::PickWindow, cx)));
@@ -262,7 +264,7 @@ impl SettingsWindow {
                 div()
                     .flex_1()
                     .min_w(px(0.0))
-                    .child(Input::new(&win_title_state).small().w_full()),
+                    .child(Input::new(&win_title_state).large().w_full()),
             )
             .child(div().flex_shrink_0().child(pick_button));
 
@@ -309,19 +311,19 @@ impl SettingsWindow {
             .child(widgets::caption(i18n::t("301hint")))
             .child(field(
                 i18n::t("302"),
-                Input::new(&target_state).small().w_full(),
+                Input::new(&target_state).large().w_full(),
             ))
             .child(field(
                 i18n::t("303"),
-                Input::new(&args_state).small().w_full(),
+                Input::new(&args_state).large().w_full(),
             ))
             .child(field(
                 i18n::t("304"),
-                Input::new(&working_dir_state).small().w_full(),
+                Input::new(&working_dir_state).large().w_full(),
             ))
             .child(field(
                 i18n::t("305"),
-                Input::new(&comment_state).small().w_full(),
+                Input::new(&comment_state).large().w_full(),
             ))
             .child(
                 div()
@@ -517,11 +519,11 @@ impl SettingsWindow {
             .w_full()
             .child(field(
                 i18n::t("401"),
-                Input::new(&value_state).small().w_full(),
+                Input::new(&value_state).large().w_full(),
             ))
             .child(
                 Select::new(&pick_state)
-                    .small()
+                    .large()
                     .w_full()
                     .icon(IconName::Keyboard)
                     .placeholder("选择目标按键")
@@ -532,7 +534,7 @@ impl SettingsWindow {
         }
         body = body.child(field(
             i18n::t("305"),
-            Input::new(&comment_state).small().w_full(),
+            Input::new(&comment_state).large().w_full(),
         ));
         body.into_any_element()
     }
@@ -571,7 +573,7 @@ impl SettingsWindow {
             ))
             .child(field(
                 i18n::t("305"),
-                Input::new(&comment_state).small().w_full(),
+                Input::new(&comment_state).large().w_full(),
             ))
             .into_any_element()
     }
@@ -626,14 +628,14 @@ impl SettingsWindow {
             ))
             .child(
                 Select::new(&example_state)
-                    .small()
+                    .large()
                     .w_full()
                     .icon(IconName::Sparkles)
                     .placeholder("插入示例函数"),
             )
             .child(field(
                 i18n::t("305"),
-                Input::new(&comment_state).small().w_full(),
+                Input::new(&comment_state).large().w_full(),
             ))
             .child(
                 div()

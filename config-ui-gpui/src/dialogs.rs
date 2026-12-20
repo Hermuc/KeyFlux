@@ -4,9 +4,9 @@ use config_ui_reactor::app::Message;
 use config_ui_reactor::services::selected_action::{self as sa, MATCH_FILE_EXT, MATCH_TEXT_TYPE};
 use config_ui_reactor::services::{behaviors_edit, i18n, market, match_types_edit};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Disableable as _;
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::select::Select;
-use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -237,7 +237,6 @@ impl SettingsWindow {
                 .child(widgets::caption(i18n::t("1032")))
                 .child(
                     Select::new(&type_state)
-                        .small()
                         .w_full()
                         .placeholder("选择要添加的映射类型…"),
                 ),
@@ -345,7 +344,6 @@ impl SettingsWindow {
                 .child(
                     div().flex_1().child(
                         Select::new(&type_state)
-                            .small()
                             .w_full()
                             .placeholder("选择要编辑的匹配类型…"),
                     ),
@@ -379,7 +377,7 @@ impl SettingsWindow {
                     .flex_col()
                     .gap(px(4.0))
                     .child(widgets::caption(i18n::t("2523")))
-                    .child(Input::new(&label_state).small().w_full()),
+                    .child(Input::new(&label_state).w_full()),
             )
             .child(
                 div()
@@ -387,7 +385,7 @@ impl SettingsWindow {
                     .flex_col()
                     .gap(px(4.0))
                     .child(widgets::caption(i18n::t("2567")))
-                    .child(Input::new(&label_en_state).small().w_full()),
+                    .child(Input::new(&label_en_state).w_full()),
             );
 
         if draft.index == match_types_edit::NEW_INDEX {
@@ -413,7 +411,6 @@ impl SettingsWindow {
                     .child(
                         div().w(px(220.0)).child(
                             Select::new(&kind_state)
-                                .small()
                                 .w_full()
                                 .placeholder("选择匹配方式"),
                         ),
@@ -447,7 +444,7 @@ impl SettingsWindow {
                         .flex_col()
                         .gap(px(4.0))
                         .child(widgets::caption(i18n::t("2528")))
-                        .child(Input::new(&exts_state).small().w_full()),
+                        .child(Input::new(&exts_state).w_full()),
                 )
                 .child(widgets::hint_bar(i18n::t("2561")));
         } else {
@@ -489,13 +486,9 @@ impl SettingsWindow {
                         .child(
                             div()
                                 .w(px(120.0))
-                                .child(Select::new(&op_state).small().w_full().placeholder("规则")),
+                                .child(Select::new(&op_state).w_full().placeholder("规则")),
                         )
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(Input::new(&value_state).small().w_full()),
-                        )
+                        .child(div().flex_1().child(Input::new(&value_state).w_full()))
                         .child(
                             widgets::icon_button(("mt-rule-del", rule), IconName::X, "删除规则")
                                 .disabled(draft.rules.len() <= 1)
@@ -532,11 +525,7 @@ impl SettingsWindow {
                         .flex_row()
                         .items_center()
                         .gap(px(8.0))
-                        .child(
-                            div()
-                                .flex_1()
-                                .child(Input::new(&test_state).small().w_full()),
-                        )
+                        .child(div().flex_1().child(Input::new(&test_state).w_full()))
                         .child(
                             widgets::secondary_button("mt-test-run", i18n::t("2560")).on_click(
                                 cx.listener(|this, _, _, cx| this.dispatch(Message::MtTestRun, cx)),
@@ -621,12 +610,9 @@ impl SettingsWindow {
                 .items_center()
                 .gap(px(8.0))
                 .child(
-                    div().flex_1().child(
-                        Select::new(&pack_state)
-                            .small()
-                            .w_full()
-                            .placeholder("选择行为包…"),
-                    ),
+                    div()
+                        .flex_1()
+                        .child(Select::new(&pack_state).w_full().placeholder("选择行为包…")),
                 )
                 .child(
                     widgets::secondary_button("bh-new", i18n::t("405"))
@@ -660,9 +646,9 @@ impl SettingsWindow {
                 Message::BhDescription,
             );
             body = body
-                .child(Input::new(&id_state).small().w_full())
-                .child(Input::new(&name_state).small().w_full())
-                .child(Input::new(&desc_state).small().w_full());
+                .child(Input::new(&id_state).w_full())
+                .child(Input::new(&name_state).w_full())
+                .child(Input::new(&desc_state).w_full());
 
             let kind_labels = vec![i18n::t("1032"), i18n::t("1031")];
             for (row, applies) in draft.applies.iter().enumerate() {
@@ -694,18 +680,11 @@ impl SettingsWindow {
                         .items_center()
                         .gap(px(8.0))
                         .child(
-                            div().w(px(130.0)).child(
-                                Select::new(&kind_state)
-                                    .small()
-                                    .w_full()
-                                    .placeholder("前提类型"),
-                            ),
-                        )
-                        .child(
                             div()
-                                .flex_1()
-                                .child(Input::new(&value_state).small().w_full()),
+                                .w(px(130.0))
+                                .child(Select::new(&kind_state).w_full().placeholder("前提类型")),
                         )
+                        .child(div().flex_1().child(Input::new(&value_state).w_full()))
                         .child(
                             widgets::checkbox(
                                 ("bh-applies-default", row),
@@ -773,7 +752,6 @@ impl SettingsWindow {
                         .child(widgets::caption(i18n::t("1011")))
                         .child(
                             Select::new(&base_state)
-                                .small()
                                 .w_full()
                                 .placeholder("选择基础动作…"),
                         ),
@@ -784,7 +762,7 @@ impl SettingsWindow {
                         .flex_col()
                         .gap(px(4.0))
                         .child(widgets::caption(i18n::t("2532")))
-                        .child(Input::new(&template_state).small().w_full()),
+                        .child(Input::new(&template_state).w_full()),
                 )
                 .child(
                     div()
@@ -792,7 +770,7 @@ impl SettingsWindow {
                         .flex_col()
                         .gap(px(4.0))
                         .child(widgets::caption(i18n::t("2533")))
-                        .child(Input::new(&wd_state).small().w_full()),
+                        .child(Input::new(&wd_state).w_full()),
                 );
             if !is_new {
                 body = body.child(

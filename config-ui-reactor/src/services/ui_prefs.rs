@@ -1,13 +1,15 @@
 //! 面板**私有** UI 偏好（与共享 `config.json` 解耦）。
 //!
 //! 为什么不进 `options`：`options` 是 Go/Rust **逐字节契约**（字段序 + 无 omitempty，
-//! 受 `tools/parity` 与 `tools/api-parity` 基线守护）。而「窗口背景材质」「界面主题」
+//! 受 `tools/parity` 与 `tools/api-parity` 基线守护）。而「界面主题」
 //! 纯属设置面板自身的观感偏好，Go 侧既不读也不写 —— 塞进契约会为一个 UI 开关牵动双向对账基线。
 //!
 //! 落点：`<deploy>/data/ui-prefs.json`（随便携部署树移动；**不是** 配置第二真源，
 //! 不承载任何引擎/生成器语义）。
 //!
 //! 容错口径：文件缺失 / 非 UTF-8 / JSON 损坏 / 未知字段 ⇒ 回落默认值（不 panic、不报错）。
+//! 兼容口径：旧 `ui-prefs.json` 里遗留的 `acrylic` 键会被 serde 忽略（兼容旧文件），
+//! 保存时不再写出。
 //! 写入口径：先写同目录临时文件再 rename（与 `plugins/store.go` 的原子写同思路）。
 
 use std::path::{Path, PathBuf};
@@ -27,14 +29,10 @@ pub enum ThemePreference {
     Dark,
 }
 
-/// 面板 UI 偏好（窗口背景材质 + 界面主题）。
+/// 面板 UI 偏好（界面主题）。
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UiPrefs {
-    /// `true` = 毛玻璃（Acrylic 背板 + 表面稀释，GPUI 侧应用见 `config-ui-gpui/src/app.rs` 的 `acrylic` 分支）；
-    /// `false` = 系统 Mica + 不透明表面（默认，与改动前一致）。字段名沿用首版
-    /// 落盘键 `acrylic`（持久化兼容）。
-    pub acrylic: bool,
     /// 界面主题偏好；旧文件缺字段 ⇒ `System`（保持自动跟随系统）。
     #[serde(rename = "themeMode")]
     pub theme_mode: ThemePreference,
@@ -92,19 +90,15 @@ mod tests {
     }
 
     #[test]
-    fn round_trip_persists_acrylic() {
+    fn round_trip_persists_theme_and_leaves_no_temp_file() {
         let root = TempRoot::new("roundtrip");
-        assert_eq!(load(&root.0), UiPrefs::default(), "缺失文件 ⇒ 默认 false");
+        assert_eq!(load(&root.0), UiPrefs::default(), "缺失文件 ⇒ 默认 System");
 
-        save(
-            &root.0,
-            UiPrefs {
-                acrylic: true,
-                ..UiPrefs::default()
-            },
-        )
-        .unwrap();
-        assert!(load(&root.0).acrylic);
+        let prefs = UiPrefs {
+            theme_mode: ThemePreference::Dark,
+        };
+        save(&root.0, prefs).unwrap();
+        assert_eq!(load(&root.0), prefs);
         assert!(prefs_path(&root.0).is_file());
         assert!(
             !root.0.join("data").join("ui-prefs.json.tmp").exists(),
@@ -114,12 +108,11 @@ mod tests {
         save(
             &root.0,
             UiPrefs {
-                acrylic: false,
-                ..UiPrefs::default()
+                theme_mode: ThemePreference::Light,
             },
         )
         .unwrap();
-        assert!(!load(&root.0).acrylic);
+        assert_eq!(load(&root.0).theme_mode, ThemePreference::Light);
     }
 
     #[test]
@@ -131,8 +124,12 @@ mod tests {
         assert_eq!(load(&root.0), UiPrefs::default());
 
         // 未知字段可容忍（向前兼容：未来新增键不回退旧版本读取）。
-        std::fs::write(&path, br#"{"acrylic": true, "futureKey": 42}"#).unwrap();
-        assert!(load(&root.0).acrylic);
+        std::fs::write(&path, br#"{"themeMode": "dark", "futureKey": 42}"#).unwrap();
+        assert_eq!(load(&root.0).theme_mode, ThemePreference::Dark);
+
+        // 旧文件遗留的 acrylic 键被忽略（向后兼容），themeMode 照常读取。
+        std::fs::write(&path, br#"{"acrylic": true, "themeMode": "light"}"#).unwrap();
+        assert_eq!(load(&root.0).theme_mode, ThemePreference::Light);
 
         // 空对象 ⇒ 全默认。
         std::fs::write(&path, b"{}").unwrap();
@@ -146,34 +143,38 @@ mod tests {
         save(
             &bare,
             UiPrefs {
-                acrylic: true,
-                ..UiPrefs::default()
+                theme_mode: ThemePreference::Dark,
             },
         )
         .unwrap();
-        assert!(load(&bare).acrylic, "父目录不存在时应自动创建");
+        assert_eq!(
+            load(&bare).theme_mode,
+            ThemePreference::Dark,
+            "父目录不存在时应自动创建"
+        );
     }
 
     #[test]
     fn theme_mode_round_trip_and_legacy_default() {
         let root = TempRoot::new("theme");
-        let prefs = UiPrefs {
-            acrylic: true,
-            theme_mode: ThemePreference::Dark,
-        };
-        save(&root.0, prefs).unwrap();
+        save(
+            &root.0,
+            UiPrefs {
+                theme_mode: ThemePreference::Dark,
+            },
+        )
+        .unwrap();
         let raw = std::fs::read_to_string(prefs_path(&root.0)).unwrap();
         assert!(
             raw.contains("\"themeMode\": \"dark\""),
             "主题字段按 themeMode 落盘"
         );
-        assert_eq!(load(&root.0), prefs);
+        assert!(!raw.contains("\"acrylic\""), "保存时不再写出 acrylic");
+        assert_eq!(load(&root.0).theme_mode, ThemePreference::Dark);
 
-        // 旧版本文件（无 themeMode）⇒ 默认 System，不影响 acrylic。
+        // 旧版本文件（仅遗留 acrylic 键、无 themeMode）⇒ 默认 System。
         std::fs::write(prefs_path(&root.0), br#"{"acrylic": true}"#).unwrap();
-        let legacy = load(&root.0);
-        assert!(legacy.acrylic);
-        assert_eq!(legacy.theme_mode, ThemePreference::System);
+        assert_eq!(load(&root.0).theme_mode, ThemePreference::System);
 
         // 三态往返。
         for mode in [
@@ -181,14 +182,7 @@ mod tests {
             ThemePreference::Dark,
             ThemePreference::System,
         ] {
-            save(
-                &root.0,
-                UiPrefs {
-                    acrylic: false,
-                    theme_mode: mode,
-                },
-            )
-            .unwrap();
+            save(&root.0, UiPrefs { theme_mode: mode }).unwrap();
             assert_eq!(load(&root.0).theme_mode, mode);
         }
     }

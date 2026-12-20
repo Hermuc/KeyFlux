@@ -158,7 +158,7 @@ impl SettingsWindow {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .child(Input::new(&input_state).small().w_full()),
+                            .child(Input::new(&input_state).large().w_full()),
                     ),
             )
             .child(widgets::caption(i18n::t("406")));

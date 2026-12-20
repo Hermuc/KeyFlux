@@ -2,7 +2,7 @@
 //! 键盘布局 / 触发延时 / 命令框皮肤）。
 //!
 //! 复用共享控制器的消息与字段绑定：`Message::SettingsSection` / `StartupToggle` /
-//! `AcrylicToggle` / `ThemePreferenceChanged` / `OpenEngineLog` / `Opt(OptEdit::*)`，
+//! `ThemePreferenceChanged` / `OpenEngineLog` / `Opt(OptEdit::*)`，
 //! 一次只展开一个分区。
 
 use config_ui_reactor::app::{Message, OptEdit};
@@ -182,7 +182,7 @@ impl SettingsWindow {
         card.into_any_element()
     }
 
-    /// 统一宽度的文本输入框（经 UiState 缓存，受控值随 config 同步）。
+    /// 统一宽度的文本输入框（Large 档 ≈36px 高 / 13px 字，与按钮同高；经 UiState 缓存，受控值随 config 同步）。
     #[allow(clippy::too_many_arguments)]
     fn settings_input(
         &mut self,
@@ -198,22 +198,18 @@ impl SettingsWindow {
         let state = self
             .ui
             .input(&key, value, placeholder, window, cx, on_change);
-        Input::new(&state).small().w(px(width)).into_any_element()
+        Input::new(&state).large().w(px(width)).into_any_element()
     }
 
-    /// 505 其他设置：开机自启 / 隐藏矩阵 / 界面主题 / 毛玻璃 / 引擎日志。
+    /// 505 其他设置：开机自启 / 隐藏矩阵 / 界面主题 / 引擎日志。
     fn settings_section_other(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (startup, hide_matrix, acrylic) = match self.shell.config.as_ref() {
-            Some(config) => (
-                config.options.startup,
-                config.options.hide_matrix,
-                self.shell.acrylic,
-            ),
-            None => (false, false, self.shell.acrylic),
+        let (startup, hide_matrix) = match self.shell.config.as_ref() {
+            Some(config) => (config.options.startup, config.options.hide_matrix),
+            None => (false, false),
         };
 
         let startup_control = widgets::toggle("settings-startup", startup).on_change(cx.listener(
@@ -229,12 +225,6 @@ impl SettingsWindow {
             }));
         let hide_matrix_row = widgets::setting_row(i18n::t("902"), None, hide_matrix_control);
 
-        let acrylic_control = widgets::toggle("settings-acrylic", acrylic).on_change(cx.listener(
-            |this, checked: &bool, _, cx| {
-                this.dispatch(Message::AcrylicToggle(*checked), cx);
-            },
-        ));
-        let acrylic_row = widgets::setting_row(i18n::t("2593"), None, acrylic_control);
         let theme_row = self.theme_preference_row(window, cx);
 
         // 引擎可观测性入口：路径是产物字面量（非文案），不占 i18n 键。
@@ -248,13 +238,7 @@ impl SettingsWindow {
                 })),
         );
 
-        settings_rows(vec![
-            startup_row,
-            hide_matrix_row,
-            theme_row,
-            acrylic_row,
-            log_row,
-        ])
+        settings_rows(vec![startup_row, hide_matrix_row, theme_row, log_row])
     }
 
     /// 选项页「界面主题」行：浅色 / 深色 / 跟随系统（选中即预览，保存配置后落盘）。
@@ -282,7 +266,7 @@ impl SettingsWindow {
             i18n::t("2637"),
             None,
             Select::new(&theme_state)
-                .small()
+                .large()
                 .w(px(160.0))
                 .placeholder("选择主题"),
         )
@@ -364,12 +348,12 @@ impl SettingsWindow {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .child(Input::new(&name_state).small().w_full()),
+                            .child(Input::new(&name_state).large().w_full()),
                     )
                     .child(
                         div().w(px(120.0)).child(
                             Select::new(&condition_state)
-                                .small()
+                                .large()
                                 .w_full()
                                 .placeholder("选择条件"),
                         ),
@@ -378,7 +362,7 @@ impl SettingsWindow {
                         div()
                             .flex_1()
                             .min_w(px(0.0))
-                            .child(Input::new(&value_state).small().w_full()),
+                            .child(Input::new(&value_state).large().w_full()),
                     )
                     .child(
                         widgets::icon_button(
@@ -395,6 +379,8 @@ impl SettingsWindow {
 
         let add_button = widgets::secondary_button("settings-group-add", i18n::t("609"))
             .icon(IconName::Plus)
+            .h_11()
+            .w(px(170.0))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.dispatch(Message::Opt(OptEdit::GroupAdd), cx);
             }));
@@ -470,6 +456,7 @@ impl SettingsWindow {
                 SharedString::from(format!("settings-hotkey-function-{row}")),
                 function_label,
             )
+            .h_11()
             .w(px(220.0))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.dispatch(Message::CustomHotkeyEdit(row), cx);
@@ -494,7 +481,7 @@ impl SettingsWindow {
                     .child(
                         div()
                             .w(px(170.0))
-                            .child(Input::new(&state).small().w_full()),
+                            .child(Input::new(&state).large().w_full()),
                     )
                     .child(function_button)
                     .child(delete_button),
@@ -503,6 +490,8 @@ impl SettingsWindow {
 
         let add_button = widgets::secondary_button("settings-hotkey-add", i18n::t("1118"))
             .icon(IconName::Plus)
+            .h_11()
+            .w(px(170.0))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.dispatch(Message::Opt(OptEdit::CustomHotkeyAdd), cx);
             }));
@@ -831,7 +820,7 @@ impl SettingsWindow {
                 i18n::t("915"),
                 None,
                 Select::new(&scheme_state)
-                    .small()
+                    .large()
                     .w(px(220.0))
                     .placeholder("选择方案"),
             ),

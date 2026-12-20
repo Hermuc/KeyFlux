@@ -2,7 +2,7 @@
 //!
 //! 界面主题支持「浅色 / 深色 / 跟随系统」三态偏好（持久化于 `data/ui-prefs.json`）；
 //! 强调色固定为 VXE 蓝（浅 `#2f80e4` / 深 `#4f97ee`）。
-//! 表面一律使用半透明实体色（无渐变），由窗口级 Mica/Acrylic 背景提供玻璃质感；
+//! 表面一律使用半透明实体色（无渐变），由窗口级 Mica 背景提供玻璃质感；
 //! 组件层 GPUI Kit 语义令牌和自绘元素共用同一套 [`Palette`]，页面内不再写死颜色。
 
 use std::sync::LazyLock;
@@ -370,6 +370,32 @@ pub fn switch_shadow(checked: bool, hovered: bool) -> Vec<BoxShadow> {
     shadows
 }
 
+/// X 字形荧光光斑：沿 X 两条笔画分布的 3px 小点各挂这组阴影，叠加成贴字形的辉光
+/// （不用 26×26 圆角方块底板/方块阴影）。结构与开启态开关悬停的三层光晕一致
+/// （blur 9/18/30、spread 1/2/3），按 125% 实机像素校准到与蓝色开关悬停同强度：
+/// 单点 alpha 取 dark `danger_hover` 0.44 + `danger` 0.32/0.24、
+/// light 0.34 + `danger` 0.23/0.17（9 点沿笔画重叠叠出亮度）。
+pub fn danger_x_glow_dot() -> Vec<BoxShadow> {
+    let dark = is_dark();
+    let p = palette();
+    let glow = |color: Hsla, blur: f32, spread: f32| BoxShadow {
+        color,
+        offset: point(px(0.0), px(0.0)),
+        blur_radius: px(blur),
+        spread_radius: px(spread),
+        inset: false,
+    };
+    vec![
+        glow(
+            p.danger_hover.opacity(if dark { 0.44 } else { 0.34 }),
+            9.0,
+            1.0,
+        ),
+        glow(p.danger.opacity(if dark { 0.32 } else { 0.23 }), 18.0, 2.0),
+        glow(p.danger.opacity(if dark { 0.24 } else { 0.17 }), 30.0, 3.0),
+    ]
+}
+
 /// 开关描边：开启时亮蓝描边（悬停更亮），关闭时沿用中性描边。
 pub fn switch_border(checked: bool, hovered: bool) -> Hsla {
     if checked {
@@ -389,7 +415,7 @@ pub fn dialog_shadow() -> Vec<BoxShadow> {
     }]
 }
 
-/// 窗口根遮罩：先把未知亮度的 Mica/Acrylic 背景压到安全范围，再让玻璃卡片叠上去。
+/// 窗口根遮罩：先把未知亮度的 Mica 背景压到安全范围，再让玻璃卡片叠上去。
 /// 不引入渐变，仅使用当前主题底色的半透明实体层。
 pub fn veil() -> Hsla {
     if is_dark() {
@@ -487,7 +513,7 @@ fn apply_kit_theme(cx: &mut App) {
         theme.shadow = false;
         theme.focus_ring = true;
 
-        // 窗口根背景保持透明，Mica/Acrylic 才能透出到半透明卡片。
+        // 窗口根背景保持透明，Mica 才能透出到半透明卡片。
         theme.colors.background = p.window.opacity(0.0);
         theme.colors.foreground = p.ink;
         theme.colors.border = p.line;

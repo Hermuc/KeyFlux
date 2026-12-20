@@ -1,5 +1,7 @@
 //! GPUI 控件与视觉辅助：VXE 玻璃表面、Argus 设置行与共享页面壳。
 
+use std::rc::Rc;
+
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
@@ -230,6 +232,110 @@ pub fn icon_button(
     tooltip: impl Into<SharedString>,
 ) -> Button {
     control_button(Button::new(id).icon(icon).ghost().tooltip(tooltip))
+}
+
+#[derive(Default)]
+struct DangerHoverState {
+    hovered: bool,
+}
+
+type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+
+/// X 图标（lucide `x`：6→18 of 24）在 26 DIP 按钮（icon 盒 19.5 DIP 居中）里的笔画中心点：
+/// 两条对角线各 4 等分取 5 点（中心共用），供悬停荧光点阵沿字形分布。
+const X_GLOW_POINTS: [(f32, f32); 9] = [
+    (8.125, 8.125),
+    (10.5625, 10.5625),
+    (13.0, 13.0),
+    (15.4375, 15.4375),
+    (17.875, 17.875),
+    (8.125, 17.875),
+    (10.5625, 15.4375),
+    (15.4375, 10.5625),
+    (17.875, 8.125),
+];
+
+/// 危险悬停图标按钮：常态外观与同尺寸 ghost [`icon_button`] 一致（同图标 / `ink` 前景 /
+/// 透明底 / 圆角）；悬停时不铺 ghost 的淡 accent 底，只有 X 图标转危险红（按下保持红），
+/// 并沿 X 笔画发出与开启态 [`Toggle`] 悬停同量级的荧光（[`theme::danger_x_glow_dot`]），
+/// 不铺底板也不出方块阴影。
+#[derive(IntoElement)]
+pub struct DangerIconButton {
+    id: ElementId,
+    icon: IconName,
+    tooltip: SharedString,
+    on_click: Option<ClickHandler>,
+}
+
+impl DangerIconButton {
+    /// `id` 同时用作元素 id 与按 id 隔离的 hover 状态键，同页内需唯一。
+    pub fn new(id: impl Into<ElementId>, icon: IconName, tooltip: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            icon,
+            tooltip: tooltip.into(),
+            on_click: None,
+        }
+    }
+
+    pub fn on_click(
+        mut self,
+        handler: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    ) -> Self {
+        self.on_click = Some(Rc::new(handler));
+        self
+    }
+}
+
+impl RenderOnce for DangerIconButton {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let id = self.id;
+        let hover_state = window.use_keyed_state((id.clone(), "danger-hover"), cx, |_, _| {
+            DangerHoverState::default()
+        });
+        let hovered = hover_state.read(cx).hovered;
+
+        let variant = ButtonCustomVariant::new(cx)
+            .foreground(theme::ink())
+            .hover_foreground(theme::danger());
+
+        let mut button = Button::new(id.clone())
+            .icon(self.icon)
+            .custom(variant)
+            .tooltip(self.tooltip)
+            .active(|style| style.text_color(theme::danger()));
+        if let Some(handler) = self.on_click {
+            button = button.on_click(move |event, window, cx| handler(event, window, cx));
+        }
+
+        // 荧光只跟 X 字形走：在按钮底下铺 9 个沿 X 两臂笔画分布的 3px 圆点，各挂模糊红色
+        // BoxShadow 叠出贴字形的辉光；不铺悬停底色、也不在容器上挂方块阴影。
+        let mut wrap = div().id((id, "danger-hover-wrap")).relative().on_hover(
+            move |is_hovered, _window, cx| {
+                let next = *is_hovered;
+                hover_state.update(cx, |state, cx| {
+                    if state.hovered != next {
+                        state.hovered = next;
+                        cx.notify();
+                    }
+                });
+            },
+        );
+        if hovered {
+            for (x, y) in X_GLOW_POINTS {
+                wrap = wrap.child(
+                    div()
+                        .absolute()
+                        .left(px(x - 1.5))
+                        .top(px(y - 1.5))
+                        .size(px(3.0))
+                        .rounded_full()
+                        .shadow(theme::danger_x_glow_dot()),
+                );
+            }
+        }
+        wrap.child(control_button(button))
+    }
 }
 
 /// 统一开关入口：默认圆形 16px；悬停放大到 20px 且开启态荧光增强。

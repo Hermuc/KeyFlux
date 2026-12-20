@@ -294,8 +294,6 @@ pub enum Message {
     /// 纯 UI 状态：不改 `config`、不入撤销栈与保存队列；折叠仅在侧栏展开态生效，
     /// 窄轨（64px）仍显示全部子项。
     NavGroupToggle(NavGroup),
-    /// 选项页「亚克力毛玻璃效果」开关：更新状态并持久化到面板私有偏好文件。
-    AcrylicToggle(bool),
     /// 选项页「界面主题」偏好：立即生效并随保存配置持久化到 `ui-prefs.json`。
     ThemePreferenceChanged(crate::services::ui_prefs::ThemePreference),
     /// 缩写页命令框输入。

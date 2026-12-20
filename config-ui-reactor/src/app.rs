@@ -151,8 +151,6 @@ pub struct Shell {
     pub sa_status: Option<(String, bool)>,
     /// 「添加映射」弹窗草稿（`None` = 关闭）。
     pub sa_add: Option<SaAddDraft>,
-    /// 选项页「亚克力毛玻璃效果」状态（持久化于面板私有偏好文件 `data/ui-prefs.json`）。
-    pub acrylic: bool,
     /// 选项页「界面主题」偏好（浅/深/跟随系统；持久化于 `data/ui-prefs.json`）。
     pub theme_preference: crate::services::ui_prefs::ThemePreference,
     /// 导航窗格是否展开（true = Left 模式带文字并推开内容；false = LeftCompact 图标窄轨）。
@@ -245,7 +243,7 @@ pub struct Shell {
     pub delay_scheme: usize,
     /// 选项页一次性提示（开机自启结果 / 保存校验失败原因）。
     pub settings_notice: Option<String>,
-    /// 部署根路径（`<deploy>`；用于 acrylic 偏好落盘（ui-prefs.json）与 CLI 模式静态站目录定位）。
+    /// 部署根路径（`<deploy>`；用于 UI 偏好落盘（ui-prefs.json）与 CLI 模式静态站目录定位）。
     pub data_root: Option<std::path::PathBuf>,
     /// 行为目录快照（选中动作页；`GET /api/behaviors`）。
     pub catalog: sa::SaCatalog,
@@ -303,7 +301,6 @@ impl Shell {
             sa_delete_confirm: false,
             sa_status: None,
             sa_add: None,
-            acrylic: false,
             theme_preference: crate::services::ui_prefs::ThemePreference::System,
             pane_overlay_open: true,
             nav_group_collapsed: [false; 2],
@@ -398,7 +395,6 @@ impl Shell {
             | SchemeHotkeyCaptured(..)
             | PaneOverlay(..)
             | NavGroupToggle(..)
-            | AcrylicToggle(..)
             | ThemePreferenceChanged(..)
             | SelectKey(..)
             | CmdText(..)

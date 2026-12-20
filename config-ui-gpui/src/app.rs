@@ -27,7 +27,6 @@ pub struct SettingsWindow {
     pub shell: Shell,
     pub ui: UiState,
     pub focus_handle: FocusHandle,
-    last_acrylic: bool,
     last_page: usize,
     _appearance_subscription: Subscription,
 }
@@ -294,7 +293,6 @@ impl SettingsWindow {
             shell,
             ui: UiState::default(),
             focus_handle: cx.focus_handle(),
-            last_acrylic: false,
             last_page: 0,
             _appearance_subscription: appearance_subscription,
         };
@@ -600,7 +598,7 @@ impl SettingsWindow {
                                 } else {
                                     0.0
                                 }))
-                                .child(Input::new(&input).small().w_full()),
+                                .child(Input::new(&input).w_full()),
                         );
                         continue;
                     }
@@ -832,15 +830,6 @@ impl Focusable for SettingsWindow {
 impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         theme::sync(window, cx, self.shell.theme_preference);
-        let acrylic = self.shell.acrylic;
-        if acrylic != self.last_acrylic {
-            window.set_background_appearance(if acrylic {
-                WindowBackgroundAppearance::Blurred
-            } else {
-                WindowBackgroundAppearance::MicaBackdrop
-            });
-            self.last_acrylic = acrylic;
-        }
 
         let title_bar = TitleBar::new().child(
             div()

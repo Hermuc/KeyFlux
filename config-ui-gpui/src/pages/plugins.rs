@@ -232,7 +232,7 @@ impl SettingsWindow {
         page = page.child(
             div().w_full().child(
                 Input::new(&search_state)
-                    .small()
+                    .large()
                     .w_full()
                     .cleanable(true)
                     .prefix(
@@ -302,9 +302,9 @@ impl SettingsWindow {
             if card.can_delete {
                 let delete_id = card.id.clone();
                 controls = controls.child(
-                    widgets::icon_button(
+                    widgets::DangerIconButton::new(
                         ("plugin-delete", index),
-                        IconName::Delete,
+                        IconName::X,
                         i18n::t("967"),
                     )
                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -575,7 +575,7 @@ impl SettingsWindow {
                 .ui
                 .select(&key, labels, selected, "", messages, None, window, cx);
             let control = Select::new(&state)
-                .small()
+                .large()
                 .w(px(280.0))
                 .placeholder("选择…");
             return widgets::setting_row(label, hint, control).into_any_element();
@@ -601,7 +601,7 @@ impl SettingsWindow {
             if let Some(hint) = hint {
                 column = column.child(widgets::caption(hint));
             }
-            column = column.child(Textarea::new(&state).small().w_full().h(px(96.0)));
+            column = column.child(Textarea::new(&state).w_full().h(px(96.0)));
             return column.into_any_element();
         }
 
@@ -612,9 +612,10 @@ impl SettingsWindow {
                 Message::PsValue(index, text)
             });
         let control: AnyElement = if plugins::is_file(setting) {
-            let input = Input::new(&state).small().w(px(212.0));
+            let input = Input::new(&state).large().w(px(212.0));
             let pick = widgets::secondary_button(("ps-pick", index), i18n::t("2583"))
                 .icon(IconName::FolderOpen)
+                .h_11()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.dispatch(Message::PsPickFile(index), cx);
                 }));
@@ -627,7 +628,7 @@ impl SettingsWindow {
                 .child(pick)
                 .into_any_element()
         } else {
-            Input::new(&state).small().w(px(280.0)).into_any_element()
+            Input::new(&state).large().w(px(280.0)).into_any_element()
         };
 
         let mut wrapper = div()

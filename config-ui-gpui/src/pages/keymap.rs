@@ -268,9 +268,22 @@ impl SettingsWindow {
         let small = keymap::small_font(&rows);
         let single_font = keymap::key_font_size(small) as f32;
         let multi_font: f32 = if small { 12.0 } else { 13.0 };
-        let mut grid_rows = div().flex().flex_col().items_start().gap(px(KEYCAP_GAP));
+        // 每行按键自适应换行：一行放不下时（当前宽度较窄或鼠标键这类长标签行）
+        // 后续键帽流到下一行左对齐，而不是被横向滚动裁掉。
+        let mut grid_rows = div()
+            .flex()
+            .flex_col()
+            .items_start()
+            .w_full()
+            .gap(px(KEYCAP_GAP));
         for (row_index, row) in rows.iter().enumerate() {
-            let mut row_el = div().flex().flex_row().items_center().gap(px(KEYCAP_GAP));
+            let mut row_el = div()
+                .flex()
+                .flex_row()
+                .flex_wrap()
+                .items_center()
+                .w_full()
+                .gap(px(KEYCAP_GAP));
             for (cell_index, cell) in row.cells.iter().enumerate() {
                 let state = states
                     .get(row_index)
