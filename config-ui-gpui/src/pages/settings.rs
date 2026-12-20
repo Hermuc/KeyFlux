@@ -758,7 +758,15 @@ impl SettingsWindow {
             .gap(px(10.0))
             .w_full()
             .child(widgets::hint_bar(i18n::t("722")))
-            .child(Textarea::new(&state).small().w_full().h(px(180.0)))
+            // 布局图文本比默认 Small 档（11.375 DIP）大一档：14 DIP 字 + 18 DIP 行高。
+            .child(
+                Textarea::new(&state)
+                    .small()
+                    .text_size(px(14.0))
+                    .line_height(px(18.0))
+                    .w_full()
+                    .h(px(180.0)),
+            )
             .child(presets)
             .into_any_element()
     }

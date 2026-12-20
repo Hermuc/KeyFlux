@@ -163,3 +163,5 @@ b` 期望按偏离订正 + 新增 `
 | 2026-12-20 | **缩写页标签框按字符数分组等宽**：按显示字符数分组（数字、符号、`□` 各计 1），组内共用同一格宽——取组内最宽标签的 MiSans 14px SEMIBOLD 实测宽，加左右内边距 12×2、边框 1×2 与 1 DIP 余量，下限 48 DIP、不设上限；选中态不改变宽度。同组像素级等宽、跨组可不同，框高 38 DIP、间距 6 DIP、左对齐换行不变。`config-ui-reactor/src/services/abbr.rs::grouped_chip_widths` + `config-ui-gpui/src/pages/abbr.rs`（固定 `.w()` + `.whitespace_nowrap()`），移除旧 `chip_item_width` 与 53/160/44 旧值；win-pilot 实测 2/3/4 字符组宽度 67/71/79 px（@125%），门禁通过并部署。 |
 
 | 2026-12-20 | **移除设置面板侧栏收起功能**：侧栏固定 208 DIP 展开，不再提供「折叠侧栏/展开侧栏」按钮与 64 DIP 窄轨；删除 `Shell::pane_overlay_open`、`Message::PaneOverlay` 与窄轨渲染分支（`config-ui-gpui/src/app.rs`、`config-ui-reactor/src/app.rs`、`app/messages.rs`、`app/handlers/keymap.rs`）。分组折叠、保存/撤销、右侧备注列保留；重启后不再出现窄轨。win-pilot 实测侧栏恒 260px（@125%）且无折叠按钮、分组折叠正常，门禁/unsafe-audit/verify-deploy 通过并部署。 |
+
+| 2026-12-20 | **选项页键盘布局文本字号增大**：`settings_section_layout` 的布局 `Textarea` 保留 Small 档内边距（8×2），字号由默认 `text_sm`（0.875×13 = 11.375 DIP）调为 14 DIP，行高同步设为 18 DIP；外框 180 DIP、宽度、预设按钮与其它 Textarea/全局主题不变。`config-ui-gpui/src/pages/settings.rs`；门禁通过并重新部署，win-pilot 实机验收。 |
