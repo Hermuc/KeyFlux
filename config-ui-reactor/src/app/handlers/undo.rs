@@ -59,6 +59,7 @@ impl Shell {
             | Message::SaExtsAddSubmit(..)
             | Message::SaGroupDeleteConfirmed
             | Message::SaDeleteConfirmed
+            | Message::ModeDeleteConfirmed
             | Message::MtNew
             | Message::MtSave(..)
             | Message::MtDelete
@@ -130,6 +131,9 @@ impl Shell {
             return;
         };
         self.config = Some(previous);
+        // 撤销可能恢复/移除模式或分组：侧栏导航必须跟着重建，否则删掉的模式
+        // 按 Ctrl+Z 后配置回来了、侧栏却不显示，页面也停在不存在的 tag 上。
+        self.rebuild_nav();
         self.undo_last = None;
         self.exts_edit = None;
         self.exts_adding = None;

@@ -20,6 +20,9 @@ impl SettingsWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
+        if let Some(id) = self.shell.mode_delete {
+            return Some(self.dialog_mode_delete(id, window, cx));
+        }
         if self.shell.market_open {
             return Some(self.dialog_market(cx));
         }

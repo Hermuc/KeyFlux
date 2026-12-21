@@ -22,6 +22,13 @@ impl Shell {
             Message::NavMenu(label) => self.nav_menu_selected(label, context),
             Message::AddMode => self.add_mode(context),
             Message::DeleteMode(id) => self.delete_mode(id),
+            Message::ModeDeleteAsk(id) => self.mode_delete = Some(id),
+            Message::ModeDeleteConfirmed => {
+                if let Some(id) = self.mode_delete.take() {
+                    self.delete_mode(id);
+                }
+            }
+            Message::ModeDeleteCancelled => self.mode_delete = None,
             Message::RenameText(text) => self.rename_text = text,
             Message::RenameSubmit(value) => self.rename_submit(&value),
             Message::RenameCommit => {
@@ -125,7 +132,7 @@ impl Shell {
                 .map(|km| km.id)
         });
         if let Some(id) = target {
-            self.delete_mode(id);
+            self.mode_delete = Some(id);
         }
     }
 

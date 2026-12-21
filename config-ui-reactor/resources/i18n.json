@@ -1502,5 +1502,13 @@
   "2640": {
     "zh": "跟随系统",
     "en": "Follow system"
+  },
+  "2641": {
+    "zh": "删除这个模式？",
+    "en": "Delete this mode?"
+  },
+  "2642": {
+    "zh": "「{0}」将被删除，此操作在点击「保存」前可通过撤销恢复。",
+    "en": "“{0}” will be deleted. You can undo before saving."
   }
 }

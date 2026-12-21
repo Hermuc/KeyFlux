@@ -180,6 +180,8 @@ pub struct Shell {
     pub scheme_capturing: Option<i32>,
     /// 右键分组「删除」确认框里待删的分组名（`None` = 对话框未打开）。
     pub sa_group_delete: Option<String>,
+    /// 右键「删除模式」确认框里待删的 keymap id（`None` = 对话框未打开）。
+    pub mode_delete: Option<i32>,
     /// 撤销栈：每次配置变更**之前**的快照（栈顶 = 最近一次可撤销的状态）。
     ///
     /// 只存「变更前」，所以撤销 = 弹出栈顶覆盖当前 config。
@@ -307,6 +309,7 @@ impl Shell {
             hotkey_capturing: false,
             scheme_capturing: None,
             sa_group_delete: None,
+            mode_delete: None,
             undo_stack: Vec::new(),
             undo_last: None,
             focus_request: None,
@@ -382,6 +385,9 @@ impl Shell {
             | NavMenu(..)
             | AddMode
             | DeleteMode(..)
+            | ModeDeleteAsk(..)
+            | ModeDeleteConfirmed
+            | ModeDeleteCancelled
             | RenameText(..)
             | RenameSubmit(..)
             | RenameCommit
@@ -490,6 +496,7 @@ impl Shell {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app::handlers::undo::UndoMode;
     use crate::models::{Keymap, Options};
 
     fn keymap(id: i32, name: &str, hotkey: &str, enable: bool) -> Keymap {
@@ -934,5 +941,164 @@ mod tests {
         assert!(kind_after == kind_before, "折叠不得改变合并消息类型");
         assert!(at_after == at_before, "折叠不得刷新 800ms 合并窗口时间戳");
         assert!(shell.pending.is_empty(), "纯 UI 折叠不得入保存队列");
+    }
+
+    /// 右键删除模式先进入确认态：只记录待删 id，不立即改配置。
+    #[test]
+    fn mode_delete_ask_defers_removal_until_confirmed() {
+        let ctx: ComponentContext<Shell> = ComponentContext::default();
+        let mut shell = Shell {
+            config: Some(Config {
+                keymaps: vec![
+                    keymap(5, "CapsLock 模式", "*CapsLock", true),
+                    keymap(9, "F 模式", "f", true),
+                ],
+                ..Default::default()
+            }),
+            ..Shell::default()
+        };
+        let config_before = shell.config.clone();
+
+        let label = format!("{}「F 模式」", i18n::t("2633"));
+        shell.apply(Message::NavMenu(label), &ctx);
+
+        assert_eq!(shell.mode_delete, Some(9), "右键删除应只记录待删 id");
+        assert!(
+            shell
+                .config
+                .as_ref()
+                .unwrap()
+                .keymaps
+                .iter()
+                .any(|km| km.id == 9),
+            "未确认前配置里必须仍含 F 模式"
+        );
+        assert_eq!(shell.config, config_before, "请求确认不得改动 config");
+
+        // 直接发 ModeDeleteAsk 同样只记录待删状态。
+        shell.apply(Message::ModeDeleteAsk(5), &ctx);
+        assert_eq!(shell.mode_delete, Some(5));
+        assert_eq!(shell.config, config_before, "ModeDeleteAsk 不得改动 config");
+    }
+
+    /// 取消删除：清空待删状态，配置保持不变。
+    #[test]
+    fn mode_delete_cancelled_clears_pending_without_removing() {
+        let ctx: ComponentContext<Shell> = ComponentContext::default();
+        let mut shell = Shell {
+            config: Some(Config {
+                keymaps: vec![keymap(9, "F 模式", "f", true)],
+                ..Default::default()
+            }),
+            ..Shell::default()
+        };
+        let config_before = shell.config.clone();
+
+        shell.apply(Message::ModeDeleteAsk(9), &ctx);
+        assert_eq!(shell.mode_delete, Some(9));
+
+        shell.apply(Message::ModeDeleteCancelled, &ctx);
+
+        assert_eq!(shell.mode_delete, None, "取消后待删状态应清空");
+        assert_eq!(shell.config, config_before, "取消不得删除模式");
+    }
+
+    /// 确认删除：移除模式、清空待删状态、删当前页回首页、导航不含该模式。
+    #[test]
+    fn mode_delete_confirmed_removes_mode_and_moves_off_its_page() {
+        let ctx: ComponentContext<Shell> = ComponentContext::default();
+        let mut shell = Shell {
+            config: Some(Config {
+                keymaps: vec![
+                    keymap(5, "CapsLock 模式", "*CapsLock", true),
+                    keymap(9, "F 模式", "f", true),
+                ],
+                ..Default::default()
+            }),
+            ..Shell::default()
+        };
+        let keymaps = shell.config.as_ref().unwrap().keymaps.clone();
+        shell.nav = build_nav(&keymaps);
+        shell.page_index = shell
+            .nav
+            .iter()
+            .position(|entry| entry.tag == "keymap-9")
+            .expect("F 模式应入导航");
+
+        shell.apply(Message::ModeDeleteAsk(9), &ctx);
+        shell.apply(Message::ModeDeleteConfirmed, &ctx);
+
+        assert_eq!(shell.mode_delete, None, "确认后待删状态应清空");
+        assert!(
+            shell
+                .config
+                .as_ref()
+                .unwrap()
+                .keymaps
+                .iter()
+                .all(|km| km.id != 9),
+            "确认后 F 模式必须从内存配置里移除"
+        );
+        assert_eq!(shell.page_index, 0, "删的是当前页 ⇒ 选中回到首页");
+        assert!(
+            shell.nav.iter().all(|entry| entry.tag != "keymap-9"),
+            "导航不应再含已删项"
+        );
+    }
+
+    /// 鼠标模式走同一条确认删除路径。
+    #[test]
+    fn mouse_mode_delete_requires_confirmation() {
+        let ctx: ComponentContext<Shell> = ComponentContext::default();
+        let mut shell = Shell {
+            config: Some(Config {
+                keymaps: vec![
+                    keymap(5, "CapsLock 模式", "*CapsLock", true),
+                    keymap(16, "鼠标右键", "RButton", true),
+                ],
+                ..Default::default()
+            }),
+            ..Shell::default()
+        };
+        let keymaps = shell.config.as_ref().unwrap().keymaps.clone();
+        shell.nav = build_nav(&keymaps);
+        shell.page_index = shell
+            .nav
+            .iter()
+            .position(|entry| entry.tag == "keymap-16")
+            .expect("鼠标右键应入导航");
+        let config_before = shell.config.clone();
+
+        let label = format!("{}「鼠标右键」", i18n::t("2633"));
+        shell.apply(Message::NavMenu(label), &ctx);
+        assert_eq!(shell.mode_delete, Some(16), "鼠标模式应记录待删 id");
+        assert_eq!(shell.config, config_before, "未确认前不得删除鼠标模式");
+
+        shell.apply(Message::ModeDeleteConfirmed, &ctx);
+        assert_eq!(shell.mode_delete, None);
+        assert!(
+            shell
+                .config
+                .as_ref()
+                .unwrap()
+                .keymaps
+                .iter()
+                .all(|km| km.id != 16),
+            "确认后鼠标右键模式必须被移除"
+        );
+        assert_eq!(shell.page_index, 0, "删当前页应回到首页");
+        assert!(
+            shell.nav.iter().all(|entry| entry.tag != "keymap-16"),
+            "导航不应再含已删鼠标模式"
+        );
+    }
+
+    /// 确认删除是结构性操作：不得与上一步合并撤销。
+    #[test]
+    fn mode_delete_confirmed_is_no_coalesce() {
+        assert_eq!(
+            Shell::undo_mode(&Message::ModeDeleteConfirmed),
+            UndoMode::NoCoalesce
+        );
     }
 }

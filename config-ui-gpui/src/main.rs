@@ -13,6 +13,7 @@ use config_ui_reactor::services;
 use config_ui_reactor::services::backend::BackendSessionOptions;
 
 mod app;
+mod delete_confirm;
 mod dialogs;
 mod markdown;
 mod pages;

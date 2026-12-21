@@ -28,7 +28,7 @@
 
 This fork is based on [xianyukang/MyKeymap](https://github.com/xianyukang/MyKeymap). Main differences:
 
-- 🖥️ **Native settings window (Rust + GPUI GUI)** — the old browser-based (Vue) settings page has been fully replaced by a native desktop app (`config-ui-gpui/`, gpui-kit); the GUI launches `settings.exe --headless` as a child process and talks to the backend over localhost HTTP (the backend is the Rust `settings.exe` built from `config-ui-reactor`; the Go backend was retired on 2026-10-06), config writing stays in the backend
+- 🖥️ **Native settings window (Rust + GPUI GUI)** — the old browser-based (Vue) settings page has been fully replaced by a native desktop app (`config-ui-gpui/`, gpui-kit); the GUI launches `settings.exe --headless` as a child process and talks to the backend over localhost HTTP (loopback only, random per-launch token with Bearer auth; the backend is the Rust `settings.exe` built from `config-ui-reactor`, the Go backend was retired on 2026-10-06), config writing stays in the backend
 - ⚡ **Selected action system** — select text or files, then press a hotkey to trigger a preset action; rules are editable visually. Two match types: file extensions (with customizable group quick-fill) and text features (URL / path / magnet link / Bilibili video ID (AV / BV) / plain text), strictly paired with dedicated actions
 - 🎨 **CommandInput skin** — background, border, gridlines, key colors, window position/width, shadow, hide animation and more, configurable via the `commandInputSkin` field in config.json
 - 💊 **"Matrix" digital rain** — running `bin\settings.exe` directly still shows the digital rain in the console (disable via `options.hideMatrix`)
@@ -36,6 +36,8 @@ This fork is based on [xianyukang/MyKeymap](https://github.com/xianyukang/MyKeym
 - 🛡️ **More robust** — invalid hotkey configs are skipped with a tip instead of crashing the whole program
 - ⌨️ **Hotkey capture** — click the keycap in the header and just press the key (single or combo); a key already taken by another binding is flagged immediately
 - ↩️ **Undo** — <kbd>Ctrl</kbd>+<kbd>Z</kbd> reverts the last change (consecutive typing collapses into one step; structural edits stay separate)
+- 🗑️ **Delete confirmation** — right-click delete of a mode in the sidebar "Keyboard modes" / "Mouse modes" groups asks for confirmation first (animated trash icon, <kbd>Esc</kbd> / Cancel dismisses); the deletion stays undoable with <kbd>Ctrl</kbd>+<kbd>Z</kbd> before saving
+- 🎨 **Three-state themes** — light / dark / follow system, with Mica glass layering
 - 🧰 **Scheduled-task autostart + one-click uninstall script**
 
 ## 🧩 Architecture

@@ -249,6 +249,12 @@ pub enum Message {
     AddMode,
     /// 删除模式（仅内存；保存后才从配置里去掉）。
     DeleteMode(i32),
+    /// 右键删除模式：记录待删 keymap id，不立即删除（等确认对话框）。
+    ModeDeleteAsk(i32),
+    /// 确认删除待删模式：调用 `delete_mode` 并清空待删状态。
+    ModeDeleteConfirmed,
+    /// 取消删除待删模式：清空待删状态，不删除。
+    ModeDeleteCancelled,
     /// 重命名输入变化。
     RenameText(String),
     /// 重命名提交（Enter；值为**已去掉换行**的文本）。

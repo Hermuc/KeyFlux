@@ -43,7 +43,7 @@
 - 🛡️ **更不容易崩溃**：单个热键配置出错只跳过并提示，不会导致整个程序退出
 - 🧰 **开机自启 + 一键卸载**：自启用 Windows 计划任务 `\KeyFlux`（登录后延迟 3 秒启动、失败自动重试、路径变更自愈）；附带全中文「卸载软件.bat」，二次确认后结束进程、清理自启与残留
 - 🚪 **托盘程序一键唤出**：微信/QQ 等最小化到托盘后，快捷键秒级唤出主窗口，不会重复启动新实例
-- 🌈 **细节打磨**：使用指南页文档可阅读编辑、滚动条 Fluent 化、强制浅色主题、窗口标识符写法即时校验等
+- 🌈 **细节打磨**：浅色 / 深色 / 跟随系统三态主题（Mica 毛玻璃分层）、使用指南页文档可阅读编辑、滚动条 Fluent 化、窗口标识符写法即时校验等
 
 <details>
 <summary>🔍 展开完整细节</summary>
@@ -55,6 +55,7 @@
   - **内置 5 类文本行为**：打开网址、打开路径（选中内容为注册表路径时自动定位到注册表编辑器对应项）、打开文件夹、磁力下载（唤起默认 BT 工具）、打开 B 站视频（用系统默认方式打开对应视频）
 - ⌨️ **热键捕获**：点页头键帽即进入捕获态，直接按下目标按键（单键或组合键）即可写入；已被占用的按键会即时提示
 - ↩️ **撤销**：<kbd>Ctrl</kbd>+<kbd>Z</kbd> 撤销上一步改动（连续输入合并为一步；结构性操作每次独立）
+- 🗑️ **删除确认**：侧栏「键盘模式」「鼠标模式」里右键删除模式会先弹出确认对话框（含垃圾桶动画，<kbd>Esc</kbd> / 取消关闭），删除后在保存前仍可用 <kbd>Ctrl</kbd>+<kbd>Z</kbd> 撤销
 - 🚪 **托盘唤出增强**：唤出后鼠标自动还原到唤起前位置；FlClash 最小化到状态栏保持可秒开，资源管理器冷启动与切换、AyuGram 动态标题同步
 - 🪟 **窗口标识符校验引导**：裸写 `xxx.exe` 会即时红字报错并提示正确写法（`ahk_exe` 前缀）；标题会变的软件建议用进程匹配
 - 📝 **使用指南页文档**：沿用 Web UI 版式，正文可直接选中复制，编辑入口在页面底部编辑区，保存即时回显
@@ -81,7 +82,7 @@
 
 - 📇 **缩写命令查表化**：运行时注册表查表，CapsLock / 分号两域隔离，并与配置声明的集合自动对账（`kf-core/abbrreconcile`），两侧不一致即时暴露
 - 📡 **事件总线**：模式进出 / 缩写提交 / 选中动作 / 插件生命周期统一广播
-- 📚 **插件开发**：示例与各自 `README.md` 在 `plugins/examples/`（`everything_search` 35 KB 文档含完整能力用法），`data/plugins/` 是随包副本；架构说明见 [PLUGIN-ARCHITECTURE](./docs/PLUGIN-ARCHITECTURE.md)
+- 📚 **插件开发**：示例与各自 `README.md` 在 `plugins/examples/`（`everything_search` 约 5 KB 文档含完整能力用法），`data/plugins/` 是随包副本；架构说明见 [PLUGIN-ARCHITECTURE](./docs/PLUGIN-ARCHITECTURE.md)
 - 🔌 **插件形态（两种）**：
   - **`kind=builtin`**：编译进主程序的 Rust 入口函数（随包的 11 个插件都是这种）
   - **`kind=exe`**：独立进程 + JSON-RPC（`kf-plugin-host` / `kf-plugin-protocol` / `kf-plugin-sdk`），第三方插件走这条
@@ -123,10 +124,10 @@ make OUT_DIR=<部署树> sync-out   # 同步到部署目录（需先停引擎）
 
 - `make fetch-fonts` 按 `tools/fonts-manifest.json` 下载并校验 sha256；也可以 `-FromLocal <dir>` 从已有副本复制
 - 门禁由 `tools/cargo-gates.ps1` 统一执行（`fmt --check` / `clippy -D warnings` / `test`），不在别处另抄一份
-- 工具链经 `config-ui-reactor/env.ps1` 注入（cargo 不在 PATH）
+- 工具链经 `config-ui-reactor/env.ps1` 注入（设置 MSVC/Windows SDK 与 `RUSTUP_HOME`/`CARGO_HOME`；cargo 不在 PATH 时先跑它）
 - **构建产物不入库**：`bin/kf-engine.exe`、`bin/KeyFlux-CommandInput.exe`、`bin/settings.exe`、`bin/ui/`、随包字体全部在 `.gitignore` 里；新 clone 上这些文件不存在，先跑上面的构建命令
 
-**运行原理**：GUI 拉起 `settings.exe --headless` 子进程（Mutex 单实例 + Job Object 兜底回收，`BREAKAWAY_OK` 保托盘存活），经 localhost HTTP 调用既有 API；GUI 不直接写 config.json。
+**运行原理**：GUI 拉起 `settings.exe --headless` 子进程（Mutex 单实例 + Job Object 兜底回收，`BREAKAWAY_OK` 保托盘存活），经 localhost HTTP 调用既有 API（服务仅绑定回环地址，启动时随机生成 token 并强制 Bearer 鉴权）；GUI 不直接写 config.json。
 
 **入口**：`launcher/` 构建的 `KeyFlux.exe` 经计划任务拉起引擎；设置面板由命令框 `se`、托盘菜单或直接运行 `bin\ui\KeyFlux.Settings.exe` 打开。
 
