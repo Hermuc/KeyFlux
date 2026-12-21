@@ -698,7 +698,7 @@ impl SettingsWindow {
             footer = footer.child(
                 div()
                     .text_size(px(11.0))
-                    .text_color(theme::accent())
+                    .text_color(theme::accent_text())
                     .child(i18n::t("2632")),
             );
         }

@@ -13,6 +13,8 @@ path = "src/main.rs"
 gpui-kit = "=1.0.0"
 config-ui-reactor = { path = "../config-ui-reactor", default-features = false }
 kf-log = { path = "../kf-log" }
+kf-win = { path = "../kf-win" }
+raw-window-handle = "0.6"
 
 [lints.rust]
 # UI 层零 unsafe：forbid 在编译期锁死，连 crate 内 allow 也无法绕过。

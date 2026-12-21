@@ -1002,6 +1002,8 @@ dependencies = [
  "config-ui-reactor",
  "gpui-kit",
  "kf-log",
+ "kf-win",
+ "raw-window-handle",
 ]
 
 [[package]]

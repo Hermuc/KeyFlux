@@ -147,9 +147,9 @@ fn render_inline_paragraph(inlines: &[MdInline], size: f32) -> Div {
                 row = row.child(
                     div()
                         .id(url.clone())
-                        .text_color(theme::accent())
+                        .text_color(theme::accent_text())
                         .cursor_pointer()
-                        .hover(|style| style.text_color(theme::accent_hover()))
+                        .hover(|style| style.text_color(theme::accent_text_hover()))
                         .on_click(move |_, _, cx| {
                             let target = resolve_link_url(&url);
                             cx.open_url(&target);

@@ -127,7 +127,11 @@ pub fn empty_state(text: impl Into<SharedString>) -> Div {
 
 pub fn pill(text: impl Into<SharedString>, active: bool) -> Div {
     let (bg, fg, border) = if active {
-        (theme::accent_soft(), theme::accent(), theme::accent())
+        (
+            theme::accent_soft(),
+            theme::accent_text(),
+            theme::accent_line(),
+        )
     } else {
         (theme::chip(), theme::chip_fg(), theme::line_soft())
     };
@@ -148,8 +152,8 @@ fn control_button(button: Button) -> Button {
     button.large().rounded(px(8.0))
 }
 
-/// 浮起玻璃底：发丝描边 + 顶部内高光/底部内暗边 + 短距离外投影。
-/// 仅用于有填充的按钮；ghost/icon 保持透明，不套阴影。
+/// 浮起玻璃底：发丝描边（`raised_border`）。
+/// 仅用于有填充的按钮；ghost/icon 保持透明，不套描边。
 fn raised_control_button(button: Button) -> Button {
     control_button(button)
         .border_1()
@@ -157,10 +161,16 @@ fn raised_control_button(button: Button) -> Button {
 }
 
 /// 自定义变体显式接管 hover/active 背景与前景，避免 gpui-kit 默认状态色覆盖浮起玻璃。
-fn glass_variant(cx: &App, border: Hsla, hover_bg: Hsla, pressed_bg: Hsla) -> ButtonCustomVariant {
+fn glass_variant(
+    cx: &App,
+    border: Hsla,
+    hover_bg: Hsla,
+    pressed_bg: Hsla,
+    fg: Hsla,
+) -> ButtonCustomVariant {
     ButtonCustomVariant::new(cx)
         .color(border)
-        .foreground(theme::ink())
+        .foreground(fg)
         .hover(hover_bg)
         .active(pressed_bg)
 }
@@ -172,6 +182,7 @@ pub fn soft_primary(cx: &App, button: Button) -> Button {
         theme::accent_line(),
         theme::raised_accent_hover_bg(),
         theme::accent_pressed_bg(),
+        theme::ink(),
     )))
     .bg(theme::raised_accent_bg())
     .border_color(theme::accent_line())
@@ -215,13 +226,14 @@ pub fn danger_button(cx: &App, id: impl Into<ElementId>, label: impl Into<Shared
         theme::danger_line(),
         theme::danger_hover_bg(),
         theme::danger_pressed_bg(),
+        theme::danger(),
     )))
     .bg(theme::danger_soft())
     .border_color(theme::danger_line())
     .active(|style| {
         style
             .bg(theme::danger_pressed_bg())
-            .text_color(theme::ink())
+            .text_color(theme::danger())
             .border_color(theme::danger_line())
     })
 }
@@ -257,8 +269,8 @@ const X_GLOW_POINTS: [(f32, f32); 9] = [
 
 /// 危险悬停图标按钮：常态外观与同尺寸 ghost [`icon_button`] 一致（同图标 / `ink` 前景 /
 /// 透明底 / 圆角）；悬停时不铺 ghost 的淡 accent 底，只有 X 图标转危险红（按下保持红），
-/// 并沿 X 笔画发出与开启态 [`Toggle`] 悬停同量级的荧光（[`theme::danger_x_glow_dot`]），
-/// 不铺底板也不出方块阴影。
+/// 并沿 X 笔画发出与开启态 [`Toggle`] 悬停同量级的荧光（[`theme::danger_x_glow_dot`]，
+/// 仅深色；浅色无荧光），不铺底板也不出方块阴影。
 #[derive(IntoElement)]
 pub struct DangerIconButton {
     id: ElementId,

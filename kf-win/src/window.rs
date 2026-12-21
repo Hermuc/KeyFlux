@@ -1,6 +1,8 @@
 //! snake_case 窗口辅助（旧调用点）；实现委托 `api`。
 
+use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, RECT};
+use windows::Win32::Graphics::Dwm::DWMWA_USE_IMMERSIVE_DARK_MODE;
 use windows::Win32::UI::WindowsAndMessaging::SHOW_WINDOW_CMD;
 
 use crate::api;
@@ -86,6 +88,29 @@ pub fn post_message(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> bool 
     .is_ok()
 }
 
+/// 设置窗口深浅色标记（`DWMWA_USE_IMMERSIVE_DARK_MODE`，属性 20）。
+///
+/// DWM 在设置 Mica / Acrylic 背板时按该标记着色：系统为深色而应用选浅色时，
+/// 必须把它写成 `false` 才能得到浅色背板；它同时决定标题栏的深浅色。
+/// 失败只影响外观，返回 `false`。
+///
+/// 句柄用 `isize` 而不是 `HWND`，让调用方（如设置面板）无需直接依赖 `windows`
+/// crate；0 表示空句柄，直接返回 `false`。
+pub fn set_window_dark_mode(hwnd: isize, dark: bool) -> bool {
+    if hwnd == 0 {
+        return false;
+    }
+    let value = BOOL(dark as i32);
+    let hwnd = HWND(hwnd as *mut core::ffi::c_void);
+    api::DwmSetWindowAttribute(
+        hwnd,
+        DWMWA_USE_IMMERSIVE_DARK_MODE,
+        &value as *const _ as *const core::ffi::c_void,
+        std::mem::size_of::<BOOL>() as u32,
+    )
+    .is_ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -98,5 +123,6 @@ mod tests {
         assert!(!window_visible(h));
         assert!(!is_window(h));
         destroy_window(h);
+        assert!(!set_window_dark_mode(0, false));
     }
 }

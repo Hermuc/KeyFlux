@@ -188,7 +188,7 @@ impl SettingsWindow {
                 .border_color(if selected {
                     theme::accent()
                 } else {
-                    theme::line_soft()
+                    theme::line()
                 })
                 .bg(if selected {
                     theme::accent_soft()
@@ -197,12 +197,12 @@ impl SettingsWindow {
                 })
                 .text_size(px(12.5))
                 .text_color(if selected {
-                    theme::accent()
+                    theme::accent_text()
                 } else {
                     theme::ink_soft()
                 })
                 .cursor_pointer()
-                .hover(|style| style.bg(theme::layer()))
+                .hover(|style| style.bg(theme::palette().nav_hover))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.dispatch(
                         Message::SaSelectToggle {

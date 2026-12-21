@@ -29,14 +29,14 @@ fn keycap_palette(state: keymap::CellState) -> KeycapPalette {
     let p = theme::palette();
     match state {
         keymap::CellState::Selected => KeycapPalette {
-            bg: p.accent_soft,
-            border: p.accent,
-            fg: p.accent,
-            hover_bg: p.accent,
-            hover_border: p.accent,
-            hover_fg: p.on_accent,
-            active_bg: p.accent_hover,
-            active_fg: p.on_accent,
+            bg: p.keycap_selected_bg,
+            border: p.keycap_selected_border,
+            fg: p.keycap_selected_fg,
+            hover_bg: p.keycap_selected_hover_bg,
+            hover_border: p.keycap_selected_border,
+            hover_fg: p.keycap_selected_fg,
+            active_bg: p.keycap_selected_active_bg,
+            active_fg: p.keycap_selected_fg,
         },
         keymap::CellState::Disabled => KeycapPalette {
             bg: p.keycap_disabled_bg,
@@ -51,22 +51,22 @@ fn keycap_palette(state: keymap::CellState) -> KeycapPalette {
         keymap::CellState::Bound => KeycapPalette {
             bg: p.keycap_bound_bg,
             border: p.keycap_bound_border,
-            fg: p.ink,
+            fg: p.keycap_bound_fg,
             hover_bg: p.keycap_bound_hover,
-            hover_border: p.success,
-            hover_fg: p.ink,
-            active_bg: p.success.opacity(0.24),
-            active_fg: p.ink,
+            hover_border: p.keycap_bound_ring,
+            hover_fg: p.keycap_bound_fg,
+            active_bg: p.keycap_bound_active,
+            active_fg: p.keycap_bound_fg,
         },
         keymap::CellState::Empty => KeycapPalette {
-            bg: p.control,
+            bg: p.keycap_empty_bg,
             border: p.keycap_empty_border,
             fg: p.ink,
             hover_bg: p.accent_soft,
             hover_border: p.accent,
-            hover_fg: p.accent,
+            hover_fg: p.accent_text,
             active_bg: p.accent_soft,
-            active_fg: p.accent,
+            active_fg: p.accent_text,
         },
     }
 }
@@ -143,7 +143,7 @@ pub(crate) fn comments_column(entries: &[keymap::CommentEntry]) -> AnyElement {
                             .border_color(theme::line_soft())
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme::accent())
+                            .text_color(theme::accent_text())
                             .child(entry.key_text.clone()),
                     )
                     .child(
@@ -306,9 +306,8 @@ impl SettingsWindow {
                     .flex_shrink_0()
                     .items_center()
                     .justify_center()
-                    .rounded(px(10.0))
+                    .rounded(px(8.0))
                     .border_1()
-                    .border_b_2()
                     .border_color(palette.border)
                     .bg(palette.bg)
                     .text_size(px(if single_char { single_font } else { multi_font }))

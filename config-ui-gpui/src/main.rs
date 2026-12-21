@@ -137,11 +137,14 @@ fn main() {
             let mut options = TitleBar::window_options();
             options.window_bounds = Some(WindowBounds::Windowed(bounds));
             options.window_min_size = Some(size(px(920.0), px(620.0)));
+            // 浅色同样启用 Mica：DWM 按窗口深浅色标记着色，开窗后由
+            // `theme::prepare_window` 把标记对齐应用主题（系统深色时也能得到浅色 Mica）。
             options.window_background = WindowBackgroundAppearance::MicaBackdrop;
             if let Some(titlebar) = options.titlebar.as_mut() {
                 titlebar.title = Some("KeyFlux Settings".into());
             }
             gpui_kit::open_window(options, cx, |window, cx| {
+                theme::prepare_window(window);
                 let view = cx.new(|cx| app::SettingsWindow::new(window, cx));
                 let focus_handle = view.read(cx).focus_handle.clone();
                 window.focus(&focus_handle, cx);

@@ -75,7 +75,7 @@ fn setting_group_header(title: &str) -> Div {
         .border_color(theme::line_soft())
         .text_size(px(12.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme::accent())
+        .text_color(theme::accent_text())
         .child(title.to_string())
 }
 
@@ -134,7 +134,7 @@ fn plugin_icon_element(card: &PluginCard, plugins_dir: Option<&Path>) -> Div {
         .justify_center()
         .text_size(px(20.0))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme::accent())
+        .text_color(theme::accent_text())
         .child(initial.to_string())
 }
 
@@ -449,7 +449,7 @@ impl SettingsWindow {
                 .child(
                     div()
                         .text_size(px(11.5))
-                        .text_color(theme::accent())
+                        .text_color(theme::accent_text())
                         .child(i18n::t("2426")),
                 ),
         );

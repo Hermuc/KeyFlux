@@ -118,14 +118,14 @@ impl SettingsWindow {
                         .text_color(p.faint);
                 } else if chip.selected {
                     chip_el = chip_el
-                        .bg(p.accent)
-                        .border_color(p.accent)
+                        .bg(p.accent_text)
+                        .border_color(p.accent_text)
                         .text_color(p.on_accent)
                         .cursor_pointer()
                         .hover(|style| {
                             style
-                                .bg(theme::accent_hover())
-                                .border_color(theme::accent_hover())
+                                .bg(theme::accent_text_hover())
+                                .border_color(theme::accent_text_hover())
                         })
                         .active(|style| style.bg(theme::accent_active()))
                         .on_click(cx.listener(move |this, _, _, cx| {
@@ -141,7 +141,7 @@ impl SettingsWindow {
                             style
                                 .bg(theme::accent_soft())
                                 .border_color(theme::accent())
-                                .text_color(theme::accent())
+                                .text_color(theme::accent_text())
                         })
                         .active(|style| style.bg(theme::accent_soft()))
                         .on_click(cx.listener(move |this, _, _, cx| {
