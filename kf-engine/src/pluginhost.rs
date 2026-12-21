@@ -22,6 +22,7 @@
 
 use kf_core::apibridge::ApiView;
 use kf_core::pluginmgr::{EntryKind, PendingAction, PluginEntry, PluginHost, PluginManager};
+use std::path::{Path, PathBuf};
 
 /// 引擎侧插件宿主。
 ///
@@ -114,6 +115,71 @@ impl Default for EnginePluginHost {
     }
 }
 
+/// 校验并解析外部 exe 插件的入口路径。
+///
+/// `plugin_root` 是该插件的私有目录（`<plugins_dir>/<plugin_id>`）。
+/// 只允许落在该目录内的相对 `.exe` 文件：
+///
+/// - 拒绝空串、NUL、以 `/` 或 `\` 开头的绝对路径；
+/// - 拒绝盘符/UNC 等前缀组件与任意 `..`（ParentDir）；
+/// - 拒绝任何 `:`（盘符 `C:` 与 NTFS 数据流 `foo.exe:stream` 均包含在内）；
+/// - 词法规范化（折叠 `./`）后必须仍以 `plugin_root` 开头；
+/// - 扩展名必须为 `.exe`（大小写不敏感）。
+///
+/// 这是纯词法校验，不访问磁盘；失败返回可读的中文错误，不 panic。
+pub(crate) fn resolve_exe_entry(plugin_root: &Path, entry_file: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+
+    let reject = |reason: &str| {
+        let plugin_id = plugin_root
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| plugin_root.display().to_string());
+        format!("插件 {plugin_id} 的 exe 入口 entry.file 非法（{reason}）: {entry_file:?}")
+    };
+
+    if entry_file.is_empty() {
+        return Err(reject("路径为空"));
+    }
+    if entry_file.contains('\0') {
+        return Err(reject("包含 NUL 字符"));
+    }
+    if entry_file.contains(':') {
+        return Err(reject("包含非法字符 ':'（盘符或 NTFS 数据流）"));
+    }
+    if entry_file.starts_with('/') || entry_file.starts_with('\\') {
+        return Err(reject("不能使用绝对路径"));
+    }
+
+    let relative = Path::new(entry_file);
+    if relative.is_absolute() || relative.has_root() {
+        return Err(reject("不能使用绝对路径"));
+    }
+
+    // 逐组件做词法规范化：只接受普通组件和 `.`，跳过 `./`；
+    // `..`、根目录、盘符/UNC 前缀一律拒绝。
+    let mut normalized = plugin_root.to_path_buf();
+    for component in relative.components() {
+        match component {
+            Component::Normal(part) => normalized.push(part),
+            Component::CurDir => {}
+            Component::ParentDir => return Err(reject("不能包含 '..'")),
+            Component::RootDir => return Err(reject("不能包含根目录组件")),
+            Component::Prefix(_) => return Err(reject("不能包含盘符或路径前缀")),
+        }
+    }
+
+    // 双保险：规范化结果必须仍位于插件私有目录内。
+    if !normalized.starts_with(plugin_root) {
+        return Err(reject("规范化后越出插件目录"));
+    }
+
+    match normalized.extension().and_then(|ext| ext.to_str()) {
+        Some(ext) if ext.eq_ignore_ascii_case("exe") => Ok(normalized),
+        _ => Err(reject("扩展名必须为 .exe")),
+    }
+}
+
 impl PluginHost for EnginePluginHost {
     fn log_warn(&mut self, source: &str, message: &str) {
         self.warnings.push(format!("[{source}] {message}"));
@@ -158,10 +224,8 @@ impl PluginHost for EnginePluginHost {
                 other => Err(format!("未知插件入口: {other}")),
             },
             EntryKind::Exe => {
-                if entry.file.is_empty() {
-                    return Err("exe 入口缺少 entry.file".to_string());
-                }
-                let exe = self.plugins_dir.join(api.plugin_id()).join(&entry.file);
+                let plugin_root = self.plugins_dir.join(api.plugin_id());
+                let exe = resolve_exe_entry(&plugin_root, &entry.file)?;
                 let spec = kf_plugin_host::PluginSpec {
                     id: api.plugin_id().to_string(),
                     exe,
@@ -1505,6 +1569,78 @@ mod tests {
         assert!(w[0].contains("msg"));
         // take 之后清空
         assert!(host.take_warnings().is_empty());
+    }
+
+    /// 合法 exe 入口：普通相对路径、`./` 前缀与 Windows 反斜杠都应规范化到插件目录下。
+    #[test]
+    fn resolve_exe_entry_accepts_valid_relative_paths() {
+        let root = std::path::Path::new("plugins").join("hello_rust");
+        let cases = [
+            (
+                "bin/hello_rust.exe",
+                root.join("bin").join("hello_rust.exe"),
+            ),
+            (
+                "./bin/hello_rust.exe",
+                root.join("bin").join("hello_rust.exe"),
+            ),
+            (
+                r"bin\hello_rust.exe",
+                root.join("bin").join("hello_rust.exe"),
+            ),
+        ];
+        for (entry, want) in cases {
+            let got = resolve_exe_entry(&root, entry)
+                .unwrap_or_else(|e| panic!("合法入口 {entry:?} 不应被拒绝: {e}"));
+            assert_eq!(got, want, "入口 {entry:?} 解析结果不正确");
+        }
+    }
+
+    /// 扩展名判定必须大小写不敏感，非 `.exe` 一律拒绝。
+    #[test]
+    fn resolve_exe_entry_extension_is_case_insensitive() {
+        let root = std::path::Path::new("plugins").join("demo");
+        for entry in ["bin/a.exe", "bin/a.EXE", "bin/a.Exe"] {
+            let got = resolve_exe_entry(&root, entry)
+                .unwrap_or_else(|e| panic!("合法扩展名 {entry:?} 应通过: {e}"));
+            assert_eq!(got, root.join(entry));
+        }
+        let err = resolve_exe_entry(&root, "bin/foo.txt").expect_err("非 .exe 必须拒绝");
+        assert!(err.contains("demo"), "错误应含插件 id: {err}");
+        assert!(
+            err.contains("bin/foo.txt"),
+            "错误应含原始 entry.file: {err}"
+        );
+    }
+
+    /// 越界、绝对路径、盘符、ADS、NUL 等非法入口必须返回 Err，
+    /// 且错误里带插件 id 与原始 entry.file，方便定位坏清单。
+    #[test]
+    fn resolve_exe_entry_rejects_escaping_or_invalid_paths() {
+        let root = std::path::Path::new("plugins").join("demo");
+        let cases = [
+            "",
+            "../escape.exe",
+            "bin/../../escape.exe",
+            "/abs.exe",
+            r"\abs.exe",
+            "C:/Windows/calc.exe",
+            "C:calc.exe",
+            r"\\server\share\evil.exe",
+            "bin/foo.txt",
+            "bin/foo.exe:stream",
+            "bin/foo.exe::$DATA",
+            "bin/foo.exe\0hidden",
+        ];
+        for entry in cases {
+            let err =
+                resolve_exe_entry(&root, entry).expect_err(&format!("必须拒绝非法入口: {entry:?}"));
+            assert!(err.contains("demo"), "错误应含插件 id: {err}");
+            assert!(
+                err.contains(&format!("{entry:?}")),
+                "错误应含原始 entry.file: {err}"
+            );
+        }
     }
 }
 

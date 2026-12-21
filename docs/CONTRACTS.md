@@ -1339,15 +1339,24 @@ class ImeInputHost {                    ; 注册为 CommandInputHooks provider (
 供原生设置壳(历史为 Avalonia,现为 GPUI `config-ui-gpui`)以子进程方式拉起后端,与既有模式共存:
 
 - **启动方式**:`settings.exe --headless`(工作目录约定与既有启动方式一致: 部署根目录, 与无参模式相同);
-- **端口通告**:stdout **首行**输出 `KEYFLUX_PORT=<数字>`(实际监听端口),无任何其他装饰输出;
-  GUI 壳逐行读取并匹配 `KEYFLUX_PORT=` 前缀获取端口;
+- **端口通告**:stdout **首行**输出 `KEYFLUX_PORT=<数字>`(实际监听端口),**第 2 行**输出
+  `KEYFLUX_TOKEN=<64 位小写十六进制随机 token>`(本地 HTTP 鉴权令牌),无任何其他装饰输出;
+  GUI 壳逐行读取并匹配 `KEYFLUX_PORT=` 前缀获取端口,并读取第 2 行 `KEYFLUX_TOKEN=` 前缀获取令牌;
 - **端口回退**:默认尝试 12333,被占用时回退随机可用端口并**如实通告**(通告行永远反映真实监听端口);
+- **本地 HTTP 鉴权与请求防护**(2026-12-21 新增,适用于 `--headless` 本地服务):
+  - 除 `GET /health` 外所有端点要求请求头 `Authorization: Bearer <token>`,缺失或不匹配返回 **401**;
+  - `Host` 只允许 `127.0.0.1:<port>` / `localhost:<port>`;存在 `Origin` 时必须为
+    `http://127.0.0.1:<port>` / `http://localhost:<port>`,否则返回 **403**;
+  - 请求体上限普通端点 **8 MiB**、`POST /api/plugins/import` **65 MiB**,超限返回 **413**;
+    插件导入端点同样受上述鉴权、Host/Origin 与限体保护。
 - **行为差异(仅此三项)**:跳过代码雨动画、跳过自动打开浏览器、不打印 "KeyFlux config server is running..." 装饰行;
-- **不变项**:全部 HTTP 路由与响应格式、配置写盘(现由 Rust 后端 `config-ui-reactor` 唯一负责, 写盘格式不变)、
+- **不变项**:全部 HTTP 路由与响应格式(路由集合与合法请求响应不变; `--headless` 新增的
+  鉴权/请求防护见上)、配置写盘(现由 Rust 后端 `config-ui-reactor` 唯一负责, 写盘格式不变)、
   无参 / `debug` / CLI 子命令(如 `DumpPlan`)行为完全不受影响。
 - **进程生命周期**:由 GUI 壳管理(命名 Mutex 单实例、Job Object 强杀兜底),后端自身无感知。
 - 实现:`config-ui-reactor/src/bin/settings.rs`(`--headless` 参数分发) +
-  `config-ui-reactor/src/server/mod.rs` 的 `run_headless`(端口回退与 `KEYFLUX_PORT=` 通告);
+  `config-ui-reactor/src/server/mod.rs` 的 `run_headless`(端口回退与 `KEYFLUX_PORT=`/`KEYFLUX_TOKEN=` 通告、
+  鉴权/Host/Origin/请求体上限校验);
   历史 Go 实现 `config-server/cmd/settings/main.go` / `internal/server/server.go` 已随 Go 后端退役删除。
   入口:设置面板 `bin/ui/KeyFlux.Settings.exe`(命令框 `se`、托盘或直接运行)启动后端;
   构建:`make buildClientReactor` → `bin/ui/`(`.gitignore` 忽略)。

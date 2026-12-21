@@ -182,15 +182,27 @@ pub trait SettingsApi: Send + Sync {
 pub struct HttpSettingsApi {
     base: String,
     agent: ureq::Agent,
+    /// 后端 `KEYFLUX_TOKEN=` 通告的鉴权 token；`None` = 旧无鉴权行为。
+    token: Option<String>,
 }
 
 impl HttpSettingsApi {
-    /// 对齐 C# 默认超时（10s）。
+    /// 对齐 C# 默认超时（10s），无鉴权（兼容旧后端/直连调试）。
     pub fn new(port: u16) -> Self {
         Self::with_timeout(port, Duration::from_secs(10))
     }
 
+    /// 无鉴权 token 的自定义超时构造（保持既有签名）。
     pub fn with_timeout(port: u16, timeout: Duration) -> Self {
+        Self::build(port, timeout, None)
+    }
+
+    /// 带鉴权 token 的构造：此后所有请求附带 `Authorization: Bearer <token>`。
+    pub fn with_token(port: u16, token: &str, timeout: Duration) -> Self {
+        Self::build(port, timeout, Some(token.to_string()))
+    }
+
+    fn build(port: u16, timeout: Duration, token: Option<String>) -> Self {
         let config = ureq::Agent::config_builder()
             .timeout_global(Some(timeout))
             // 非 2xx 也要拿到状态码与响应体（用于解析 {"message":"…"}）
@@ -199,11 +211,20 @@ impl HttpSettingsApi {
         Self {
             base: format!("http://127.0.0.1:{port}"),
             agent: config.into(),
+            token,
         }
     }
 
     fn url(&self, path: &str) -> String {
         format!("{}/{}", self.base, path.trim_start_matches('/'))
+    }
+
+    /// 有 token 时为请求加 `Authorization: Bearer <token>`；无 token 原样返回。
+    fn authorize<B>(&self, request: ureq::RequestBuilder<B>) -> ureq::RequestBuilder<B> {
+        match &self.token {
+            Some(token) => request.header("Authorization", format!("Bearer {token}")),
+            None => request,
+        }
     }
 
     /// 非 2xx 时优先取响应体的 `message` 字段，取不到则回退原始体（对齐 C# `ExtractErrorMessage`）。
@@ -221,13 +242,13 @@ impl HttpSettingsApi {
     /// 无请求体的 GET。
     fn get<T: for<'de> Deserialize<'de>>(&self, path: &str) -> ApiResponse<T> {
         let url = self.url(path);
-        self.finish::<T>(self.agent.get(&url).call())
+        self.finish::<T>(self.authorize(self.agent.get(&url)).call())
     }
 
     /// 无请求体的 DELETE。
     fn delete<T: for<'de> Deserialize<'de>>(&self, path: &str) -> ApiResponse<T> {
         let url = self.url(path);
-        self.finish::<T>(self.agent.delete(&url).call())
+        self.finish::<T>(self.authorize(self.agent.delete(&url)).call())
     }
 
     /// 带 JSON 请求体的 PUT。
@@ -242,10 +263,12 @@ impl HttpSettingsApi {
             Err(error) => return ApiResponse::transport_error(error.to_string()),
         };
         self.finish::<T>(
-            self.agent
-                .put(&url)
-                .header("Content-Type", "application/json")
-                .send(payload),
+            self.authorize(
+                self.agent
+                    .put(&url)
+                    .header("Content-Type", "application/json"),
+            )
+            .send(payload),
         )
     }
 
@@ -261,10 +284,12 @@ impl HttpSettingsApi {
             Err(error) => return ApiResponse::transport_error(error.to_string()),
         };
         self.finish::<T>(
-            self.agent
-                .post(&url)
-                .header("Content-Type", "application/json")
-                .send(payload),
+            self.authorize(
+                self.agent
+                    .post(&url)
+                    .header("Content-Type", "application/json"),
+            )
+            .send(payload),
         )
     }
 
@@ -325,8 +350,7 @@ pub fn finish_response<T: for<'de> Deserialize<'de>>(status: u16, raw: &str) -> 
 
 impl SettingsApi for HttpSettingsApi {
     fn health_check(&self) -> bool {
-        self.agent
-            .get(self.url("health"))
+        self.authorize(self.agent.get(self.url("health")))
             .call()
             .map(|response| response.status().is_success())
             .unwrap_or(false)
@@ -369,13 +393,11 @@ impl SettingsApi for HttpSettingsApi {
         body.extend_from_slice(format!("\r\n--{BOUNDARY}--\r\n").as_bytes());
 
         self.finish::<PluginManifest>(
-            self.agent
-                .post(&url)
-                .header(
-                    "Content-Type",
-                    format!("multipart/form-data; boundary={BOUNDARY}"),
-                )
-                .send(body),
+            self.authorize(self.agent.post(&url).header(
+                "Content-Type",
+                format!("multipart/form-data; boundary={BOUNDARY}"),
+            ))
+            .send(body),
         )
     }
 
@@ -402,7 +424,7 @@ impl SettingsApi for HttpSettingsApi {
 
     fn get_raw_text(&self, path: &str) -> ApiResponse<String> {
         let url = self.url(path);
-        let mut response = match self.agent.get(&url).call() {
+        let mut response = match self.authorize(self.agent.get(&url)).call() {
             Ok(response) => response,
             Err(error) => return ApiResponse::transport_error(error.to_string()),
         };
@@ -526,5 +548,158 @@ mod tests {
         )]);
         let body = serde_json::to_value(PluginSettingsRequest { values }).unwrap();
         assert_eq!(body["values"]["everything_search:es_path"], "C:\\es.exe");
+    }
+
+    /// 本地假 HTTP 服务：接受一个请求，读完整头与 Content-Length body，
+    /// 回 200 + 传入响应体，并返回原始请求头供断言。
+    fn serve_once(body: &'static str) -> (u16, std::thread::JoinHandle<String>) {
+        use std::io::{BufRead as _, Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::time::{Duration as StdDuration, Instant};
+
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind mock server");
+        listener
+            .set_nonblocking(true)
+            .expect("set mock listener nonblocking");
+        let port = listener.local_addr().expect("mock server addr").port();
+        let handle = std::thread::spawn(move || {
+            let deadline = Instant::now() + StdDuration::from_secs(5);
+            let (stream, _) = loop {
+                match listener.accept() {
+                    Ok(pair) => break pair,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(Instant::now() < deadline, "mock server 等待客户端连接超时");
+                        std::thread::sleep(StdDuration::from_millis(5));
+                    }
+                    Err(error) => panic!("mock server accept 失败: {error}"),
+                }
+            };
+            stream
+                .set_nonblocking(false)
+                .expect("set mock stream blocking");
+            stream
+                .set_read_timeout(Some(StdDuration::from_secs(5)))
+                .expect("set mock stream read timeout");
+
+            let mut writer = stream.try_clone().expect("clone mock stream");
+            let mut reader = std::io::BufReader::new(stream);
+            let mut head = String::new();
+            loop {
+                let mut line = String::new();
+                let read = reader.read_line(&mut line).expect("read mock request head");
+                assert!(read > 0, "客户端未发完请求头: {head}");
+                head.push_str(&line);
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let content_length = head
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    if !name.eq_ignore_ascii_case("Content-Length") {
+                        return None;
+                    }
+                    value.trim().parse::<usize>().ok()
+                })
+                .unwrap_or(0);
+            if content_length > 0 {
+                let mut request_body = vec![0u8; content_length];
+                reader
+                    .read_exact(&mut request_body)
+                    .expect("read mock request body");
+            }
+
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            writer
+                .write_all(response.as_bytes())
+                .expect("write mock response");
+            let _ = writer.flush();
+            head
+        });
+        (port, handle)
+    }
+
+    fn captured_request(call: impl FnOnce(&HttpSettingsApi)) -> String {
+        let (port, handle) = serve_once("{}");
+        let api = HttpSettingsApi::with_token(port, "unit-token", Duration::from_secs(2));
+        call(&api);
+        handle.join().expect("mock server 线程应正常结束")
+    }
+
+    fn has_bearer(request: &str, token: &str) -> bool {
+        let expected = format!("Authorization: Bearer {token}");
+        request
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case(&expected))
+    }
+
+    #[test]
+    fn with_token_attaches_bearer_to_every_http_call() {
+        let request = captured_request(|api| {
+            let _ = api.get_raw_text("probe");
+        });
+        assert!(
+            has_bearer(&request, "unit-token"),
+            "GET 未带鉴权头:\n{request}"
+        );
+
+        let request = captured_request(|api| {
+            assert!(api.health_check());
+        });
+        assert!(
+            has_bearer(&request, "unit-token"),
+            "health_check 未带鉴权头:\n{request}"
+        );
+
+        let request = captured_request(|api| {
+            let _ = api.delete_plugin("demo");
+        });
+        assert!(
+            has_bearer(&request, "unit-token"),
+            "DELETE 未带鉴权头:\n{request}"
+        );
+
+        let request = captured_request(|api| {
+            let _ = api.save_plugin_settings("demo", &BTreeMap::new());
+        });
+        assert!(
+            has_bearer(&request, "unit-token"),
+            "PUT 未带鉴权头:\n{request}"
+        );
+
+        let request = captured_request(|api| {
+            let _ = api.send_server_command(2);
+        });
+        assert!(
+            has_bearer(&request, "unit-token"),
+            "POST 未带鉴权头:\n{request}"
+        );
+
+        let request = captured_request(|api| {
+            let _ = api.import_plugin(b"zip-bytes", "demo.zip");
+        });
+        assert!(
+            has_bearer(&request, "unit-token"),
+            "multipart POST 未带鉴权头:\n{request}"
+        );
+    }
+
+    #[test]
+    fn without_token_omits_authorization_header() {
+        let (port, handle) = serve_once("{}");
+        let api = HttpSettingsApi::new(port);
+        let response = api.get_raw_text("probe");
+        assert_eq!(response.status, 200);
+        let request = handle.join().expect("mock server 线程应正常结束");
+        assert!(
+            !request
+                .lines()
+                .any(|line| line.to_ascii_lowercase().starts_with("authorization:")),
+            "无 token 不应附加鉴权头:\n{request}"
+        );
     }
 }

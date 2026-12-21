@@ -1,8 +1,9 @@
 # 插件安全模型
 
-> 版本：1.0 · 2026-12-12
+> 版本：1.1 · 2026-12-21
 > 状态：**部分实现**（下面逐项标注）
-> 对应代码：`kf-plugin-host/src/lib.rs`、`kf-engine/src/pluginai.rs`、`kf-core/src/apibridge.rs`
+> 对应代码：`kf-plugin-host/src/lib.rs`、`kf-engine/src/pluginai.rs`、`kf-core/src/apibridge.rs`、
+> `kf-engine/src/pluginhost.rs`、`config-ui-reactor/src/server/mod.rs`
 
 ## 1. 威胁模型
 
@@ -15,7 +16,7 @@
 
 **不假设**它能绕过 Windows 用户级隔离（即它不是一个提权漏洞利用程序）。防御目标是「恶意或写坏的普通插件」，不是「本机提权」。
 
-## 2. 已实现的三道防线
+## 2. 已实现的防线
 
 ### 2.1 进程隔离（exe 插件）
 
@@ -58,6 +59,30 @@ AssignProcessToJobObject(job, process)
 `network` 是唯一能让数据**离开本机**的权限，所以单独成项、从零授予。而且光有它还不够——插件还必须在清单里列 `httpHosts`，运行时只允许访问那些 host。
 
 **未知权限名会让整包注册被拒**，不是忽略。这样拼错一个权限名不会变成「静默少个权限」。
+
+### 2.4 本地 HTTP 服务鉴权与请求防护（2026-12-21 已补齐）
+
+`settings.exe --headless`（`config-ui-reactor/src/server/mod.rs`）stdout 第 1 行通告
+`KEYFLUX_PORT=<port>`、第 2 行通告 `KEYFLUX_TOKEN=<64 位小写十六进制随机 token>`：
+
+- 除 `GET /health` 外所有端点要求 `Authorization: Bearer <token>`，缺失或不匹配返回 401；
+- `Host` 只允许 `127.0.0.1:<port>` / `localhost:<port>`；存在 `Origin` 时只允许
+  `http://127.0.0.1:<port>` / `http://localhost:<port>`，否则返回 403；
+- 请求体上限：普通端点 8 MiB，`POST /api/plugins/import` 65 MiB，超限返回 413；
+- 插件导入端点 `/api/plugins/import` 同样受上述鉴权、Host/Origin 与限体保护。
+
+这防的是本机其他进程/网页跨站借道调用设置后端；**不**改变 §3 所列插件进程自身仍未沙箱化的现状。
+
+### 2.5 exe 插件入口路径校验（2026-12-21 已补齐）
+
+`kf-engine/src/pluginhost.rs` 在拉起 exe 插件前校验 `entry.file`：
+
+- 必须是相对路径，拒绝盘符、`..`、冒号（如 NTFS 备用数据流）与空值；
+- 必须带 `.exe` 后缀；
+- 确认最终路径落在 `<config>/plugins/<id>/` 插件目录内；
+- 校验失败不拉起进程，入口直接返回错误。
+
+这堵的是恶意 `plugin.json` 借 `entry.file` 逃逸插件目录执行任意程序；插件进程拉起后的权限边界仍按 §2.3 / §3 现状执行。
 
 ## 3. 未实现的部分（如实记录）
 

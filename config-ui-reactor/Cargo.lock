@@ -89,6 +89,7 @@ dependencies = [
 name = "config-ui-reactor"
 version = "1.0.0"
 dependencies = [
+ "getrandom",
  "kf-log",
  "kf-win",
  "regex",

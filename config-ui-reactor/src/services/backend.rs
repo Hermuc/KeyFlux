@@ -5,7 +5,8 @@
 //! | 项 | 契约 |
 //! |---|---|
 //! | 子进程模式（默认） | 拉起 `settings.exe --headless`，从 **stdout 首行** `KEYFLUX_PORT=<端口>` 读实际端口（12333 被占用时 Go 侧退到随机端口，**必须按通告端口连接**）|
-//! | 直连模式 | `--port <N>`，连接已运行的后端（开发调试/冒烟）|
+//! | 直连模式 | `--port <N>`，连接已运行的后端（开发调试/冒烟）；token 取 `--token <token>` 或环境变量 `KEYFLUX_HTTP_TOKEN` |
+//! | 鉴权 token | stdout 第二行 `KEYFLUX_TOKEN=<64 位小写十六进制>`；除 `GET /health` 外所有 HTTP 端点要求 `Authorization: Bearer <token>` |
 //! | 端口通告超时 | 20s（`BackendSession.cs:42`）|
 //! | 健康轮询超时 | 15s（`:45`），间隔 25ms（`:477`），探测 `GET /health` |
 //! | 后端定位 | `--settings-exe` / `--backend-dir` 优先；缺省尝试 `<exe目录>\settings.exe` → `<exe目录>\..\settings.exe`（`:340-341`）|
@@ -34,10 +35,13 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::api::{HttpSettingsApi, SettingsApi};
+use super::transport;
 use crate::platform::job::JobObject;
 
 /// 端口通告前缀（**契约串，禁改**）。
 pub const PORT_PREFIX: &str = "KEYFLUX_PORT=";
+/// 鉴权 token 通告前缀（**契约串，禁改**）。
+pub const TOKEN_PREFIX: &str = "KEYFLUX_TOKEN=";
 /// GUI 就绪标记（**契约串，禁改**）。
 pub const GUI_READY_PREFIX: &str = "KEYFLUX_GUI_READY";
 /// 后端意外退出标记（**契约串，禁改**）。
@@ -54,11 +58,26 @@ pub fn parse_port_line(line: &str) -> Option<u16> {
     rest.trim().parse::<u16>().ok()
 }
 
+/// 校验 token 本体：去空白后必须是 64 位十六进制，返回去空白后的原串。
+fn parse_token_value(raw: &str) -> Option<String> {
+    let token = raw.trim();
+    (token.len() == 64 && token.bytes().all(|byte| byte.is_ascii_hexdigit()))
+        .then(|| token.to_string())
+}
+
+/// 从一行 stdout 解析鉴权 token 通告（`KEYFLUX_TOKEN=<64 位十六进制>`）。
+pub fn parse_token_line(line: &str) -> Option<String> {
+    let rest = line.trim().strip_prefix(TOKEN_PREFIX)?;
+    parse_token_value(rest)
+}
+
 /// 会话启动参数（对齐 C# `BackendSessionOptions`）。
 #[derive(Debug, Clone)]
 pub struct BackendSessionOptions {
     /// 非空时直连该端口（不拉起子进程）。
     pub direct_port: Option<u16>,
+    /// 直连模式鉴权 token（`--token <64 位十六进制>`；缺省可回退环境变量 `KEYFLUX_HTTP_TOKEN`）。
+    pub token: Option<String>,
     /// settings.exe 路径（子进程模式）。
     pub settings_exe_path: Option<PathBuf>,
     /// settings.exe 工作目录。
@@ -73,6 +92,7 @@ impl Default for BackendSessionOptions {
     fn default() -> Self {
         Self {
             direct_port: None,
+            token: None,
             settings_exe_path: None,
             working_directory: None,
             port_announce_timeout: Duration::from_secs(20),
@@ -83,7 +103,8 @@ impl Default for BackendSessionOptions {
 
 impl BackendSessionOptions {
     /// 解析启动参数（对齐 C# `Parse`，含"每项消费后一个参数"的语义）：
-    /// `--port <N>` / `--settings-exe <路径>` / `--backend-dir <目录>`。
+    /// `--port <N>` / `--token <token>` / `--settings-exe <路径>` / `--backend-dir <目录>`。
+    /// `--token` 只接受合法 64 位十六进制；无效或缺值忽略（保持无鉴权直连行为）。
     pub fn parse(args: &[String]) -> Self {
         let mut options = Self::default();
         let mut index = 0;
@@ -93,6 +114,12 @@ impl BackendSessionOptions {
                 "--port" => {
                     if let Ok(port) = args[index + 1].parse::<u16>() {
                         options.direct_port = Some(port);
+                        index += 1;
+                    }
+                }
+                "--token" => {
+                    if let Some(token) = parse_token_value(&args[index + 1]) {
+                        options.token = Some(token);
                         index += 1;
                     }
                 }
@@ -162,6 +189,8 @@ pub enum BackendError {
     SpawnFailed(String),
     /// 等待端口通告超时。
     PortAnnounceTimeout,
+    /// 等待鉴权 token 通告超时（或子进程提前退出）。
+    TokenMissing,
     /// 健康探测超时。
     NotReady { port: u16 },
 }
@@ -180,6 +209,12 @@ impl std::fmt::Display for BackendError {
             Self::SpawnFailed(reason) => write!(f, "启动 settings.exe 失败: {reason}"),
             Self::PortAnnounceTimeout => {
                 write!(f, "等待 settings.exe 通告端口超时 (未见 KEYFLUX_PORT= 行)")
+            }
+            Self::TokenMissing => {
+                write!(
+                    f,
+                    "等待 settings.exe 通告鉴权 token 超时 (未见 KEYFLUX_TOKEN= 行)"
+                )
             }
             Self::NotReady { port } => write!(
                 f,
@@ -209,11 +244,33 @@ pub struct BackendSession {
 
 impl BackendSession {
     /// 直连模式：不拉起子进程。
+    ///
+    /// token 优先取 `options.token`（`--token`），否则回退环境变量 `KEYFLUX_HTTP_TOKEN`；
+    /// 两者皆无则保持旧无鉴权行为（`--port` 调试路径：/health 可探活，受保护端点将 401）。
     pub fn connect_direct(
         port: u16,
         options: &BackendSessionOptions,
     ) -> Result<Self, BackendError> {
-        let api = Arc::new(HttpSettingsApi::with_timeout(port, Duration::from_secs(10)));
+        let token = options
+            .token
+            .clone()
+            .or_else(|| {
+                std::env::var("KEYFLUX_HTTP_TOKEN")
+                    .ok()
+                    .map(|token| token.trim().to_string())
+            })
+            .filter(|token| !token.is_empty());
+        let api: Arc<dyn SettingsApi> = match token.as_deref() {
+            Some(token) => {
+                transport::set_http_token(token);
+                Arc::new(HttpSettingsApi::with_token(
+                    port,
+                    token,
+                    Duration::from_secs(10),
+                ))
+            }
+            None => Arc::new(HttpSettingsApi::with_timeout(port, Duration::from_secs(10))),
+        };
         if !wait_ready(api.as_ref(), options.ready_timeout) {
             return Err(BackendError::NotReady { port });
         }
@@ -296,29 +353,18 @@ impl BackendSession {
             });
         }
 
-        // 等待端口通告行（超时后终止子进程，避免留孤儿）。
-        let deadline = Instant::now() + options.port_announce_timeout;
-        let mut port = None;
-        while Instant::now() < deadline {
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            match receiver.recv_timeout(remaining) {
-                Ok(line) => {
-                    if let Some(found) = parse_port_line(&line) {
-                        port = Some(found);
-                        break;
-                    }
-                    if line.starts_with(BACKEND_EXITED_PREFIX) {
-                        break;
-                    }
-                }
-                Err(_) => break,
-            }
-        }
+        // 等待协议通告：端口 + 鉴权 token 两者都拿到才继续（超时或子进程退出则终止子进程）。
+        let (port, token) = wait_for_port_and_token(&receiver, options.port_announce_timeout);
 
         let Some(port) = port else {
             let _ = child.kill();
             let _ = child.wait();
             return Err(BackendError::PortAnnounceTimeout);
+        };
+        let Some(token) = token else {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(BackendError::TokenMissing);
         };
 
         // 端口通告后仍有 stdout 输出，继续由读取线程排空（已被上面的循环持有 receiver），
@@ -332,12 +378,18 @@ impl BackendSession {
             });
         }
 
-        let api = Arc::new(HttpSettingsApi::with_timeout(port, Duration::from_secs(10)));
+        let api: Arc<dyn SettingsApi> = Arc::new(HttpSettingsApi::with_token(
+            port,
+            &token,
+            Duration::from_secs(10),
+        ));
         if !wait_ready(api.as_ref(), options.ready_timeout) {
             let _ = child.kill();
             let _ = child.wait();
             return Err(BackendError::NotReady { port });
         }
+        // 供面板后续经 transport::new_settings_api(port) 构造带鉴权头的客户端。
+        transport::set_http_token(&token);
 
         Ok(Self {
             child: Some(child),
@@ -375,7 +427,41 @@ impl Drop for BackendSession {
     }
 }
 
+/// 等待 stdout 通告：端口 + 鉴权 token 两者都拿到才返回；超时或收到退出标记提前返回。
+fn wait_for_port_and_token(
+    receiver: &mpsc::Receiver<String>,
+    timeout: Duration,
+) -> (Option<u16>, Option<String>) {
+    let deadline = Instant::now() + timeout;
+    let mut port = None;
+    let mut token = None;
+    while (port.is_none() || token.is_none()) && Instant::now() < deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        match receiver.recv_timeout(remaining) {
+            Ok(line) => {
+                if port.is_none()
+                    && let Some(found) = parse_port_line(&line)
+                {
+                    port = Some(found);
+                } else if token.is_none()
+                    && let Some(found) = parse_token_line(&line)
+                {
+                    token = Some(found);
+                } else if line.starts_with(BACKEND_EXITED_PREFIX) {
+                    break;
+                }
+            }
+            Err(_) => break,
+        }
+    }
+    (port, token)
+}
+
 fn push_diagnostic(buffer: &Arc<Mutex<Vec<String>>>, line: String) {
+    // 鉴权 token 通告行绝不进诊断缓冲（避免凭据出现在问题报告/日志中）。
+    if line.trim_start().starts_with(TOKEN_PREFIX) {
+        return;
+    }
     if let Ok(mut buffer) = buffer.lock() {
         buffer.push(line);
         // 有界保留尾部，避免长跑内存增长
@@ -423,9 +509,53 @@ mod tests {
     }
 
     #[test]
+    fn parses_token_announcement() {
+        let token = "0123456789abcdef".repeat(4);
+        assert_eq!(token.len(), 64);
+        assert_eq!(
+            parse_token_line(&format!("KEYFLUX_TOKEN={token}")),
+            Some(token.clone())
+        );
+        assert_eq!(
+            parse_token_line(&format!("  KEYFLUX_TOKEN={token}\r")),
+            Some(token.clone())
+        );
+        assert_eq!(
+            parse_token_line(&format!("KEYFLUX_TOKEN=  {token}  ")),
+            Some(token.clone())
+        );
+        // 大小写十六进制均合法（服务端按契约生成小写；解析不改原串大小写）
+        let upper = "ABCDEF0123456789".repeat(4);
+        assert_eq!(
+            parse_token_line(&format!("KEYFLUX_TOKEN={upper}")),
+            Some(upper)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_token_lines() {
+        assert_eq!(parse_token_line(""), None);
+        assert_eq!(parse_token_line("KEYFLUX_PORT=12333"), None);
+        assert_eq!(parse_token_line("KEYFLUX_TOKEN="), None);
+        assert_eq!(
+            parse_token_line(&format!("KEYFLUX_TOKEN={}", "a".repeat(63))),
+            None
+        );
+        assert_eq!(
+            parse_token_line(&format!("KEYFLUX_TOKEN={}", "a".repeat(65))),
+            None
+        );
+        assert_eq!(
+            parse_token_line(&format!("KEYFLUX_TOKEN={}g", "a".repeat(63))),
+            None
+        );
+    }
+
+    #[test]
     fn protocol_constants_are_frozen() {
         // 契约串：AI 以后若有人"顺手改名"，此测试会红。
         assert_eq!(PORT_PREFIX, "KEYFLUX_PORT=");
+        assert_eq!(TOKEN_PREFIX, "KEYFLUX_TOKEN=");
         assert_eq!(GUI_READY_PREFIX, "KEYFLUX_GUI_READY");
         assert_eq!(BACKEND_EXITED_PREFIX, "KEYFLUX_BACKEND_EXITED");
         assert_eq!(HEADLESS_FLAG, "--headless");
@@ -467,6 +597,26 @@ mod tests {
         // 尾随的孤立开关不越界
         let args: Vec<String> = ["--port"].iter().map(|s| s.to_string()).collect();
         assert_eq!(BackendSessionOptions::parse(&args).direct_port, None);
+    }
+
+    #[test]
+    fn parse_args_reads_token() {
+        let token = "0123456789abcdef".repeat(4);
+        let args: Vec<String> = ["--token", token.as_str()]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let options = BackendSessionOptions::parse(&args);
+        assert_eq!(options.token.as_deref(), Some(token.as_str()));
+
+        // 无效 token / 缺值忽略
+        let args: Vec<String> = ["--token", "not-a-token"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        assert_eq!(BackendSessionOptions::parse(&args).token, None);
+        let args: Vec<String> = ["--token"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(BackendSessionOptions::parse(&args).token, None);
     }
 
     #[test]
@@ -534,6 +684,11 @@ mod tests {
             BackendError::PortAnnounceTimeout
                 .to_string()
                 .contains("KEYFLUX_PORT=")
+        );
+        assert!(
+            BackendError::TokenMissing
+                .to_string()
+                .contains("KEYFLUX_TOKEN=")
         );
         assert!(
             BackendError::NotReady { port: 12333 }

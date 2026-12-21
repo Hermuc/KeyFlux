@@ -31,6 +31,9 @@ kf-win = { path = "../kf-win" }
 regex = "1.13.1"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.151"
+# 本地 HTTP 服务鉴权令牌（settings.exe --headless stdout 第 2 行 KEYFLUX_TOKEN=）：
+# 由 OS 随机源生成 32 字节 → 64 位小写十六进制。Cargo.lock 已锁定 0.2.17。
+getrandom = "0.2"
 # R1「面板后端 HTTP 服务模式」（settings.exe --headless）：轻量 HTTP/1.1 服务端，
 # 支持 keep-alive 与并发连接，替代 Go gin 的最小子集（/health /config /server/command/:id）。
 tiny_http = "0.12"
