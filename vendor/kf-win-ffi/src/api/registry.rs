@@ -36,6 +36,7 @@ pub(crate) struct Api {
         Option<*mut REG_CREATE_KEY_DISPOSITION>,
     ) -> WIN32_ERROR,
     pub(crate) reg_delete_tree_w: fn(HKEY, PCWSTR) -> WIN32_ERROR,
+    pub(crate) reg_delete_key_w: fn(HKEY, PCWSTR) -> WIN32_ERROR,
     pub(crate) reg_close_key: fn(HKEY) -> WIN32_ERROR,
     pub(crate) reg_get_value_w: fn(
         HKEY,
@@ -65,6 +66,7 @@ pub(crate) static API: LazyLock<Api> = LazyLock::new(|| unsafe {
             reg::RegCreateKeyExW(hk, sub, reserved, class, options, access, attr, out, disp)
         },
         reg_delete_tree_w: |hk, sub| reg::RegDeleteTreeW(hk, sub),
+        reg_delete_key_w: |hk, sub| reg::RegDeleteKeyW(hk, sub),
         reg_close_key: |hk| reg::RegCloseKey(hk),
         reg_get_value_w: |hk, sub, value, flags, ty, data, size| {
             reg::RegGetValueW(hk, sub, value, flags, ty, data, size)
@@ -126,6 +128,9 @@ pub fn RegCreateKeyExW(
 }
 pub fn RegDeleteTreeW(hkey: HKEY, lpsubkey: PCWSTR) -> WIN32_ERROR {
     (API.reg_delete_tree_w)(hkey, lpsubkey)
+}
+pub fn RegDeleteKeyW(hkey: HKEY, lpsubkey: PCWSTR) -> WIN32_ERROR {
+    (API.reg_delete_key_w)(hkey, lpsubkey)
 }
 pub fn RegCloseKey(hkey: HKEY) -> WIN32_ERROR {
     (API.reg_close_key)(hkey)

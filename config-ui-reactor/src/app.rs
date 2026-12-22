@@ -9,6 +9,7 @@ use std::time::Instant;
 use crate::models::SelectedEntry;
 use crate::models::{
     Action, Config, Keymap, PluginListResponse, PluginSetting, PluginSettingsResponse,
+    ProtocolStatus,
 };
 use crate::platform;
 use crate::services::abbr;
@@ -260,6 +261,10 @@ pub struct Shell {
     pub sa_hotkey_conflict: bool,
     /// 当前窗口分组（复刻 `store.windowGroupID`）。
     pub window_group_id: i32,
+    /// B 站链接（`bilibili://`）协议关联状态快照（`None` = 尚未检测）。
+    pub bilibili_protocol: Option<ProtocolStatus>,
+    /// 协议关联状态检测 / 变更请求进行中。
+    pub bilibili_protocol_loading: bool,
 }
 
 impl Shell {
@@ -342,6 +347,8 @@ impl Shell {
             hotkey_pending_save: false,
             sa_hotkey_conflict: false,
             window_group_id: 0,
+            bilibili_protocol: None,
+            bilibili_protocol_loading: false,
         }
     }
 
@@ -417,12 +424,17 @@ impl Shell {
             | StartupToggle(..)
             | Opt(..)
             | DelayScheme(..) => self.handle_keymap(message, context),
-            // 杂项域（通知 / 自定义热键编辑 / 查看引擎日志）
+            // 杂项域（通知 / 自定义热键编辑 / 查看引擎日志 / B 站协议关联）
             ClearNotice
             | Notice(..)
             | CustomHotkeyEdit(..)
             | CustomHotkeyEditClose
-            | OpenEngineLog => self.handle_misc(message, context),
+            | OpenEngineLog
+            | BilibiliProtocolRefresh
+            | BilibiliProtocolLoaded(..)
+            | BilibiliProtocolRegister
+            | BilibiliProtocolUnregister
+            | BilibiliProtocolDone(..) => self.handle_misc(message, context),
             // 选中动作域
             SaHotkey(..)
             | SaHotkeyCaptureStart
@@ -431,6 +443,8 @@ impl Shell {
             | SaGroupDeleteConfirmed
             | SaGroupDeleteCancelled
             | SaEnable(..)
+            | SaBilibiliPrefer(..)
+            | SaBilibiliUseForAv(..)
             | SaSelectToggle { .. }
             | SaDeleteAsk
             | SaDeleteCancelled

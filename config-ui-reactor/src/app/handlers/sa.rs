@@ -8,6 +8,7 @@
 //! （`SaPlaySample` / `SaExtsEditValue`）显式接收 `context`。
 
 use super::super::*;
+use crate::models::OpenBilibiliConfig;
 
 impl Shell {
     /// `sa` 域消息处理 (由 `update` 转发)。
@@ -22,6 +23,8 @@ impl Shell {
             Message::SaGroupDeleteConfirmed => self.sa_group_delete_confirmed(),
             Message::SaGroupDeleteCancelled => self.sa_group_delete = None,
             Message::SaEnable(enabled) => self.sa_set_enable(enabled),
+            Message::SaBilibiliPrefer(prefer) => self.sa_set_bilibili_prefer(prefer),
+            Message::SaBilibiliUseForAv(use_av) => self.sa_set_bilibili_use_for_av(use_av),
             Message::SaSelectToggle { match_type, id } => self.sa_select_toggle(match_type, id),
             Message::SaDeleteAsk => self.sa_delete_ask(),
             Message::SaDeleteCancelled => self.sa_delete_confirm = false,
@@ -175,6 +178,48 @@ impl Shell {
         // `SaveEnableAsync` 的"开关即保存 + 失败回滚"已随自动保存一起退役）
         if let Some(config) = self.config.as_mut() {
             config.selected_action.enable = enabled;
+        }
+    }
+
+    /// B 站视频是否优先用 PiliPlus 打开（只改内存态，页脚统一保存落盘）。
+    fn sa_set_bilibili_prefer(&mut self, prefer: bool) {
+        if let Some(config) = self.config.as_mut() {
+            let node =
+                config
+                    .selected_action
+                    .open_bilibili
+                    .get_or_insert_with(|| OpenBilibiliConfig {
+                        prefer_app: "piliplus".into(),
+                        applies_to: "bv".into(),
+                    });
+            if node.prefer_app.trim().is_empty() {
+                node.prefer_app = "piliplus".into();
+            }
+            if node.applies_to.trim().is_empty() {
+                node.applies_to = "bv".into();
+            }
+            node.prefer_app = if prefer { "piliplus" } else { "default" }.into();
+        }
+    }
+
+    /// AV 号是否也走优先应用（只改内存态；不改动 prefer_app）。
+    fn sa_set_bilibili_use_for_av(&mut self, use_av: bool) {
+        if let Some(config) = self.config.as_mut() {
+            let node =
+                config
+                    .selected_action
+                    .open_bilibili
+                    .get_or_insert_with(|| OpenBilibiliConfig {
+                        prefer_app: "piliplus".into(),
+                        applies_to: "bv".into(),
+                    });
+            if node.prefer_app.trim().is_empty() {
+                node.prefer_app = "piliplus".into();
+            }
+            if node.applies_to.trim().is_empty() {
+                node.applies_to = "bv".into();
+            }
+            node.applies_to = if use_av { "all" } else { "bv" }.into();
         }
     }
 
@@ -555,5 +600,92 @@ impl Shell {
         if applied.is_some() {
             self.config = config_holder;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shell_with_config(config: Config) -> Shell {
+        Shell {
+            config: Some(config),
+            ..Shell::default()
+        }
+    }
+
+    fn policy_of(shell: &Shell) -> OpenBilibiliConfig {
+        shell
+            .config
+            .as_ref()
+            .unwrap()
+            .selected_action
+            .open_bilibili
+            .clone()
+            .expect("open_bilibili 应已创建")
+    }
+
+    /// 两个开关只改内存态、经消息入口可达；无 config 时不 panic。
+    #[test]
+    fn bilibili_policy_toggles_update_config_and_ignore_missing_config() {
+        // 无 config：不得 panic
+        let mut shell = Shell::default();
+        shell.handle_sa(
+            Message::SaBilibiliPrefer(false),
+            &ComponentContext::default(),
+        );
+        shell.handle_sa(
+            Message::SaBilibiliUseForAv(true),
+            &ComponentContext::default(),
+        );
+
+        // 首次设置：创建缺省节点并只改对应字段
+        let mut shell = shell_with_config(Config::default());
+        shell.handle_sa(
+            Message::SaBilibiliPrefer(false),
+            &ComponentContext::default(),
+        );
+        let policy = policy_of(&shell);
+        assert_eq!(policy.prefer_app, "default");
+        assert_eq!(policy.applies_to, "bv");
+
+        shell.handle_sa(
+            Message::SaBilibiliUseForAv(true),
+            &ComponentContext::default(),
+        );
+        let policy = policy_of(&shell);
+        assert_eq!(
+            policy.prefer_app, "default",
+            "use_for_av 不得改动 prefer_app"
+        );
+        assert_eq!(policy.applies_to, "all");
+
+        shell.handle_sa(
+            Message::SaBilibiliPrefer(true),
+            &ComponentContext::default(),
+        );
+        let policy = policy_of(&shell);
+        assert_eq!(policy.prefer_app, "piliplus");
+        assert_eq!(policy.applies_to, "all", "prefer 不得改动 applies_to");
+
+        // 已有空串节点：先补默认再写目标字段
+        let config = Config {
+            selected_action: crate::models::SelectedAction {
+                open_bilibili: Some(OpenBilibiliConfig {
+                    prefer_app: " ".into(),
+                    applies_to: String::new(),
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut shell = shell_with_config(config);
+        shell.handle_sa(
+            Message::SaBilibiliUseForAv(true),
+            &ComponentContext::default(),
+        );
+        let policy = policy_of(&shell);
+        assert_eq!(policy.prefer_app, "piliplus", "空串补默认");
+        assert_eq!(policy.applies_to, "all");
     }
 }

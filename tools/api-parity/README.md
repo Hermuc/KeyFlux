@@ -17,7 +17,7 @@
 | `-Check` | `pwsh -File tools/api-parity/run_api_parity.ps1 -Check -Exe <path>` | 建**一个**沙箱按同序重放，与基线逐字节比对。候选 exe 未实现的端点 → `MISSING_ENDPOINT`；其后依赖沙箱状态的步骤 → `SKIPPED_STATE`（两者都**不算工具失败**，exit 0）；字节不一致 → `MISMATCH`（exit 1） |
 
 `-Exe` 缺省为仓库 `bin/settings.exe`（现行 Rust 构建产物；Go 后端已于 2026-10-06
-退役，冻结 reference 中 21 条仍来自 Go 录制，2 条为 2026-12-19 清理后重录——见文末）。
+退役；冻结 reference 中除 2026-12-19 与 2026-12-22 两次有意变更后重录的条目外，其余仍与 Go 录制一致——见文末）。
 末行输出 ASCII 摘要
 `API-PARITY: <pass>/<total> PASS [MODE]`。
 
@@ -119,9 +119,11 @@ make api-parity
 
 > 冻结基线最初录制自 Go `settings.exe`（2026-10-06 前）；2026-12-19 清理时只对有意变更的
 > `GET /config`（出厂配置两条动作迁为 `ahkCode`）与 `GET /api/behaviors`（`script` 行为包
-> 去掉 AHK 文案）用现行 Rust `bin/settings.exe` 重录，其余 21 条逐字节仍与 Go 基线一致；
-> `manifest.json::sourceExeSha256` 记录当前基线来源。`-Capture` 默认同样取
-> `bin/settings.exe` —— 无意的契约变更不要重录，否则冻结基线就不再是稳定的契约快照。
+> 去掉 AHK 文案）用现行 Rust `bin/settings.exe` 重录；2026-12-22 因内置行为包
+> `open_bilibili` 的描述文案更新，再次用现行 Rust `bin/settings.exe` 重录 `GET /api/behaviors`
+> （`manifest.json::sourceExeSha256` 同步更新），其余条目逐字节仍与既有基线一致。
+> `-Capture` 默认同样取 `bin/settings.exe` —— 无意的契约变更不要重录，否则冻结基线就
+> 不再是稳定的契约快照。
 
 ## 行尾 / 编码注意
 

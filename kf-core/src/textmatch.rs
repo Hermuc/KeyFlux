@@ -146,6 +146,26 @@ fn is_magnet(s: &str) -> bool {
     ascii_lower(s).starts_with("magnet:")
 }
 
+/// 选中文本是否是 BV 号：`bv` + 恰好 10 位 ASCII 字母数字，忽略大小写，全串匹配。
+///
+/// 与 [`is_bilibili`] 的 BV 分支同一判据；`selectedaction` 默认用它决定是否优先走
+/// 本机 PiliPlus（`appliesTo=all` 时也认 [`is_av_number`]）。
+pub fn is_bv_number(s: &str) -> bool {
+    let l = ascii_lower(s);
+    let b: Vec<char> = l.chars().collect();
+    b.len() == 12 && b[0] == 'b' && b[1] == 'v' && b[2..].iter().all(|c| c.is_ascii_alphanumeric())
+}
+
+/// 选中文本是否是 AV 号：`av` + 非空且全为 ASCII 数字，忽略大小写，全串匹配。
+///
+/// 与 [`is_bilibili`] 的 AV 分支同一判据；`selectedaction` 在
+/// `appliesTo=all` 时用它与 [`is_bv_number`] 一起决定是否优先走本机 PiliPlus。
+pub fn is_av_number(s: &str) -> bool {
+    let l = ascii_lower(s);
+    let b: Vec<char> = l.chars().collect();
+    b.len() >= 3 && b[0] == 'a' && b[1] == 'v' && b[2..].iter().all(|c| c.is_ascii_digit())
+}
+
 /// `bilibili`：正则 `^(av[0-9]+|bv[0-9a-z]{10})\z`，忽略大小写。
 ///
 /// 展开 = **整个字符串**是 `av` + 数字，或 `bv` + 恰好 10 位字母数字。
@@ -154,23 +174,7 @@ fn is_magnet(s: &str) -> bool {
 ///    PCRE2 的 `$` 会认末尾换行前的位置，Go 的 `$` 只认文本末尾，多行选中时
 ///    两端分歧。所以这里必须是「全串匹配」，多一个字符都不算。
 fn is_bilibili(s: &str) -> bool {
-    let l = ascii_lower(s);
-    let b: Vec<char> = l.chars().collect();
-    if b.len() < 3 {
-        return false;
-    }
-
-    // av + 数字
-    if b[0] == 'a' && b[1] == 'v' {
-        return b[2..].iter().all(|c| c.is_ascii_digit());
-    }
-
-    // bv + 恰好 10 位字母数字
-    if b[0] == 'b' && b[1] == 'v' {
-        return b.len() == 12 && b[2..].iter().all(|c| c.is_ascii_alphanumeric());
-    }
-
-    false
+    is_av_number(s) || is_bv_number(s)
 }
 
 /// 具名特征的正则判定。
@@ -292,6 +296,31 @@ mod tests {
         assert!(match_text_type("bilibili", "AV12345"));
         assert!(!match_text_type("bilibili", "av"));
         assert!(!match_text_type("bilibili", "av12x"));
+    }
+
+    #[test]
+    fn av_number_requires_nonempty_ascii_digits_after_av() {
+        assert!(is_av_number("av170001"));
+        assert!(is_av_number("AV170001"));
+        assert!(is_av_number("Av1"));
+        assert!(!is_av_number("av"), "无数字不算");
+        assert!(!is_av_number("av12x"), "混入非数字不算");
+        assert!(!is_av_number(" av1"), "前导空白不算");
+        assert!(!is_av_number("av1 "), "尾随空白不算");
+        assert!(!is_av_number("bv170001"), "前缀不对不算");
+        assert!(!is_av_number("xav170001"), "带错误前缀不算");
+        assert!(!is_av_number("av170001x"), "带后缀不算");
+    }
+
+    #[test]
+    fn bv_number_is_strictly_ten_ascii_alnum_after_bv() {
+        assert!(is_bv_number("BV1xx411c7mD"));
+        assert!(is_bv_number("bv1xx411c7mD"));
+        assert!(!is_bv_number("BV1xx411c7m"), "9 位不算");
+        assert!(!is_bv_number("BV1xx411c7mDD"), "11 位不算");
+        assert!(!is_bv_number("av170001"), "av 不是 BV");
+        assert!(!is_bv_number(" BV1xx411c7mD"), "前导空白不算");
+        assert!(!is_bv_number("BV1xx411c7m_"), "下划线不是字母数字");
     }
 
     #[test]

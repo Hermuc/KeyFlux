@@ -1,30 +1,29 @@
-//! 注册表字符串读写（REG_SZ），对应 AHK 的 `RegRead` / `RegWrite`。
+//! 注册表字符串读写（REG_SZ）与键删除，原为 AHK `RegRead` / `RegWrite` 的 Rust 实现。
 //!
 //! # 为什么自己写而不是引 winreg crate
 //!
-//! 只需要两个操作，`windows` crate 已经带了 `Win32_System_Registry`。
-//! 多引一个 crate 只为了两个函数不值得。
+//! 只需要读/写/删三个操作，`windows` crate 已经带了 `Win32_System_Registry`。
+//! 多引一个 crate 只为了几个函数不值得。
 //!
 //! # 🔴 `RegWrite` 会自动建键，`RegSetValueEx` 不会
 //!
-//! AHK 的 `RegWrite` 在键不存在时会**自动创建**（`Handlers.ahk:55` 依赖这一点）。
-//! 原生 API 要分两步：`RegCreateKeyExW`（键不存在则建）+ `RegSetValueExW`。
+//! AHK 的 `RegWrite` 在键不存在时会**自动创建**（历史行为）；原生 API 要分两步：
+//! `RegCreateKeyExW`（键不存在则建）+ `RegSetValueExW`。
 //! 少写第一步，`Applets\Regedit` 这种「从未打开过注册表编辑器就不存在」的键
 //! 会让首次使用**必定失败**。
 
-use kf_win::api::{RegCloseKey, RegCreateKeyExW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW};
+use crate::api::{
+    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW,
+};
+use crate::wide;
 use windows::core::PCWSTR;
-use windows::Win32::Foundation::ERROR_SUCCESS;
+use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_CONFIG, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
     HKEY_USERS, KEY_READ, KEY_WRITE, REG_CREATE_KEY_DISPOSITION, REG_OPTION_NON_VOLATILE, REG_SZ,
     REG_VALUE_TYPE,
 };
-
-/// 把宽字符串转成以 NUL 结尾的 `Vec<u16>`。
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
 
 /// 把 `HKEY_CURRENT_USER\Software\X` 拆成 (根键句柄, 子路径)。
 ///
@@ -199,28 +198,25 @@ pub fn write_string(key_path: &str, value_name: &str, value: &str) -> Result<(),
     Ok(())
 }
 
-/// 删除一个注册表键（递归删除子键）。
+/// 删除一个注册表键（递归删除子键与值，再删空键本身）。
 ///
-/// 只给测试清理用 —— 生产路径不删键。
-///
-/// 返回是否删除成功（键本就不存在时也算成功）。
-#[cfg(test)]
-fn delete_key(key_path: &str) -> Result<(), String> {
-    use kf_win::api::RegDeleteTreeW;
-    use windows::Win32::System::Registry::KEY_WRITE;
-
+/// 先 `RegDeleteTreeW` 清空子键与值，再 `RegDeleteKeyW` 删掉留下的空键。
+/// 两者返回 `ERROR_FILE_NOT_FOUND` 都视为成功（键本就不存在）。
+pub fn delete_key(key_path: &str) -> Result<(), String> {
     let (root, sub) = match split_root(key_path) {
         Some(v) => v,
-        None => return Err(format!("无法识别的根键: {key_path}")),
+        None => return Err(format!("无法识别的注册表根键: {key_path}")),
     };
     let sub_w = wide(&sub);
     // RegDeleteTreeW 递归删子键 + 值，键本身留下 —— 再单独删一次空键。
     let rc = RegDeleteTreeW(root, PCWSTR(sub_w.as_ptr()));
-    if rc != ERROR_SUCCESS {
-        // 键不存在也算成功（测试清理语义）
-        return Ok(());
+    if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
+        return Err(format!("删除子键/值失败: {key_path} (code {})", rc.0));
     }
-    let _ = KEY_WRITE;
+    let rc = RegDeleteKeyW(root, PCWSTR(sub_w.as_ptr()));
+    if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
+        return Err(format!("删除键失败: {key_path} (code {})", rc.0));
+    }
     Ok(())
 }
 

@@ -428,6 +428,8 @@ class ConfigProvider {
   `config-ui-reactor/src/server/handlers_behaviors.rs`（API）、
   `config-ui-reactor/src/server/validate.rs`（覆盖校验）。
 
+- **打开策略**: 内置行为 `open_bilibili` 的 BV/AV 优先应用策略与 `bilibili://` 协议关联见 §3.14。
+
 ### 3.10 CommandInputHooks —— 命令框输入期拦截点(provider 契约)
 
 命令框本体是上游预编译二进制(只做按键镜像), 真正的键盘捕获在主进程的 InputHook。任何
@@ -1079,6 +1081,25 @@ class ImeInputHost {                    ; 注册为 CommandInputHooks provider (
 **契约**: 任何新加的热键/Timer/输入回调代码, 不允许存在会向外抛异常且无 try 包裹的外部调用
 (文件 IO、PostMessage、Run、用户命令体); 新 provider 的注册对象若是**类**而非实例,
 其 `On*` 方法必须 `static`(见 §3.12 硬约束 0)。排查命令框故障时先看 `logs\engine_error.log`。
+
+### 3.14 选中动作 `open_bilibili` 打开策略与 `bilibili://` 协议关联 (2026-12-22 新增)
+
+- **配置节点**: `selectedAction.openBilibili`(`{ "preferApp": "piliplus" | "default", "appliesTo": "bv" | "all" }`),缺省 `{piliplus, bv}`;`None` 时保存省略该键,旧配置字节不变。
+  - `preferApp="default"`: 不调用优先应用,始终用模板 URL 走系统默认浏览器。
+  - `appliesTo="all"`: BV 与 AV 号都优先交给本机 PiliPlus;缺省 `bv` 仅 BV 号优先。
+  - `PUT /config` 校验: `preferApp ∈ {空, piliplus, default}`、`appliesTo ∈ {空, bv, all}`(校验与读取时忽略大小写与首尾空白;保存原值)。
+- **执行顺序**: `kf-core/src/selectedaction.rs::execute` 的 `open_bilibili` 分支先展开 `actionValue` 模板(`%selected%`);若策略允许且匹配(默认 BV, `all` 含 AV),调用 `ActionHost::open_preferred_app(id, url)`;返回 `Ok(true)` 即完成,否则同一模板 URL 走 `ActionHost::open_url` 回退默认浏览器。
+- **优先应用实现**: `kf-win/src/piliplus.rs::open_video`(共享给引擎与设置端):
+  1. 若系统 `HKCU\Software\Classes\bilibili\shell\open\command`(或 `HKCR`) 已注册且指向 `piliplus.exe`,且 id 为 `bv1`+9 位字母数字,则 `ShellExecute bilibili://video/<id>`(`OpenRoute::Protocol`);
+  2. 否则探测本机 PiliPlus 可执行文件(运行中进程 exe → 协议 command → 快捷方式 → 常见安装目录/PATH),找到则 `ShellExecute <exe> <url>`(`OpenRoute::DirectExe`);
+  3. 找不到/启动失败返回 `Ok(None)`/`Err`,由 `kf-core` 回退默认浏览器。
+  探测结果带 30s TTL 进程内缓存(正/负均缓存),注册/注销协议后仅清本进程缓存;协议路由每次直读注册表,不受缓存影响。
+- **协议关联 API**(设置面板「设置 → 其他设置」使用):
+  - `GET /api/protocol/bilibili`: 返回 `{registered, command, exe, isPiliPlus, piliplusExe}`。
+  - `POST /api/protocol/bilibili/register`: 将本机 PiliPlus 注册为 `HKCU\Software\Classes\bilibili` 处理器,返回最新状态;注册前先失效探测缓存(避免 30s 负缓存挡住刚安装的 PiliPlus);未找到 PiliPlus 时 400 `{"message":"未找到本机 PiliPlus，请先安装后重试"}`。
+  - `POST /api/protocol/bilibili/unregister`: 仅当用户级 `HKCU\Software\Classes\bilibili` 关联指向 PiliPlus 时删除该根键并返回最新状态;关联指向其它程序时 400 不修改;当前生效关联来自系统级 `HKCR`/`HKLM`,或删除用户级后会暴露指向 PiliPlus 的系统级关联时,400 且不修改(不把删除空 HKCU 当成功)。
+  - `KEYFLUX_API_PARITY=1` 夹具模式下写操作不触碰真实注册表,直接回显只读状态。
+- **实现位置**: 引擎宿主 `kf-engine/src/actionhost.rs`、共享层 `kf-win/src/{piliplus,regkey,shortcut}.rs`、设置端 `config-ui-reactor/src/server/handlers_protocol.rs`、`config-ui-reactor/src/models/protocol.rs`、`config-ui-reactor/src/app/handlers/misc.rs`、`config-ui-reactor/src/app/handlers/sa.rs`、`config-ui-gpui/src/pages/settings.rs`、`config-ui-gpui/src/pages/selected_action.rs`。
 
 ## 4. 插件清单格式(冻结)
 

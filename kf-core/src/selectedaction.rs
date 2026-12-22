@@ -358,6 +358,51 @@ pub fn parse_hotkey(value: &serde_json::Value) -> Option<String> {
     Some(hk.to_string())
 }
 
+/// `selectedAction.openBilibili` 的解析结果，控制 `open_bilibili` 的打开策略。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OpenBilibiliPolicy {
+    /// 是否优先交给本机 PiliPlus（对应 `preferApp`，缺省为 `true`）。
+    pub prefer_app: bool,
+    /// 是否把 AV 号也视为优先应用可处理（对应 `appliesTo == "all"`，缺省为 `false`）。
+    pub include_av: bool,
+}
+
+impl Default for OpenBilibiliPolicy {
+    fn default() -> Self {
+        Self {
+            prefer_app: true,
+            include_av: false,
+        }
+    }
+}
+
+/// 从 `selectedAction` 值解析 `openBilibili` 策略。
+///
+/// 读取 `value["openBilibili"]` 对象：
+/// - `preferApp` 字符串 trim 后 ASCII 忽略大小写为 `"default"` → `prefer_app = false`；
+///   其余（缺失/空/`"piliplus"`/未知/非字符串）→ `true`
+/// - `appliesTo` 字符串 trim 后 ASCII 忽略大小写为 `"all"` → `include_av = true`；
+///   其余 → `false`
+/// - `openBilibili` 缺失或不是对象 → 整体返回默认策略
+pub fn parse_open_bilibili_policy(value: &serde_json::Value) -> OpenBilibiliPolicy {
+    let Some(obj) = value.get("openBilibili").and_then(|v| v.as_object()) else {
+        return OpenBilibiliPolicy::default();
+    };
+    let prefer_app = !matches!(
+        obj.get("preferApp").and_then(|v| v.as_str()),
+        Some(s) if s.trim().eq_ignore_ascii_case("default")
+    );
+    let include_av = obj
+        .get("appliesTo")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().eq_ignore_ascii_case("all"))
+        .unwrap_or(false);
+    OpenBilibiliPolicy {
+        prefer_app,
+        include_av,
+    }
+}
+
 /// 执行一条规则时需要的宿主能力。
 ///
 /// # 为什么是 trait 而不是直接调 Win32
@@ -379,6 +424,22 @@ pub trait ActionHost: crate::sahandlers::HandlerHost {
     /// 对应 AHK 的 `Run(Trim(content))` —— AHK 的 `Run` 对 `http(s)/ftp` 会自动
     /// 调用默认浏览器（`Execute.ahk:22-23` 的注释明确记录了这一点）。
     fn open_url(&mut self, url: &str) -> Result<(), String>;
+
+    /// 读取当前 `open_bilibili` 策略（生产路径由宿主按配置注入）。
+    fn open_bilibili_policy(&self) -> OpenBilibiliPolicy {
+        OpenBilibiliPolicy::default()
+    }
+
+    /// 用优先应用打开一个已经展开好的视频 URL（由 `actionValue` 模板生成）。
+    ///
+    /// - `id`：选中的原始 BV/AV 号
+    /// - `url`：`actionValue` 模板展开后的 URL
+    ///
+    /// 返回 `Ok(true)` 表示已交给优先应用；`Ok(false)` 或错误表示未安装/不可用，
+    /// 调用方回退到同一个 URL 交给默认浏览器。默认实现恒 `Ok(false)`（测试假宿主）。
+    fn open_preferred_app(&mut self, _id: &str, _url: &str) -> Result<bool, String> {
+        Ok(false)
+    }
 
     /// 发起一次翻译（**异步语义**：宿主负责在后台完成后把译文显示给用户）。
     ///
@@ -497,7 +558,7 @@ pub fn is_registry_path(content: &str) -> bool {
 /// | `open_url` | `url` | `host.open_url(trim(content))` |
 /// | `open_path` | `path` | 注册表路径 → `open_registry_key`，否则 `run` |
 /// | `magnet_download` | `magnet` | [`crate::sahandlers::download_magnet`] |
-/// | `open_bilibili` | `bilibili` | 替换 `%selected%` 后 `open_url` |
+/// | `open_bilibili` | `bilibili` | 先展开模板 URL；按 `openBilibili` 策略决定 BV（`appliesTo=all` 时含 AV）是否优先交给本机优先应用（`open_preferred_app`），未装/失败则同一 URL 走 `open_url` |
 ///
 /// 其余动作（`open_folder`/`open`/`run`/`search`/`send_keys`/`script`/`copy`）
 /// 返回 [`Executed::UnknownAction`] —— **不是遗漏，是刻意**：生产配置不用它们，
@@ -550,12 +611,22 @@ pub fn execute<H: ActionHost>(rule: &Rule, content: &str, host: &mut H) -> Execu
             Ok(_) => Executed::Done,
             Err(e) => Executed::Failed(format!("{e:?}")),
         },
-        // bilibili 用 actionValue 里的模板拼 URL（含 %selected%）
+        // bilibili：按策略（selectedAction.openBilibili）决定是否优先交给本机
+        // 优先应用；未安装 / 启动失败则回退 actionValue 模板拼出的 URL（交给系统默认浏览器）。
         "open_bilibili" => {
             if rule.action_value.is_empty() {
                 return Executed::Failed("open_bilibili 缺少 actionValue".to_string());
             }
             let url = substitute_selected(&rule.action_value, trimmed);
+            let policy = host.open_bilibili_policy();
+            let qualifies = crate::textmatch::is_bv_number(trimmed)
+                || (policy.include_av && crate::textmatch::is_av_number(trimmed));
+            if policy.prefer_app
+                && qualifies
+                && matches!(host.open_preferred_app(trimmed, &url), Ok(true))
+            {
+                return Executed::Done;
+            }
             match host.open_url(&url) {
                 Ok(()) => Executed::Done,
                 Err(e) => Executed::Failed(e),
@@ -666,6 +737,10 @@ mod tests {
         urls: Vec<String>,
         runs: Vec<(String, Option<String>)>,
         reg_writes: Vec<(String, String, String)>,
+        policy: OpenBilibiliPolicy,
+        preferred_calls: Vec<(String, String)>,
+        preferred_available: bool,
+        preferred_error: bool,
         fail_on_run: bool,
     }
 
@@ -699,6 +774,16 @@ mod tests {
         fn open_url(&mut self, url: &str) -> Result<(), String> {
             self.urls.push(url.to_string());
             Ok(())
+        }
+        fn open_bilibili_policy(&self) -> OpenBilibiliPolicy {
+            self.policy
+        }
+        fn open_preferred_app(&mut self, id: &str, url: &str) -> Result<bool, String> {
+            self.preferred_calls.push((id.to_string(), url.to_string()));
+            if self.preferred_error {
+                return Err("模拟 PiliPlus 启动失败".to_string());
+            }
+            Ok(self.preferred_available)
         }
         fn run_plugin_action(&mut self, plugin_id: &str, action_id: &str) -> Result<(), String> {
             self.plugin_calls
@@ -831,6 +916,233 @@ mod tests {
         );
         assert_eq!(r, Executed::Done);
         assert_eq!(h.urls, vec!["https://www.bilibili.com/video/BV1xx"]);
+    }
+
+    #[test]
+    fn open_bilibili_prefers_piliplus_for_bv_number() {
+        let mut h = FakeHost {
+            preferred_available: true,
+            ..Default::default()
+        };
+        let r = execute(
+            &rule("open_bilibili", "https://www.bilibili.com/video/%selected%"),
+            "BV1xx411c7mD",
+            &mut h,
+        );
+        assert_eq!(r, Executed::Done);
+        assert_eq!(
+            h.preferred_calls,
+            vec![(
+                "BV1xx411c7mD".to_string(),
+                "https://www.bilibili.com/video/BV1xx411c7mD".to_string()
+            )],
+            "优先应用应收到原始 BV 号与模板展开后的 URL"
+        );
+        assert!(h.urls.is_empty(), "交给优先应用后不应再开浏览器");
+    }
+
+    #[test]
+    fn open_bilibili_piliplus_uses_the_custom_template_url() {
+        let mut h = FakeHost {
+            preferred_available: true,
+            ..Default::default()
+        };
+        let r = execute(
+            &rule(
+                "open_bilibili",
+                "https://mirror.example/play?bvid=%selected%&from=keyflux",
+            ),
+            "BV1xx411c7mD",
+            &mut h,
+        );
+        assert_eq!(r, Executed::Done);
+        assert_eq!(
+            h.preferred_calls,
+            vec![(
+                "BV1xx411c7mD".to_string(),
+                "https://mirror.example/play?bvid=BV1xx411c7mD&from=keyflux".to_string()
+            )],
+            "优先应用路径必须复用 actionValue 模板，不另拼 URL"
+        );
+        assert!(h.urls.is_empty());
+    }
+
+    #[test]
+    fn open_bilibili_piliplus_error_falls_back_to_the_same_url() {
+        let mut h = FakeHost {
+            preferred_available: true,
+            preferred_error: true,
+            ..Default::default()
+        };
+        let r = execute(
+            &rule("open_bilibili", "https://www.bilibili.com/video/%selected%"),
+            "BV1xx411c7mD",
+            &mut h,
+        );
+        assert_eq!(r, Executed::Done);
+        assert_eq!(
+            h.preferred_calls,
+            vec![(
+                "BV1xx411c7mD".to_string(),
+                "https://www.bilibili.com/video/BV1xx411c7mD".to_string()
+            )]
+        );
+        assert_eq!(h.urls, vec!["https://www.bilibili.com/video/BV1xx411c7mD"]);
+    }
+
+    #[test]
+    fn open_bilibili_falls_back_to_browser_without_piliplus() {
+        let mut h = FakeHost::default();
+        let r = execute(
+            &rule("open_bilibili", "https://www.bilibili.com/video/%selected%"),
+            "BV1xx411c7mD",
+            &mut h,
+        );
+        assert_eq!(r, Executed::Done);
+        assert_eq!(
+            h.preferred_calls,
+            vec![(
+                "BV1xx411c7mD".to_string(),
+                "https://www.bilibili.com/video/BV1xx411c7mD".to_string()
+            )]
+        );
+        assert_eq!(h.urls, vec!["https://www.bilibili.com/video/BV1xx411c7mD"]);
+    }
+
+    #[test]
+    fn open_bilibili_keeps_av_on_browser_even_with_piliplus() {
+        let mut h = FakeHost {
+            preferred_available: true,
+            ..Default::default()
+        };
+        let r = execute(
+            &rule("open_bilibili", "https://www.bilibili.com/video/%selected%"),
+            "av170001",
+            &mut h,
+        );
+        assert_eq!(r, Executed::Done);
+        assert!(h.preferred_calls.is_empty(), "默认策略下 AV 号不走优先应用");
+        assert_eq!(h.urls, vec!["https://www.bilibili.com/video/av170001"]);
+    }
+
+    #[test]
+    fn open_bilibili_prefer_app_false_skips_preferred_app() {
+        let mut h = FakeHost {
+            preferred_available: true,
+            policy: OpenBilibiliPolicy {
+                prefer_app: false,
+                include_av: false,
+            },
+            ..Default::default()
+        };
+        let r = execute(
+            &rule("open_bilibili", "https://www.bilibili.com/video/%selected%"),
+            "BV1xx411c7mD",
+            &mut h,
+        );
+        assert_eq!(r, Executed::Done);
+        assert!(
+            h.preferred_calls.is_empty(),
+            "prefer_app=false 时不调用优先应用"
+        );
+        assert_eq!(h.urls, vec!["https://www.bilibili.com/video/BV1xx411c7mD"]);
+    }
+
+    #[test]
+    fn open_bilibili_av_uses_preferred_app_when_policy_allows() {
+        let mut h = FakeHost {
+            preferred_available: true,
+            policy: OpenBilibiliPolicy {
+                prefer_app: true,
+                include_av: true,
+            },
+            ..Default::default()
+        };
+        let r = execute(
+            &rule("open_bilibili", "https://www.bilibili.com/video/%selected%"),
+            "av170001",
+            &mut h,
+        );
+        assert_eq!(r, Executed::Done);
+        assert_eq!(
+            h.preferred_calls,
+            vec![(
+                "av170001".to_string(),
+                "https://www.bilibili.com/video/av170001".to_string()
+            )]
+        );
+        assert!(h.urls.is_empty(), "交给优先应用后不应再开浏览器");
+    }
+
+    #[test]
+    fn parse_open_bilibili_policy_defaults_and_overrides() {
+        let parse = |s: &str| {
+            let v: serde_json::Value = serde_json::from_str(s).unwrap();
+            parse_open_bilibili_policy(&v)
+        };
+        assert_eq!(
+            parse(r#"{}"#),
+            OpenBilibiliPolicy {
+                prefer_app: true,
+                include_av: false
+            }
+        );
+        assert_eq!(
+            parse(r#"{"openBilibili": {}}"#),
+            OpenBilibiliPolicy {
+                prefer_app: true,
+                include_av: false
+            }
+        );
+        assert_eq!(
+            parse(r#"{"openBilibili": {"preferApp": "default"}}"#),
+            OpenBilibiliPolicy {
+                prefer_app: false,
+                include_av: false
+            }
+        );
+        assert_eq!(
+            parse(r#"{"openBilibili": {"preferApp": "piliplus", "appliesTo": "all"}}"#),
+            OpenBilibiliPolicy {
+                prefer_app: true,
+                include_av: true
+            }
+        );
+        assert_eq!(
+            parse(r#"{"openBilibili": {"preferApp": "  DEFAULT ", "appliesTo": " ALL "}}"#),
+            OpenBilibiliPolicy {
+                prefer_app: false,
+                include_av: true
+            }
+        );
+        assert_eq!(
+            parse(r#"{"openBilibili": "default"}"#),
+            OpenBilibiliPolicy {
+                prefer_app: true,
+                include_av: false
+            }
+        );
+        assert_eq!(
+            parse(r#"{"openBilibili": 123}"#),
+            OpenBilibiliPolicy {
+                prefer_app: true,
+                include_av: false
+            }
+        );
+        assert_eq!(
+            parse(r#"{"openBilibili": {"preferApp": 1, "appliesTo": false}}"#),
+            OpenBilibiliPolicy {
+                prefer_app: true,
+                include_av: false
+            }
+        );
+        assert_eq!(
+            parse(r#"{"openBilibili": {"preferApp": "unknown", "appliesTo": "bv"}}"#),
+            OpenBilibiliPolicy {
+                prefer_app: true,
+                include_av: false
+            }
+        );
     }
 
     #[test]

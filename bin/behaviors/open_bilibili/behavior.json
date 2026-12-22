@@ -4,7 +4,7 @@
   "nameEn": "Open Bilibili video",
   "version": "1.0.0",
   "specVersion": 1,
-  "description": "把选中的 B 站视频号 (AV 号 / BV 号) 拼成视频链接后交给系统默认方式打开, 不硬编码具体浏览器",
+  "description": "把选中的 B 站视频号 (AV 号 / BV 号) 拼成视频链接后打开: BV 号优先交给本机 PiliPlus, 未安装或启动失败时回退系统默认方式",
   "appliesTo": [
     {
       "type": "textType",

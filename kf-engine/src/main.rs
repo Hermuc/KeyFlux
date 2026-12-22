@@ -78,7 +78,6 @@ mod quickswitchoverlay;
 mod quickswitchpoll;
 mod quickswitchui;
 mod quickswitchwinevent;
-mod regkey;
 mod sampleplay;
 mod searchbridge;
 mod selftest;
@@ -2267,6 +2266,8 @@ fn main() {
     let rules_for_sample = kf_core::selectedaction::expand_rules(
         &kf_core::selectedaction::parse_mappings(&cfg.selected_action),
     );
+    // 选中动作 `openBilibili` 策略：示例播放宿主与运行期宿主共用同一份配置解析。
+    let bilibili_policy = kf_core::selectedaction::parse_open_bilibili_policy(&cfg.selected_action);
     // 🔴 HK-07：窗口信息走 `hosts::CURRENT_WINDOW` 静态量，不用局部变量 ——
     //    判定发生在**钩子回调**（另一个线程），局部变量它拿不到。
     let exclude_group =
@@ -2867,7 +2868,8 @@ fn main() {
             if let Some(req) = sampleplay::take_request() {
                 // 自己建 host：主循环不持有它（`WinActionHost` 只在
                 // `run_selected_action_with` 内部按需创建，见 L3264）。
-                let mut host = actionhost::WinActionHost::new();
+                let mut host =
+                    actionhost::WinActionHost::new().with_bilibili_policy(bilibili_policy);
                 sampleplay::play(&req, &rules_for_sample, &custom_table, &mut host);
             }
         }
@@ -4061,7 +4063,9 @@ fn run_selected_action_with(cfg: &LegacyConfig, events: &mut EventBus) -> Result
     let decision = kf_core::selectedaction::decide(&rules, selection.kind, &selection.content);
     // 划词翻译的配置放在 selectedAction.translate 节点；未配置时 translate 动作会明确报错。
     let translate_cfg = kf_core::translate::parse_config(&cfg.selected_action);
-    let mut host = actionhost::WinActionHost::with_translate(translate_cfg);
+    let bilibili_policy = kf_core::selectedaction::parse_open_bilibili_policy(&cfg.selected_action);
+    let mut host = actionhost::WinActionHost::with_translate(translate_cfg)
+        .with_bilibili_policy(bilibili_policy);
     match decision {
         kf_core::selectedaction::Decision::NoMatch => {
             // AHK 是 Tip("未识别的类型")，这里先打日志。

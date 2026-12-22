@@ -122,11 +122,27 @@ pub struct SelectedAction {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub translate: Option<TranslateConfig>,
 
+    /// B 站视频打开方式策略。None = 未配置（缺省 = BV 号优先 PiliPlus，AV 号走系统默认）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_bilibili: Option<OpenBilibiliConfig>,
+
     /// 有序映射列表（行序 = 匹配优先级）。
     #[serde(default)]
     pub mappings: Vec<SelectedMapping>,
 }
 
+/// B 站视频打开方式策略（对应选中动作 `open_bilibili` 的优先应用配置）。
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpenBilibiliConfig {
+    /// `"piliplus"` | `"default"`（缺省 = piliplus）。
+    #[serde(default)]
+    pub prefer_app: String,
+
+    /// `"bv"` | `"all"`（缺省 = bv）。
+    #[serde(default)]
+    pub applies_to: String,
+}
 /// 划词翻译配置（对应引擎 `kf_core::translate::TranslateConfig`）。
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

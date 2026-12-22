@@ -23,7 +23,7 @@ use super::api::{
 use super::backend::settings_exe_candidates;
 use crate::models::{
     BehaviorCatalogResponse, BehaviorPack, Config, MatchType, PluginListResponse, PluginManifest,
-    PluginSettingsRequest, PluginSettingsResponse, SelectedAction,
+    PluginSettingsRequest, PluginSettingsResponse, ProtocolStatus, SelectedAction,
 };
 
 /// stdout 契约行前缀（与 Go `server.CallStatusPrefix` **逐字一致**）。
@@ -288,6 +288,26 @@ impl SettingsApi for CliSettingsApi {
         self.call(
             "POST",
             "/api/behaviors/apply",
+            Some((b"{}", "application/json")),
+        )
+    }
+
+    fn get_bilibili_protocol(&self) -> ApiResponse<ProtocolStatus> {
+        self.call("GET", "/api/protocol/bilibili", None)
+    }
+
+    fn register_bilibili_protocol(&self) -> ApiResponse<ProtocolStatus> {
+        self.call(
+            "POST",
+            "/api/protocol/bilibili/register",
+            Some((b"{}", "application/json")),
+        )
+    }
+
+    fn unregister_bilibili_protocol(&self) -> ApiResponse<ProtocolStatus> {
+        self.call(
+            "POST",
+            "/api/protocol/bilibili/unregister",
             Some((b"{}", "application/json")),
         )
     }

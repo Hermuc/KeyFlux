@@ -35,6 +35,7 @@ pub mod dto;
 pub mod handlers_behaviors;
 pub mod handlers_config;
 pub mod handlers_plugins;
+pub mod handlers_protocol;
 pub mod handlers_selected_action;
 pub mod handlers_shortcuts;
 pub mod proc;
@@ -230,6 +231,11 @@ pub(crate) fn dispatch(
         ("GET", "/config") => handlers_config::get_config(ctx),
         ("PUT", "/config") => handlers_config::put_config(ctx, body),
         ("GET", "/shortcuts") => handlers_shortcuts::get_shortcuts(ctx),
+        ("GET", "/api/protocol/bilibili") => handlers_protocol::get_protocol(ctx),
+        ("POST", "/api/protocol/bilibili/register") => handlers_protocol::register_protocol(ctx),
+        ("POST", "/api/protocol/bilibili/unregister") => {
+            handlers_protocol::unregister_protocol(ctx)
+        }
         ("POST", "/api/selected-action/test") => {
             handlers_selected_action::test_selected_action(ctx, body)
         }
@@ -623,6 +629,21 @@ mod tests {
         assert_eq!(reply.status, 200);
         assert_eq!(reply.body, b"ok");
         assert_eq!(reply.content_type, Some("text/plain; charset=utf-8"));
+    }
+
+    /// B 站协议端点路由：GET 只读 200；方法不匹配 / 未知子路径 404。
+    #[test]
+    fn bilibili_protocol_routes() {
+        let reply = dispatch(&ctx(), "GET", "/api/protocol/bilibili", b"", "");
+        assert_eq!(reply.status, 200);
+        assert_eq!(
+            dispatch(&ctx(), "GET", "/api/protocol/bilibili/register", b"", "").status,
+            404
+        );
+        assert_eq!(
+            dispatch(&ctx(), "POST", "/api/protocol/bilibili/unknown", b"", "").status,
+            404
+        );
     }
 
     /// 未知路径/方法 → 404 空 body（含查询串剥离、:id 边界）。

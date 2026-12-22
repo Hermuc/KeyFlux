@@ -245,7 +245,20 @@ pub struct SelectedAction {
     /// 划词翻译配置。None = 未配置；省略该键，旧配置文件保存后字节不变。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub translate: Option<TranslateConfig>,
+    /// B 站视频打开方式策略。None = 未配置；省略该键，旧配置文件保存后字节不变。
+    #[serde(rename = "openBilibili", skip_serializing_if = "Option::is_none")]
+    pub open_bilibili: Option<OpenBilibiliConfig>,
     pub mappings: Vec<SelectedMapping>,
+}
+
+/// B 站视频打开方式策略（与 `models::OpenBilibiliConfig` 同 wire 契约）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenBilibiliConfig {
+    #[serde(rename = "preferApp")]
+    pub prefer_app: String,
+    #[serde(rename = "appliesTo")]
+    pub applies_to: String,
 }
 
 /// 划词翻译配置（与 `models::TranslateConfig` 同 wire 契约）。

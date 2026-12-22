@@ -423,6 +423,7 @@ impl Shell {
                     .unwrap_or_else(|| format!("HTTP {}", response.status))))
             }
         });
+        self.bilibili_protocol_refresh(context);
     }
 
     fn retry(&mut self, context: &ComponentContext<Self>) {

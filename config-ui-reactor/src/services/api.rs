@@ -17,6 +17,9 @@
 //!   | GET/POST/PUT/DELETE | `/api/behaviors[/:id]`、`/api/behaviors/apply` | 行为包 |
 //!   | GET/DELETE | `/api/plugins[/:id]`、POST `/api/plugins/import` | 插件管理 |
 //!   | GET/PUT | `/api/plugins/:id/settings` | 插件声明式设置 |
+//!   | GET | `/api/protocol/bilibili` | B 站 `bilibili://` 协议关联状态 |
+//!   | POST | `/api/protocol/bilibili/register` | 关联本机 PiliPlus 为 `bilibili://` 处理器 |
+//!   | POST | `/api/protocol/bilibili/unregister` | 取消 `bilibili://` 关联 |
 
 use std::collections::BTreeMap;
 use std::time::Duration;
@@ -25,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::models::{
     BehaviorCatalogResponse, Config, PluginListResponse, PluginManifest, PluginSettingsRequest,
-    PluginSettingsResponse,
+    PluginSettingsResponse, ProtocolStatus,
 };
 
 /// 统一响应包装（对齐 C# `ApiResponse<T>`）。
@@ -176,6 +179,12 @@ pub trait SettingsApi: Send + Sync {
     /// 调用方必须经 [`crate::services::save_pipeline::restart_failed_notice`] 消费，
     /// 不能忽略重启失败。
     fn apply_behaviors(&self) -> ApiResponse<MessageBody>;
+    /// `GET /api/protocol/bilibili`：B 站 `bilibili://` 协议关联状态。
+    fn get_bilibili_protocol(&self) -> ApiResponse<ProtocolStatus>;
+    /// `POST /api/protocol/bilibili/register`：把本机 PiliPlus 关联为协议处理器。
+    fn register_bilibili_protocol(&self) -> ApiResponse<ProtocolStatus>;
+    /// `POST /api/protocol/bilibili/unregister`：取消 `bilibili://` 关联。
+    fn unregister_bilibili_protocol(&self) -> ApiResponse<ProtocolStatus>;
 }
 
 /// 基于 `ureq` 的阻塞式实现（在 `spawn_background` 中调用）。
@@ -496,6 +505,18 @@ impl SettingsApi for HttpSettingsApi {
 
     fn apply_behaviors(&self) -> ApiResponse<MessageBody> {
         self.post_empty("api/behaviors/apply")
+    }
+
+    fn get_bilibili_protocol(&self) -> ApiResponse<ProtocolStatus> {
+        self.get("api/protocol/bilibili")
+    }
+
+    fn register_bilibili_protocol(&self) -> ApiResponse<ProtocolStatus> {
+        self.post_empty("api/protocol/bilibili/register")
+    }
+
+    fn unregister_bilibili_protocol(&self) -> ApiResponse<ProtocolStatus> {
+        self.post_empty("api/protocol/bilibili/unregister")
     }
 }
 

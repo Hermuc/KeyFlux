@@ -558,6 +558,27 @@ pub(crate) fn validate_match_types(
     Ok(())
 }
 
+/// B 站视频打开策略校验：preferApp ∈ {空, default, piliplus}、appliesTo ∈ {空, bv, all}。
+fn validate_open_bilibili_policy(
+    policy: &crate::generator::model::OpenBilibiliConfig,
+) -> Result<(), String> {
+    let prefer_app = policy.prefer_app.trim().to_ascii_lowercase();
+    if !matches!(prefer_app.as_str(), "" | "default" | "piliplus") {
+        return Err(format!(
+            "B 站视频打开方式「preferApp」值「{}」无效，可选：piliplus / default",
+            policy.prefer_app
+        ));
+    }
+    let applies_to = policy.applies_to.trim().to_ascii_lowercase();
+    if !matches!(applies_to.as_str(), "" | "bv" | "all") {
+        return Err(format!(
+            "B 站视频打开方式「appliesTo」值「{}」无效，可选：bv / all",
+            policy.applies_to
+        ));
+    }
+    Ok(())
+}
+
 /// Go `script.ValidateSelectedAction`（selectedaction.go:81-136）：
 /// PUT /config 保存链路的组合合法性校验。`cat` 为 `None` 时跳过覆盖检查
 /// （镜像 Go 对目录缺失/异常部署的容忍）。
@@ -572,6 +593,10 @@ pub(crate) fn validate_selected_action(
     // 热键：仅启用态要求非空（禁用/空热键方案不注册热键，不把存量空配置锁死）
     if sa.enable && sa.hotkey.trim().is_empty() {
         return Err("选中动作已启用但热键为空, 请设置热键或关闭启用".to_string());
+    }
+    // B 站视频打开策略：preferApp / appliesTo 仅允许枚举值（空串按缺省解释）
+    if let Some(policy) = sa.open_bilibili.as_ref() {
+        validate_open_bilibili_policy(policy)?;
     }
     let mut seen = std::collections::HashSet::new();
     for mapping in &sa.mappings {
@@ -674,7 +699,7 @@ pub(crate) fn validate_selected_action(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::generator::model::{MatchRule, MatchType, SelectedEntry};
+    use crate::generator::model::{MatchRule, MatchType, OpenBilibiliConfig, SelectedEntry};
 
     fn config_with_refs() -> Config {
         Config {
@@ -1085,6 +1110,7 @@ mod tests {
             hotkey: "  ".into(),
             enable: true,
             translate: None,
+            open_bilibili: None,
             mappings: vec![],
         };
         assert_eq!(
@@ -1135,6 +1161,7 @@ mod tests {
             hotkey: "^!s".into(),
             enable: false,
             translate: None,
+            open_bilibili: None,
             mappings: vec![SelectedMapping {
                 match_type: "textType".into(),
                 match_value: "plain".into(),
@@ -1156,6 +1183,7 @@ mod tests {
             hotkey: "^!s".into(),
             enable: false,
             translate: None,
+            open_bilibili: None,
             mappings: vec![SelectedMapping {
                 match_type: "textType".into(),
                 match_value: "plain".into(),
@@ -1184,6 +1212,7 @@ mod tests {
             hotkey: "^!s".into(),
             enable: false,
             translate: None,
+            open_bilibili: None,
             mappings: vec![SelectedMapping {
                 match_type: match_type.into(),
                 match_value: match_value.into(),
@@ -1225,6 +1254,7 @@ mod tests {
             hotkey: "^!s".into(),
             enable: false,
             translate: None,
+            open_bilibili: None,
             mappings: vec![
                 // 内置动作 + 空目录 ⇒ 跳过覆盖检查
                 SelectedMapping {
@@ -1263,6 +1293,7 @@ mod tests {
             hotkey: "^!s".into(),
             enable: false,
             translate: None,
+            open_bilibili: None,
             mappings: vec![SelectedMapping {
                 match_type: "textType".into(),
                 match_value: "type:netdisk".into(),
@@ -1475,6 +1506,7 @@ mod tests {
             hotkey: "^!s".into(),
             enable: false,
             translate: None,
+            open_bilibili: None,
             mappings: vec![SelectedMapping {
                 match_type: "textType".into(),
                 match_value: "url".into(),
@@ -1606,6 +1638,45 @@ mod tests {
             cat4.validate_delete("t", &refs4).unwrap_err(),
             "删除「文本包」后以下匹配条件将没有可用行为：文本特征 url"
         );
+    }
+
+    /// B 站视频打开策略：空白/大小写容忍，非法值拒绝并带原值。
+    #[test]
+    fn selected_action_validates_open_bilibili_policy() {
+        let cfg = Config::default();
+        let with_policy = |prefer_app: &str, applies_to: &str| SelectedAction {
+            open_bilibili: Some(OpenBilibiliConfig {
+                prefer_app: prefer_app.into(),
+                applies_to: applies_to.into(),
+            }),
+            ..Default::default()
+        };
+
+        // 缺省空串与大小写/空白均放行
+        for (prefer, applies) in [
+            ("", ""),
+            ("piliplus", "bv"),
+            (" default ", " ALL "),
+            ("PiliPlus", "Bv"),
+        ] {
+            assert!(
+                validate_selected_action(Some(&with_policy(prefer, applies)), None, &cfg).is_ok(),
+                "应放行 preferApp={prefer:?} appliesTo={applies:?}"
+            );
+        }
+
+        // 非法 preferApp：拒绝并带原值
+        let err =
+            validate_selected_action(Some(&with_policy("chrome", "bv")), None, &cfg).unwrap_err();
+        assert!(err.contains("chrome"), "错误文案应包含非法值: {err}");
+
+        // 非法 appliesTo：拒绝并带原值
+        let err =
+            validate_selected_action(Some(&with_policy("piliplus", "av")), None, &cfg).unwrap_err();
+        assert!(err.contains("av"), "错误文案应包含非法值: {err}");
+
+        // 未配置策略不受影响
+        assert!(validate_selected_action(Some(&SelectedAction::default()), None, &cfg).is_ok());
     }
 
     /// 批 R 单源护栏（2026-10-08）：`BUILTIN_ACTION_IDS` 只允许在

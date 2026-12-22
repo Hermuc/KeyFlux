@@ -1,4 +1,4 @@
-//! 选中动作页：页头热键区 + 文本特征/文件后缀两张聚合卡 + 行为映射编辑器。
+//! 选中动作页：页头热键区 + B 站打开策略卡 + 文本特征/文件后缀两张聚合卡 + 行为映射编辑器。
 
 use config_ui_reactor::app::Message;
 use config_ui_reactor::models::Config;
@@ -116,11 +116,63 @@ impl SettingsWindow {
             body = body.child(widgets::hint_bar(hint));
         }
 
+        let policy_card = self.sa_bilibili_policy_card(window, cx);
         let text_card = self.sa_type_card(&config, MATCH_TEXT_TYPE, window, cx);
         let file_card = self.sa_type_card(&config, MATCH_FILE_EXT, window, cx);
-        body = body.child(text_card).child(file_card);
+        body = body.child(policy_card).child(text_card).child(file_card);
 
         widgets::page_root().child(body).into_any_element()
+    }
+
+    /// B 站视频打开方式策略卡：PiliPlus 优先 / AV 号是否也走优先应用。
+    fn sa_bilibili_policy_card(
+        &mut self,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let node = self
+            .shell
+            .config
+            .as_ref()
+            .and_then(|config| config.selected_action.open_bilibili.as_ref());
+        let prefer = node
+            .map(|n| !n.prefer_app.trim().eq_ignore_ascii_case("default"))
+            .unwrap_or(true);
+        let use_av = node
+            .map(|n| n.applies_to.trim().eq_ignore_ascii_case("all"))
+            .unwrap_or(false);
+
+        let prefer_row = widgets::setting_row(
+            i18n::t("2644"),
+            Some("BV 号优先交给本机 PiliPlus，未安装或启动失败时回退系统默认方式".into()),
+            widgets::toggle("sa-bilibili-prefer", prefer).on_change(cx.listener(
+                |this, checked: &bool, _, cx| {
+                    this.dispatch(Message::SaBilibiliPrefer(*checked), cx);
+                },
+            )),
+        );
+        let mut rows = div().flex().flex_col().child(prefer_row);
+        if prefer {
+            let use_av_row = widgets::setting_row(
+                i18n::t("2645"),
+                Some("关闭时仅 BV 号走优先应用，AV 号始终用系统默认方式".into()),
+                widgets::toggle("sa-bilibili-av", use_av).on_change(cx.listener(
+                    |this, checked: &bool, _, cx| {
+                        this.dispatch(Message::SaBilibiliUseForAv(*checked), cx);
+                    },
+                )),
+            );
+            rows = rows.child(use_av_row);
+        }
+
+        widgets::card_padded()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(widgets::heading(i18n::t("2643")))
+            .child(rows)
+            .into_any_element()
     }
 
     #[allow(clippy::too_many_lines, clippy::collapsible_if)]

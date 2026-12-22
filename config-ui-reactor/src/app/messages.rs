@@ -3,6 +3,7 @@
 //! 本文件只放类型/枚举与 `build_nav`，不含行为逻辑。
 
 use super::*;
+use crate::models::ProtocolStatus;
 
 /// 页面种类（由 `build_nav` 依配置推导，对齐 `MainViewModel.PageForKeymap`）。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -341,6 +342,10 @@ pub enum Message {
     SaHotkey(String),
     /// 启用开关（立即保存，对齐旧版语义）。
     SaEnable(bool),
+    /// B 站视频：是否优先用 PiliPlus 打开（只改内存态，页脚保存落盘）。
+    SaBilibiliPrefer(bool),
+    /// AV 号是否也走优先应用（只改内存态，页脚保存落盘）。
+    SaBilibiliUseForAv(bool),
     /// 聚合卡内点选类型 toggle（`match_type` = `"textType"` / `"fileExt"`）。
     SaSelectToggle {
         match_type: &'static str,
@@ -547,6 +552,16 @@ pub enum Message {
     /// 「查看引擎日志」：用系统默认程序打开部署树的 `logs/engine_error.log`
     /// （错误可观测性闭环 —— 错误 Tip 已带日志路径，本入口让用户一键到达该文件）。
     OpenEngineLog,
+    /// 刷新 B 站链接（`bilibili://`）协议关联状态。
+    BilibiliProtocolRefresh,
+    /// 协议关联状态加载完成。
+    BilibiliProtocolLoaded(Result<ProtocolStatus, String>),
+    /// 将本机 PiliPlus 关联为 `bilibili://` 协议处理器。
+    BilibiliProtocolRegister,
+    /// 取消 `bilibili://` 协议关联。
+    BilibiliProtocolUnregister,
+    /// 协议关联 / 取消关联操作完成。
+    BilibiliProtocolDone(Result<ProtocolStatus, String>),
     /// 选项页字段编辑（直接写入内存 config，随页脚保存链路持久化）。
     Opt(OptEdit),
     /// 清除页脚提示（928 成功提示 2 秒自动消失，复刻旧版 `Task.Delay(2000)`）。

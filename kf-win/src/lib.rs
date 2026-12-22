@@ -31,6 +31,12 @@ pub use kf_win_ffi::dxva2;
 #[cfg(windows)]
 mod gdi;
 #[cfg(windows)]
+pub mod piliplus;
+#[cfg(windows)]
+pub mod regkey;
+#[cfg(windows)]
+pub mod shortcut;
+#[cfg(windows)]
 pub mod state;
 #[cfg(windows)]
 mod strings;

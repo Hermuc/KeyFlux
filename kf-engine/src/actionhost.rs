@@ -21,6 +21,8 @@ use kf_core::translate::TranslateConfig;
 pub struct WinActionHost {
     /// 翻译配置。None = 未配置（translate 动作会明确报错，而不是静默）。
     translate_cfg: Option<TranslateConfig>,
+    /// `selectedAction.openBilibili` 策略（缺省为 preferApp=piliplus、appliesTo=bv）。
+    bilibili_policy: kf_core::selectedaction::OpenBilibiliPolicy,
 }
 
 impl WinActionHost {
@@ -30,7 +32,19 @@ impl WinActionHost {
 
     /// 带翻译配置的宿主（生产路径由 main.rs 用 selectedAction.translate 构造）。
     pub fn with_translate(translate_cfg: Option<TranslateConfig>) -> Self {
-        Self { translate_cfg }
+        Self {
+            translate_cfg,
+            ..Self::default()
+        }
+    }
+
+    /// 注入选中动作 `open_bilibili` 策略。
+    pub fn with_bilibili_policy(
+        mut self,
+        policy: kf_core::selectedaction::OpenBilibiliPolicy,
+    ) -> Self {
+        self.bilibili_policy = policy;
+        self
     }
 }
 
@@ -42,7 +56,7 @@ impl HandlerHost for WinActionHost {
     /// `sahandlers.rs:122-123` 明确要求不区分「不存在」与「读不到」：
     /// 未注册 `magnet:` 是**正常状态**，不是故障。
     fn read_registry_string(&mut self, key_path: &str, value_name: Option<&str>) -> Option<String> {
-        crate::regkey::read_string(key_path, value_name)
+        kf_win::regkey::read_string(key_path, value_name)
             .ok()
             .flatten()
     }
@@ -60,7 +74,7 @@ impl HandlerHost for WinActionHost {
         value_name: &str,
         value: &str,
     ) -> Result<(), String> {
-        crate::regkey::write_string(key_path, value_name, value)
+        kf_win::regkey::write_string(key_path, value_name, value)
     }
 
     fn process_exists(&mut self, name: &str) -> bool {
@@ -99,6 +113,44 @@ impl ActionHost for WinActionHost {
     /// 「有没有工作目录」。分开命名是为了让调用点意图可读。
     fn open_url(&mut self, url: &str) -> Result<(), String> {
         crate::winexec::shell_execute(url, None)
+    }
+
+    /// 读取由配置注入的 `selectedAction.openBilibili` 策略。
+    fn open_bilibili_policy(&self) -> kf_core::selectedaction::OpenBilibiliPolicy {
+        self.bilibili_policy
+    }
+
+    /// 用本机 PiliPlus 打开 `kf-core` 展开好的 URL：优先走系统 `bilibili://`
+    /// 协议关联（仅当关联指向 PiliPlus 且 BV 号合法），否则直接启动本机
+    /// PiliPlus；均不可用返回 `Ok(false)`，由 `kf-core` 用同一个 URL 回退默认浏览器。
+    fn open_preferred_app(&mut self, id: &str, url: &str) -> Result<bool, String> {
+        match kf_win::piliplus::open_video(id, url) {
+            Ok(Some(route)) => {
+                kf_log::try_log_lazy!(
+                    kf_log::Level::Info,
+                    module_path!(),
+                    "PiliPlus 打开：{url}（路由 {:?}）",
+                    route
+                );
+                Ok(true)
+            }
+            Ok(None) => {
+                kf_log::try_log_lazy!(
+                    kf_log::Level::Info,
+                    module_path!(),
+                    "未找到 PiliPlus，回退默认浏览器：{url}"
+                );
+                Ok(false)
+            }
+            Err(e) => {
+                kf_log::try_log_lazy!(
+                    kf_log::Level::Warn,
+                    module_path!(),
+                    "PiliPlus 启动失败，回退默认浏览器：{e}"
+                );
+                Ok(false)
+            }
+        }
     }
 
     /// 转发插件动作到主循环的插件执行器。
@@ -323,7 +375,7 @@ mod tests {
         const LASTKEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Applets\Regedit";
 
         // 记下原值，测完恢复
-        let before = crate::regkey::read_string(LASTKEY, Some("LastKey"))
+        let before = kf_win::regkey::read_string(LASTKEY, Some("LastKey"))
             .ok()
             .flatten();
 
@@ -345,7 +397,7 @@ mod tests {
 
         // 恢复 LastKey
         if let Some(v) = before {
-            let _ = crate::regkey::write_string(LASTKEY, "LastKey", &v);
+            let _ = kf_win::regkey::write_string(LASTKEY, "LastKey", &v);
         }
 
         assert_eq!(result, Executed::Done, "注册表路径应执行成功");

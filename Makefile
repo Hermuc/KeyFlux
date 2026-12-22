@@ -400,7 +400,9 @@ sync-out: sync-plugins | check-deploy-tree $(OUT_DIR)
 	#    意图一致；ui/ 已有单独的 /MIR，重复复制无害。
 	#    同时把 `*.ttf` 补进白名单：`bin/font/font.ttf` 是命令框 exe 按**相对路径**取的
 	#    唯一字体源，漏同步会让部署树回落到系统字体（而仓库侧一切正常，很难发现）。
-	MSYS_NO_PATHCONV=1 robocopy bin $(OUT_DIR)/bin '*.exe' '*.ps1' '*.txt' '*.dll' '*.wav' '*.ttf' /S /XF KeyFlux-CommandInput.exe /R:2 /W:1 /NFL /NDL /NJH /NJS; [ $$? -le 7 ]
+	# 🔴 2026-12-22 补 `*.json`：内置行为包 `bin/behaviors/**/behavior.json` 未被旧白名单覆盖，
+	#    导致仓库改了行为包描述/参数后部署树保持旧文案；加上 `*.json` 让行为包随同步更新。
+	MSYS_NO_PATHCONV=1 robocopy bin $(OUT_DIR)/bin '*.exe' '*.ps1' '*.txt' '*.dll' '*.wav' '*.ttf' '*.json' /S /XF KeyFlux-CommandInput.exe /R:2 /W:1 /NFL /NDL /NJH /NJS; [ $$? -le 7 ]
 	# 🔴 后端 settings.exe 再**显式补一条 + 自校验**（2026-12-13 补）：
 	#    上面那条 robocopy 是白名单批量复制，一旦目标被占用它会**静默跳过**该文件
 	#    （/NFL /NDL /NJS 把提示全关掉了，看起来像成功）。实测连续两次部署后面板是新的、

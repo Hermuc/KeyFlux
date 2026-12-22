@@ -13,7 +13,7 @@ use config_ui_reactor::services::ui_prefs::ThemePreference;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::select::Select;
-use gpui_kit::component::{Icon, Sizable as _};
+use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -201,7 +201,7 @@ impl SettingsWindow {
         Input::new(&state).large().w(px(width)).into_any_element()
     }
 
-    /// 505 其他设置：开机自启 / 隐藏矩阵 / 界面主题 / 引擎日志。
+    /// 505 其他设置：开机自启 / 隐藏矩阵 / 界面主题 / B 站链接关联 / 引擎日志。
     fn settings_section_other(
         &mut self,
         window: &mut Window,
@@ -226,6 +226,7 @@ impl SettingsWindow {
         let hide_matrix_row = widgets::setting_row(i18n::t("902"), None, hide_matrix_control);
 
         let theme_row = self.theme_preference_row(window, cx);
+        let bilibili_row = self.bilibili_protocol_row(cx);
 
         // 引擎可观测性入口：路径是产物字面量（非文案），不占 i18n 键。
         let log_row = widgets::setting_row(
@@ -238,7 +239,48 @@ impl SettingsWindow {
                 })),
         );
 
-        settings_rows(vec![startup_row, hide_matrix_row, theme_row, log_row])
+        settings_rows(vec![
+            startup_row,
+            hide_matrix_row,
+            theme_row,
+            bilibili_row,
+            log_row,
+        ])
+    }
+
+    /// B 站链接（`bilibili://`）协议关联行：显示当前关联状态并允许关联 / 取消关联。
+    fn bilibili_protocol_row(&mut self, cx: &mut Context<Self>) -> Div {
+        let status = self.shell.bilibili_protocol.as_ref();
+        let loading = self.shell.bilibili_protocol_loading;
+        let hint = match status {
+            None if loading => "正在检测…".to_string(),
+            None => "尚未检测".to_string(),
+            Some(status) if status.registered && status.is_pili_plus => {
+                format!("{}：{}", i18n::t("2650"), status.exe)
+            }
+            Some(status) if status.registered => {
+                format!("{}：{}", i18n::t("2651"), status.command)
+            }
+            Some(_) => format!(
+                "{}（未关联时 KeyFlux 仍会直接启动本机 PiliPlus，未安装则回退默认浏览器）",
+                i18n::t("2649")
+            ),
+        };
+        let associated = status.is_some_and(|status| status.registered && status.is_pili_plus);
+        let button = if associated {
+            widgets::secondary_button("settings-protocol-toggle", i18n::t("2648"))
+                .disabled(loading)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.dispatch(Message::BilibiliProtocolUnregister, cx);
+                }))
+        } else {
+            widgets::secondary_button("settings-protocol-toggle", i18n::t("2647"))
+                .disabled(loading)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.dispatch(Message::BilibiliProtocolRegister, cx);
+                }))
+        };
+        widgets::setting_row(i18n::t("2646"), Some(hint), button)
     }
 
     /// 选项页「界面主题」行：浅色 / 深色 / 跟随系统（选中即预览，保存配置后落盘）。

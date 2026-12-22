@@ -5,6 +5,7 @@
 //! （`schedule_notice_clear` 含 `spawn_background` + sleep）。
 
 use super::super::*;
+use crate::models::ProtocolStatus;
 
 impl Shell {
     /// `misc` 域消息处理 (由 `update` 转发)。
@@ -30,6 +31,12 @@ impl Shell {
             Message::CustomHotkeyEditClose => self.custom_hotkey_edit_close(),
             // ---------------------------------------------------------- 引擎可观测性
             Message::OpenEngineLog => self.open_engine_log(),
+            // ---------------------------------------------------------- B 站协议关联
+            Message::BilibiliProtocolRefresh => self.bilibili_protocol_refresh(context),
+            Message::BilibiliProtocolLoaded(result) => self.bilibili_protocol_loaded(result),
+            Message::BilibiliProtocolRegister => self.bilibili_protocol_register(context),
+            Message::BilibiliProtocolUnregister => self.bilibili_protocol_unregister(context),
+            Message::BilibiliProtocolDone(result) => self.bilibili_protocol_done(result, context),
             _ => {}
         }
     }
@@ -83,6 +90,110 @@ impl Shell {
             return;
         }
         self.notice_show_error(i18n::t_fmt("2602", &[&path.to_string_lossy()]));
+    }
+
+    // ---------------------------------------------------------- B 站协议关联
+
+    /// 刷新 B 站链接（`bilibili://`）协议关联状态。
+    pub(in crate::app) fn bilibili_protocol_refresh(&mut self, context: &ComponentContext<Self>) {
+        if self.bilibili_protocol_loading {
+            return;
+        }
+        let Some(port) = self.port else {
+            self.bilibili_protocol_loading = false;
+            self.notice_show_error("未连接后端，无法检测 B 站链接关联".to_string());
+            return;
+        };
+        self.bilibili_protocol_loading = true;
+        let _ = context.spawn_background(move |_token| {
+            let api = crate::services::transport::new_settings_api(port);
+            let response = api.get_bilibili_protocol();
+            Message::BilibiliProtocolLoaded(protocol_result(response))
+        });
+    }
+
+    /// 协议关联状态加载完成：成功写入快照，失败给红条但保留旧快照。
+    fn bilibili_protocol_loaded(&mut self, result: Result<ProtocolStatus, String>) {
+        self.bilibili_protocol_loading = false;
+        match result {
+            Ok(status) => self.bilibili_protocol = Some(status),
+            Err(error) => self.notice_show_error(format!("获取 B 站链接关联状态失败：{error}")),
+        }
+    }
+
+    /// 把本机 PiliPlus 关联为 `bilibili://` 协议处理器。
+    fn bilibili_protocol_register(&mut self, context: &ComponentContext<Self>) {
+        if self.bilibili_protocol_loading {
+            return;
+        }
+        let Some(port) = self.port else {
+            self.bilibili_protocol_loading = false;
+            self.notice_show_error("未连接后端，无法关联 B 站链接".to_string());
+            return;
+        };
+        self.bilibili_protocol_loading = true;
+        let _ = context.spawn_background(move |_token| {
+            let api = crate::services::transport::new_settings_api(port);
+            let response = api.register_bilibili_protocol();
+            Message::BilibiliProtocolDone(protocol_result(response))
+        });
+    }
+
+    /// 取消 `bilibili://` 协议关联。
+    fn bilibili_protocol_unregister(&mut self, context: &ComponentContext<Self>) {
+        if self.bilibili_protocol_loading {
+            return;
+        }
+        let Some(port) = self.port else {
+            self.bilibili_protocol_loading = false;
+            self.notice_show_error("未连接后端，无法取消 B 站链接关联".to_string());
+            return;
+        };
+        self.bilibili_protocol_loading = true;
+        let _ = context.spawn_background(move |_token| {
+            let api = crate::services::transport::new_settings_api(port);
+            let response = api.unregister_bilibili_protocol();
+            Message::BilibiliProtocolDone(protocol_result(response))
+        });
+    }
+
+    /// 协议关联 / 取消关联完成：刷新快照并给出结果提示。
+    fn bilibili_protocol_done(
+        &mut self,
+        result: Result<ProtocolStatus, String>,
+        context: &ComponentContext<Self>,
+    ) {
+        self.bilibili_protocol_loading = false;
+        match result {
+            Ok(status) => {
+                let message = if status.registered && status.is_pili_plus {
+                    "已关联 PiliPlus".to_string()
+                } else if status.registered {
+                    "当前 bilibili:// 关联指向其它程序".to_string()
+                } else {
+                    "已取消关联".to_string()
+                };
+                self.bilibili_protocol = Some(status);
+                self.notice_error = false;
+                self.notice = Some(message);
+                self.schedule_notice_clear(context);
+            }
+            Err(error) => self.notice_show_error(format!("B 站链接关联操作失败：{error}")),
+        }
+    }
+}
+
+/// `ApiResponse<ProtocolStatus>` → 结果：成功取强类型值，失败优先取后端 `message`。
+fn protocol_result(
+    response: crate::services::api::ApiResponse<ProtocolStatus>,
+) -> Result<ProtocolStatus, String> {
+    let success = response.success;
+    let status_code = response.status;
+    match response.value {
+        Some(status) if success => Ok(status),
+        _ => Err(response
+            .error_message
+            .unwrap_or_else(|| format!("HTTP {status_code}"))),
     }
 }
 
@@ -194,6 +305,120 @@ mod tests {
         assert!(
             normalized.contains("bin/ui/../../logs"),
             "回退 = 首个候选（面板 exe 上两级），实际: {normalized}"
+        );
+    }
+
+    fn protocol_status(registered: bool, is_pili_plus: bool) -> ProtocolStatus {
+        ProtocolStatus {
+            registered,
+            command: "cmd".to_string(),
+            exe: "exe".to_string(),
+            is_pili_plus,
+            piliplus_exe: "piliplus.exe".to_string(),
+        }
+    }
+
+    /// Loaded(Ok)：写入快照并清 loading。
+    #[test]
+    fn bilibili_protocol_loaded_ok_updates_status() {
+        let status = protocol_status(true, true);
+        let mut shell = Shell {
+            bilibili_protocol_loading: true,
+            ..Shell::default()
+        };
+        shell.bilibili_protocol_loaded(Ok(status.clone()));
+        assert!(!shell.bilibili_protocol_loading);
+        assert_eq!(shell.bilibili_protocol, Some(status));
+    }
+
+    /// Loaded(Err)：置红条且保留原有快照。
+    #[test]
+    fn bilibili_protocol_loaded_err_keeps_status() {
+        let previous = protocol_status(true, false);
+        let mut shell = Shell {
+            bilibili_protocol: Some(previous.clone()),
+            bilibili_protocol_loading: true,
+            ..Shell::default()
+        };
+        shell.bilibili_protocol_loaded(Err("boom".to_string()));
+        assert!(!shell.bilibili_protocol_loading);
+        assert!(shell.notice_error);
+        assert_eq!(shell.bilibili_protocol, Some(previous));
+        assert!(
+            shell
+                .notice
+                .as_deref()
+                .is_some_and(|text| text.contains("boom"))
+        );
+    }
+
+    /// Done(Ok)：更新快照并显示非错误提示（自动清除任务仅入队，不阻塞）。
+    #[test]
+    fn bilibili_protocol_done_ok_updates_status_and_notice() {
+        let context: ComponentContext<Shell> = ComponentContext::default();
+        let status = protocol_status(true, true);
+        let mut shell = Shell {
+            bilibili_protocol_loading: true,
+            notice_error: true,
+            notice: Some("旧错误".to_string()),
+            ..Shell::default()
+        };
+        shell.bilibili_protocol_done(Ok(status.clone()), &context);
+        assert!(!shell.bilibili_protocol_loading);
+        assert_eq!(shell.bilibili_protocol, Some(status));
+        assert!(!shell.notice_error);
+        assert_eq!(shell.notice.as_deref(), Some("已关联 PiliPlus"));
+    }
+
+    /// Done(Ok) 且取消后仍关联到其它程序：提示“指向其它程序”，不谎称仍关联 PiliPlus。
+    #[test]
+    fn bilibili_protocol_done_reports_other_program_when_still_registered() {
+        let context: ComponentContext<Shell> = ComponentContext::default();
+        let status = protocol_status(true, false);
+        let mut shell = Shell {
+            bilibili_protocol_loading: true,
+            ..Shell::default()
+        };
+        shell.bilibili_protocol_done(Ok(status.clone()), &context);
+        assert_eq!(shell.bilibili_protocol, Some(status));
+        assert!(!shell.notice_error);
+        assert_eq!(
+            shell.notice.as_deref(),
+            Some("当前 bilibili:// 关联指向其它程序")
+        );
+    }
+
+    /// Done(Ok) 且已完全取消：显示“已取消关联”。
+    #[test]
+    fn bilibili_protocol_done_reports_unregistered() {
+        let context: ComponentContext<Shell> = ComponentContext::default();
+        let status = protocol_status(false, false);
+        let mut shell = Shell {
+            bilibili_protocol_loading: true,
+            ..Shell::default()
+        };
+        shell.bilibili_protocol_done(Ok(status.clone()), &context);
+        assert_eq!(shell.bilibili_protocol, Some(status));
+        assert!(!shell.notice_error);
+        assert_eq!(shell.notice.as_deref(), Some("已取消关联"));
+    }
+
+    /// Done(Err)：置红条并保留原快照。
+    #[test]
+    fn bilibili_protocol_done_err_sets_error_notice() {
+        let context: ComponentContext<Shell> = ComponentContext::default();
+        let mut shell = Shell {
+            bilibili_protocol_loading: true,
+            ..Shell::default()
+        };
+        shell.bilibili_protocol_done(Err("failed".to_string()), &context);
+        assert!(!shell.bilibili_protocol_loading);
+        assert!(shell.notice_error);
+        assert!(
+            shell
+                .notice
+                .as_deref()
+                .is_some_and(|text| text.contains("failed"))
         );
     }
 }

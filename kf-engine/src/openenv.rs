@@ -3,19 +3,8 @@
 //! # 为什么单独一个文件
 //!
 //! 决策逻辑在 `kf_core::openpolicy`（纯逻辑、可单测）。这里只放平台查询：
-//! 快捷方式解析、进程存在性、窗口激活、ShellExecute。
+//! 进程存在性、窗口激活、ShellExecute，以及快捷方式解析（委托 `kf_win::shortcut`）。
 //! 两者分开后，策略改动不会碰到 Win32 代码，平台实现也不会污染单测。
-//!
-//! # 快捷方式解析为什么要 COM
-//!
-//! `.lnk` 是二进制文件，目标路径只存在于 Shell 的链接数据里。
-//! Windows 只提供 `IShellLink` 一条官方路径 —— 自己解二进制格式等于重写
-//! 一份不完整的解析器。
-//!
-//! # 失败一律返回 None（不 panic、不报错）
-//!
-//! 解析不出目标就当作「这不是程序目标」，调用方会直接启动它 ——
-//! 这正是修复前的行为，属于**不劣化**的兜底。
 
 use kf_core::openpolicy::OpenEnv;
 
@@ -83,24 +72,10 @@ fn file_name_lower(path: &str) -> Option<String> {
 ///
 /// # 失败路径
 ///
-/// COM 未初始化、不是合法链接、目标是 `%windir%` 变量、目标为空 ——
+/// COM 未初始化、不是合法链接、目标为空 ——
 /// 全部返回 `None`，由调用方退化为「直接启动」。
 fn shortcut_target_exe(path: &str) -> Option<String> {
-    use kf_win::api::{co_create_shell_link, shell_link_get_path, shell_link_load, CoInitializeEx};
-    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
-
-    // 🔴 引擎线程可能已由别的模块初始化过 COM：
-    //    * 同模式重复初始化 → 返回 S_FALSE（无害）
-    //    * 不同模式已初始化 → RPC_E_CHANGED_MODE，但已有 apartment 仍可用
-    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-
-    let link = co_create_shell_link().ok()?;
-    shell_link_load(&link, path).ok()?;
-    let target = shell_link_get_path(&link).ok()?;
-    if target.trim().is_empty() {
-        return None;
-    }
-    file_name_lower(&target)
+    kf_win::shortcut::shortcut_target_path(path).and_then(|target| file_name_lower(&target))
 }
 
 #[cfg(test)]

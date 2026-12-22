@@ -14,10 +14,12 @@
 pub mod behavior;
 pub mod config;
 pub mod plugins;
+pub mod protocol;
 
 pub use behavior::*;
 pub use config::*;
 pub use plugins::*;
+pub use protocol::*;
 
 // 三套模型（models / generator::model / server::dto）的 wire 字段契约对账。
 // 仅测试期编译；见文件头注（模块化审查报告 §5.1 / 问题 #2 的护栏部分）。
@@ -143,6 +145,25 @@ mod tests {
     fn missing_keys_fall_back_to_defaults() {
         let c: Config = serde_json::from_str("{}").unwrap();
         assert_eq!(c, Config::default());
+    }
+
+    #[test]
+    fn selected_action_open_bilibili_policy_parses_and_omits_none() {
+        // 缺键 → None
+        let missing: SelectedAction = serde_json::from_str(r#"{"hotkey":"^!s"}"#).unwrap();
+        assert!(missing.open_bilibili.is_none());
+
+        // 带策略 → 解析进 OpenBilibiliConfig
+        let policy: SelectedAction =
+            serde_json::from_str(r#"{"openBilibili":{"preferApp":"default","appliesTo":"all"}}"#)
+                .unwrap();
+        let cfg = policy.open_bilibili.expect("openBilibili 应被解析");
+        assert_eq!(cfg.prefer_app, "default");
+        assert_eq!(cfg.applies_to, "all");
+
+        // None 时不输出该键（旧配置字节不变）
+        let v = serde_json::to_value(SelectedAction::default()).unwrap();
+        assert!(v.get("openBilibili").is_none(), "{v}");
     }
 
     #[test]

@@ -59,7 +59,20 @@ pub struct SelectedActionDto {
     /// 划词翻译配置。DTO 也要有：PUT /config 走 DTOToConfig，少了它就丢密钥。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub translate: Option<TranslateConfigDto>,
+    /// B 站视频打开方式策略。DTO 也要有：PUT /config 走 DTOToConfig，少了它就丢策略。
+    #[serde(rename = "openBilibili", skip_serializing_if = "Option::is_none")]
+    pub open_bilibili: Option<OpenBilibiliConfigDto>,
     pub mappings: Vec<SelectedMappingDto>,
+}
+
+/// B 站视频打开方式策略（DTO）。
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenBilibiliConfigDto {
+    #[serde(rename = "preferApp")]
+    pub prefer_app: String,
+    #[serde(rename = "appliesTo")]
+    pub applies_to: String,
 }
 
 /// 划词翻译配置（DTO）。
@@ -536,7 +549,24 @@ fn selected_action_to_dto(sa: Option<&m::SelectedAction>) -> SelectedActionDto {
         hotkey: sa.hotkey.clone(),
         enable: sa.enable,
         translate: sa.translate.as_ref().map(translate_to_dto),
+        open_bilibili: sa.open_bilibili.as_ref().map(open_bilibili_to_dto),
         mappings: sa.mappings.iter().map(selected_mapping_to_dto).collect(),
+    }
+}
+
+/// 模型 → DTO：B 站视频打开方式策略。
+fn open_bilibili_to_dto(cfg: &m::OpenBilibiliConfig) -> OpenBilibiliConfigDto {
+    OpenBilibiliConfigDto {
+        prefer_app: cfg.prefer_app.clone(),
+        applies_to: cfg.applies_to.clone(),
+    }
+}
+
+/// DTO → 模型：B 站视频打开方式策略。
+fn dto_to_open_bilibili(cfg: &OpenBilibiliConfigDto) -> m::OpenBilibiliConfig {
+    m::OpenBilibiliConfig {
+        prefer_app: cfg.prefer_app.clone(),
+        applies_to: cfg.applies_to.clone(),
     }
 }
 
@@ -790,6 +820,7 @@ fn dto_to_selected_action(sa: &SelectedActionDto) -> m::SelectedAction {
         hotkey: sa.hotkey.clone(),
         enable: sa.enable,
         translate: sa.translate.as_ref().map(dto_to_translate),
+        open_bilibili: sa.open_bilibili.as_ref().map(dto_to_open_bilibili),
         mappings: sa
             .mappings
             .iter()
@@ -992,6 +1023,7 @@ mod tests {
                     },
                     ..Default::default()
                 }),
+                open_bilibili: None,
                 mappings: vec![],
             },
             ..Default::default()
@@ -1014,6 +1046,50 @@ mod tests {
         assert_eq!(t2.max_chars, 3000);
         assert_eq!(t2.timeout_ms, 5000);
         assert_eq!(t2.caiyun.token, "tk");
+    }
+
+    /// B 站视频打开策略必须穿过 DTO 往返；None 时序列化不含 `openBilibili` 键。
+    #[test]
+    fn open_bilibili_policy_survives_dto_roundtrip_and_omits_when_none() {
+        let config = Config {
+            selected_action: Some(m::SelectedAction {
+                hotkey: "^!s".into(),
+                enable: true,
+                open_bilibili: Some(m::OpenBilibiliConfig {
+                    prefer_app: "default".into(),
+                    applies_to: "all".into(),
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        // model → dto
+        let dto = config_to_dto(&config);
+        let dto_cfg = dto
+            .selected_action
+            .open_bilibili
+            .as_ref()
+            .expect("DTO 应携带 openBilibili");
+        assert_eq!(dto_cfg.prefer_app, "default");
+        assert_eq!(dto_cfg.applies_to, "all");
+        let json = marshal_go_json(&dto);
+        assert!(
+            json.contains("\"openBilibili\":{\"preferApp\":\"default\",\"appliesTo\":\"all\"}"),
+            "{json}"
+        );
+
+        // dto → model
+        let back = dto_to_config(&dto);
+        let sa = back.selected_action.as_ref().expect("selectedAction");
+        let cfg = sa.open_bilibili.as_ref().expect("模型应还原 openBilibili");
+        assert_eq!(cfg.prefer_app, "default");
+        assert_eq!(cfg.applies_to, "all");
+
+        // None 时省略该键（旧配置保存后字节不变）
+        let empty = config_to_dto(&Config::default());
+        let json = serde_json::to_string(&empty).unwrap();
+        assert!(!json.contains("openBilibili"), "{json}");
     }
 
     /// 转义器对已转义序列（`\"`）与 U+2028/2029 的处理。
@@ -1045,6 +1121,7 @@ mod tests {
             hotkey: "^!s".into(),
             enable: true,
             translate: None,
+            open_bilibili: None,
             mappings: vec![m::SelectedMapping {
                 match_type: "textType".into(),
                 match_value: "url".into(),

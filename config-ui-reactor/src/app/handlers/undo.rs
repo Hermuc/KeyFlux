@@ -53,6 +53,8 @@ impl Shell {
             Message::Undo => UndoMode::Skip,
             // 结构性操作：一次点击 = 一个可撤销步骤，不许和上一步合并。
             Message::SaEnable(..)
+            | Message::SaBilibiliPrefer(..)
+            | Message::SaBilibiliUseForAv(..)
             | Message::SaRemoveEntry { .. }
             | Message::SaEntryMove { .. }
             | Message::SaAddBehavior { .. }

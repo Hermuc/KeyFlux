@@ -327,9 +327,10 @@ fn parser_sees_the_full_contract_surface() {
     let models = parse(MODELS);
     let generator = parse(GENERATOR);
     let dto = parse(DTO);
-    assert_eq!(models.len(), 22, "models/config.rs 的结构体数变了");
-    assert_eq!(generator.len(), 23, "generator/model.rs 的结构体数变了");
-    assert_eq!(dto.len(), 22, "server/dto.rs 的结构体数变了");
+    // 2026-12-22：三处新增 OpenBilibiliConfig（openBilibili 策略）⇒ 各 +1。
+    assert_eq!(models.len(), 23, "models/config.rs 的结构体数变了");
+    assert_eq!(generator.len(), 24, "generator/model.rs 的结构体数变了");
+    assert_eq!(dto.len(), 23, "server/dto.rs 的结构体数变了");
     assert!(models.contains_key("CommandInputSkin"));
     assert_eq!(
         wire_names(&models["CommandInputSkin"]).len(),
