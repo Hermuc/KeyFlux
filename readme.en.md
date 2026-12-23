@@ -36,7 +36,7 @@ This fork is based on [xianyukang/MyKeymap](https://github.com/xianyukang/MyKeym
 - 🛡️ **More robust** — invalid hotkey configs are skipped with a tip instead of crashing the whole program
 - ⌨️ **Hotkey capture** — click the keycap in the header and just press the key (single or combo); a key already taken by another binding is flagged immediately
 - ↩️ **Undo** — <kbd>Ctrl</kbd>+<kbd>Z</kbd> reverts the last change (consecutive typing collapses into one step; structural edits stay separate)
-- 🗑️ **Delete confirmation** — right-click delete of a mode in the sidebar "Keyboard modes" / "Mouse modes" groups asks for confirmation first (animated trash icon, <kbd>Esc</kbd> / Cancel dismisses); the deletion stays undoable with <kbd>Ctrl</kbd>+<kbd>Z</kbd> before saving
+- 🗑️ **Delete confirmation** — right-click delete of a mode in the sidebar "Keyboard modes" / "Mouse modes" groups asks for confirmation first (<kbd>Esc</kbd> / Cancel dismisses; initial focus sits on Cancel); the deletion stays undoable with <kbd>Ctrl</kbd>+<kbd>Z</kbd> before saving
 - 🎨 **Three-state themes** — light / dark / follow system, with Mica glass layering
 - 🧰 **Scheduled-task autostart + one-click uninstall script**
 

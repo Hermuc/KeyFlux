@@ -4,25 +4,6 @@ pub use kf_win_ffi::api::system::*;
 
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 
-/// 系统「在 Windows 中显示动画」开关（`SPI_GETCLIENTAREAANIMATION`）。
-///
-/// 返回 `false` 表示用户关闭了动画（辅助功能里的「减少动态效果」）；
-/// 查询失败时保守返回 `true`，沿用系统默认的动画行为。
-pub fn client_area_animations_enabled() -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SPI_GETCLIENTAREAANIMATION, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    };
-    let mut enabled: i32 = 1;
-    let ok = SystemParametersInfoW(
-        SPI_GETCLIENTAREAANIMATION,
-        0,
-        Some((&mut enabled as *mut i32).cast()),
-        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-    )
-    .is_ok();
-    !ok || enabled != 0
-}
-
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Diagnostics::ToolHelp::PROCESSENTRY32W;

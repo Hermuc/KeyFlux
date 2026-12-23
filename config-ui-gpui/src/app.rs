@@ -31,7 +31,7 @@ const SIDEBAR_NAV_ROW_HEIGHT: f32 = 36.0;
 pub struct SettingsWindow {
     pub shell: Shell,
     pub ui: UiState,
-    /// 模式删除确认对话框的动画/交互状态（见 `delete_confirm.rs`）。
+    /// 模式删除确认对话框的交互状态（见 `delete_confirm.rs`）。
     pub mode_delete_ui: crate::delete_confirm::ModeDeleteUi,
     pub focus_handle: FocusHandle,
     last_page: usize,
@@ -350,7 +350,7 @@ impl SettingsWindow {
     }
 
     fn on_escape(&mut self, _: &EscapeAction, _: &mut Window, cx: &mut Context<Self>) {
-        // 模式删除确认框：Esc 走退场动画（由对话框 UI 负责派发 Cancelled）。
+        // 模式删除确认框：Esc 取消（由对话框 UI 负责派发 Cancelled）。
         if self.shell.mode_delete.is_some() {
             self.request_mode_delete_cancel(cx);
             return;

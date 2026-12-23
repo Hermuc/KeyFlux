@@ -63,6 +63,10 @@ pub struct Palette {
     pub chip_fg: Hsla,
     pub menu: Hsla,
     pub menu_fg: Hsla,
+    /// 弹窗卡片：与页面卡片同调的**不透明**浮起层——`card` 是 0.10/0.70 的透明
+    /// 玻璃，直接复用会让弹窗底比卡片更暗（透出根背景），所以这里取合成后的实色，
+    /// 保证弹窗自身遮住身后内容（`occlude()` 只挡命中、不挡渲染）。
+    pub float: Hsla,
     pub nav_hover: Hsla,
     pub nav_active: Hsla,
     pub nav_active_line: Hsla,
@@ -150,6 +154,7 @@ impl Palette {
             chip_fg: ink_soft,
             menu: rgb_hex(0xffffff),
             menu_fg: ink,
+            float: rgb_hex(0xf7f8fa),
             nav_hover: black_alpha(0.04),
             nav_active: white_alpha(0.85),
             nav_active_line: black_alpha(0.08),
@@ -223,6 +228,9 @@ impl Palette {
             chip_fg: ink,
             menu: rgb_hex(0x18202c),
             menu_fg: ink,
+            // 中性深灰：页面卡片（#16171b）之上提亮一档，不走白 alpha
+            // （叠在 #0c1018 蓝底上会带出蓝调，弹窗发蓝即源于此）。
+            float: rgb_hex(0x242528),
             nav_hover: white_alpha(0.06),
             nav_active: white_alpha(0.16),
             nav_active_line: white_alpha(0.26),
@@ -277,6 +285,11 @@ pub fn current_mode() -> ThemeMode {
 
 pub fn card_bg() -> Hsla {
     palette().card
+}
+
+/// 弹窗卡片底色：不透明实色，与页面卡片同调但能完全遮住身后内容。
+pub fn float_bg() -> Hsla {
+    palette().float
 }
 
 pub fn sidebar_bg() -> Hsla {

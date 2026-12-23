@@ -1,9 +1,11 @@
-//! 设置面板弹窗层：统一遮罩、卡片壳体与 9 个业务对话框。
+//! 设置面板弹窗层：统一遮罩、卡片壳体与 8 个业务对话框；模式删除确认在 `delete_confirm.rs`
+//! （走同壳体的 `modal_shell_trapped`）。
 
 use config_ui_reactor::app::Message;
 use config_ui_reactor::services::selected_action::{self as sa, MATCH_FILE_EXT, MATCH_TEXT_TYPE};
 use config_ui_reactor::services::{behaviors_edit, i18n, market, match_types_edit};
 use gpui_kit::assets::IconName;
+use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::Disableable as _;
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::select::Select;
@@ -56,69 +58,91 @@ impl SettingsWindow {
         body: AnyElement,
         footer: AnyElement,
     ) -> AnyElement {
+        Self::modal_shell_trapped(title, width, body, footer, None)
+    }
+
+    /// 同 `modal_shell`；`trap` 为 `Some` 时把卡片标为 `AlertDialog` 并圈住 Tab
+    /// 焦点（删除确认类弹窗用），其余弹窗走 `None` 分支。
+    pub(crate) fn modal_shell_trapped(
+        title: impl Into<SharedString>,
+        width: f32,
+        body: AnyElement,
+        footer: AnyElement,
+        trap: Option<(&'static str, usize, &FocusHandle)>,
+    ) -> AnyElement {
         let title: SharedString = title.into();
-        div()
-            .size_full()
-            .bg(theme::scrim())
+        let card = div()
+            .id("dialog-card")
+            .occlude()
+            .w(px(width))
+            .max_w_full()
+            .max_h(px(720.0))
+            .bg(theme::float_bg())
+            .border_1()
+            .border_color(theme::line())
+            .rounded(px(16.0))
+            .shadow(theme::dialog_shadow())
             .flex()
-            .items_center()
-            .justify_center()
-            .p(px(28.0))
+            .flex_col()
+            .overflow_hidden()
             .child(
                 div()
-                    .occlude()
-                    .w(px(width))
-                    .max_w_full()
-                    .max_h(px(720.0))
-                    .bg(theme::palette().menu)
-                    .border_1()
-                    .border_color(theme::line())
-                    .rounded(px(16.0))
-                    .shadow(theme::dialog_shadow())
+                    .px(px(20.0))
+                    .py(px(15.0))
+                    .border_b_1()
+                    .border_color(theme::line_soft())
                     .flex()
-                    .flex_col()
-                    .overflow_hidden()
+                    .items_center()
+                    .gap(px(8.0))
                     .child(
                         div()
-                            .px(px(20.0))
-                            .py(px(15.0))
-                            .border_b_1()
-                            .border_color(theme::line_soft())
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div()
-                                    .text_size(px(16.0))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(theme::ink())
-                                    .child(title),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("dialog-body")
-                            .flex_1()
-                            .min_h(px(0.0))
-                            .overflow_y_scroll()
-                            .p(px(18.0))
-                            .child(body),
-                    )
-                    .child(
-                        div()
-                            .px(px(18.0))
-                            .py(px(12.0))
-                            .border_t_1()
-                            .border_color(theme::line_soft())
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_end()
-                            .gap(px(8.0))
-                            .child(footer),
+                            .text_size(px(16.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(theme::ink())
+                            .child(title.clone()),
                     ),
             )
-            .into_any_element()
+            .child(
+                div()
+                    .id("dialog-body")
+                    .flex_1()
+                    .min_h(px(0.0))
+                    .overflow_y_scroll()
+                    .p(px(18.0))
+                    .child(body),
+            )
+            .child(
+                div()
+                    .px(px(18.0))
+                    .py(px(12.0))
+                    .border_t_1()
+                    .border_color(theme::line_soft())
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_end()
+                    .gap(px(8.0))
+                    .child(footer),
+            );
+        let scrim = || {
+            div()
+                .size_full()
+                .bg(theme::scrim())
+                .flex()
+                .items_center()
+                .justify_center()
+                .p(px(28.0))
+        };
+        match trap {
+            Some((trap_id, trap_index, focus)) => scrim()
+                .child(
+                    card.role(Role::AlertDialog)
+                        .aria_label(title)
+                        .focus_trap((trap_id, trap_index), focus),
+                )
+                .into_any_element(),
+            None => scrim().child(card).into_any_element(),
+        }
     }
 
     fn footer_close(
