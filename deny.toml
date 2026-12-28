@@ -32,6 +32,8 @@ allow = [
     "BSL-1.0",
     # webpki-roots / webpki-root-certs（经 ureq 引入）的根证书数据许可，宽松、GPL-3.0 兼容。
     "CDLA-Permissive-2.0",
+    # enum-iterator / enum-iterator-derive（经 gpui-component 引入）的许可，OSI 认可、宽松、GPL-3.0 兼容。
+    "0BSD",
 ]
 confidence-threshold = 0.8
 # 允许清单是「已知兼容许可」的超集，未命中项（allow 里列了但依赖树没用到）不必报噪音。
