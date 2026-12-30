@@ -1,26 +1,13 @@
-//! 计划任务 `KeyFlux` 的开机自启触发器（`LogonTrigger`）开关与查询。
+//! 「开机自启是否启用」与「拉起引擎」的唯一入口（`Settings` 面板后端）。
 //!
-//! # 为什么不能直接 `/disable` 整个任务
+//! # 为什么不再调 `schtasks.exe`
 //!
-//! `KeyFlux.exe` 启动器依赖 `schtasks /run /tn KeyFlux` 以最高权限拉起引擎；
-//! 整个任务被禁用后 `/run` 会失败（本机实测：任务禁用 → 「由于已禁用计划任务…其无法运行」）。
-//! 而只把 `LogonTrigger` 的 `<Enabled>` 置为 `false` 时，任务本身仍启用、`/run` 仍可用
-//! （2026-12-17 实测：触发器禁用后 `schtasks /run` 返回成功，任务状态 Ready）。
+//! 2026-12-30 实测：本机 `schtasks.exe` 对**任何**参数（含 `/?`）都立即退出 -1、
+//! stdout/stderr 全空；计划任务本身健康（COM `IRegisteredTask::Run` 能正常拉起
+//! 引擎）。面板与 launcher 因此全部失灵。改用计划任务 COM API（`Schedule.Service`）
+//! 做查询 / 回写 / 重建 / 运行四件事，不依赖任何外部进程。
 //!
-//! 因此「开机自启」= `LogonTrigger` 启用状态，不是任务存在性。
-//!
-//! # 路径与编码口径
-//!
-//! * `schtasks /query /tn KeyFlux /xml ONE` 的输出虽声明 `encoding="UTF-16"`，实际字节是
-//!   UTF-8（本机实测）；按 UTF-8 lossy 解码即可。
-//! * 回写走 `schtasks /create /tn KeyFlux /xml <临时文件> /f`：模板与回写均以 UTF-8 写
-//!   XML，本机实测 `schtasks` 可直接接受。
-//! * 模板 `templates/KeyFlux-task.xml` 是 UTF-8（带 BOM）；读取时兼容 UTF-16 BOM（历史格式）。
-//! * 夹具模式（`KEYFLUX_API_PARITY=1`）跳过一切 schtasks 访问，与
-//!   `query_startup_from_task` 的既有口径一致。
-
-use std::process::Command;
-use std::time::{Duration, Instant};
+//! COM 细节收敛在 `kf_win::api::task`（本 crate 零 unsafe）。
 
 /// 计划任务名（与 launcher / api-parity 同一真源）。
 const TASK_NAME: &str = "KeyFlux";
@@ -30,6 +17,138 @@ const TASK_TEMPLATE_REL: &str = "templates/KeyFlux-task.xml";
 
 fn is_fixture() -> bool {
     std::env::var("KEYFLUX_API_PARITY").as_deref() == Ok("1")
+}
+
+/// 任务 XML 的拆解：声明与 `<Task …>` 开标签、内部内容、闭标签。
+///
+/// `logon_trigger_enabled` / `set_logon_trigger_enabled` 只认 `<LogonTrigger>` 这类
+/// 子元素，直接改 `inner`；回写时按原样拼回完整 XML，保留 XML 声明与命名空间
+/// （`RegisterTask` 只收完整 XML）。
+struct TaskXml {
+    /// 声明（`<?xml …?>`）与 `<Task …>` 开标签（含属性）。
+    open_tag: String,
+    /// 外层 `</Task>` 之前的全部内容。
+    inner: String,
+    /// 闭标签（含 `</Task>`）。
+    close_tag: String,
+}
+
+impl TaskXml {
+    fn parse(xml: &str) -> Option<Self> {
+        let tag_start = xml.find("<Task")?;
+        let open_end = tag_start + xml[tag_start..].find('>')? + 1;
+        let close_start = xml.rfind("</Task>")?;
+        if close_start < open_end {
+            return None;
+        }
+        Some(Self {
+            open_tag: xml[..open_end].to_string(),
+            inner: xml[open_end..close_start].to_string(),
+            close_tag: xml[close_start..].to_string(),
+        })
+    }
+
+    fn render(&self) -> String {
+        format!("{}{}{}", self.open_tag, self.inner, self.close_tag)
+    }
+}
+
+/// 读取计划任务完整 XML；任务不存在 / 夹具模式回 `None`。
+fn read_task_xml() -> Option<String> {
+    if is_fixture() {
+        return None;
+    }
+    let handle = kf_win::api::task::task_connect()?;
+    kf_win::api::task::task_get_xml(&handle, TASK_NAME)
+}
+
+/// 开机自启是否生效（`LogonTrigger` 启用）。任务不存在或查询失败一律 `false`。
+pub fn logon_startup_enabled() -> bool {
+    if is_fixture() {
+        return false;
+    }
+    read_task_xml()
+        .as_deref()
+        .and_then(TaskXml::parse)
+        .map(|task| logon_trigger_enabled(&task.inner).unwrap_or(false))
+        .unwrap_or(false)
+}
+
+/// 任务缺失时用部署树模板重建 XML（替换 `{{DIR}}` 为部署根；`LogonTrigger` 启用）。
+fn build_task_xml_from_template() -> Option<String> {
+    let cwd = std::env::current_dir().ok()?;
+    let template = cwd.join(TASK_TEMPLATE_REL);
+    let raw = std::fs::read(&template).ok()?;
+    let text = decode_text(&raw);
+    let root = cwd.parent()?.to_string_lossy().to_string();
+    let xml = text.replace("{{DIR}}", &root);
+    set_logon_trigger_enabled(&xml, true)
+}
+
+/// 写回完整任务 XML（`RegisterTask` 覆盖）。返回是否成功。
+fn register_task_xml(xml: &str) -> bool {
+    let Some(handle) = kf_win::api::task::task_connect() else {
+        return false;
+    };
+    kf_win::api::task::task_register(&handle, TASK_NAME, xml)
+}
+
+/// 设置开机自启（`LogonTrigger` 启用/禁用），返回**复核后**是否生效。
+///
+/// 任务缺失时：关闭视为成功（本来就未启用）；开启则按模板重建任务。
+pub fn set_logon_startup(enabled: bool) -> bool {
+    if is_fixture() {
+        return true;
+    }
+    let Some(task) = read_task_xml().as_deref().and_then(TaskXml::parse) else {
+        if !enabled {
+            return true;
+        }
+        return match build_task_xml_from_template() {
+            Some(xml) => {
+                let ok = register_task_xml(&xml);
+                if !ok {
+                    crate::devlog!("task: 任务不存在且模板注册失败，无法开启开机自启");
+                }
+                ok && logon_startup_enabled() == enabled
+            }
+            None => {
+                crate::devlog!("task: 任务不存在且模板不可用，无法开启开机自启");
+                false
+            }
+        };
+    };
+    let Some(new_inner) = set_logon_trigger_enabled(&task.inner, enabled) else {
+        crate::devlog!("task: 现有任务 XML 缺少 LogonTrigger");
+        return false;
+    };
+    let xml = TaskXml {
+        inner: new_inner,
+        ..task
+    }
+    .render();
+    if !register_task_xml(&xml) {
+        crate::devlog!("task: 注册计划任务失败");
+        return false;
+    }
+    // RegisterTask 直启即生效；复核一次防假成功。
+    let ok = logon_startup_enabled() == enabled;
+    if !ok {
+        crate::devlog!("task: 设置开机自启 {enabled} 后复核未生效");
+    }
+    ok
+}
+
+/// 触发计划任务（等价于旧 `KeyFlux.exe` 里的 `schtasks /run`；launcher 与
+/// 面板「重启引擎」链路的统一下层）。夹具模式直接回 `true`。
+pub fn run_task() -> bool {
+    if is_fixture() {
+        return true;
+    }
+    let Some(handle) = kf_win::api::task::task_connect() else {
+        return false;
+    };
+    kf_win::api::task::task_run(&handle, TASK_NAME)
 }
 
 /// 找到第一个 `<name ...>…</name>` 元素在 `xml` 中的字节区间 `[start, end)`。
@@ -117,34 +236,8 @@ pub fn set_logon_trigger_enabled(xml: &str, enabled: bool) -> Option<String> {
     Some(out)
 }
 
-/// 查询计划任务 XML；任务不存在/命令失败/夹具模式均回 `None`。
-fn read_task_xml() -> Option<String> {
-    if is_fixture() {
-        return None;
-    }
-    let output = Command::new("schtasks")
-        .args(["/query", "/tn", TASK_NAME, "/xml", "ONE"])
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    Some(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-/// 开机自启是否生效（`LogonTrigger` 启用）。任务不存在或查询失败一律 `false`。
-pub fn logon_startup_enabled() -> bool {
-    if is_fixture() {
-        return false;
-    }
-    read_task_xml()
-        .as_deref()
-        .and_then(logon_trigger_enabled)
-        .unwrap_or(false)
-}
-
 /// 解码模板文件（UTF-16LE/BE 带 BOM 或 UTF-8）。
-fn decode_text(raw: &[u8]) -> String {
+pub fn decode_text(raw: &[u8]) -> String {
     if raw.starts_with(&[0xFF, 0xFE]) {
         let (chunks, _) = raw[2..].as_chunks::<2>();
         let units: Vec<u16> = chunks
@@ -165,102 +258,6 @@ fn decode_text(raw: &[u8]) -> String {
     String::from_utf8_lossy(raw).into_owned()
 }
 
-/// 任务缺失时用部署树模板重建 XML（替换 `{{DIR}}` 为部署根）。
-fn build_task_xml_from_template() -> Option<String> {
-    let cwd = std::env::current_dir().ok()?;
-    let template = cwd.join(TASK_TEMPLATE_REL);
-    let raw = std::fs::read(&template).ok()?;
-    let text = decode_text(&raw);
-    let root = cwd.parent()?.to_string_lossy().to_string();
-    let xml = text.replace("{{DIR}}", &root);
-    set_logon_trigger_enabled(&xml, true)
-}
-
-/// 写临时 XML → `schtasks /create /tn KeyFlux /xml <file> /f`；直启失败则走
-/// runas 动词再试。返回临时文件路径（调用方复核状态后清理）。
-fn apply_task_xml(xml: &str) -> Option<std::path::PathBuf> {
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let path =
-        std::env::temp_dir().join(format!("keyflux-task-{}-{nanos}.xml", std::process::id()));
-    std::fs::write(&path, xml.as_bytes()).ok()?;
-    let path_str = path.to_string_lossy().to_string();
-    let direct = Command::new("schtasks")
-        .args(["/create", "/tn", TASK_NAME, "/xml", &path_str, "/f"])
-        .output()
-        .map(|output| output.status.success())
-        .unwrap_or(false);
-    if !direct {
-        // 直启失败（如面板未以管理员身份启动）：用 runas 动词再发一次。
-        // ShellExecuteW 的 runas 需要绝对路径（相对路径会按 cwd 解析，bin/ 下没有它）。
-        let cwd = std::env::current_dir().unwrap_or_else(|_| std::path::PathBuf::from("."));
-        let schtasks = std::env::var_os("SystemRoot")
-            .map(std::path::PathBuf::from)
-            .map(|root| root.join("System32").join("schtasks.exe"))
-            .filter(|path| path.is_file())
-            .unwrap_or_else(|| std::path::PathBuf::from("schtasks.exe"));
-        let args = ["/create", "/tn", TASK_NAME, "/xml", &path_str, "/f"];
-        if !crate::platform::elevation::spawn_elevated(&schtasks, &args, &cwd) {
-            crate::devlog!("task: runas schtasks 失败");
-        }
-    }
-    Some(path)
-}
-
-/// 设置开机自启（`LogonTrigger` 启用/禁用），返回**复核后**是否生效。
-///
-/// 任务缺失时：关闭视为成功（本来就未启用）；开启则按模板重建任务。
-pub fn set_logon_startup(enabled: bool) -> bool {
-    if is_fixture() {
-        return true;
-    }
-    let xml = match read_task_xml() {
-        Some(xml) => match set_logon_trigger_enabled(&xml, enabled) {
-            Some(xml) => xml,
-            None => {
-                crate::devlog!("task: 现有任务 XML 缺少 LogonTrigger");
-                return false;
-            }
-        },
-        None => {
-            if !enabled {
-                return true;
-            }
-            match build_task_xml_from_template() {
-                Some(xml) => xml,
-                None => {
-                    crate::devlog!("task: 任务不存在且模板不可用，无法开启开机自启");
-                    return false;
-                }
-            }
-        }
-    };
-    let Some(temp) = apply_task_xml(&xml) else {
-        crate::devlog!("task: 写临时 XML 失败");
-        return false;
-    };
-    // 直启立即生效；runas 路径是异步的 —— 统一轮询复核，最多 3 秒。
-    let deadline = Instant::now() + Duration::from_secs(3);
-    let mut ok = false;
-    loop {
-        if logon_startup_enabled() == enabled {
-            ok = true;
-            break;
-        }
-        if Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(100));
-    }
-    let _ = std::fs::remove_file(&temp);
-    if !ok {
-        crate::devlog!("task: 设置开机自启 {enabled} 后复核未生效");
-    }
-    ok
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,6 +272,12 @@ mod tests {
         r#"<Triggers><LogonTrigger><Delay>PT3S</Delay>"#,
         r#"<Enabled>false</Enabled></LogonTrigger></Triggers>"#
     );
+
+    const FULL_XML: &str = r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers><LogonTrigger><Delay>PT3S</Delay></LogonTrigger></Triggers>
+  <Actions Context="Author"><Exec><Command>kf-engine.exe</Command></Exec></Actions>
+</Task>"#;
 
     #[test]
     fn parses_trigger_state_with_default_enabled() {
@@ -310,5 +313,34 @@ mod tests {
         let mut utf8_bom = vec![0xEF, 0xBB, 0xBF];
         utf8_bom.extend_from_slice(text.as_bytes());
         assert_eq!(decode_text(&utf8_bom), text);
+    }
+
+    #[test]
+    fn task_xml_parse_keeps_declaration_open_tag_and_body() {
+        let task = TaskXml::parse(FULL_XML).unwrap();
+        assert!(task.open_tag.starts_with("<?xml"));
+        assert!(task.open_tag.contains("<Task version=\"1.3\""));
+        assert!(task.inner.contains("<LogonTrigger>"));
+        assert_eq!(task.close_tag, "</Task>");
+        assert_eq!(logon_trigger_enabled(&task.inner), Some(true));
+    }
+
+    #[test]
+    fn task_xml_toggle_roundtrip_preserves_namespace() {
+        let task = TaskXml::parse(FULL_XML).unwrap();
+        let inner = set_logon_trigger_enabled(&task.inner, false).unwrap();
+        let rendered = TaskXml { inner, ..task }.render();
+        assert_eq!(logon_trigger_enabled(&rendered), Some(false));
+        assert!(
+            rendered.contains("xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"")
+        );
+        assert!(rendered.ends_with("</Task>"));
+    }
+
+    #[test]
+    fn task_xml_parse_rejects_garbage() {
+        assert!(TaskXml::parse("<Foo/>").is_none());
+        assert!(TaskXml::parse("<Task>").is_none());
+        assert!(TaskXml::parse("").is_none());
     }
 }

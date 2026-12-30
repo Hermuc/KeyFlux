@@ -16,4 +16,5 @@ pub mod io;
 pub mod menu;
 pub mod registry;
 pub mod system;
+pub mod task;
 pub mod window;

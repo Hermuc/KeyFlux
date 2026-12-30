@@ -24,6 +24,7 @@ pub mod io;
 pub mod menu;
 pub mod registry;
 pub mod system;
+pub mod task;
 pub mod window;
 
 pub use audio::*;
@@ -37,4 +38,6 @@ pub use io::*;
 pub use menu::*;
 pub use registry::*;
 pub use system::*;
+// `task` 不参与 glob 重导出：其函数以 `task_` 前缀经 `pub mod task` 暴露，
+// 避免与 `system` 等模块的同名符号（`register`/`run`）冲突。
 pub use window::*;

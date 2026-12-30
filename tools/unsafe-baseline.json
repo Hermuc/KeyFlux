@@ -1,13 +1,13 @@
 {
   "_metric": "unsafe_sites = unsafe_blocks + unsafe_fn + unsafe_impl + unsafe_extern",
-  "_total_sites": 19,
+  "_total_sites": 20,
   "crates": {
     "vendor/kf-win-ffi": {
-      "blocks": 18,
+      "blocks": 19,
       "fn": 1,
       "impl": 0,
       "extern": 0,
-      "sites": 19
+      "sites": 20
     },
     "kf-core": {
       "blocks": 0,
