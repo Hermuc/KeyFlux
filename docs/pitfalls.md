@@ -132,7 +132,7 @@
 | F4 | 换机器 / 换 clone 位置后 `OUT_DIR` 失效 | 历史：曾硬编码绝对路径，一度改为相对 `../KeyFlux-compiled` | 现行 `OUT_DIR ?= D:/PortableApps/KeyFlux-compiled`（仓库迁到 `D:\Repos\KeyFlux-source` 后相对默认会指向不存在的 `D:\Repos\KeyFlux-compiled`，故保留绝对默认值；换机器用 `make OUT_DIR=<路径>` 覆盖） |
 | F5 | 注释称"固定 channel 保证 CI 一致"，值却是 `stable`（历史） | 注释与取值矛盾 | 已按实情订正；现行根 `rust-toolchain.toml` 锁定 `channel = "1.98.1"`，`config-ui-gpui` 单独用 `1.100.1`（见其 `rust-toolchain.toml`） |
 | F6 | `make upload` 发不出去 | `createRelease` POST 到 `xianyukang/KeyFlux`，而 remote 是 `Hermuc/KeyFlux` | 仓库名改为 `Hermuc/KeyFlux` |
-| F7 | 新功能图省事直接写 `unsafe {}` / `unsafe fn`，或加 `#[allow(unsafe_code)]` / 调高基线来「过门」 | 平台调用没走 `kf-win` 安全封装；unsafe 面扩大后 UB 与句柄生命周期失守 | `make analyzers` → `tools/unsafe-audit.ps1`（自有 crate `src/` + `examples/` 的 blocks+fn+impl+extern 只降不升，基线 `tools/unsafe-baseline.json` 19 sites = 唯一白名单 `vendor/kf-win-ffi` 19（blocks 18 + fn 1）+ 其余 12 个 crate 全 0）；所有自有 crate（含 `kf-win` 安全封装层）均 `[lints.rust] unsafe_code = "forbid"` 且 0 sites；规则 = 后续开发禁止新增 unsafe，Win32 一律走 `kf-win` 安全封装，FFI 原语新增只允许经用户批准落在 `vendor/kf-win-ffi`（写 `// SAFETY:`，基线只降不升） |
+| F7 | 新功能图省事直接写 `unsafe {}` / `unsafe fn`，或加 `#[allow(unsafe_code)]` / 调高基线来「过门」 | 平台调用没走 `kf-win` 安全封装；unsafe 面扩大后 UB 与句柄生命周期失守 | `make analyzers` → `tools/unsafe-audit.ps1`（自有 crate `src/` + `examples/` + `tests/` 的 blocks+fn+impl+extern，基线 `tools/unsafe-baseline.json` 全 0）；本仓全部自有 crate（含 `kf-win` 安全封装层）均 `[lints.rust] unsafe_code = "forbid"` 且 0 sites；规则 = 后续开发禁止新增 unsafe，Win32 一律走 `kf-win` 安全封装，FFI 原语新增只允许经用户批准落在独立仓库 `D:\Repos\kf-win-ffi`（写 `// SAFETY:`） |
 
 ---
 
@@ -152,4 +152,4 @@
 | ~~`make check-hooks` / `check-fuzzy` / `make lint-ahk-style`~~ | 已随 2026-12-01 AHK 退场删除（历史，见 F2、F3） |
 | `tools/deploy_panel.ps1` 内建门禁 | A5、A6 |
 | `tools/lib/kf-tools.ps1` | C1、E4（单一真源本身） |
-| `make unsafe-audit`（`make analyzers` 已含） | F7（唯一白名单 `vendor/kf-win-ffi` 19 sites；其余 crate + examples 全 0） |
+| `make unsafe-audit`（`make analyzers` 已含） | F7（本仓自有 crate + examples + tests 全 0；唯一 unsafe 原语层在独立仓库 `D:\Repos\kf-win-ffi`） |

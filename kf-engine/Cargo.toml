@@ -78,5 +78,5 @@ windows = { version = "=0.62.2", features = [
 ] }
 
 [lints.rust]
-# 引擎只调用 kf-win 的安全封装（Win32 原语在 kf-win-ffi），编译期锁死零 unsafe。
+# 引擎只调用 kf-win 的安全封装（Win32 原语在独立仓库 kf-win-ffi），编译期锁死零 unsafe。
 unsafe_code = "forbid"

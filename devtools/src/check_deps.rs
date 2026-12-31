@@ -174,7 +174,6 @@ mod tests {
             "kf-win",
             "launcher",
             "plugins",
-            "vendor/kf-win-ffi",
         ] {
             assert!(
                 projects.iter().any(|p| p == expected),

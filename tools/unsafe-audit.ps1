@@ -7,14 +7,13 @@
 #
 # SCOPE:
 #   Scans `src/` + `examples/` + `tests/` of every crate listed in `$crates`:
-#   vendor/kf-win-ffi, kf-core, kf-engine, command-input, config-ui-reactor,
+#     kf-core, kf-engine, command-input, config-ui-reactor,
 #   config-ui-gpui, kf-win, kf-log, kf-plugin-host, kf-plugin-protocol,
 #   kf-plugin-sdk, launcher, devtools.
-#   The ONLY whitelisted unsafe carrier is `vendor/kf-win-ffi` (thin Win32 FFI
-#   primitives; baseline 19 sites = 18 blocks + 1 fn, may only go DOWN). Every
-#   other crate (including `kf-win`, the safe wrapper layer) is at 0 sites and
-#   carries `[lints.rust] unsafe_code = "forbid"`; examples and tests are
-#   audited too.
+#   All repo-owned crates are at 0 sites and carry `[lints.rust]
+#   unsafe_code = "forbid"`; examples and tests are audited too. The Win32 FFI
+#   primitive layer lives in a separate repository (kf-win-ffi) outside this
+#   repository's audit scope.
 #
 # WHAT IS COUNTED:
 #   - unsafe blocks      `unsafe {`
@@ -56,7 +55,6 @@ if ([string]::IsNullOrEmpty($Baseline)) {
 }
 
 $crates = @(
-  'vendor/kf-win-ffi',
   'kf-core',
   'kf-engine',
   'command-input',
@@ -121,7 +119,7 @@ foreach ($crate in $crates) {
 $totalSites = ($rows | Measure-Object -Property unsafe_sites -Sum).Sum
 
 Write-Host ''
-Write-Host 'Unsafe surface (src + examples + tests; vendor/kf-win-ffi is the only whitelisted crate)'
+Write-Host 'Unsafe surface (src + examples + tests; repo-owned crates only, target = 0)'
 $rows | Format-Table -AutoSize | Out-String -Width 200 | Write-Host
 Write-Host ("TOTAL unsafe sites (blocks + fn + impl + extern): {0}" -f $totalSites)
 Write-Host ''

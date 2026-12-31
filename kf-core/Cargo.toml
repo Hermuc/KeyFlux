@@ -57,5 +57,5 @@ windows = { version = "=0.62.2", features = [
 ] }
 
 [lints.rust]
-# 纯逻辑 + 安全封装调用：零 unsafe（Win32 原语在 kf-win-ffi）。
+# 纯逻辑 + 安全封装调用：零 unsafe（Win32 原语在独立仓库 kf-win-ffi）。
 unsafe_code = "forbid"

@@ -51,7 +51,7 @@ strip = true
 lto = true
 
 # 与 config-ui-reactor 同口径的 clippy 门禁（2026-10-09）；
-# 2026-12-19 起本 crate 已零 unsafe（Win32 原语在 kf-win-ffi，安全封装在 kf-win），
+# 本 crate 零 unsafe（Win32 原语在独立仓库 kf-win-ffi，安全封装在 kf-win），
 # 故 `unsafe_code` 收紧为 forbid。
 [lints.rust]
 unsafe_code = "forbid"
