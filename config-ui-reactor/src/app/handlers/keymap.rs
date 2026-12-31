@@ -77,7 +77,6 @@ impl Shell {
             Message::SaveFinished(result) => self.save_finished(result, context),
             Message::PickWindow => self.pick_window(context),
             Message::WindowPicked(outcome) => self.window_picked(outcome),
-            Message::SettingsSection(section) => self.toggle_settings_section(section),
             Message::StartupToggle(enabled) => self.startup_toggle(enabled, context),
             Message::Opt(edit) => self.apply_opt(edit),
             Message::DelayScheme(index) => self.delay_scheme = index,
@@ -510,15 +509,6 @@ impl Shell {
             }
             crate::platform::window_picker::PickStatus::Cancelled => {}
         }
-    }
-
-    fn toggle_settings_section(&mut self, section: &'static str) {
-        // 一次只展开一张（复刻旧版手风琴）：再点已展开的则收起
-        self.settings_open = if self.settings_open == Some(section) {
-            None
-        } else {
-            Some(section)
-        };
     }
 
     fn startup_toggle(&mut self, enabled: bool, context: &ComponentContext<Self>) {

@@ -1,9 +1,8 @@
-//! 选项页：8 个手风琴分区（其他设置 / 程序分组 / 自定义热键 / 鼠标 / 滚轮 /
-//! 键盘布局 / 触发延时 / 命令框皮肤）。
+//! 选项页：8 个分区卡片（其他设置 / 程序分组 / 自定义热键 / 鼠标 / 滚轮 /
+//! 键盘布局 / 触发延时 / 命令框皮肤），分区标题位于卡片上方，全部展开。
 //!
-//! 复用共享控制器的消息与字段绑定：`Message::SettingsSection` / `StartupToggle` /
-//! `ThemePreferenceChanged` / `OpenEngineLog` / `Opt(OptEdit::*)`，
-//! 一次只展开一个分区。
+//! 复用共享控制器的消息与字段绑定：`StartupToggle` / `ThemePreferenceChanged` /
+//! `OpenEngineLog` / `Opt(OptEdit::*)`。
 
 use config_ui_reactor::app::{Message, OptEdit};
 use config_ui_reactor::services::i18n;
@@ -13,7 +12,7 @@ use config_ui_reactor::services::ui_prefs::ThemePreference;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::select::Select;
-use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
+use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -30,9 +29,9 @@ impl SettingsWindow {
         let mut body = div()
             .flex()
             .flex_col()
-            .gap(px(12.0))
+            .gap(px(16.0))
             .w_full()
-            .max_w(px(920.0))
+            .max_w(px(820.0))
             .child(widgets::page_title(
                 i18n::t("2581"),
                 Some("调整 KeyFlux 的操作、界面与命令框设置".to_string()),
@@ -45,47 +44,42 @@ impl SettingsWindow {
         // 分区顺序对齐旧 SettingsPageView / 旧 SettingsPageView.axaml：
         // 其他设置 / 程序分组 / 自定义热键 / 鼠标参数 / 滚轮 / 键盘布局 / 触发延时 / 命令框皮肤。
         body = body.child(
-            self.settings_section("other", "505", window, cx, |this, window, cx| {
+            self.settings_section("505", window, cx, |this, window, cx| {
                 this.settings_section_other(window, cx)
             }),
         );
-        body =
-            body.child(
-                self.settings_section("groups", "601", window, cx, |this, window, cx| {
-                    this.settings_section_groups(window, cx)
-                }),
-            );
-        body = body.child(self.settings_section(
-            "customhotkeys",
-            "1116",
-            window,
-            cx,
-            |this, window, cx| this.settings_section_custom_hotkeys(window, cx),
-        ));
         body = body.child(
-            self.settings_section("mouse", "701", window, cx, |this, window, cx| {
+            self.settings_section("601", window, cx, |this, window, cx| {
+                this.settings_section_groups(window, cx)
+            }),
+        );
+        body = body.child(
+            self.settings_section("1116", window, cx, |this, window, cx| {
+                this.settings_section_custom_hotkeys(window, cx)
+            }),
+        );
+        body = body.child(
+            self.settings_section("701", window, cx, |this, window, cx| {
                 this.settings_section_mouse(window, cx)
             }),
         );
-        body =
-            body.child(
-                self.settings_section("scroll", "712", window, cx, |this, window, cx| {
-                    this.settings_section_scroll(window, cx)
-                }),
-            );
-        body =
-            body.child(
-                self.settings_section("layout", "721", window, cx, |this, window, cx| {
-                    this.settings_section_layout(window, cx)
-                }),
-            );
         body = body.child(
-            self.settings_section("delay", "761", window, cx, |this, window, cx| {
+            self.settings_section("712", window, cx, |this, window, cx| {
+                this.settings_section_scroll(window, cx)
+            }),
+        );
+        body = body.child(
+            self.settings_section("721", window, cx, |this, window, cx| {
+                this.settings_section_layout(window, cx)
+            }),
+        );
+        body = body.child(
+            self.settings_section("761", window, cx, |this, window, cx| {
                 this.settings_section_delay(window, cx)
             }),
         );
         body = body.child(
-            self.settings_section("skin", "741", window, cx, |this, window, cx| {
+            self.settings_section("741", window, cx, |this, window, cx| {
                 this.settings_section_skin(window, cx)
             }),
         );
@@ -100,86 +94,52 @@ impl SettingsWindow {
             .into_any_element()
     }
 
-    /// 手风琴分区卡：整行折叠头 + 展开时才构建内容（一次只展开一张）。
+    /// 选项分区：标题文字在卡片上方，卡片恒定展开（无折叠头/箭头）。
     fn settings_section(
         &mut self,
-        id: &'static str,
         title_key: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
         body: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) -> AnyElement,
     ) -> AnyElement {
-        let open = self.shell.settings_open == Some(id);
         let title = i18n::t(title_key);
-        let header_id = SharedString::from(format!("settings-section-header-{id}"));
-        let header = div()
-            .id(header_id)
-            .w_full()
-            .min_h(px(48.0))
-            .flex()
-            .flex_row()
-            .items_center()
-            .gap(px(10.0))
-            .px(px(14.0))
-            .py(px(10.0))
-            .cursor_pointer()
-            .hover(|style| style.bg(theme::layer()))
-            .on_click(cx.listener(move |this, _, _, cx| {
-                this.dispatch(Message::SettingsSection(id), cx);
-            }))
-            .child(
-                Icon::new(if open {
-                    IconName::ChevronDown
-                } else {
-                    IconName::ChevronRight
-                })
-                .small()
-                .text_color(if open {
-                    theme::accent()
-                } else {
-                    theme::muted()
-                }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(0.0))
-                    .text_size(px(15.0))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(if open {
-                        theme::ink()
-                    } else {
-                        theme::ink_soft()
-                    })
-                    .child(title),
-            );
-
-        let mut card = div()
+        let content = body(self, window, cx);
+        div()
             .w_full()
             .flex()
             .flex_col()
-            .bg(theme::card_bg())
-            .border_1()
-            .border_color(theme::line())
-            .rounded(px(12.0))
-            .overflow_hidden()
-            .child(header);
-
-        if open {
-            let content = body(self, window, cx);
-            card = card.child(widgets::divider()).child(
+            .gap(px(6.0))
+            .child(
+                div()
+                    .px(px(2.0))
+                    .text_size(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme::ink_soft())
+                    .child(title),
+            )
+            .child(
                 div()
                     .w_full()
-                    .px(px(16.0))
-                    .py(px(10.0))
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
-                    .child(content),
-            );
-        }
-
-        card.into_any_element()
+                    .bg(theme::card_bg())
+                    .border_1()
+                    .border_color(theme::line_soft())
+                    .rounded(px(10.0))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .w_full()
+                            .px(px(16.0))
+                            .pt(px(6.0))
+                            .pb(px(14.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(content),
+                    ),
+            )
+            .into_any_element()
     }
 
     /// 统一宽度的文本输入框（Large 档 ≈36px 高 / 13px 字，与按钮同高；经 UiState 缓存，受控值随 config 同步）。
@@ -421,7 +381,6 @@ impl SettingsWindow {
 
         let add_button = widgets::secondary_button("settings-group-add", i18n::t("609"))
             .icon(IconName::Plus)
-            .h_11()
             .w(px(170.0))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.dispatch(Message::Opt(OptEdit::GroupAdd), cx);
@@ -498,7 +457,6 @@ impl SettingsWindow {
                 SharedString::from(format!("settings-hotkey-function-{row}")),
                 function_label,
             )
-            .h_11()
             .w(px(220.0))
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.dispatch(Message::CustomHotkeyEdit(row), cx);
@@ -532,7 +490,6 @@ impl SettingsWindow {
 
         let add_button = widgets::secondary_button("settings-hotkey-add", i18n::t("1118"))
             .icon(IconName::Plus)
-            .h_11()
             .w(px(170.0))
             .on_click(cx.listener(|this, _, _, cx| {
                 this.dispatch(Message::Opt(OptEdit::CustomHotkeyAdd), cx);
@@ -953,7 +910,7 @@ impl SettingsWindow {
     }
 }
 
-/// 行列表：行间插入细分隔线，形成现代设置卡片的整齐节奏。
+/// 行列表：只在相邻两行之间插 hairline，最后一行不画底线（卡片底部保持干净）。
 fn settings_rows(rows: Vec<Div>) -> AnyElement {
     let mut list = div().flex().flex_col().w_full();
     for (index, row) in rows.into_iter().enumerate() {

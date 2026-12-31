@@ -1,8 +1,8 @@
-//! 插件页：页头操作 + 搜索过滤 + 统一插件卡 + 内联声明式设置面板。
+//! 插件页：页头操作 + 搜索过滤 + 单分组面板行列表 + 内联声明式设置面板。
 //!
-//! 卡片每次渲染即时派生（配置 + 目录快照），开关/删除/配置均走共享控制器消息；
-//! 视觉按 GPUI 现代设置面板重排（卡片列表 + 左侧图标 + 右侧控件 + 内联展开面板），
-//! 但保留旧页的全部行为：过滤规则、分组逻辑、保存语义与三态分流。
+//! 行数据每次渲染即时派生（配置 + 目录快照），开关/删除/配置均走共享控制器消息；
+//! 视觉为 Tern 式分组面板（无独立卡片边框、行间 hairline、36px 图标、紧凑开关、
+//! 展开配置内联在行下方），保留旧页行为：过滤规则、分组逻辑、保存语义与三态分流。
 
 use std::path::{Path, PathBuf};
 
@@ -68,14 +68,12 @@ fn quick_switch_setting_group(key: &str) -> Option<&'static str> {
 fn setting_group_header(title: &str) -> Div {
     div()
         .w_full()
-        .mt(px(10.0))
+        .mt(px(8.0))
         .mb(px(2.0))
-        .pb(px(4.0))
-        .border_b_1()
-        .border_color(theme::line_soft())
-        .text_size(px(12.0))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(theme::accent_text())
+        .pt(px(4.0))
+        .text_size(px(11.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(theme::muted())
         .child(title.to_string())
 }
 
@@ -102,16 +100,16 @@ fn plugin_icon_element(card: &PluginCard, plugins_dir: Option<&Path>) -> Div {
         let glyph: AnyElement = if is_svg {
             svg()
                 .external_path(path.to_string_lossy().into_owned())
-                .w(px(40.0))
-                .h(px(40.0))
+                .w(px(36.0))
+                .h(px(36.0))
                 .text_color(theme::ink_soft())
                 .into_any_element()
         } else {
-            img(path).w(px(40.0)).h(px(40.0)).into_any_element()
+            img(path).w(px(36.0)).h(px(36.0)).into_any_element()
         };
         return div()
-            .w(px(40.0))
-            .h(px(40.0))
+            .w(px(36.0))
+            .h(px(36.0))
             .flex_shrink_0()
             .flex()
             .items_center()
@@ -126,13 +124,13 @@ fn plugin_icon_element(card: &PluginCard, plugins_dir: Option<&Path>) -> Div {
         .and_then(|ch| ch.to_uppercase().next())
         .unwrap_or('?');
     div()
-        .w(px(40.0))
-        .h(px(40.0))
+        .w(px(36.0))
+        .h(px(36.0))
         .flex_shrink_0()
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(20.0))
+        .text_size(px(18.0))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(theme::accent_text())
         .child(initial.to_string())
@@ -183,9 +181,9 @@ impl SettingsWindow {
         let mut page = div()
             .flex()
             .flex_col()
-            .gap(px(14.0))
+            .gap(px(12.0))
             .w_full()
-            .max_w(px(920.0));
+            .max_w(px(820.0));
 
         // 页头：标题 + 市场/导入入口。
         let actions = div()
@@ -202,7 +200,7 @@ impl SettingsWindow {
                     })),
             )
             .child(
-                widgets::primary_button(cx, ("plugins-import", 0usize), i18n::t("2427"))
+                widgets::secondary_button(("plugins-import", 0usize), i18n::t("2427"))
                     .icon(IconName::Upload)
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.dispatch(Message::PluginImport, cx);
@@ -267,9 +265,10 @@ impl SettingsWindow {
             );
         }
 
-        // 插件卡列表。
-        let mut list = div().flex().flex_col().gap(px(10.0)).w_full();
+        // 插件列表：整页一个分组面板，插件逐行放置，行间 hairline；展开区留在行内。
+        let mut list = widgets::card().p(px(4.0)).flex().flex_col().w_full();
         let mut visible_cards = 0usize;
+        let mut first_visible = true;
         for (index, card) in cards.iter().enumerate() {
             if !plugin_matches_filter(card, &filter) {
                 continue;
@@ -277,6 +276,10 @@ impl SettingsWindow {
             visible_cards += 1;
             let expanded = ps_open && ps_id.as_deref() == Some(card.id.as_str());
             let icon = plugin_icon_element(card, plugins_dir.as_deref());
+            if !first_visible {
+                list = list.child(widgets::divider());
+            }
+            first_visible = false;
 
             let toggle_id = card.id.clone();
             let card_is_builtin = card.is_builtin;
@@ -296,7 +299,7 @@ impl SettingsWindow {
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(6.0))
                 .flex_shrink_0()
                 .child(switch);
             if card.can_delete {
@@ -324,14 +327,20 @@ impl SettingsWindow {
                     div()
                         .min_w(px(0.0))
                         .truncate()
-                        .text_size(px(14.5))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_size(px(14.0))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(theme::ink())
                         .child(card.display_name()),
                 );
             let version = card.version_text();
             if !version.is_empty() {
-                title_row = title_row.child(widgets::pill(version, false).flex_shrink_0());
+                title_row = title_row.child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(theme::muted())
+                        .flex_shrink_0()
+                        .child(version),
+                );
             }
             if !card.is_builtin {
                 title_row = title_row.child(widgets::pill(i18n::t("2421"), true).flex_shrink_0());
@@ -356,37 +365,59 @@ impl SettingsWindow {
             if !card.description.is_empty() {
                 info = info.child(
                     div()
-                        .text_size(px(12.5))
-                        .line_height(px(19.0))
-                        .text_color(theme::ink_soft())
+                        .text_size(px(12.0))
+                        .line_height(px(18.5))
+                        .text_color(theme::muted())
                         .child(card.description.clone()),
                 );
             }
             let show_author = !card.author.is_empty() && card.author != "KeyFlux";
-            if show_author || card.can_configure {
-                let mut meta = div()
-                    .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(10.0))
-                    .w_full()
-                    .pt(px(2.0));
-                if show_author {
-                    meta = meta.child(widgets::caption(card.author.clone()));
-                }
-                meta = meta.child(div().flex_1());
+            // 展开入口：卡片左下角内嵌「箭头 + 文字」，无按钮边框；作者信息保留在右侧。
+            let mut footer = div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(10.0))
+                .w_full()
+                .pt(px(2.0));
+            if card.can_configure {
+                let configure_id = card.id.clone();
+                let label = if expanded {
+                    "收起配置"
+                } else {
+                    "展开配置"
+                };
+                let arrow = if expanded {
+                    IconName::ChevronUp
+                } else {
+                    IconName::ChevronDown
+                };
+                footer = footer.child(
+                    div()
+                        .id(("plugin-configure", index))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .h(px(28.0))
+                        .cursor_pointer()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.dispatch(Message::PluginConfigure(configure_id.clone()), cx);
+                        }))
+                        .child(Icon::new(arrow).small().text_color(theme::muted()))
+                        .child(
+                            div()
+                                .text_size(px(12.5))
+                                .text_color(theme::muted())
+                                .child(label),
+                        ),
+                );
+            }
+            if show_author {
                 if card.can_configure {
-                    let configure_id = card.id.clone();
-                    let label = if expanded { "收起" } else { "配置" };
-                    meta = meta.child(
-                        widgets::secondary_button(("plugin-configure", index), label)
-                            .icon(IconName::SlidersHorizontal)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.dispatch(Message::PluginConfigure(configure_id.clone()), cx);
-                            })),
-                    );
+                    footer = footer.child(div().flex_1());
                 }
-                info = info.child(meta);
+                footer = footer.child(widgets::caption(card.author.clone()));
             }
 
             let body = div()
@@ -398,15 +429,19 @@ impl SettingsWindow {
                 .child(icon)
                 .child(info);
 
-            let mut card_el = widgets::card()
-                .p(px(16.0))
+            let mut card_el = div()
+                .px(px(16.0))
+                .py(px(12.0))
                 .flex()
                 .flex_col()
-                .gap(px(12.0))
+                .gap(px(10.0))
                 .w_full()
-                .hover(|style| style.border_color(theme::line_strong()))
-                .when(expanded, |el| el.border_color(theme::accent()))
+                .rounded(px(8.0))
+                .when(expanded, |el| el.bg(theme::layer()))
                 .child(body);
+            if card.can_configure || show_author {
+                card_el = card_el.child(footer);
+            }
             if expanded {
                 let panel = self.plugin_settings_panel(
                     &card.id,
@@ -481,7 +516,7 @@ impl SettingsWindow {
             order.sort_by_key(|index| rank(&rows[*index].0.key));
         }
 
-        let mut panel = div().flex().flex_col().w_full().gap(px(2.0));
+        let mut panel = div().flex().flex_col().w_full().gap(px(0.0));
         if let Some(error) = error {
             panel = panel.child(widgets::banner(error.to_string(), true).mb(px(6.0)));
         }
@@ -492,6 +527,7 @@ impl SettingsWindow {
         }
 
         let mut last_group: Option<&'static str> = None;
+        let mut last_was_row = false;
         for index in order {
             let (setting, value) = &rows[index];
             let group = if is_quick_switch {
@@ -504,12 +540,17 @@ impl SettingsWindow {
                     panel = panel.child(setting_group_header(title));
                 }
                 last_group = group;
+                last_was_row = false;
+            }
+            if last_was_row {
+                panel = panel.child(widgets::divider());
             }
             panel =
                 panel.child(self.plugin_setting_row(plugin_id, index, setting, value, window, cx));
+            last_was_row = true;
         }
 
-        let save = widgets::primary_button(cx, ("ps-save", card_index), i18n::t("610"))
+        let save = widgets::secondary_button(("ps-save", card_index), i18n::t("610"))
             .icon(IconName::Check)
             .on_click(cx.listener(|this, _, _, cx| {
                 this.dispatch(Message::PsClosed(DialogResult::Primary), cx);
@@ -615,7 +656,6 @@ impl SettingsWindow {
             let input = Input::new(&state).large().w(px(212.0));
             let pick = widgets::secondary_button(("ps-pick", index), i18n::t("2583"))
                 .icon(IconName::FolderOpen)
-                .h_11()
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.dispatch(Message::PsPickFile(index), cx);
                 }));

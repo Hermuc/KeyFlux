@@ -26,7 +26,7 @@ enum SidebarNavRow {
 /// 侧栏固定宽度（DIP）；侧栏始终展开。
 const SIDEBAR_WIDTH: f32 = 208.0;
 /// 侧栏菜单项行高；重命名输入框复用同一数值，保证编辑态与普通项同高。
-const SIDEBAR_NAV_ROW_HEIGHT: f32 = 36.0;
+const SIDEBAR_NAV_ROW_HEIGHT: f32 = 32.0;
 
 pub struct SettingsWindow {
     pub shell: Shell,
@@ -397,7 +397,6 @@ impl SettingsWindow {
 
     #[allow(clippy::too_many_lines)]
     fn render_sidebar(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
-        let p = theme::palette();
         let mut sidebar = div()
             .id("sidebar")
             .w(px(SIDEBAR_WIDTH))
@@ -405,8 +404,6 @@ impl SettingsWindow {
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .border_r_1()
-            .border_color(theme::line())
             .bg(theme::sidebar_bg());
 
         let brand = div()
@@ -415,8 +412,6 @@ impl SettingsWindow {
             .flex()
             .items_center()
             .gap(px(8.0))
-            .border_b_1()
-            .border_color(theme::line_soft())
             .child(
                 gpui_kit::component::Icon::new(IconName::Settings)
                     .small()
@@ -587,13 +582,11 @@ impl SettingsWindow {
                         .flex()
                         .items_center()
                         .gap(px(9.0))
-                        .rounded(px(10.0))
+                        .rounded(px(8.0))
                         .text_size(px(13.0))
                         .text_color(text_color)
                         .when(selected, |this| {
                             this.bg(theme::nav_active_bg())
-                                .border_1()
-                                .border_color(p.nav_active_line)
                                 .font_weight(FontWeight::MEDIUM)
                         })
                         .when(!selected, |this| {
@@ -625,20 +618,10 @@ impl SettingsWindow {
                             }),
                         );
                     }
-                    if selected {
-                        row = row.child(
-                            div()
-                                .w(px(3.0))
-                                .h(px(16.0))
-                                .rounded_full()
-                                .bg(p.accent)
-                                .flex_shrink_0(),
-                        );
-                    }
                     let icon_color = if !enabled {
                         theme::faint()
                     } else if selected {
-                        p.accent
+                        theme::ink()
                     } else {
                         theme::muted()
                     };
@@ -669,8 +652,7 @@ impl SettingsWindow {
                         row = row.child(div().flex_1().min_w(px(0.0)).truncate().child(label));
                     }
                     if is_group_child {
-                        // 用 wrapper 的 padding 做缩进；直接给 w_full 行加 ml 会额外占宽，
-                        // 把右边缘顶到侧栏边框外（实测选中胶囊右侧贴边/被裁）。
+                        // 用 wrapper 的 padding 做缩进；直接给 w_full 行加 ml 会额外占宽，导致右侧贴边/被裁。
                         nav_list = nav_list.child(
                             div()
                                 .w_full()
@@ -687,13 +669,7 @@ impl SettingsWindow {
         }
         sidebar = sidebar.child(nav_list);
 
-        let mut footer = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .p(px(12.0))
-            .border_t_1()
-            .border_color(theme::line_soft());
+        let mut footer = div().flex().flex_col().gap(px(8.0)).p(px(12.0));
         if let Some(notice) = self.shell.notice.clone() {
             let color = if self.shell.notice_error {
                 theme::danger()
@@ -711,11 +687,15 @@ impl SettingsWindow {
             );
         }
         let save_label = i18n::t("507");
-        let save = widgets::primary_button(cx, ("save", 0usize), save_label.clone())
-            .icon(IconName::Save)
-            .tooltip(format!("{save_label} (Ctrl+S)"))
-            .w_full()
-            .on_click(cx.listener(|this, _, _, cx| this.dispatch(Message::Save, cx)));
+        let dirty = self.shell.has_unsaved_mode_changes();
+        let save = if dirty {
+            widgets::primary_button(cx, ("save", 0usize), save_label.clone()).icon(IconName::Save)
+        } else {
+            widgets::secondary_button(("save", 0usize), save_label.clone()).icon(IconName::Save)
+        }
+        .tooltip(format!("{save_label} (Ctrl+S)"))
+        .w_full()
+        .on_click(cx.listener(|this, _, _, cx| this.dispatch(Message::Save, cx)));
         footer = footer.child(
             div()
                 .flex()
@@ -814,25 +794,9 @@ impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         theme::sync(window, cx, self.shell.theme_preference);
 
-        let title_bar = TitleBar::new().child(
-            div()
-                .flex()
-                .flex_row()
-                .items_center()
-                .gap(px(8.0))
-                .child(
-                    gpui_kit::component::Icon::new(IconName::Settings)
-                        .small()
-                        .text_color(theme::accent()),
-                )
-                .child(
-                    div()
-                        .text_size(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(theme::ink_soft())
-                        .child("KeyFlux 设置面板"),
-                ),
-        );
+        // 标题栏只保留系统窗口控制（最小化/最大化/关闭）与拖拽区，不再绘制
+        // 左侧齿轮 +「KeyFlux 设置面板」标识。
+        let title_bar = TitleBar::new();
 
         let content = div()
             .flex()

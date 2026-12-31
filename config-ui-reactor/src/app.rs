@@ -237,8 +237,6 @@ pub struct Shell {
     pub hotkey_editor_row: Option<usize>,
     /// 暂存变更队列（保存策略：一切修改先入队，页脚「保存配置」统一提交）。
     pub pending: save_pipeline::PendingQueue,
-    /// 选项页当前展开的分区（`None` = 全部收起；一次只展开一张，复刻旧版手风琴）。
-    pub settings_open: Option<&'static str>,
     /// 选项页「触发延时」分区当前选中的方案（`nav` 中 id>4 方案的下标）。
     pub delay_scheme: usize,
     /// 选项页一次性提示（开机自启结果 / 保存校验失败原因）。
@@ -334,7 +332,6 @@ impl Shell {
             guide_edit_open: false,
             guide_edit_text: String::new(),
             hotkey_editor_row: None,
-            settings_open: Some("delay"),
             delay_scheme: 0,
             settings_notice: None,
             data_root: None,
@@ -420,7 +417,6 @@ impl Shell {
             | SaveFinished(..)
             | PickWindow
             | WindowPicked(..)
-            | SettingsSection(..)
             | StartupToggle(..)
             | Opt(..)
             | DelayScheme(..) => self.handle_keymap(message, context),

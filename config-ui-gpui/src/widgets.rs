@@ -11,12 +11,9 @@ use gpui_kit::*;
 use crate::theme;
 use crate::toggle::Toggle;
 
+/// 分组/卡片表面：不再默认描边，靠亮度台阶与圆角区分（需要边界时调用方补 hairline）。
 pub fn card() -> Div {
-    div()
-        .bg(theme::card_bg())
-        .border_1()
-        .border_color(theme::line())
-        .rounded(px(12.0))
+    div().bg(theme::card_bg()).rounded(px(10.0))
 }
 
 pub fn card_padded() -> Div {
@@ -33,9 +30,9 @@ pub fn page_root() -> Stateful<Div> {
 }
 
 pub fn page_title(title: impl Into<SharedString>, subtitle: Option<String>) -> Div {
-    let mut root = div().flex().flex_col().gap(px(4.0)).child(
+    let mut root = div().flex().flex_col().gap(px(3.0)).child(
         div()
-            .text_size(px(26.0))
+            .text_size(px(20.0))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme::ink())
             .child(title.into()),
@@ -43,7 +40,7 @@ pub fn page_title(title: impl Into<SharedString>, subtitle: Option<String>) -> D
     if let Some(subtitle) = subtitle.filter(|s| !s.is_empty()) {
         root = root.child(
             div()
-                .text_size(px(12.5))
+                .text_size(px(12.0))
                 .text_color(theme::muted())
                 .child(subtitle),
         );
@@ -152,8 +149,8 @@ fn control_button(button: Button) -> Button {
     button.large().rounded(px(8.0))
 }
 
-/// 浮起玻璃底：发丝描边（`raised_border`）。
-/// 仅用于有填充的按钮；ghost/icon 保持透明，不套描边。
+/// 有填充按钮基座：统一 32px/圆角 8；描边宽度由 `raised_border`（当前透明）控制，
+/// 强调/危险按钮会各自覆盖描边色；ghost/icon 保持透明，不套描边。
 fn raised_control_button(button: Button) -> Button {
     control_button(button)
         .border_1()
@@ -175,7 +172,7 @@ fn glass_variant(
         .active(pressed_bg)
 }
 
-/// 染色强调按钮：低饱和强调色浮起玻璃底 + 墨色文字/图标 + 强调外光晕。
+/// 染色强调按钮：低饱和强调色表面 + 墨色文字/图标 + 强调色细描边（无外层光晕）。
 pub fn soft_primary(cx: &App, button: Button) -> Button {
     raised_control_button(button.custom(glass_variant(
         cx,
@@ -246,31 +243,10 @@ pub fn icon_button(
     control_button(Button::new(id).icon(icon).ghost().tooltip(tooltip))
 }
 
-#[derive(Default)]
-struct DangerHoverState {
-    hovered: bool,
-}
-
 type ClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
-/// X 图标（lucide `x`：6→18 of 24）在 26 DIP 按钮（icon 盒 19.5 DIP 居中）里的笔画中心点：
-/// 两条对角线各 4 等分取 5 点（中心共用），供悬停荧光点阵沿字形分布。
-const X_GLOW_POINTS: [(f32, f32); 9] = [
-    (8.125, 8.125),
-    (10.5625, 10.5625),
-    (13.0, 13.0),
-    (15.4375, 15.4375),
-    (17.875, 17.875),
-    (8.125, 17.875),
-    (10.5625, 15.4375),
-    (15.4375, 10.5625),
-    (17.875, 8.125),
-];
-
-/// 危险悬停图标按钮：常态外观与同尺寸 ghost [`icon_button`] 一致（同图标 / `ink` 前景 /
-/// 透明底 / 圆角）；悬停时不铺 ghost 的淡 accent 底，只有 X 图标转危险红（按下保持红），
-/// 并沿 X 笔画发出与开启态 [`Toggle`] 悬停同量级的荧光（[`theme::danger_x_glow_dot`]，
-/// 仅深色；浅色无荧光），不铺底板也不出方块阴影。
+/// 危险悬停图标按钮：常态外观与同尺寸 ghost [`icon_button`] 一致；悬停只把图标转为危险红，
+/// 不再叠荧光点阵或底板，保持设置列表安静。
 #[derive(IntoElement)]
 pub struct DangerIconButton {
     id: ElementId,
@@ -300,18 +276,12 @@ impl DangerIconButton {
 }
 
 impl RenderOnce for DangerIconButton {
-    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let id = self.id;
-        let hover_state = window.use_keyed_state((id.clone(), "danger-hover"), cx, |_, _| {
-            DangerHoverState::default()
-        });
-        let hovered = hover_state.read(cx).hovered;
-
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let variant = ButtonCustomVariant::new(cx)
             .foreground(theme::ink())
             .hover_foreground(theme::danger());
 
-        let mut button = Button::new(id.clone())
+        let mut button = Button::new(self.id)
             .icon(self.icon)
             .custom(variant)
             .tooltip(self.tooltip)
@@ -319,38 +289,11 @@ impl RenderOnce for DangerIconButton {
         if let Some(handler) = self.on_click {
             button = button.on_click(move |event, window, cx| handler(event, window, cx));
         }
-
-        // 荧光只跟 X 字形走：在按钮底下铺 9 个沿 X 两臂笔画分布的 3px 圆点，各挂模糊红色
-        // BoxShadow 叠出贴字形的辉光；不铺悬停底色、也不在容器上挂方块阴影。
-        let mut wrap = div().id((id, "danger-hover-wrap")).relative().on_hover(
-            move |is_hovered, _window, cx| {
-                let next = *is_hovered;
-                hover_state.update(cx, |state, cx| {
-                    if state.hovered != next {
-                        state.hovered = next;
-                        cx.notify();
-                    }
-                });
-            },
-        );
-        if hovered {
-            for (x, y) in X_GLOW_POINTS {
-                wrap = wrap.child(
-                    div()
-                        .absolute()
-                        .left(px(x - 1.5))
-                        .top(px(y - 1.5))
-                        .size(px(3.0))
-                        .rounded_full()
-                        .shadow(theme::danger_x_glow_dot()),
-                );
-            }
-        }
-        wrap.child(control_button(button))
+        control_button(button)
     }
 }
 
-/// 统一开关入口：默认圆形 16px；悬停放大到 20px 且开启态荧光增强。
+/// 统一开关入口：36×20 小轨道 + 16px 圆形滑块（悬停不放大），设置页/插件行共用。
 pub fn toggle(id: impl Into<ElementId>, checked: bool) -> Toggle {
     Toggle::new(id, checked)
 }
@@ -377,7 +320,8 @@ pub fn setting_row(
         .min_w(px(0.0))
         .child(
             div()
-                .text_size(px(14.0))
+                .text_size(px(13.0))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(theme::ink())
                 .child(label.into()),
         );
@@ -395,8 +339,8 @@ pub fn setting_row(
         .items_center()
         .gap(px(16.0))
         .w_full()
-        .min_h(px(52.0))
-        .py(px(10.0))
+        .min_h(px(48.0))
+        .py(px(8.0))
         .child(left)
         .child(div().flex_shrink_0().child(control.into_any_element()))
 }

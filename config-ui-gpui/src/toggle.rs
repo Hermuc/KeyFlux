@@ -1,6 +1,6 @@
 //! 开关（Toggle）：交互与可访问性复用 gpui-base 的 Switch 原语，视觉由主题令牌控制。
 //!
-//! 默认圆形 16px；鼠标悬停时圆形放大到 20px，开启态同时叠加更强的荧光光晕。
+//! 36×20 小轨道 + 16px 圆形滑块；悬停只轻微提亮描边，不放大滑块、不叠荧光光晕。
 
 use std::rc::Rc;
 
@@ -13,13 +13,12 @@ use gpui_kit::*;
 
 use crate::theme;
 
-/// 轨道几何：Large 尺寸 44×24，边框与内边距各 1px ⇒ 内容区 40×20。
-const TRACK_W: f32 = 44.0;
-const TRACK_H: f32 = 24.0;
+/// 轨道几何：36×20，边框与内边距各 1px ⇒ 内容区 32×16。
+const TRACK_W: f32 = 36.0;
+const TRACK_H: f32 = 20.0;
 const TRACK_INNER_W: f32 = TRACK_W - 4.0;
-/// 圆形（thumb）默认直径与悬停直径。
+/// 圆形滑块直径（悬停不放大）。
 const THUMB_IDLE: f32 = 16.0;
-const THUMB_HOVER: f32 = 20.0;
 
 #[derive(Default)]
 struct HoverState {
@@ -71,11 +70,7 @@ impl RenderOnce for Toggle {
         let hovered = hover_state.read(cx).hovered;
 
         let policy = cx.theme().motion_tokens().spring_move;
-        let thumb_size_target = if hovered {
-            px(THUMB_HOVER)
-        } else {
-            px(THUMB_IDLE)
-        };
+        let thumb_size_target = px(THUMB_IDLE);
         let thumb_x_target = if checked {
             px(TRACK_INNER_W) - thumb_size_target
         } else {

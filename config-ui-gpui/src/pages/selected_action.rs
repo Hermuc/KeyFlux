@@ -162,7 +162,7 @@ impl SettingsWindow {
                     },
                 )),
             );
-            rows = rows.child(use_av_row);
+            rows = rows.child(widgets::divider()).child(use_av_row);
         }
 
         widgets::card_padded()
