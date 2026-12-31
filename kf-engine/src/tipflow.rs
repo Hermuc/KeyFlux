@@ -15,13 +15,18 @@ use std::time::Instant;
 
 use crate::tipwin;
 use crate::win_impl;
+/// `--tip-test` 的默认演示文本（3 行候选）。
+pub(crate) const TIP_TEST_DEFAULT_TEXT: &str = "cw  中文输入\nmd  新建文档\nbili  打开B站";
+
 /// `--tip-test` 子命令：显示提示窗若干毫秒后退出。
+///
+/// `text` 为 `None` 时显示 [`TIP_TEST_DEFAULT_TEXT`]；`--text` 可传任意文案，
+/// 用来验收长单行（如「程序在后台运行，请从托盘打开」）不被裁字。
 ///
 /// # 为什么需要它
 ///
 /// 提示窗是纯视觉组件。单元测试能验证状态机与几何计算（`kf_core::inputtip`
 /// 的 36 个测试），但**验证不了「字有没有真的画出来」**。
-///
 /// 第一版实现漏了 `DrawTextW`，编译通过、测试全绿、窗口是空的。
 /// 有了这个子命令才能用截图确认。
 /// `force_dark` 为 `None` 时跟随系统主题。
@@ -30,16 +35,17 @@ use crate::win_impl;
 ///
 /// 卡片配色分深浅两套，而一台机器的系统主题只有一个。要验收「浅色卡片」
 /// 不必去改系统设置（那会影响用户正在用的桌面），在这里强制即可。
-pub(crate) fn run_tip_test_with_theme(hold_ms: u64, force_dark: Option<bool>) -> i32 {
+pub(crate) fn run_tip_test_with_theme(
+    hold_ms: u64,
+    force_dark: Option<bool>,
+    text: Option<&str>,
+) -> i32 {
     let mut state = kf_core::inputtip::TipState::new();
     let mut renderer = tipwin::WinTipRenderer::with_defaults().with_theme(force_dark);
 
-    println!("提示窗测试：在鼠标旁显示 3 行文本，持续 {hold_ms}ms");
-    show_tip(
-        &mut state,
-        &mut renderer,
-        "cw  中文输入\nmd  新建文档\nbili  打开B站",
-    );
+    let demo = text.unwrap_or(TIP_TEST_DEFAULT_TEXT);
+    println!("提示窗测试：在鼠标旁显示文本，持续 {hold_ms}ms");
+    show_tip(&mut state, &mut renderer, demo);
 
     // 让消息泵转起来 —— 不泵消息就不会收到 WM_PAINT，窗口是白的。
     let deadline = Instant::now() + std::time::Duration::from_millis(hold_ms);

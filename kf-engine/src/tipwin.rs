@@ -50,7 +50,8 @@ use windows::core::PCWSTR;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_CENTER, DT_NOPREFIX,
-    DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, FW_NORMAL, OUT_DEFAULT_PRECIS, TRANSPARENT,
+    DT_VCENTER, DT_WORDBREAK, FF_DONTCARE, FW_NORMAL, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS,
+    TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, SM_CXSCREEN, SM_CYSCREEN, SWP_NOACTIVATE, SWP_NOZORDER,
@@ -199,10 +200,85 @@ impl Default for WinTipRenderer {
     }
 }
 
+/// 创建提示窗专用的绘制字体。
+///
+/// 绘制（`WM_PAINT`）与测量（[`measure_text_size`]）**必须共用**本函数，
+/// 否则两处字体参数一旦漂移，测出来的宽度就又和实际绘制不一致了。
+fn create_tip_font(font_px: u32) -> HFONT {
+    let name: Vec<u16> = crate::theme::FONT_FAMILY
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    // 负值 = 字符高度（正值是单元格高度，会让行距异常）。
+    CreateFontW(
+        -(font_px as i32),
+        0,
+        0,
+        0,
+        FW_NORMAL.0 as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET,
+        OUT_DEFAULT_PRECIS,
+        CLIP_DEFAULT_PRECIS,
+        CLEARTYPE_QUALITY,
+        // 两个都是 newtype(u8)，要先取底层值才能按位或（FF_ 高 4 位 | PITCH_ 低 4 位）。
+        u32::from(FF_DONTCARE.0 | DEFAULT_PITCH.0),
+        PCWSTR(name.as_ptr()),
+    )
+}
+
+/// 用实际绘制字体测量文本，返回提示窗应使用的尺寸。
+///
+/// # 为什么不能只靠 `TipConfig::estimate_window_size`
+///
+/// 估算把 ASCII 当 6px、非 ASCII 当 12px；而 `Microsoft YaHei UI` 16px
+/// 的汉字实际约 16px/字。长中文单行（如「程序在后台运行，请从托盘打开」）
+/// 按估算算 174px、实际需要约 230px，`DrawTextW` 在窄矩形内没有省略号，
+/// 直接把右侧文字裁掉。
+///
+/// 宽度取**逐行实测的最长行**；高度沿用 `line_height × 行数`（Round 68 已
+/// 实测校准），口径由 `TipConfig::window_size_from_measured` 统一。
+/// 拿不到 DC / 字体时返回 `None`，调用方回退到估算尺寸。
+fn measure_text_size(text: &str, font_px: u32) -> Option<kf_core::inputtip::Size> {
+    if text.is_empty() {
+        return None;
+    }
+    let dc = kf_win::create_compatible_dc()?;
+    let font = create_tip_font(font_px);
+    if font.is_invalid() {
+        return None;
+    }
+    let old = SelectObject(dc.handle(), font.into());
+    let mut max_line_w: u32 = 0;
+    let mut lines: u32 = 0;
+    for line in text.split('\n') {
+        lines = lines.saturating_add(1);
+        let w = kf_win::text_width(dc.handle(), line).max(0) as u32;
+        max_line_w = max_line_w.max(w);
+    }
+    let _ = SelectObject(dc.handle(), old);
+    let _ = DeleteObject(HGDIOBJ(font.0));
+
+    let cfg = kf_core::inputtip::TipConfig::from_ahk_defaults();
+    Some(cfg.window_size_from_measured(max_line_w, lines))
+}
+
 impl TipRenderer for WinTipRenderer {
     fn show(&mut self, pos: TipPosition, text: &str) {
         let Some(hwnd) = self.ensure_window() else {
             return;
+        };
+        // 用真实字体度量替换字符估算：估算把全角字按 12px 算，实际 16px 字体
+        // 约 16px/字，长中文单行会被裁掉右侧。实测后按新尺寸重新夹进屏幕。
+        let pos = match measure_text_size(text, self.font_px) {
+            Some(size) => kf_core::inputtip::TipConfig::from_ahk_defaults().fit_position(
+                pos,
+                size,
+                screen_size(),
+            ),
+            None => pos,
         };
         // 🔴 SW_SHOWNOACTIVATE 而不是 SW_SHOW：后者会把焦点抢过来。
         //    AHK 的 Show("AutoSize Center NoActivate ...") 里 NoActivate 就是这个作用。
@@ -329,28 +405,9 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESUL
             );
 
             // 文字。字号 12pt ≈ 16px（96 DPI 下 1pt = 4/3 px）。
-            let name: Vec<u16> = crate::theme::FONT_FAMILY
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let font_px = CURRENT_FONT_PX.lock().map(|f| *f).unwrap_or(16) as i32;
-            let font = CreateFontW(
-                -font_px, // 负值 = 字符高度（正值是单元格高度，会让行距异常）
-                0,
-                0,
-                0,
-                FW_NORMAL.0 as i32,
-                0,
-                0,
-                0,
-                DEFAULT_CHARSET,
-                OUT_DEFAULT_PRECIS,
-                CLIP_DEFAULT_PRECIS,
-                CLEARTYPE_QUALITY,
-                // 两个都是 newtype(u8)，要先取底层值才能按位或（FF_ 高 4 位 | PITCH_ 低 4 位）。
-                u32::from(FF_DONTCARE.0 | DEFAULT_PITCH.0),
-                PCWSTR(name.as_ptr()),
-            );
+            // 与 `measure_text_size` 共用同一字体工厂，保证测量与实际绘制一致。
+            let font_px = CURRENT_FONT_PX.lock().map(|f| *f).unwrap_or(16);
+            let font = create_tip_font(font_px);
             let old_font = SelectObject(hdc, font.into());
 
             // 🔴 TRANSPARENT：不设它文字背景会盖住卡片底色
@@ -402,5 +459,39 @@ mod tests {
         let mut r = WinTipRenderer::with_defaults();
         r.hide();
         r.reposition(kf_core::inputtip::TipPosition::new(0, 0, 10, 10));
+    }
+
+    /// 🔴 回归钉：长中文单行实测宽度必须大于字符估算宽度。
+    ///
+    /// 估算按 12px/全角字，实际 Microsoft YaHei UI 16px 约 16px/字；
+    /// 若这里测出的宽度回落到估算值，说明测量用的字体或 DC 不对，
+    /// 长提示会被 DrawTextW 裁掉右侧（用户实测截图）。
+    #[test]
+    fn measured_cjk_prompt_is_wider_than_estimate() {
+        let text = "程序在后台运行，请从托盘打开";
+        let cfg = kf_core::inputtip::TipConfig::from_ahk_defaults();
+        let est = cfg.estimate_window_size(text);
+        let measured = super::measure_text_size(text, cfg.font_size);
+        let measured = measured.expect("GDI 内存 DC + 字体应可用于测量");
+        assert!(
+            measured.w > est.w,
+            "实测宽必须超过字符估算（否则仍会裁字）：实测 {measured:?} vs 估算 {est:?}"
+        );
+        assert_eq!(measured.h, est.h, "单行高度口径不变");
+    }
+
+    #[test]
+    fn measure_text_uses_longest_line_for_multiline() {
+        let cfg = kf_core::inputtip::TipConfig::from_ahk_defaults();
+        let long = "程序在后台运行，请从托盘打开";
+        let multi = format!("a\n{long}\nb");
+        let single = super::measure_text_size(long, cfg.font_size).expect("可测量");
+        let multi_m = super::measure_text_size(&multi, cfg.font_size).expect("可测量");
+        assert_eq!(multi_m.w, single.w, "宽度只看最长行，多行的短行不改变宽度");
+        assert_eq!(
+            multi_m.h,
+            cfg.line_height * 3 + (cfg.margin_y * 2 + cfg.border * 2),
+            "3 行高度按行数累加"
+        );
     }
 }

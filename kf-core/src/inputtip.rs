@@ -561,7 +561,21 @@ impl TipConfig {
             }
         }
         text_w = text_w.max(line_w);
+        self.window_size_from_measured(text_w, lines)
+    }
 
+    /// 按**实测的**最长行像素宽与行数构造窗口尺寸。
+    ///
+    /// # 为什么需要它
+    ///
+    /// [`advance`](Self::advance) 只是字符估算：ASCII 按 6px、非 ASCII 按
+    /// 12px。实际绘制字体 Microsoft YaHei UI 16px 的汉字约 16px，长中文单行
+    /// 会被估算成偏窄的窗口，`DrawTextW` 在窄矩形里直接裁掉右侧文字（无省略号）。
+    /// 渲染层用 GDI 实测出最长行宽后调用本函数，chrome / 最小宽 / 行高的口径
+    /// 与 [`estimate_window_size`](Self::estimate_window_size) 完全一致。
+    ///
+    /// `lines` 为 0 时按 1 行算（与空文本口径一致）。
+    pub fn window_size_from_measured(&self, max_line_width: u32, lines: u32) -> Size {
         let chrome_x = self
             .margin_x
             .saturating_mul(2)
@@ -582,9 +596,9 @@ impl TipConfig {
             .saturating_add(chrome_x);
 
         Size::new(
-            text_w.saturating_add(chrome_x).max(min_w),
+            max_line_width.saturating_add(chrome_x).max(min_w),
             self.line_height
-                .saturating_mul(lines)
+                .saturating_mul(lines.max(1))
                 .saturating_add(chrome_y),
         )
     }
@@ -669,6 +683,31 @@ impl TipConfig {
         };
 
         TipPosition::new(x, y, w, h)
+    }
+
+    /// 用实测尺寸替换已算好的位置里的窗口尺寸，并重新夹进屏幕。
+    ///
+    /// # 为什么需要它
+    ///
+    /// [`place_near`](Self::place_near) 用字符估算算尺寸；渲染层拿到真实字体
+    /// 测量结果后通常更宽（汉字实测约 16px，估算只有 12px）。只改 `w/h`
+    /// 不重夹紧会让右边缘越出屏幕；这里保留原来的锚点 `pos.x/y`（未被边界
+    /// 夹紧时位置不变），只按新尺寸重新做与 `place_near` 相同的屏幕夹紧。
+    /// 窗口比屏幕还大时与 `place_near` 同口径：贴 `offset` 放，超出部分由
+    /// 屏幕边界自然裁掉。
+    pub fn fit_position(&self, pos: TipPosition, win: Size, screen: Size) -> TipPosition {
+        let win = nonzero(win);
+        if screen.is_empty() {
+            return TipPosition::new(pos.x, pos.y, win.w, win.h);
+        }
+        let w = win.w.min(screen.w);
+        let h = win.h.min(screen.h);
+        TipPosition::new(
+            clamp_axis(pos.x, self.offset_x, screen.w, w),
+            clamp_axis(pos.y, self.offset_y, screen.h, h),
+            w,
+            h,
+        )
     }
 }
 
@@ -1393,5 +1432,87 @@ mod tests {
         assert!(!s.is_shown());
         assert_eq!(r.calls.last().map(String::as_str), Some("hide"));
         assert_eq!(r.calls.len(), 4, "两次显示 + 一次重绘 + 一次隐藏");
+    }
+
+    /// 实测宽度撑开窗口，chrome / 最小宽口径与估算一致。
+    ///
+    /// 🔴 回归钉：长中文单行在估算里按 12px/字，实测字体约 16px/字；
+    /// 渲染层用实测宽调用本函数后，窗口必须明显更宽（否则 DrawTextW 裁字）。
+    #[test]
+    fn measured_width_grows_window_and_respects_minimum() {
+        let c = TipConfig::from_ahk_defaults();
+        let chrome_x = c.margin_x * 2 + c.border * 2;
+        let chrome_y = c.margin_y * 2 + c.border * 2;
+
+        // 14 个全角字符：估算 14*12+6 = 174px；实测约 14*16+6 = 230px。
+        let est = c.estimate_window_size("程序在后台运行，请从托盘打开");
+        let measured = c.window_size_from_measured(14 * 16, 1);
+        assert_eq!(measured.w, 14 * 16 + chrome_x);
+        assert!(
+            measured.w > est.w,
+            "实测宽必须大于字符估算：{measured:?} vs {est:?}"
+        );
+        assert_eq!(measured.h, c.line_height + chrome_y, "单行高度口径不变");
+
+        // 窄于最小宽度时仍被最小宽度吸收（最小宽 = 23 个 ASCII 步进 + chrome）。
+        let min_w = c.min_width_chars * c.ascii_advance + chrome_x;
+        assert_eq!(c.window_size_from_measured(1, 1).w, min_w);
+        assert_eq!(c.window_size_from_measured(0, 0).w, min_w);
+        assert_eq!(
+            c.window_size_from_measured(0, 0).h,
+            c.line_height + chrome_y
+        );
+        // 多行高度按行数累加。
+        assert_eq!(
+            c.window_size_from_measured(10, 3).h,
+            c.line_height * 3 + chrome_y
+        );
+    }
+
+    /// 实测变宽后仍留在屏幕内：锚点在屏内时不动，贴右缘时左移。
+    #[test]
+    fn fit_position_expands_in_place_and_clamps_to_screen() {
+        let c = TipConfig::from_ahk_defaults();
+        let screen = Size::new(1920, 1080);
+
+        // 屏幕中间：锚点不变，只换尺寸。
+        let mid = c.fit_position(
+            TipPosition::new(500, 400, 100, 30),
+            Size::new(250, 60),
+            screen,
+        );
+        assert_eq!(mid, TipPosition::new(500, 400, 250, 60));
+
+        // 鼠标贴右下角，原估算窗口贴着屏边；实测变宽后必须往左/上收回。
+        let near_edge = c.place_near(
+            "程序在后台运行，请从托盘打开",
+            Point::new(1919, 1079),
+            screen,
+        );
+        let fitted = c.fit_position(near_edge, Size::new(400, 100), screen);
+        assert_eq!(fitted.right(), 1920, "右缘不得超过屏幕");
+        assert_eq!(fitted.bottom(), 1080, "下缘不得超过屏幕");
+        assert_eq!(fitted.x, 1920 - 400);
+        assert_eq!(fitted.y, 1080 - 100);
+        assert!(fitted.x >= c.offset_x);
+
+        // 屏幕尺寸未知（0）时不夹紧。
+        let unknown = c.fit_position(
+            TipPosition::new(7, 9, 1, 1),
+            Size::new(250, 60),
+            Size::new(0, 0),
+        );
+        assert_eq!(unknown, TipPosition::new(7, 9, 250, 60));
+
+        // 窗口比屏幕还大：尺寸被屏幕钳住，位置贴最小偏移。
+        let huge = c.fit_position(
+            TipPosition::new(500, 400, 10, 10),
+            Size::new(5000, 4000),
+            screen,
+        );
+        assert_eq!(huge.w, 1920);
+        assert_eq!(huge.h, 1080);
+        assert_eq!(huge.x, c.offset_x);
+        assert_eq!(huge.y, c.offset_y);
     }
 }

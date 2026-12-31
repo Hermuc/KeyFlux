@@ -1863,7 +1863,7 @@ fn main() {
 
     // 提示窗探测（独立子命令：不需要配置，不需要钩子）
     //
-    // 用法：--tip-test [毫秒] [--light|--dark]
+    // 用法：--tip-test [毫秒] [--light|--dark] [--text "文案"]
     //
     // 没有这个子命令时，提示窗的绘制代码**只能编译、无法验证** ——
     // 而「能编译」和「能显示文字」是两件不同的事（第一版就漏了 DrawTextW）。
@@ -1877,7 +1877,12 @@ fn main() {
         } else {
             None
         };
-        std::process::exit(tipflow::run_tip_test_with_theme(hold, force_dark));
+        let text = arg_value(&args, "--text");
+        std::process::exit(tipflow::run_tip_test_with_theme(
+            hold,
+            force_dark,
+            text.as_deref(),
+        ));
     }
 
     // 2.3 `--volume-panel-test <ms>`：建音量面板并停留，验证窗口能出现。
