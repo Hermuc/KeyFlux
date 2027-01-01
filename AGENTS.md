@@ -31,10 +31,11 @@
 | 命令框 | `make command-input`（fmt + clippy -D warnings + test + release） |
 | 设置端 | `make buildClientReactor` |
 | 全量闸门 | `make check`（会改部署脚本，**须先停引擎**） |
-| FFI 原语层 | 独立仓库 `D:\Repos\kf-win-ffi`（原 `vendor/kf-win-ffi`，已迁出本仓；本仓不再包含 FFI 门禁） |
+| 平台调用层 | 已全量安全化：`winsafe` + `windows-window` + `win-win` + 安全 crate（rfd/tokio/win32job/tiny-gdi/clipboard-win/image/cpal/ctrlc 等）；旧 `kf-win-ffi` 依赖已删除，`kf-win` 提供 `winhost`（自定义类窗口/消息过程/消息泵）与 `paint`（winsafe HDC 绘制）等封装 |
 | unsafe 审计 | `make unsafe-audit`（`tools/unsafe-audit.ps1`；`make analyzers` 已含；扫描各 crate `src/` + `examples/` + `tests/`；本仓自有 crate 全 0） |
 
 - 🔴 `settings.exe` 必须带 `KEYFLUX_VERSION=1.0-beta1` 编译（`option_env!` 编译期烘焙），否则 api-parity 假红。用 `tools/cargo-gates.ps1 -Release -Version 1.0-beta1 -EnvScript config-ui-reactor/env.ps1`。
+- 🔴 Makefile 会检测 POSIX sh：PATH 无 POSIX sh 时直接 Stop（`make requires a POSIX sh on PATH (got cmd)`）；构建一律走 Git Bash（`D:\DevTools\Build\Git`）。
 - 🔴 `make sync-out` **只能在 Git Bash 跑**；在 PowerShell 里会半途失败却「看起来成功」。
 - 🔴 部署后必须**手工补拷一个文件**，sync-out 不会带：
   - `bin\KeyFlux-CommandInput.exe` —— 被 `/XF` 显式排除（命令框由 `make command-input` 收编、人工复制）。
@@ -45,10 +46,10 @@
 
 ## 3. 命令框协议（0x4xx）
 
-`0x401/402/403` 显隐/取消｜`0x404/405` 搜索模式｜`0x004A`(WM_COPYDATA) 结果整表（KFR2/KFR3）｜`0x406` 结果推进｜`0x407/408/409` 高亮/收起/点选回推｜`0x40A/40B` 搜索徽标｜**`0x40C` 查询桥**：`KFC1` 请命令框代查 Everything，结果写共享内存 `Local\KeyFlux-CommandInput-Search-v1`（`KFM1`）。
+新路径（引擎 ↔ 命令框，安全 IPC）：控制管道 `\\.\pipe\KeyFlux-CommandInput-Control-v1`（show/hide/cancel/activate/IME 查询/结果/高亮/徽标/读文本/矩形/关闭等，请求 `[len u32][op u8][payload]`、应答 `[len u32][status u8][payload]`）；查询管道 `\\.\pipe\KeyFlux-CommandInput-Query-v1`（`[len u32][KFC1 载荷]` → `[status u32]`，状态 1 后再读共享内存镜像 `Local\KeyFlux-CommandInput-Search-v1`，`KFM1`）；点选/悬停回推管道 `\\.\pipe\KeyFlux-CommandInput-Notify-v1`（8 字节小端 `[row u32][kind i32]`，row>=1，1=点选/2=高亮）。旧窗口消息 `0x401..0x40C`、`WM_COPYDATA(KFR2/KFR3/KFC1)`、`WM_GETTEXT` 仍由命令框窗口 handler 保留以兼容 AHK/混合部署；引擎侧不再用 `PostMessage/SendMessage/SendMessageTimeout`。
 
 - **KFR3**：`['KFR3' u32][selected i32][count u32][style u32]` + N×`[tlen][title utf8][slen][sub utf8]`，头 16 字节；style 0=双行（文件搜索）/1=单行（缩写候选）；兼容 KFR2（头 12 字节）。
-- 0x40C 用 `SendMessageTimeout` 同步；失败回落 `es.exe`，再失败开 Everything 界面。**必须用共享内存回传**——对端在 `SendMessage` 期间不收消息，回发消息会死锁。
+- 查询管道带 3500ms 整次截止时间；失败回落 `es.exe`，再失败开 Everything 界面。共享内存镜像仅用于结果旁路（状态 1 后读取），不再依赖窗口消息同步。
 
 ## 4. 字体
 
@@ -59,7 +60,7 @@
 
 ## 5. 铁律
 
-- **禁新增 `unsafe`**：后续开发禁止新增任何 `unsafe`（`unsafe {}` / `unsafe fn` / `unsafe impl` / `unsafe extern`，含 `#[cfg(test)]` 测试、`examples/`、`tests/` 代码）。本仓全部自有 crate（`kf-core` / `kf-engine` / `command-input` / `config-ui-reactor` / `config-ui-gpui` / `kf-win` / `kf-log` / `kf-plugin-*` / `launcher` / `devtools`）均 `[lints.rust] unsafe_code = "forbid"` 且 0 sites；Win32 FFI 原语层已迁到独立仓库 `D:\Repos\kf-win-ffi`（薄原语层：11 张函数指针表与裸指针桥，20 sites，逐处 `// SAFETY:`），本仓只通过 `kf-win` 的安全封装调用。Win32/COM 调用一律走 `kf-win`（`kf_win::api::*`、RAII 类型）。不得放宽 `unsafe_code` lint、不得加 `#[allow(unsafe_code)]` 绕过、不得调高 `tools/unsafe-baseline.json`（当前全 0）；确因平台能力缺失必须新增 FFI 原语时，先取得用户明确批准并在独立仓库 `kf-win-ffi` 新增，本仓仍保持 0。门禁 `make unsafe-audit` 必须为 0，违规即红灯。
+- **禁新增 `unsafe`**：后续开发禁止新增任何 `unsafe`（`unsafe {}` / `unsafe fn` / `unsafe impl` / `unsafe extern`，含 `#[cfg(test)]` 测试、`examples/`、`tests/` 代码）。本仓全部自有 crate（`kf-core` / `kf-engine` / `command-input` / `config-ui-reactor` / `config-ui-gpui` / `kf-win` / `kf-log` / `kf-plugin-*` / `launcher` / `devtools`）均 `[lints.rust] unsafe_code = "forbid"` 且 0 sites；旧的独立 FFI 原语层已废弃并从依赖中删除。Win32/COM 调用一律走 `kf-win` 的安全封装、`winsafe` 安全 API 或安全 crate（`windows-window` / `win-win` / `rfd` / `tokio` 命名管道 / `win32job` / `tiny-gdi` / `image` / `cpal` 等，unsafe 仅隔离在依赖内部）。不得放宽 `unsafe_code` lint、不得加 `#[allow(unsafe_code)]` 绕过、不得调高 `tools/unsafe-baseline.json`（当前全 0）；门禁 `make unsafe-audit` 必须为 0，违规即红灯。
 - **GDI**：`DT_CALCRECT` 与 `DT_END_ELLIPSIS` 互斥（同用宽度无意义，实测 26px）。
 - **Win32/UI**：非客户区残影 → `WM_NCPAINT` 只 `return 0` 不擦，`BeginPaint` 会用类背景刷擦更新区 ⇒ 整套接管 `WM_CTLCOLOR*`/`WM_NCPAINT`/`WM_PAINT`/焦点框；单行 EDIT 居中靠视觉框与控件分离；`UpdateLayeredWindow` 的 `pptdst/psize` 必须显式传；禁 `WDA_EXCLUDEFROMCAPTURE`（窗口会从截图中消失）。
 - **UIPI**：低完整性→高完整性消息失败 `lastError=5`。

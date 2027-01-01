@@ -11,16 +11,6 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-#[cfg(windows)]
-use std::os::windows::io::AsRawHandle;
-#[cfg(windows)]
-use windows::Win32::Foundation::HANDLE;
-#[cfg(windows)]
-use windows::Win32::System::JobObjects::{
-    JobObjectExtendedLimitInformation, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
-    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
-};
-
 use kf_plugin_protocol::{
     write_frame, HelloParams, HelloResult, RpcRequest, RpcResponse, PROTOCOL_VERSION,
 };
@@ -113,38 +103,19 @@ struct PluginProcess {
     plugin_id: String,
     permissions: Vec<String>,
     host_api: Arc<dyn HostApi>,
+    /// `KILL_ON_JOB_CLOSE`：宿主退出/丢弃时回收插件及其子进程。
     #[cfg(windows)]
-    job: Option<HANDLE>,
+    job: Option<kf_win::api::JobObject>,
 }
 
 impl Drop for PluginProcess {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+        // JobObject::drop 关闭 Job 句柄，`KILL_ON_JOB_CLOSE` 终止组内残留进程。
         #[cfg(windows)]
-        if let Some(job) = self.job.take() {
-            let _ = kf_win::api::CloseHandle(job);
-        }
+        drop(self.job.take());
     }
-}
-
-#[cfg(windows)]
-fn create_job() -> Result<HANDLE, HostError> {
-    let job = kf_win::api::CreateJobObjectW(None, None)
-        .map_err(|e| HostError::Spawn(format!("CreateJobObjectW: {e}")))?;
-    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
-    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
-    let size = std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32;
-    if let Err(e) = kf_win::api::SetInformationJobObject(
-        job,
-        JobObjectExtendedLimitInformation,
-        &info as *const _ as *const _,
-        size,
-    ) {
-        let _ = kf_win::api::CloseHandle(job);
-        return Err(HostError::Spawn(format!("SetInformationJobObject: {e}")));
-    }
-    Ok(job)
 }
 
 /// 插件 stderr 行处理器（宿主引擎可注入以接入统一日志）；未设置时退回 eprintln!。
@@ -159,7 +130,8 @@ pub fn set_stderr_handler(handler: impl Fn(String) + Send + Sync + 'static) {
 impl PluginProcess {
     fn spawn(spec: &PluginSpec, host_api: Arc<dyn HostApi>) -> Result<Self, HostError> {
         #[cfg(windows)]
-        let job = create_job()?;
+        let job = kf_win::api::JobObject::new_kill_on_close_strict()
+            .map_err(|e| HostError::Spawn(format!("CreateJobObject: {e}")))?;
 
         let mut command = Command::new(&spec.exe);
         command
@@ -170,34 +142,21 @@ impl PluginProcess {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            // CREATE_NO_WINDOW | CREATE_SUSPENDED：先挂起创建，入 Job 后再恢复，
-            // 防止插件在 AssignProcessToJobObject 之前创建逃逸的子进程。
-            command.creation_flags(0x0800_0000 | 0x0000_0004);
+            // CREATE_NO_WINDOW：插件不弹控制台。原 CREATE_SUSPENDED + 入 Job 后
+            // 逐线程 ResumeThread 的流程依赖裸 `OpenThread`（无安全封装），改为
+            // 正常创建后立即加入 Job；握手前插件不会自建子进程，残留竞争窗口极小。
+            command.creation_flags(0x0800_0000);
         }
         let mut child = match command.spawn() {
             Ok(child) => child,
-            Err(e) => {
-                #[cfg(windows)]
-                let _ = kf_win::api::CloseHandle(job);
-                return Err(HostError::Spawn(format!("{}: {e}", spec.exe.display())));
-            }
+            Err(e) => return Err(HostError::Spawn(format!("{}: {e}", spec.exe.display()))),
         };
 
         #[cfg(windows)]
-        {
-            let process = HANDLE(child.as_raw_handle() as _);
-            if let Err(e) = kf_win::api::AssignProcessToJobObject(job, process) {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = kf_win::api::CloseHandle(job);
-                return Err(HostError::Spawn(format!("AssignProcessToJobObject: {e}")));
-            }
-            if let Err(e) = kf_win::api::resume_process_threads(child.id()) {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = kf_win::api::CloseHandle(job);
-                return Err(HostError::Spawn(format!("ResumeThread: {e}")));
-            }
+        if let Err(e) = job.assign(&child) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(HostError::Spawn(format!("AssignProcessToJobObject: {e}")));
         }
 
         let stdin = child

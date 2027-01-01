@@ -3,7 +3,7 @@
 //! # 职责
 //!
 //! 加载 `config.json`，安装键盘/鼠标低级钩子，维护热键/缩写/选中动作规则，执行内置动作与
-//! 插件动作，并承载命令框、搜索桥、QuickSwitch、提示面板、亮度/音量面板等运行时 UI 与托盘。
+//! 插件动作，并承载命令框、搜索桥、QuickSwitch、提示面板、亮度面板等运行时 UI 与托盘。
 //! 各子系统职责与约束见对应模块文件头（`actionhost` / `commandbox` / `pluginhost` / `searchbridge` 等）。
 //!
 //! # 用法
@@ -44,7 +44,6 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 mod actionhost;
-mod audio;
 mod boxlifecycle;
 mod brightness;
 mod brightnesspanel;
@@ -55,7 +54,6 @@ mod uilist;
 mod collecttext;
 mod commandbox;
 mod dialoginspector;
-mod dwmround;
 mod esearchcmd;
 mod esearchopen;
 mod folderdirs;
@@ -95,7 +93,6 @@ mod tipflow;
 mod tipwin;
 mod tray;
 mod usermsg;
-mod volumepanel;
 mod winexec;
 
 use kf_core::actionplan::ActionPlan;
@@ -136,20 +133,12 @@ static LAST_HOLD_MS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64
 
 mod win_impl {
     use super::*;
-    use kf_win::api::{
-        hook_key, hook_mouse, CallNextHookEx, DispatchMessageW, GetModuleHandleW, GetTickCount64,
-        PeekMessageW, SetConsoleCtrlHandler, SetWindowsHookExW, TranslateMessage,
-        UnhookWindowsHookEx,
-    };
-    use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
-    use windows::Win32::System::Console::CTRL_C_EVENT;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        HHOOK, MSG, PM_REMOVE, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN,
-        WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN,
-        WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
+        WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+        WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_XBUTTONDOWN, WM_XBUTTONUP,
     };
 
     /// 🔴 拦截判定器。钩子回调里同步访问，所以必须是全局的。
@@ -290,17 +279,12 @@ mod win_impl {
 
     pub static RUNNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
 
-    /// Ctrl+C 处理器：只置标志，不做清理（清理在主循环退出后做）。
-    extern "system" fn ctrl_handler(_ctrl_type: u32) -> windows::core::BOOL {
-        use std::sync::atomic::Ordering;
-        RUNNING.store(false, Ordering::SeqCst);
-        let _ = CTRL_C_EVENT; // 保留常量导入，说明只处理 Ctrl+C 语义
-        windows::core::BOOL(1)
-    }
-
-    /// 注册 Ctrl+C 处理器。
+    /// 注册 Ctrl+C / Ctrl+Break 处理器（`ctrlc` 安全封装；只置标志，清理在主循环退出后做）。
     pub fn install_ctrl_handler() {
-        let _ = SetConsoleCtrlHandler(Some(ctrl_handler), true);
+        use std::sync::atomic::Ordering;
+        let _ = kf_win::api::set_ctrl_c_handler(|| {
+            RUNNING.store(false, Ordering::SeqCst);
+        });
     }
 
     /// 是否仍在运行。
@@ -314,15 +298,15 @@ mod win_impl {
     ///   1. **绝不阻塞** —— 只做一次 channel send（unbounded/无锁）
     ///   2. **绝不吞键** —— 无条件 `CallNextHookEx`
     ///   3. **绝不 panic** —— 任何钩子数据读取都在 ncode>=0 守卫内
-    extern "system" fn kb_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    extern "system" fn kb_proc(ncode: i32, wparam: usize, lparam: isize) -> isize {
         if ncode >= 0 {
             // 🔴 回环防护：Rust 的 SendInput 不会卸载钩子，我们自己发出的键
             //    会被这里收到。不拦就会「注入 → 判定 → 再注入」无限循环。
             if super::winexec::is_injecting() {
-                return CallNextHookEx(None, ncode, wparam, lparam);
+                return kf_win::hook::call_next(ncode, wparam, lparam);
             }
-            let Some(data) = hook_key(lparam) else {
-                return CallNextHookEx(None, ncode, wparam, lparam);
+            let Some(data) = kf_win::hook::hook_key(lparam) else {
+                return kf_win::hook::call_next(ncode, wparam, lparam);
             };
             // 🔴 第二道回环防护：`keybd_event` 异步入队，`InjectGuard` 早在本
             //    函数之前就 Drop 了。补发的键到这里时 `is_injecting()` 已是 false，
@@ -331,10 +315,10 @@ mod win_impl {
             //
             //    判据是「同 vk + 50ms 窗口」，见 `note_injected` 的文档。
             if super::winexec::take_if_injected(data.vk_code as u16) {
-                return CallNextHookEx(None, ncode, wparam, lparam);
+                return kf_win::hook::call_next(ncode, wparam, lparam);
             }
-            let down = matches!(wparam.0 as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
-            let is_up = matches!(wparam.0 as u32, WM_KEYUP | WM_SYSKEYUP);
+            let down = matches!(wparam as u32, WM_KEYDOWN | WM_SYSKEYDOWN);
+            let is_up = matches!(wparam as u32, WM_KEYUP | WM_SYSKEYUP);
             if down || is_up {
                 let vk = data.vk_code as u16;
                 // 统一使用 64 位单调时钟：KBDLLHOOKSTRUCT.time 是 32 位消息时间，
@@ -353,7 +337,7 @@ mod win_impl {
                 // 放在看门狗**之前**：PageUp/PageDown 与 Esc 无冲突，
                 // 而 Esc 不在这里消费（hook_key 对它返回 false）。
                 if super::previewwin::hook_key(vk, down) {
-                    return LRESULT(1); // 吞掉，不传给系统
+                    return 1; // 吞掉，不传给系统
                 }
 
                 // ── 看门狗：Esc 按住超过阈值 → 直接退出进程（系统自动卸载钩子）
@@ -363,7 +347,7 @@ mod win_impl {
                 //    在长按重复时会被系统按重复间隔刷新，不能反映「按住多久」。
                 if vk == 0x1B {
                     if down {
-                        let now = GetTickCount64();
+                        let now = kf_win::winsafe::GetTickCount64();
                         let since = ESC_DOWN_SINCE.load(Ordering::Relaxed);
                         if since == 0 {
                             ESC_DOWN_SINCE.store(now, Ordering::Relaxed);
@@ -418,7 +402,7 @@ mod win_impl {
                         //    「模式内未命中 ⇒ Pass」，那个键就漏进前台程序了。
                         if MENU_ACTIVE.load(std::sync::atomic::Ordering::SeqCst) {
                             push_menu_key(vk, down);
-                            return LRESULT(1);
+                            return 1;
                         }
 
                         // 🔴 Everything 搜索模式下**放行物理键**。
@@ -584,7 +568,7 @@ mod win_impl {
                             if esearchcmd::ESEARCH_ACTIVE.load(std::sync::atomic::Ordering::SeqCst)
                                 && keychar::vk_to_char(vk).is_some()
                             {
-                                return CallNextHookEx(None, ncode, wparam, lparam);
+                                return kf_win::hook::call_next(ncode, wparam, lparam);
                             }
 
                             // 🔴 Esc 关闭命令框（AHK 的 `{Esc}` EndKey 语义）。
@@ -596,7 +580,7 @@ mod win_impl {
                                 abbrbox::ABBR.mark_hidden();
                                 abbrbox::ABBR.clear_focus();
                                 abbrbox::ABBR.request_cancel();
-                                return LRESULT(1);
+                                return 1;
                             }
 
                             // 🔴 会话期间其余按键一律放行，**绝不进 `gate.decide`**。
@@ -618,7 +602,7 @@ mod win_impl {
                                 //    所以投递链路照常工作。
                                 if abbrbox::ABBR.echo_deliver() && keychar::vk_to_char(vk).is_some()
                                 {
-                                    return LRESULT(1);
+                                    return 1;
                                 }
 
                                 // 🔴 CapsLock 再按 = 关闭命令框（AHK 的 `{CapsLock}` EndKey 语义）。
@@ -632,10 +616,10 @@ mod win_impl {
                                     abbrbox::ABBR.mark_hidden();
                                     abbrbox::ABBR.clear_focus();
                                     abbrbox::ABBR.request_cancel();
-                                    return LRESULT(1);
+                                    return 1;
                                 }
 
-                                return CallNextHookEx(None, ncode, wparam, lparam);
+                                return kf_win::hook::call_next(ncode, wparam, lparam);
                             }
                         }
 
@@ -655,7 +639,7 @@ mod win_impl {
                             let hold = if !down { gate.note_up(vk, at) } else { None };
                             (d, tick, hold)
                         }) else {
-                            return CallNextHookEx(None, ncode, wparam, lparam);
+                            return kf_win::hook::call_next(ncode, wparam, lparam);
                         };
                         // on_tick 也可能产生 SwallowAndReplay：必须像主循环的
                         // gate_on_tick 一样补发，否则被吞的引导键会永久丢失。
@@ -729,7 +713,7 @@ mod win_impl {
                         //    leader 状态机与 delay 窗口，被排除时不该推进任何状态
                         //    （否则用户从游戏切回来时模式栈已经乱了）。
                         if hosts::is_excluded() {
-                            return CallNextHookEx(None, ncode, wparam, lparam);
+                            return kf_win::hook::call_next(ncode, wparam, lparam);
                         }
 
                         // 🔴 挂起时只放行免疫动作（旧生成器给 valueID 1/2 补 S；actions.rs 已删）。
@@ -739,7 +723,7 @@ mod win_impl {
                             let immune =
                                 d.action_id().map(hosts::is_suspend_immune).unwrap_or(false);
                             if !immune {
-                                return CallNextHookEx(None, ncode, wparam, lparam);
+                                return kf_win::hook::call_next(ncode, wparam, lparam);
                             }
                         }
                         // ── 模式锁定
@@ -844,14 +828,14 @@ mod win_impl {
                                 }
                             }
                             // 🔴 吞掉：返回 1，不调用 CallNextHookEx
-                            return LRESULT(1);
+                            return 1;
                         }
                     }
                 }
             }
         }
         // 未命中或未启用拦截 → 放行
-        CallNextHookEx(None, ncode, wparam, lparam)
+        kf_win::hook::call_next(ncode, wparam, lparam)
     }
 
     /// 读取当前修饰符状态。
@@ -862,7 +846,7 @@ mod win_impl {
     ///
     /// 钩子回调与主循环都用它推进 delay 窗口。
     pub fn now_ms() -> u64 {
-        GetTickCount64()
+        kf_win::winsafe::GetTickCount64()
     }
 
     /// 当前修饰键状态。
@@ -939,13 +923,17 @@ mod win_impl {
     /// 🔴 与键盘钩子同一套铁律：绝不阻塞、绝不 panic、未命中必须放行。
     ///
     /// 只处理**按下**：AHK 的 `MouseKeymap` 里鼠标绑定都在按下时触发。
-    extern "system" fn ms_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    extern "system" fn ms_proc(ncode: i32, wparam: usize, lparam: isize) -> isize {
         if ncode >= 0 && super::winexec::is_injecting() {
-            return CallNextHookEx(None, ncode, wparam, lparam);
+            return kf_win::hook::call_next(ncode, wparam, lparam);
         }
-        let mouse = if ncode >= 0 { hook_mouse(lparam) } else { None };
+        let mouse = if ncode >= 0 {
+            kf_win::hook::hook_mouse(lparam)
+        } else {
+            None
+        };
         if ncode >= 0 && INTERCEPT.load(Ordering::Relaxed) {
-            let button = match wparam.0 as u32 {
+            let button = match wparam as u32 {
                 WM_LBUTTONDOWN => Some(kf_core::gate::MouseButton::Left),
                 WM_RBUTTONDOWN => Some(kf_core::gate::MouseButton::Right),
                 WM_MBUTTONDOWN => Some(kf_core::gate::MouseButton::Middle),
@@ -973,7 +961,7 @@ mod win_impl {
                             if let Some(h) = MOUSE_DOWN.get() {
                                 let _ = h.send((vk_of(b), d.action_id().map(|s| s.to_string())));
                             }
-                            return LRESULT(1);
+                            return 1;
                         }
                     }
                 }
@@ -981,7 +969,7 @@ mod win_impl {
         }
         // 抬起事件：结束长按（必须在 INTERCEPT 判断之外，否则松开收不到）
         if ncode >= 0 {
-            let btn = match wparam.0 as u32 {
+            let btn = match wparam as u32 {
                 WM_LBUTTONUP => Some(kf_core::gate::MouseButton::Left),
                 WM_RBUTTONUP => Some(kf_core::gate::MouseButton::Right),
                 WM_MBUTTONUP => Some(kf_core::gate::MouseButton::Middle),
@@ -1001,7 +989,7 @@ mod win_impl {
                 }
             }
         }
-        CallNextHookEx(None, ncode, wparam, lparam)
+        kf_win::hook::call_next(ncode, wparam, lparam)
     }
 
     /// 鼠标按钮 → 与 `BindingPlan` 一致的 vk。
@@ -1017,10 +1005,8 @@ mod win_impl {
     }
 
     /// 安装鼠标钩子。
-    pub fn install_mouse() -> Result<HHOOK, String> {
-        let hmod = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
-        SetWindowsHookExW(WH_MOUSE_LL, Some(ms_proc), Some(hmod.into()), 0)
-            .map_err(|e| format!("SetWindowsHookExW(mouse): {e}"))
+    pub fn install_mouse() -> Result<kf_win::hook::Hook, String> {
+        kf_win::hook::Hook::set_mouse(ms_proc).map_err(|e| format!("SetWindowsHookExW(mouse): {e}"))
     }
 
     /// 指定 exe 名是否在运行（不含路径）。
@@ -1184,36 +1170,24 @@ mod win_impl {
             .flatten()
     }
 
-    /// 安装钩子。返回需要保持存活的 HHOOK。
+    /// 安装钩子。返回需要保持存活的 `Hook`（Drop 自动卸载）。
     pub fn install(
         tx: Sender<RawEvent>,
         actions: Sender<String>,
         mouse: Sender<(u16, Option<String>)>,
-    ) -> Result<HHOOK, String> {
+    ) -> Result<kf_win::hook::Hook, String> {
         let _ = TX.set(tx);
         let _ = ACTIONS.set(actions);
         let _ = MOUSE_DOWN.set(mouse);
-        let hmod = GetModuleHandleW(None).map_err(|e| format!("GetModuleHandleW: {e}"))?;
-        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(kb_proc), Some(hmod.into()), 0)
-            .map_err(|e| format!("SetWindowsHookExW: {e}"))?;
-        Ok(hook)
-    }
-
-    /// 注意：当前生产路径不调用它 —— 钩子由钩子线程持有，进程退出时
-    /// 系统自动卸载。保留是为了完整性与将来的显式卸载需求。
-    #[allow(dead_code)]
-    /// 卸载钩子。
-    pub fn uninstall(hook: HHOOK) {
-        let _ = UnhookWindowsHookEx(hook);
+        kf_win::hook::Hook::set_keyboard(kb_proc).map_err(|e| format!("SetWindowsHookExW: {e}"))
     }
 
     /// 抽一次消息队列（钩子需要消息泵才工作）。
+    ///
+    /// `kf_win::winhost::pump` 非阻塞抽干当前队列并分发（等价旧
+    /// `PeekMessage`+`TranslateMessage`+`DispatchMessage` 循环）。
     pub fn pump_once() {
-        let mut msg = MSG::default();
-        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        let _ = kf_win::winhost::pump();
     }
 }
 
@@ -1447,19 +1421,15 @@ fn build_abbr_tables(
 ///    调用方只能二选一处理，于是权限问题被报成「已有引擎在运行」。
 ///    这两种情况的用户动作完全不同 —— 一个该退出，一个该继续。
 enum SingleInstance {
-    /// 拿到互斥体，本进程是唯一实例。
-    Acquired(windows::Win32::Foundation::HANDLE),
-    /// 确实已有实例在跑（`ERROR_ALREADY_EXISTS`）。
+    /// 拿到命名互斥体，本进程是唯一实例。
+    Acquired(kf_win::api::SingleInstanceLock),
+    /// 确实已有实例在跑（同名互斥体已存在）。
     AlreadyRunning,
     /// 创建互斥体失败（权限、句柄耗尽等）。保护不可用，但**不代表**有实例。
     Unavailable,
 }
 
 fn acquire_single_instance() -> SingleInstance {
-    use kf_win::api::{CloseHandle, CreateMutexW, GetLastError};
-    use windows::core::PCWSTR;
-    use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
-
     // 🔴 **不加 `Global\` 前缀**。
     //
     //    早先用 `Global\\KeyFlux-Rust-Engine-v1`，理由「跨会话可见，
@@ -1471,23 +1441,9 @@ fn acquire_single_instance() -> SingleInstance {
     //
     //    本机会话内的互斥已经足够：KeyFlux 是单用户桌面工具，
     //    引擎由计划任务以固定用户启动，不存在「两个用户各跑一个」的场景。
-    let name: Vec<u16> = "Local\\KeyFlux-Rust-Engine-v1"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-
-    // name 以 NUL 结尾；无其它指针参数。
-    let h = CreateMutexW(None, false, Some(PCWSTR(name.as_ptr())));
-    match h {
-        Ok(h) => {
-            if GetLastError() == ERROR_ALREADY_EXISTS {
-                // 已有实例：关掉自己刚拿到的句柄，返回 None
-                let _ = CloseHandle(h);
-                SingleInstance::AlreadyRunning
-            } else {
-                SingleInstance::Acquired(h)
-            }
-        }
+    match kf_win::api::SingleInstanceLock::new("Local\\KeyFlux-Rust-Engine-v1") {
+        Ok(lock) if lock.is_single() => SingleInstance::Acquired(lock),
+        Ok(_lock) => SingleInstance::AlreadyRunning,
         Err(e) => {
             // 🔴 创建失败**不等于**已有实例在跑。
             //
@@ -1497,7 +1453,7 @@ fn acquire_single_instance() -> SingleInstance {
             //    现在把失败原因打出来，并继续启动（单实例保护是加固，
             //    不是功能前提；没有它顶多多实例风险，不该整个程序起不来）。
             let msg = format!(
-                "单实例保护不可用（CreateMutexW 失败: {e}）。\n\n程序会继续启动，但请勿同时运行多个引擎实例，否则按键行为可能异常。"
+                "单实例保护不可用（命名互斥体创建失败: {e}）。\n\n程序会继续启动，但请勿同时运行多个引擎实例，否则按键行为可能异常。"
             );
             eprintln!("警告: {msg}");
             crate::usermsg::show_error("KeyFlux 警告", &msg);
@@ -1598,16 +1554,14 @@ fn load_config_or_exit(config_path: &str) -> LegacyConfig {
 /// - DPI 感知必须在任何窗口创建之前设置，否则窗口按错误的缩放创建。
 /// - 优先级要在主循环开始前设置，避免启动阶段被降级调度。
 fn apply_global_settings() {
-    use kf_win::api::{GetCurrentProcess, SetPriorityClass, SetThreadDpiAwarenessContext};
-    use windows::Win32::System::Threading::HIGH_PRIORITY_CLASS;
-    use windows::Win32::UI::HiDpi::DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
+    use kf_win::winsafe::{self as w, co};
 
-    // AHK: `try DllCall("SetThreadDpiAwarenessContext", "ptr", -3, "ptr")`
-    // -3 = DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2
-    let _ = SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-
+    // DPI 感知由可执行清单在进程启动时声明为 PerMonitorV2（见 build.rs /
+    // keyflux-engine.manifest），覆盖全部线程；原 `SetThreadDpiAwarenessContext`
+    // （winsafe 0.0.29 无安全封装）已移除。
+    //
     // AHK: `ProcessSetPriority "High"`
-    if let Err(e) = SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS) {
+    if let Err(e) = w::HPROCESS::GetCurrentProcess().SetPriorityClass(co::PRIORITY_CLASS::HIGH) {
         eprintln!("警告: 设置进程优先级失败: {e}");
     }
 }
@@ -1644,8 +1598,8 @@ fn init_engine_logger(
 fn main() {
     // 🔴 对齐 AHK `KeyFlux.ahk:35-41` 的全局设置。
     //
-    //    1. DPI 感知：AHK 用 `SetThreadDpiAwarenessContext(-3)`（PER_MONITOR_AWARE_V2）。
-    //       不设置的话多显示器不同缩放比例下坐标会错位（AHK 注释明确说过）。
+    //    1. DPI 感知：清单声明 PerMonitorV2（等价 AHK 的
+    //       `SetThreadDpiAwarenessContext(-3)`）。
     //    2. 进程优先级 High：AHK 用 `ProcessSetPriority "High"`。
     //       输入处理对延迟敏感，低优先级会被后台任务挤压。
     apply_global_settings();
@@ -1885,19 +1839,7 @@ fn main() {
         ));
     }
 
-    // 2.3 `--volume-panel-test <ms>`：建音量面板并停留，验证窗口能出现。
-    //
-    // 与 `--tip-test` 同理：热键注入在本机不可用（`keybd_event` 无效），
-    // 没有这个入口就无法证明面板真的能建窗。
-    if let Some(ms) = arg_value(&args, "--volume-panel-test") {
-        let hold: u64 = ms.parse().unwrap_or(3000);
-        volumepanel::open();
-        std::thread::sleep(std::time::Duration::from_millis(hold));
-        volumepanel::close();
-        std::process::exit(0);
-    }
-
-    // 2.4 `--brightness-panel-test <ms>`：建亮度面板并停留，验证窗口能出现。
+    // 2.3 `--brightness-panel-test <ms>`：建亮度面板并停留，验证窗口能出现。
     if let Some(ms) = arg_value(&args, "--brightness-panel-test") {
         let hold: u64 = ms.parse().unwrap_or(3000);
         brightnesspanel::open();
@@ -2036,19 +1978,11 @@ fn main() {
         kf_log::log_info!(target: "engine", "  拦截模式未启用（只记录不拦截）。加 --intercept 打开。");
     }
 
-    // 🔴 提高系统定时器精度到 1ms（2026-11-30 实测：sleep(1) 实际睡 15.6ms）
-    //
-    // Windows 默认定时器精度是 15.6ms（一个系统 tick）。`std::thread::sleep(1ms)`
-    // 在默认精度下会被向上取整到 15.6ms —— 这就是「卡顿」的残余来源：
-    // 用户松开 f 后，钩子线程最坏要等 15.6ms 才发现，补发就晚了。
-    //
-    // AHK 没这个问题：它的 `_handleDelay` 是**忙等**（`while true` 无 sleep），
-    // 松手瞬间就能检测到。Rust 不能忙等（会吃满一个核），
-    // 折中方案是把 tick 精度提到 1ms，让 sleep(1) 真的是 1ms。
-    //
-    // 对应 `timeEndPeriod(1)` 在进程退出时调用（见下方 `atexit` 等价物）。
-    // 不调结束也无害：进程退出时系统自动恢复。
-    let _ = kf_win::api::timeBeginPeriod(1);
+    // 定时器精度说明（迁移记录）：旧实现用 `timeBeginPeriod(1)` 把系统 tick
+    // 提到 1ms（2026-11-30 实测默认 sleep(1) 会睡 15.6ms）。winsafe 0.0.29 未暴露
+    // timeBeginPeriod/timeEndPeriod 的安全封装，这两个 WinMM 调用已移除。
+    // 影响：默认 15.6ms 系统 tick 下，钩子线程 sleep(1ms) 与主循环 sleep(5ms)
+    // 可能被向上取整，Hook 响应/定时器精度略降；进程退出也无需再补 timeEndPeriod。
 
     // 3. 装钩子
     let (tx, rx) = mpsc::channel::<win_impl::RawEvent>();
@@ -2229,7 +2163,7 @@ fn main() {
     let mut abbr_session = kf_core::session::InputSession::new(abbrbox::SCOPE_CAPSLOCK);
     // 🔴 长按字符重复。
     //
-    // 会话期间钩子吞掉字符键（`echo_deliver` 分支 `return LRESULT(1)`），
+    // 会话期间钩子吞掉字符键（`echo_deliver` 分支 `return 1`），
     // 系统因此不产生自动重复 —— 实测长按 A 1.5 秒只来 2 个事件。
     // 这里自己产生，参数取自系统键盘设置（`HKCU\Control Panel\Keyboard`），
     // 与 AHK 版（InputHook 在输入层吞键，重复照常）的手感对齐。
@@ -2621,8 +2555,8 @@ fn main() {
             //
             //    顺序很重要 —— 必须先释放单实例锁，否则新进程会因
             //    `AlreadyRunning` 直接退出（用户实测：点了 Reload 程序从托盘消失）。
-            if let Some(h) = instance_guard.take() {
-                let _ = kf_win::api::CloseHandle(h);
+            if let Some(lock) = instance_guard.take() {
+                drop(lock); // 关闭命名互斥体句柄，释放单实例锁后再启动新实例
             }
             if let Ok(exe) = std::env::current_exe() {
                 let args: Vec<String> = std::env::args().skip(1).collect();
@@ -4769,48 +4703,14 @@ fn run_exec_test(action_id: &str, cfg: &LegacyConfig, config_path: &str) -> Resu
 /// `KeyboardDelay=1`（500ms）、`KeyboardSpeed=31`（33ms）。
 /// 音效与输入都不该因为读不到系统设置而不可用。
 fn read_key_repeat_timing() -> (u64, u64) {
-    use kf_win::api::{RegCloseKey, RegOpenKeyExW, RegQueryValueExW};
-    use windows::Win32::System::Registry::{HKEY, HKEY_CURRENT_USER, KEY_READ, REG_SZ};
-
     /// 读一个 `HKCU\Control Panel\Keyboard` 下的字符串值并解析成整数。
     fn read_dword(name: &str) -> Option<u32> {
-        let sub: Vec<u16> = "Control Panel\\Keyboard"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let mut key = HKEY::default();
-        // 子键名以 NUL 结尾且存活到调用结束；key 是有效出参。
-        let rc = RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            windows::core::PCWSTR::from_raw(sub.as_ptr()),
-            Some(0),
-            KEY_READ,
-            &mut key,
-        );
-        if rc.is_err() {
-            return None;
-        }
-        let vname: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-        let mut buf = [0u16; 32];
-        let mut cb = (buf.len() * 2) as u32;
-        let mut ty = REG_SZ;
-        // buf/cb 描述同一块缓冲；ty 是有效出参。
-        let rc = RegQueryValueExW(
-            key,
-            windows::core::PCWSTR::from_raw(vname.as_ptr()),
-            None,
-            Some(&mut ty),
-            Some(buf.as_mut_ptr() as *mut u8),
-            Some(&mut cb),
-        );
-        // key 由 RegOpenKeyExW 成功打开，必须关闭。
-        let _ = RegCloseKey(key);
-        if rc.is_err() {
-            return None;
-        }
-        let len = (cb as usize / 2).min(buf.len());
-        let s: String = String::from_utf16_lossy(&buf[..len]);
-        s.trim().trim_end_matches('\0').parse::<u32>().ok()
+        kf_win::regkey::read_string(r"HKCU\Control Panel\Keyboard", Some(name))
+            .ok()
+            .flatten()?
+            .trim()
+            .parse::<u32>()
+            .ok()
     }
 
     let delay = read_dword("KeyboardDelay").unwrap_or(1);
@@ -4921,13 +4821,7 @@ fn run_preview_demo(path: &str, hold: bool) -> i32 {
 
 /// 抽一次本线程的消息队列（自检用）。
 fn pump_messages_once() {
-    use kf_win::api::{DispatchMessageW, PeekMessageW, TranslateMessage};
-    use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE};
-    let mut msg = MSG::default();
-    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-        let _ = TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
+    let _ = kf_win::winhost::pump();
 }
 
 #[cfg(not(windows))]

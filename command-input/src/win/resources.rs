@@ -3,14 +3,14 @@
 
 use std::path::PathBuf;
 
-use kf_win::api::GetModuleFileNameW;
+use kf_win::winsafe::{self as w, prelude::*};
 
 /// exe 目录基点 (皮肤 / 音效 / 字体三处共用)。
 pub fn exe_dir() -> PathBuf {
-    let mut buf = [0u16; 1024]; // >= PATHCCH_MAX_CCH, 单次调用足够
-    let n = GetModuleFileNameW(None, &mut buf) as usize;
-    let n = n.min(buf.len());
-    let full = PathBuf::from(String::from_utf16_lossy(&buf[..n]));
+    let full = w::HINSTANCE::NULL
+        .GetModuleFileName()
+        .map(PathBuf::from)
+        .unwrap_or_default();
     full.parent()
         .map(|p| p.to_path_buf())
         .unwrap_or_else(|| PathBuf::from("."))

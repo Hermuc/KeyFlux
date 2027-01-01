@@ -1,24 +1,18 @@
-//! 同步 overlapped 管道传输层。
+//! 同步命名管道传输层。
 //!
 //! 消息帧 = 8 字节头 `{ code: u32, size: u32 }` + `size` 字节数据（均为小端）。
 //! 响应码：100 = OK_MORE_DATA（还有后续消息），200 = OK（最后一条），
 //! 400/401/404/500/501 = 错误（见 ES `ipc3.h` IPC3_RESPONSE_*）。
+//!
+//! 传输走 `kf-win` 的安全命名管道客户端（tokio Windows named pipe，内部
+//! overlapped IO）：连接区分「忙 / 不存在」，读写共享截止时间并分块。
+//! 约定：任何 `Err` 返回后连接状态不可再信，调用方应丢弃该 [`Client`] 并重连。
 
 use std::mem::size_of;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
-use kf_win::api::{
-    CancelIoEx, CloseHandle, CreateEventW, CreateFileW, GetLastError, GetOverlappedResult,
-    ReadFile, WaitForSingleObject, WriteFile,
-};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{
-    ERROR_IO_PENDING, ERROR_PIPE_BUSY, GENERIC_READ, GENERIC_WRITE, HANDLE, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
-};
-use windows::Win32::Storage::FileSystem::{FILE_FLAG_OVERLAPPED, OPEN_EXISTING};
-use windows::Win32::System::IO::OVERLAPPED;
+use kf_win::api::{PipeClient, PipeError};
 
 use super::query::{StreamRead, COMMAND_SEARCH};
 use super::Error;
@@ -45,8 +39,6 @@ const MAX_MESSAGE: usize = 64 * 1024 * 1024;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 /// 一次查询最多接受的消息帧数（防对端刷空帧）。
 const MAX_RESPONSE_MESSAGES: u32 = 65_536;
-/// 分块读写的块大小。
-const CHUNK_SIZE: usize = 64 * 1024;
 
 const RESPONSE_OK: u32 = 200;
 const RESPONSE_OK_MORE_DATA: u32 = 100;
@@ -57,18 +49,10 @@ pub struct Client {
     conn: Conn,
 }
 
-/// 持有句柄的连接（Drop 关闭管道与事件）。
+/// 持有连接的管道客户端。
 #[derive(Debug)]
 struct Conn {
-    pipe: HANDLE,
-    event: HANDLE,
-}
-
-impl Drop for Conn {
-    fn drop(&mut self) {
-        let _ = CloseHandle(self.pipe);
-        let _ = CloseHandle(self.event);
-    }
+    pipe: PipeClient,
 }
 
 impl Client {
@@ -123,57 +107,29 @@ impl Client {
     }
 }
 
+fn map_io_error(e: PipeError) -> Error {
+    match e {
+        PipeError::Timeout => Error::Timeout,
+        PipeError::OutOfMemory => Error::OutOfMemory,
+        _ => Error::Disconnected,
+    }
+}
+
 impl Conn {
     /// 打开指定实例后缀的管道。
     fn open(suffix: &str) -> Result<Conn, Error> {
-        let mut name: Vec<u16> = PIPE_BASE.encode_utf16().collect();
-        name.extend(suffix.encode_utf16());
-        name.push(0);
-
-        let pipe = CreateFileW(
-            PCWSTR::from_raw(name.as_ptr()),
-            GENERIC_READ.0 | GENERIC_WRITE.0,
-            Default::default(),
-            None,
-            OPEN_EXISTING,
-            FILE_FLAG_OVERLAPPED,
-            None,
-        );
-        let pipe = match pipe {
-            Ok(h) => h,
-            Err(_) => {
-                let err = GetLastError();
-                return if err == ERROR_PIPE_BUSY {
-                    Err(Error::Busy)
-                } else {
-                    Err(Error::NotRunning)
-                };
-            }
-        };
-
-        // 自动复位事件：一次只有一个未决 IO，触发后自动复位，无需手工 ResetEvent。
-        let event = match CreateEventW(None, false, false, None) {
-            Ok(e) => e,
-            Err(_) => {
-                let _ = CloseHandle(pipe);
-                return Err(Error::OutOfMemory);
-            }
-        };
-
-        Ok(Conn { pipe, event })
+        let mut name = String::from(PIPE_BASE);
+        name.push_str(suffix);
+        match PipeClient::connect(&name) {
+            Ok(pipe) => Ok(Conn { pipe }),
+            Err(PipeError::Busy) => Err(Error::Busy),
+            Err(PipeError::OutOfMemory) => Err(Error::OutOfMemory),
+            Err(_) => Err(Error::NotRunning),
+        }
     }
 
     fn deadline() -> Instant {
         Instant::now() + Duration::from_millis(IO_TIMEOUT_MS as u64)
-    }
-
-    fn remaining_ms(deadline: Instant) -> Option<u32> {
-        let left = deadline.saturating_duration_since(Instant::now());
-        if left.is_zero() {
-            None
-        } else {
-            Some(left.as_millis().min(u128::from(u32::MAX)).max(1) as u32)
-        }
     }
 
     /// 发送一条命令消息并进入响应读取。
@@ -194,107 +150,14 @@ impl Conn {
         })
     }
 
-    /// 原样写出全部字节（分块；overlapped + 共享截止时间）。
-    fn write_all(&self, mut buf: &[u8], deadline: Instant) -> Result<(), Error> {
-        while !buf.is_empty() {
-            let chunk = buf.len().min(CHUNK_SIZE);
-            let written = self.io_write(&buf[..chunk], deadline)?;
-            if written == 0 {
-                return Err(Error::Disconnected);
-            }
-            buf = &buf[written..];
-        }
-        Ok(())
+    /// 原样写出全部字节（分块 + 共享截止时间）。
+    fn write_all(&self, buf: &[u8], deadline: Instant) -> Result<(), Error> {
+        self.pipe.write_all(buf, deadline).map_err(map_io_error)
     }
 
-    /// 原样读满全部字节（overlapped + 共享截止时间）。
+    /// 原样读满全部字节（分块 + 共享截止时间）。
     fn read_exact(&self, buf: &mut [u8], deadline: Instant) -> Result<(), Error> {
-        let mut filled = 0;
-        while filled < buf.len() {
-            let chunk = (buf.len() - filled).min(CHUNK_SIZE);
-            let read = self.io_read(&mut buf[filled..filled + chunk], deadline)?;
-            if read == 0 {
-                return Err(Error::Disconnected);
-            }
-            filled += read;
-        }
-        Ok(())
-    }
-
-    /// 单次 overlapped 写；返回传输字节数。超时先取消并等 IRP 结束再报错。
-    fn io_write(&self, buf: &[u8], deadline: Instant) -> Result<usize, Error> {
-        let mut overlapped = OVERLAPPED {
-            hEvent: self.event,
-            ..Default::default()
-        };
-        let mut transferred: u32 = 0;
-        let immediate = WriteFile(
-            self.pipe,
-            Some(buf),
-            Some(&mut transferred),
-            Some(&mut overlapped),
-        );
-        self.finish_io(immediate, &mut overlapped, transferred, deadline)
-    }
-
-    /// 单次 overlapped 读；返回传输字节数。超时先取消并等 IRP 结束再报错。
-    fn io_read(&self, buf: &mut [u8], deadline: Instant) -> Result<usize, Error> {
-        let mut overlapped = OVERLAPPED {
-            hEvent: self.event,
-            ..Default::default()
-        };
-        let mut transferred: u32 = 0;
-        let immediate = ReadFile(
-            self.pipe,
-            Some(buf),
-            Some(&mut transferred),
-            Some(&mut overlapped),
-        );
-        self.finish_io(immediate, &mut overlapped, transferred, deadline)
-    }
-
-    /// 取消未决 IO 并阻塞等待内核确认完成，确保返回后栈上 OVERLAPPED 与
-    /// 调用方缓冲可以安全释放。
-    fn cancel_and_wait(&self, overlapped: &mut OVERLAPPED) {
-        let _ = CancelIoEx(self.pipe, Some(overlapped as *const OVERLAPPED));
-        // CancelIoEx 是异步的：必须等到完成事件（INFINITE），否则返回即 UAF。
-        let _ = WaitForSingleObject(self.event, u32::MAX);
-        let mut ignored = 0u32;
-        let _ = GetOverlappedResult(self.pipe, overlapped, &mut ignored, false);
-    }
-
-    /// 等待一次未决 IO 完成（即时完成则直接返回）；超时先取消并等待完成再报错。
-    fn finish_io(
-        &self,
-        immediate: windows::core::Result<()>,
-        overlapped: &mut OVERLAPPED,
-        mut transferred: u32,
-        deadline: Instant,
-    ) -> Result<usize, Error> {
-        if immediate.is_err() {
-            let err = GetLastError();
-            if err != ERROR_IO_PENDING {
-                return Err(Error::Disconnected);
-            }
-            let Some(wait_ms) = Self::remaining_ms(deadline) else {
-                self.cancel_and_wait(overlapped);
-                return Err(Error::Timeout);
-            };
-            let wait = WaitForSingleObject(self.event, wait_ms);
-            if wait.0 == WAIT_TIMEOUT.0 {
-                self.cancel_and_wait(overlapped);
-                return Err(Error::Timeout);
-            }
-            if wait.0 != WAIT_OBJECT_0.0 {
-                self.cancel_and_wait(overlapped);
-                return Err(Error::Disconnected);
-            }
-            let ok = GetOverlappedResult(self.pipe, overlapped, &mut transferred, false);
-            if ok.is_err() {
-                return Err(Error::Disconnected);
-            }
-        }
-        Ok(transferred as usize)
+        self.pipe.read_exact(buf, deadline).map_err(map_io_error)
     }
 }
 

@@ -19,15 +19,23 @@ name = "keyflux-command-input"
 path = "src/main.rs"
 
 [dependencies]
-# 本地零依赖日志底座；windows crate 仍是唯一第三方依赖。
+# 本地零依赖日志底座；第三方依赖为 cpal（音效）与 windows（Win32 类型）。
 kf-log = { path = "../kf-log" }
 kf-win = { path = "../kf-win" }
-# windows crate (design-C §3): 唯一第三方依赖; 0.62.2 为本机缓存实测可用版本。
+# 音效后端：预打开输出流 + 回调内混音（替代旧 waveOut* 裸 FFI）。
+# cpal 内部封装 WASAPI，对外 API 全安全；0.18.2 为 2026-08 当前稳定版（rust-version 1.85）。
+cpal = "=0.18.2"
+# 离屏 2D 画布（GDI + GDI+，对外安全 API；内部 Win32 unsafe 隔离在依赖内）。
+# 用于替代旧 DibSection/DrawTextW/DrawIconEx 绘制管线。
+tiny-gdi = "=0.6.4"
+# 安全图标解码（.ico 文件与 PE 内嵌图标提取后的 ICO 内存解码）。仅启用 ico 解码
+# 及其依赖的 bmp/png 基础解码器，不拉默认 rayon/其它格式。
+image = { version = "=0.25.10", default-features = false, features = ["ico"] }
+# windows crate (design-C §3): 0.62.2 为本机缓存实测可用版本。
 windows = { version = "=0.62.2", features = [
     "Win32_Foundation",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
-    "Win32_Media_Audio",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Com",
@@ -51,7 +59,8 @@ strip = true
 lto = true
 
 # 与 config-ui-reactor 同口径的 clippy 门禁（2026-10-09）；
-# 本 crate 零 unsafe（Win32 原语在独立仓库 kf-win-ffi，安全封装在 kf-win），
+# 本 crate 零 unsafe（平台调用经 kf-win / winsafe / tiny-gdi 等安全封装；
+# 音效经 cpal 安全 API，其内部 unsafe 仅存在于依赖中），
 # 故 `unsafe_code` 收紧为 forbid。
 [lints.rust]
 unsafe_code = "forbid"

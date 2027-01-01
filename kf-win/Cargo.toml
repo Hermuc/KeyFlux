@@ -1,9 +1,8 @@
 # kf-win —— KeyFlux 的 Win32 安全封装层。
 #
-# 设计：所有非设置面板代码禁止直接写 unsafe；Win32 原语函数指针表与裸指针桥
-# 集中在外部依赖 kf-win-ffi（独立仓库，表 crate 私有，跨 crate 只导出安全函数与
-# RAII 类型）；本 crate 重新导出这些安全函数/RAII 类型并保留业务组合封装，
-# 上层只调用安全函数。
+# 设计：本 crate 以 `unsafe_code = "forbid"` 编译期锁死零 unsafe；Win32 调用经
+# winsafe / windows-window / win-win 及必要安全 crate（rfd / tokio 命名管道 /
+# win32job / single-instance / sys-locale / ctrlc 等）完成，不再依赖外部 FFI 层。
 
 [package]
 name = "kf-win"
@@ -17,8 +16,45 @@ publish = false
 [dependencies]
 
 [target.'cfg(windows)'.dependencies]
-# 唯一含 unsafe 的 Win32 FFI 原语层（独立仓库 D:\Repos\kf-win-ffi）；本 crate 保留安全抽象与业务逻辑。
-kf-win-ffi = { path = "../../kf-win-ffi" }
+# 安全 Win32 API 封装（advapi/kernel/gdi/user/shell/taskschd/com/dwm 等）。
+winsafe = { version = "=0.0.29", features = [
+    "advapi",
+    "comctl",
+    "dwm",
+    "dxgi",
+    "gdi",
+    "gui",
+    "kernel",
+    "ole",
+    "oleaut",
+    "psapi",
+    "shell",
+    "taskschd",
+    "user",
+    "uxtheme",
+    "version",
+    "winmm",
+    "winspool",
+] }
+# 以下安全 crate 均只暴露安全 API（内部 Win32 调用隔离在依赖内），本 crate 零 unsafe：
+# - win32job：Job Object（KILL_ON_JOB_CLOSE / BREAKAWAY_OK / AssignProcess）。
+win32job = "=2.1.0"
+# - single-instance：命名互斥体单实例（Local\ 会话命名空间可用）。
+single-instance = "=0.3.3"
+# - sys-locale：系统/用户首选 UI 语言（GetUserPreferredUILanguages，BCP 47）。
+sys-locale = "=0.3.2"
+# - ctrlc：Ctrl+C / Ctrl+Break 控制台信号处理器。
+ctrlc = "=3.5.4"
+# 系统文件选择框（winsafe 未提供 IFileOpenDialog 高层封装；rfd 为 MIT 安全 API）。
+rfd = "=0.18.0"
+# 安全顶层窗口宿主（原始消息回调 + 消息循环，内部 unsafe 隔离在依赖内）。
+windows-window = "=0.101.0"
+# 自定义窗口类 + 安全 WindowProc trait（内部 unsafe 隔离在依赖内）。
+win-win = "=0.1.1"
+winapi = { version = "=0.3.9", features = ["windef", "minwindef"] }
+# 命名管道（Everything IPC / 0x40C 查询服务）：tokio 的 Windows named pipe
+# 安全 API（内部 overlapped IO，对外全安全）。仅需 rt/net/time/io-util。
+tokio = { version = "=1.55.1", features = ["rt", "net", "time", "io-util"] }
 windows = { version = "=0.62.2", features = [
     "Win32_Foundation",
     "Win32_Globalization",
@@ -59,5 +95,5 @@ windows = { version = "=0.62.2", features = [
 ] }
 
 [lints.rust]
-# 安全封装层零 unsafe：裸 FFI 原语全部在 kf-win-ffi，本 crate 编译期锁死。
+# 安全封装层零 unsafe：全部平台调用经安全 crate / winsafe 完成。
 unsafe_code = "forbid"

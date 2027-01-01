@@ -17,33 +17,35 @@
 //! # 协议（与 `command-input/src/search/bridge.rs` 严格对应）
 //!
 //! ```text
-//! 引擎 → 命令框: WM_COPYDATA, dwData = 'KFC1'
-//!   载荷 = [magic u32][max u32][sort_prop u32][sort_desc u32][qlen u32][q UTF-8][match_path u8]
-//!   ⚠️ `match_path` 是**末尾追加**字段；旧命令框会因长度校验失败而拒收整条载荷，
-//!      引擎随即回落 es.exe —— 这是有意的降级路径，不是错误。
-//!   wParam = 引擎主窗口句柄（回推目标）
+//! 引擎 → 命令框: 命名管道 \\.\pipe\KeyFlux-CommandInput-Query-v1
+//!   请求帧 = [len u32 LE][载荷]
+//!   载荷 = [magic u32 'KFC1'][max u32][sort_prop u32][sort_desc u32][qlen u32][q UTF-8][match_path u8]
 //!
-//! 命令框 → 引擎: SendMessageTimeout 的**返回值**（非 0 = 成功）
+//! 命令框 → 引擎: 响应 [status u32 LE]（1 = 成功且镜像已写好；0 = 失败）
 //!   成功时镜像段已写好：共享内存 `Local\KeyFlux-CommandInput-Search-v1`
 //!   镜像 = [magic 'KFM1'][count u32] + count × [flags u8][nlen u32][name][NUL][plen u32][path][NUL]
 //! ```
 //!
-//! 🔴 **为什么镜像走共享内存而不是回发消息**（旧 AHK 版 `EverythingHost.ahk:151-153` 的约束，已退役）：
-//! AHK 线程在 `DllCall(SendMessage)` 期间不泵消息，命令框若同步 `SendMessage` 回推会死锁；
-//! `PostMessage` 又不能携带跨进程内存。命令框在返回非 0 前已写好镜像段，
-//! 时序天然同步（单写单读，无需锁）。
+//! 共享内存镜像字节布局保持不变（与旧引擎/旧命令框可互通）；命令框后台查询服务
+//! （`command-input/src/search/bridge.rs` 的 `spawn_query_server`）在写镜像之后
+//! 才回 `status = 1`，管道响应充当同步点（单写单读，无需锁）。
 //!
-//! # 降级
+//! # 混布降级
 //!
-//! 任何失败（框未运行 / 旧版 exe 不认识 KFC1 / Everything 未运行 / 超时）返回 `Err`，
-//! 调用方回落到 `es.exe` 子进程通道。行为与升级前一致。
+//! - 新引擎 + 旧命令框：旧命令框没有上述命名管道，连接立即失败 → 返回 `Err`，
+//!   调用方回落 `es.exe`（行为与升级前一致）。
+//! - 旧引擎 + 新命令框：旧引擎仍走 `WM_COPYDATA('KFC1')`，新命令框窗口过程保留
+//!   该旧路径，行为不变。
+//!
+//! 任何失败（命令框未运行 / 旧版无查询管道 / Everything 未运行 / 超时）返回 `Err`，
+//! 调用方回落到 `es.exe` 子进程通道。
 
 #![cfg(windows)]
 
-use kf_win::api::{MemoryMapping, SendMessageTimeoutW};
+use std::time::{Duration, Instant};
+
+use kf_win::api::{MemoryMapping, PipeClient, PipeError};
 use windows::Win32::Foundation::HWND;
-use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, WM_COPYDATA};
 
 /// `'K','F','C','1'` 的小端 u32（与 `bridge.rs:29` 同值）。
 pub const QUERY_MAGIC: u32 = 0x3143_464B;
@@ -51,6 +53,8 @@ pub const QUERY_MAGIC: u32 = 0x3143_464B;
 pub const MIRROR_MAGIC: u32 = 0x314D_464B;
 /// 共享内存段名（与 `bridge.rs:35` 同值）。
 pub const MIRROR_NAME: &str = "Local\\KeyFlux-CommandInput-Search-v1";
+/// 查询服务命名管道名（与 `command-input/src/search/bridge.rs` 同值）。
+pub const QUERY_PIPE_NAME: &str = r"\\.\pipe\KeyFlux-CommandInput-Query-v1";
 
 /// 发送超时：必须大于命令框内部 IO 超时（3s），正常查询约 12ms。
 pub const SEND_TIMEOUT_MS: u32 = 3500;
@@ -179,50 +183,81 @@ fn read_str(bytes: &[u8], start: usize) -> Option<(String, usize)> {
 
 /// 发一次 0x40C 查询并读回结果。
 ///
-/// `box_hwnd` 是命令框窗口句柄（`commandbox::find_command_box()`）。
-/// `caller` 是回推目标（引擎主窗口句柄；命令框用它决定回推给谁）。
-pub fn query(box_hwnd: HWND, caller: isize, req: &[u8]) -> Result<Vec<Hit>, String> {
+/// 通过命名管道 [`QUERY_PIPE_NAME`] 把请求交给命令框后台查询服务：写
+/// `[len u32 LE][req]`，读 `[status u32 LE]`（1 = 成功且镜像已写好）。
+/// `box_hwnd`（原命令框窗口句柄）与 `caller`（原回推目标）为兼容旧接口
+/// 保留：新传输不再需要窗口句柄，结果由引擎经 0x406 回推。
+pub fn query(_box_hwnd: HWND, _caller: isize, req: &[u8]) -> Result<Vec<Hit>, String> {
+    query_named(QUERY_PIPE_NAME, MIRROR_NAME, req)
+}
+
+/// [`query`] 的实现：管道名与镜像段名可注入（单测用唯一名字，避免与真实
+/// 命令框进程共享的管道/镜像互相干扰）。
+fn query_named(pipe_name: &str, mirror_name: &str, req: &[u8]) -> Result<Vec<Hit>, String> {
     if req.is_empty() {
         return Err("载荷为空".into());
     }
-
-    // WM_COPYDATA 的 dwData 放魔数，lpData 指向载荷，cbData 是长度。
-    let mut cds = COPYDATASTRUCT {
-        dwData: QUERY_MAGIC as usize,
-        cbData: req.len() as u32,
-        lpData: req.as_ptr() as *mut core::ffi::c_void,
-    };
-
-    let mut result: usize = 0;
-    let ok = SendMessageTimeoutW(
-        box_hwnd,
-        WM_COPYDATA,
-        windows::Win32::Foundation::WPARAM(caller as usize),
-        windows::Win32::Foundation::LPARAM(&mut cds as *mut _ as isize),
-        SMTO_ABORTIFHUNG,
-        SEND_TIMEOUT_MS,
-        Some(&mut result),
-    );
-
-    if ok.0 == 0 {
-        return Err("0x40C 发送失败或超时（命令框未响应）".into());
+    if req.len() > 64 * 1024 {
+        return Err("载荷过长".into());
     }
-    if result == 0 {
-        // 命令框明确回了 0：不认识 KFC1 / Everything 未运行 / 查询失败。
+    let len = u32::try_from(req.len()).map_err(|_| "载荷过长".to_string())?;
+    let deadline = Instant::now() + Duration::from_millis(u64::from(SEND_TIMEOUT_MS));
+    let client = connect_pipe(pipe_name, deadline)?;
+
+    // 请求帧 = [len u32 LE][KFC1 载荷]；载荷布局与旧 WM_COPYDATA 完全一致。
+    let mut frame = Vec::with_capacity(4 + req.len());
+    frame.extend_from_slice(&len.to_le_bytes());
+    frame.extend_from_slice(req);
+    client
+        .write_all(&frame, deadline)
+        .map_err(|e| pipe_io_error("写请求", e))?;
+
+    let mut status = [0u8; 4];
+    client
+        .read_exact(&mut status, deadline)
+        .map_err(|e| pipe_io_error("读响应", e))?;
+    if u32::from_le_bytes(status) != 1 {
+        // 命令框明确回了 0：Everything 未运行 / 查询失败 / 版本不支持 KFC1。
         return Err("命令框返回失败（Everything 不可用或版本不支持 KFC1）".into());
     }
 
-    read_mirror()
+    read_mirror(mirror_name)
+}
+
+/// 连接命令框查询服务；`Busy` 时在截止时间内短暂重试（服务端正处理上一连接），
+/// 不存在等错误立即失败回落 es.exe。
+fn connect_pipe(pipe_name: &str, deadline: Instant) -> Result<PipeClient, String> {
+    loop {
+        match PipeClient::connect(pipe_name) {
+            Ok(client) => return Ok(client),
+            Err(PipeError::Busy) => {
+                if Instant::now() >= deadline {
+                    return Err("0x40C 查询管道忙（超时）".into());
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(PipeError::NotRunning) => {
+                return Err("命令框查询服务未就绪（命令框未运行或版本不支持查询桥）".into())
+            }
+            Err(e) => return Err(format!("连接命令框查询服务失败: {e:?}")),
+        }
+    }
+}
+
+fn pipe_io_error(stage: &str, e: PipeError) -> String {
+    match e {
+        PipeError::Timeout => format!("0x40C {stage}超时（命令框未响应）"),
+        _ => format!("0x40C {stage}失败: {e:?}"),
+    }
 }
 
 /// 打开并读取共享内存镜像段。
-fn read_mirror() -> Result<Vec<Hit>, String> {
+fn read_mirror(name: &str) -> Result<Vec<Hit>, String> {
     // 镜像段的实际长度无法直接查，但协议规定上限 256 KiB（`bridge.rs:38` 的
     // MIRROR_CAP）。按上限映射再解析 —— 解析器按 count 与长度前缀自会停下，
     // 多余字节不影响。
     const MIRROR_CAP: usize = 256 * 1024;
-    let mm =
-        MemoryMapping::open(MIRROR_NAME, MIRROR_CAP).ok_or_else(|| "打开镜像段失败".to_string())?;
+    let mm = MemoryMapping::open(name, MIRROR_CAP).ok_or_else(|| "打开镜像段失败".to_string())?;
     Ok(decode_mirror(mm.as_slice()))
 }
 
@@ -459,5 +494,68 @@ mod tests {
         // selected 越界必须夹紧，不能发出让命令框越界读的下标。
         let p = hits_to_payload(&hits, 99);
         assert_eq!(i32::from_le_bytes(p[4..8].try_into().unwrap()), 0);
+    }
+
+    /// 新命名管道查询协议端到端（引擎侧）：请求帧 `[len][payload]` → 状态 1 +
+    /// 共享内存镜像 → decode_mirror；状态 0 必须返回 Err（引擎据此回落 es.exe）。
+    #[test]
+    fn query_pipe_protocol_roundtrip_and_failure_status() {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        use std::sync::mpsc;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        use kf_win::api::{MemoryMapping, PipeServer};
+
+        static SEQ: AtomicU32 = AtomicU32::new(0);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let pipe_name = format!(r"\\.\pipe\KeyFlux-QueryTest-{}-{n}", std::process::id());
+        let mirror_name = format!(r"Local\KeyFlux-MirrorTest-{}-{n}", std::process::id());
+        let mirror_bytes = build_mirror(&[("a.txt", "C:\\a.txt", false)]);
+        let expected_req = encode_query("hexora", 1000, 5, true, true);
+        let req_check = expected_req.clone();
+
+        let mut server = PipeServer::bind(&pipe_name).expect("bind query pipe");
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+        let mirror_name_server = mirror_name.clone();
+        let server = thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let conn = server.accept().expect("accept #1");
+            let mut len_buf = [0u8; 4];
+            conn.read_exact(&mut len_buf, deadline)
+                .expect("read len #1");
+            let len = u32::from_le_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            conn.read_exact(&mut body, deadline).expect("read body #1");
+            assert_eq!(body, req_check, "请求帧载荷必须与 encode_query 一致");
+            let mut map =
+                MemoryMapping::create(&mirror_name_server, 256 * 1024).expect("mirror create");
+            assert!(map.write(&mirror_bytes));
+            conn.write_all(&1u32.to_le_bytes(), deadline)
+                .expect("status #1");
+            // 保持镜像段存活直到客户端读完（客户端返回后发信号）。
+            let _ = done_rx.recv_timeout(Duration::from_secs(5));
+            drop(conn);
+            drop(map);
+
+            let conn = server.accept().expect("accept #2");
+            conn.read_exact(&mut len_buf, deadline)
+                .expect("read len #2");
+            let len = u32::from_le_bytes(len_buf) as usize;
+            let mut body = vec![0u8; len];
+            conn.read_exact(&mut body, deadline).expect("read body #2");
+            conn.write_all(&0u32.to_le_bytes(), deadline)
+                .expect("status #2");
+        });
+
+        let hits = query_named(&pipe_name, &mirror_name, &expected_req).expect("query ok");
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].name, "a.txt");
+        assert_eq!(hits[0].path, "C:\\a.txt");
+        let _ = done_tx.send(());
+
+        let err = query_named(&pipe_name, &mirror_name, &expected_req).expect_err("status 0");
+        assert!(err.contains("命令框返回失败"), "unexpected err: {err}");
+        server.join().expect("server thread");
     }
 }

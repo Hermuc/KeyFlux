@@ -1,41 +1,21 @@
-//! 图片解码：WIC（Windows Imaging Component）→ BGRA 像素。
+//! 图片解码：`image` crate（纯 Rust 安全 API）→ BGRA 像素。
 //!
-//! # 为什么用 WIC
-//!
-//! 系统自带，支持 PNG/JPEG/BMP/GIF/TIFF/ICO/WebP（Win10+ 装了 WebP 扩展时）。
-//! 自己写解码器要处理几十种格式的边界，不现实。
-//!
-//! # 为什么输出 BGRA 而不是 RGB
-//!
-//! GDI 的 32bpp DIB 是 **BGRA**（低位 B、高位 A）。直接给 `StretchDIBits`
-//! 就能画，不用再转换一次。
-//!
-//! # COM 初始化
-//!
-//! WIC 工厂要 COM。本函数自己 `CoInitializeEx`（幂等），不依赖调用方
-//! 是否初始化过 —— 预览可能从任意线程触发。
+//! 原实现走 WIC COM；winsafe 无 WIC 安全封装，且按迁移方案移除 WIC 依赖。
+//! 输出仍是 GDI 32bpp DIB 需要的 BGRA（低位 B、高位 A）。
 
 use std::path::Path;
-
-use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
 
 /// 解码图片为 `(宽, 高, BGRA 像素)`。
 ///
 /// 像素按行紧密排列，每像素 4 字节（B,G,R,A）。
 pub fn decode_bgra(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
-    use kf_win::api::{
-        co_create_wic_factory, wic_copy_pixels, wic_create_decoder, wic_create_format_converter,
-        wic_get_frame, wic_get_size, wic_initialize_converter, CoInitializeEx,
-    };
-
-    // COM 初始化幂等；不配对 CoUninitialize（进程级长生命周期）。
-    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-
-    let factory = co_create_wic_factory().map_err(|e| format!("创建 WIC 工厂失败：{e}"))?;
-    let wpath = path.to_string_lossy();
-    let decoder = wic_create_decoder(&factory, &wpath).map_err(|e| format!("打开图片失败：{e}"))?;
-    let frame = wic_get_frame(&decoder, 0).map_err(|e| format!("取图片帧失败：{e}"))?;
-    let (w, h) = wic_get_size(&frame).map_err(|e| format!("取尺寸失败：{e}"))?;
+    let reader = image::ImageReader::open(path)
+        .map_err(|e| format!("打开图片失败：{e}"))?
+        .with_guessed_format()
+        .map_err(|e| format!("识别图片格式失败：{e}"))?;
+    let (w, h) = reader
+        .into_dimensions()
+        .map_err(|e| format!("读取图片尺寸失败：{e}"))?;
 
     if !kf_core::preview::image_within_limit(w, h) {
         return Err(format!(
@@ -44,16 +24,19 @@ pub fn decode_bgra(path: &Path) -> Result<(u32, u32, Vec<u8>), String> {
         ));
     }
 
-    // 转成 32bpp BGRA（GDI 能直接画）
-    let converter =
-        wic_create_format_converter(&factory).map_err(|e| format!("创建格式转换器失败：{e}"))?;
-    wic_initialize_converter(&converter, &frame).map_err(|e| format!("初始化转换器失败：{e}"))?;
-
-    let stride = w * 4;
-    let mut buf = vec![0u8; (stride as usize) * (h as usize)];
-    wic_copy_pixels(&converter, stride, &mut buf).map_err(|e| format!("复制像素失败：{e}"))?;
-
-    Ok((w, h, buf))
+    let decoded = image::ImageReader::open(path)
+        .map_err(|e| format!("打开图片失败：{e}"))?
+        .with_guessed_format()
+        .map_err(|e| format!("识别图片格式失败：{e}"))?
+        .decode()
+        .map_err(|e| format!("图片解码失败：{e}"))?;
+    let rgba = decoded.to_rgba8();
+    let (rw, rh) = rgba.dimensions();
+    let mut bgra = rgba.into_raw();
+    for px in bgra.as_chunks_mut::<4>().0 {
+        px.swap(0, 2);
+    }
+    Ok((rw, rh, bgra))
 }
 
 #[cfg(test)]

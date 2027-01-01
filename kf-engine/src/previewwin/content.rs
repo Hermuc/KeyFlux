@@ -36,8 +36,8 @@ pub fn load(path: &str, is_folder: bool) -> PreviewContent {
         PreviewKind::Folder => load_folder(p),
         PreviewKind::Text => load_text(p),
         PreviewKind::Image => load_image(p),
-        PreviewKind::External => PreviewContent::External {
-            path: path.to_string(),
+        PreviewKind::External => PreviewContent::Message {
+            text: "无法预览此格式\n\n系统预览处理器已移除；请用默认程序打开此文件".to_string(),
         },
         PreviewKind::None => {
             let size = std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);

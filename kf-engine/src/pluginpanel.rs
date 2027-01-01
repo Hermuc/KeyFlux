@@ -29,31 +29,15 @@
 //!
 //! 这三条写在这里，是为了让下一个改它的人知道「没做」与「不做」的区别。
 
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Mutex;
 
 use crate::gdi::fill_rect;
 use kf_plugin_protocol::PanelNode;
-use kf_win::api::{
-    BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreateRectRgn,
-    CreateSolidBrush, CreateWindowExW, DefWindowProcW, DeleteDC, DeleteObject, DestroyWindow,
-    DispatchMessageW, DrawTextW, EndPaint, FillRect, GetClientRect, GetCursorPos, GetMessageW,
-    GetMonitorInfoW, GetWindowRect, InvalidateRect, LoadCursorW, MonitorFromPoint, PostQuitMessage,
-    RegisterClassW, SelectClipRgn, SelectObject, SendMessageW, SetBkMode, SetTextColor,
-    SetWindowPos, ShowWindow, TranslateMessage, UpdateWindow,
-};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DT_END_ELLIPSIS,
-    DT_NOPREFIX, DT_SINGLELINE, DT_WORDBREAK, FF_DONTCARE, HDC, HFONT, MONITORINFO,
-    MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS, PAINTSTRUCT, SRCCOPY, TRANSPARENT,
-};
-use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DROPSHADOW, CS_HREDRAW, CS_VREDRAW, HTCAPTION, HTCLIENT, HWND_TOPMOST, IDC_ARROW, MSG,
-    SWP_NOMOVE, SWP_NOSIZE, SW_SHOW, WM_CHAR, WM_DESTROY, WM_IME_CHAR, WM_KEYDOWN, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MOUSEWHEEL, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_PAINT, WM_SYSCHAR, WNDCLASSW,
-    WS_EX_TOPMOST, WS_POPUP,
-};
+use kf_win::winhost::{self, WindowOpts};
+use windows::Win32::Foundation::HWND;
+use winsafe::{self as w, co};
 
 const CLASS_NAME: &str = "KeyFlux_PluginPanel";
 const WIN_W: i32 = 620;
@@ -72,7 +56,11 @@ struct PanelState {
     scroll: i32,
     max_scroll: i32,
     /// 当前绘制出来的可点击区域（client 坐标，已含滚动偏移）。
-    hits: Vec<(RECT, PanelEvent)>,
+    hits: Vec<(w::RECT, PanelEvent)>,
+    /// 拖动状态：按下时的鼠标屏幕坐标 + 当时的窗口左上角。
+    dragging: Option<((i32, i32), (i32, i32))>,
+    /// 鼠标捕获守卫：拖动期间持有，Drop 时自动 `ReleaseCapture`。
+    capture: Option<w::guard::ReleaseCaptureGuard>,
 }
 
 /// 面板交互事件；主循环 drain 后转发给插件。
@@ -112,85 +100,55 @@ pub fn take_events() -> Vec<PanelEvent> {
     }
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 /// 创建字体。
 ///
 /// 🔴 用 `CLEARTYPE_QUALITY` 而不是 `PROOF_QUALITY`：分层窗口上 ClearType
 /// 的彩色亚像素边会与背景混不干净（翻译窗口踩过，6 倍放大可见橙/蓝条纹）。
 /// 这里同样用分层窗口，所以必须灰度抗锯齿。
-fn make_font(size: i32, weight: i32) -> HFONT {
-    let face = wide("Microsoft YaHei UI");
-    CreateFontW(
-        -size,
-        0,
-        0,
-        0,
-        weight,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS,
-        CLIP_DEFAULT_PRECIS,
-        CLEARTYPE_QUALITY,
-        u32::from(DEFAULT_PITCH.0) | u32::from(FF_DONTCARE.0),
-        PCWSTR(face.as_ptr()),
-    )
+fn make_font(size: i32, weight: i32) -> Option<w::guard::DeleteObjectGuard<w::HFONT>> {
+    kf_win::paint::make_font("Microsoft YaHei UI", size, weight, co::QUALITY::CLEARTYPE).ok()
 }
 
 /// 画文字（自动换行）。
-fn text_block(
-    hdc: HDC,
-    s: &str,
-    rc: &mut RECT,
-    color: u32,
-    flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
-) {
-    SetBkMode(hdc, TRANSPARENT);
-    SetTextColor(hdc, COLORREF(color));
-    let mut w: Vec<u16> = s.encode_utf16().collect();
-    DrawTextW(hdc, &mut w, rc, flags);
+fn text_block(hdc: &w::HDC, s: &str, rc: &mut w::RECT, color: u32, flags: co::DT) {
+    let _ = hdc.SetBkMode(co::BKMODE::TRANSPARENT);
+    let _ = hdc.SetTextColor(kf_win::paint::colorref(color));
+    let _ = hdc.DrawText(s, rc, flags);
 }
 
 /// 按节点树绘制正文，并记录可点击区域。
-fn paint_nodes(hdc: HDC, st: &mut PanelState, left: i32, right: i32, top: i32, bottom: i32) {
+fn paint_nodes(hdc: &w::HDC, st: &mut PanelState, left: i32, right: i32, top: i32, bottom: i32) {
     st.hits.clear();
     let view_h = bottom - top;
     let mut y = top - st.scroll;
     let width = (right - left).max(1);
-    let body_font = make_font(14, 400);
-    let old_font = SelectObject(hdc, body_font.into());
+    let Some(body_font) = make_font(14, 400) else {
+        return;
+    };
+    let Ok(_old_font) = hdc.SelectObject(&*body_font) else {
+        return;
+    };
     let measure = |text: &str| -> i32 {
-        let mut rc = RECT {
-            left: 0,
-            top: 0,
-            right: width,
-            bottom: 20000,
-        };
-        let mut w: Vec<u16> = text.encode_utf16().collect();
-        DrawTextW(
-            hdc,
-            &mut w,
-            &mut rc,
-            DT_WORDBREAK | DT_NOPREFIX | windows::Win32::Graphics::Gdi::DT_CALCRECT,
-        );
-        (rc.bottom - rc.top).max(0)
+        kf_win::paint::measure_text_height(hdc, text, width, co::DT::WORDBREAK | co::DT::NOPREFIX)
     };
     for node in &st.panel.nodes {
         match node {
             PanelNode::Text { text } | PanelNode::Markdown { text } => {
                 let h = measure(text);
                 if h > 0 {
-                    let mut rc = RECT {
+                    let mut rc = w::RECT {
                         left,
                         top: y,
                         right,
                         bottom: y + h,
                     };
-                    text_block(hdc, text, &mut rc, TEXT, DT_WORDBREAK | DT_NOPREFIX);
+                    text_block(
+                        hdc,
+                        text,
+                        &mut rc,
+                        TEXT,
+                        co::DT::WORDBREAK | co::DT::NOPREFIX,
+                    );
                     y += h + 8;
                 }
             }
@@ -201,16 +159,18 @@ fn paint_nodes(hdc: HDC, st: &mut PanelState, left: i32, right: i32, top: i32, b
             PanelNode::Buttons { items } => {
                 let mut x = left;
                 for button in items {
-                    let rc = RECT {
+                    let rc = w::RECT {
                         left: x,
                         top: y,
                         right: x + 110,
                         bottom: y + 30,
                     };
-                    let brush = CreateSolidBrush(COLORREF(0x00F0_F0F0));
-                    let _ = FillRect(hdc, &rc, brush);
-                    let _ = DeleteObject(brush.into());
-                    let mut label = RECT {
+                    if let Ok(brush) =
+                        w::HBRUSH::CreateSolidBrush(kf_win::paint::colorref(0x00F0_F0F0))
+                    {
+                        let _ = hdc.FillRect(rc, &brush);
+                    }
+                    let mut label = w::RECT {
                         left: rc.left + 8,
                         top: rc.top + 6,
                         right: rc.right - 8,
@@ -221,7 +181,7 @@ fn paint_nodes(hdc: HDC, st: &mut PanelState, left: i32, right: i32, top: i32, b
                         &button.label,
                         &mut label,
                         TEXT,
-                        DT_SINGLELINE | DT_NOPREFIX,
+                        co::DT::SINGLELINE | co::DT::NOPREFIX,
                     );
                     st.hits.push((
                         rc,
@@ -237,18 +197,20 @@ fn paint_nodes(hdc: HDC, st: &mut PanelState, left: i32, right: i32, top: i32, b
             }
             PanelNode::List { items } => {
                 for (index, item) in items.iter().enumerate() {
-                    let rc = RECT {
+                    let rc = w::RECT {
                         left,
                         top: y,
                         right,
                         bottom: y + 28,
                     };
                     if index % 2 == 0 {
-                        let brush = CreateSolidBrush(COLORREF(0x00FA_FAFA));
-                        let _ = FillRect(hdc, &rc, brush);
-                        let _ = DeleteObject(brush.into());
+                        if let Ok(brush) =
+                            w::HBRUSH::CreateSolidBrush(kf_win::paint::colorref(0x00FA_FAFA))
+                        {
+                            let _ = hdc.FillRect(rc, &brush);
+                        }
                     }
-                    let mut text_rc = RECT {
+                    let mut text_rc = w::RECT {
                         left: left + 8,
                         top: y + 5,
                         right: right - 8,
@@ -259,7 +221,7 @@ fn paint_nodes(hdc: HDC, st: &mut PanelState, left: i32, right: i32, top: i32, b
                         item,
                         &mut text_rc,
                         TEXT,
-                        DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        co::DT::SINGLELINE | co::DT::END_ELLIPSIS | co::DT::NOPREFIX,
                     );
                     st.hits.push((
                         rc,
@@ -277,221 +239,292 @@ fn paint_nodes(hdc: HDC, st: &mut PanelState, left: i32, right: i32, top: i32, b
     }
     let total = y - top + st.scroll;
     st.max_scroll = (total - view_h).max(0);
-    let _ = SelectObject(hdc, old_font);
-    let _ = DeleteObject(body_font.into());
 }
 
-fn paint(hwnd: HWND, st: &mut PanelState) {
-    let mut ps = PAINTSTRUCT::default();
-    let hdc = BeginPaint(hwnd, &mut ps);
-    let mut rc = RECT::default();
-    let _ = GetClientRect(hwnd, &mut rc);
-    if rc.right <= 0 || rc.bottom <= 0 {
-        let _ = EndPaint(hwnd, &ps);
+/// 把一帧面板内容画到给定 DC（客户区坐标 `rc`）。
+fn render(hdc: &w::HDC, st: &mut PanelState, rc: w::RECT) {
+    let Ok(mem) = hdc.CreateCompatibleDC() else {
         return;
-    }
-    let mem = CreateCompatibleDC(Some(hdc));
-    let bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
-    let old = SelectObject(mem, bmp.into());
+    };
+    let Ok(bmp) = hdc.CreateCompatibleBitmap(rc.right, rc.bottom) else {
+        return;
+    };
+    let Ok(_old_bmp) = mem.SelectObject(&*bmp) else {
+        return;
+    };
 
     // 卡片底：**整窗**填满 CARD 色。
     //
     // 🔴 这里以前是 FillRgn(CreateRoundRectRgn(...,16,16)) —— 只填一个 16px 圆角区域，
     //    区域外留空。而窗口类没设 hbrBackground（NULL），BitBlt 又会把整个 mem
     //    贴到窗口上，于是**区域外那圈贴的是未初始化的黑色**。
-    //
     //    以前靠 SetWindowRgn(16px) 把那圈裁掉了，所以看不出来；
     //    改用 DWM 圆角（约 8px）后，8~16px 这圈就暴露成黑边/脏边。
-    //
-    //    现在整窗填满，外缘交给 DWM 的圆角裁 —— 两个圆角半径不需要一致，
-    //    因为内容层是实心的，DWM 只负责把最外面 8px 裁圆。
-    let bg_brush = CreateSolidBrush(COLORREF(CARD));
-    let _ = FillRect(mem, &rc, bg_brush);
-    let _ = DeleteObject(bg_brush.into());
+    //    现在整窗填满，外缘交给 DWM 的圆角裁。
+    fill_rect(&mem, 0, 0, rc.right, rc.bottom, CARD);
 
     // 标题
-    let mut title_rc = RECT {
-        left: PAD,
-        top: PAD,
-        right: rc.right - PAD,
-        bottom: PAD + 26,
-    };
-    let title_font = make_font(17, 700);
-    let old_font = SelectObject(mem, title_font.into());
-    text_block(
-        mem,
-        &st.panel.title,
-        &mut title_rc,
-        TEXT,
-        DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
-    );
-    let _ = SelectObject(mem, old_font);
-    let _ = DeleteObject(title_font.into());
+    {
+        let mut title_rc = w::RECT {
+            left: PAD,
+            top: PAD,
+            right: rc.right - PAD,
+            bottom: PAD + 26,
+        };
+        if let Some(title_font) = make_font(17, 700) {
+            let _old_font = mem.SelectObject(&*title_font);
+            text_block(
+                &mem,
+                &st.panel.title,
+                &mut title_rc,
+                TEXT,
+                co::DT::SINGLELINE | co::DT::END_ELLIPSIS | co::DT::NOPREFIX,
+            );
+        }
+    }
 
     // 分隔线
-    fill_rect(mem, PAD, PAD + 30, rc.right - PAD, PAD + 31, BORDER);
+    fill_rect(&mem, PAD, PAD + 30, rc.right - PAD, PAD + 31, BORDER);
 
     // 正文（滚动）
     let body_top = PAD + 38;
     // 裁剪到正文视口，防止滚动时画到标题上
     // 🔴 底部留 22px 给提示行：不留的话正文会盖住它（实测：提示只露出半行）。
     let body_bottom = rc.bottom - PAD - 22;
-    let clip = CreateRectRgn(PAD, body_top, rc.right - PAD, body_bottom);
-    let _ = SelectClipRgn(mem, Some(clip));
+    let saved = mem.SaveDC().ok();
+    let clip = w::HRGN::CreateRectRgn(w::RECT {
+        left: PAD,
+        top: body_top,
+        right: rc.right - PAD,
+        bottom: body_bottom,
+    })
+    .ok();
+    if let Some(clip) = clip.as_ref() {
+        let _ = mem.SelectClipRgn(clip);
+    }
 
-    paint_nodes(mem, st, PAD, rc.right - PAD, body_top, body_bottom);
+    paint_nodes(&mem, st, PAD, rc.right - PAD, body_top, body_bottom);
 
-    // 🔴 必须先把 clip 从 DC 里摘掉，再删 GDI 对象。
-    let _ = SelectClipRgn(mem, None);
-    let _ = DeleteObject(clip.into());
+    // 🔴 必须先把 clip 从 DC 里摘掉（RestoreDC），再删 GDI 对象。
+    if let Some(saved) = saved {
+        let _ = mem.RestoreDC(saved);
+    }
+    drop(clip);
 
     if st.scroll > st.max_scroll {
         st.scroll = st.max_scroll;
     }
 
     // 底部提示
-    let mut hint_rc = RECT {
+    let mut hint_rc = w::RECT {
         left: PAD,
         top: rc.bottom - PAD - 4,
         right: rc.right - PAD,
         bottom: rc.bottom - PAD + 16,
     };
     text_block(
-        mem,
+        &mem,
         "按 Esc 关闭",
         &mut hint_rc,
         MUTED,
-        DT_SINGLELINE | DT_NOPREFIX,
+        co::DT::SINGLELINE | co::DT::NOPREFIX,
     );
 
-    let _ = BitBlt(hdc, 0, 0, rc.right, rc.bottom, Some(mem), 0, 0, SRCCOPY);
-    let _ = SelectObject(mem, old);
-    let _ = DeleteObject(bmp.into());
-    let _ = DeleteDC(mem);
-    let _ = EndPaint(hwnd, &ps);
+    let _ = hdc.BitBlt(
+        w::POINT { x: 0, y: 0 },
+        w::SIZE {
+            cx: rc.right,
+            cy: rc.bottom,
+        },
+        &mem,
+        w::POINT { x: 0, y: 0 },
+        co::ROP::SRCCOPY,
+    );
 }
 
-extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+fn paint(hwnd: &w::HWND, st: &mut PanelState) {
+    let Ok(hdc) = hwnd.BeginPaint() else {
+        return;
+    };
+    let rc = hwnd.GetClientRect().unwrap_or_default();
+    if rc.right <= 0 || rc.bottom <= 0 {
+        return;
+    }
+    render(&hdc, st, rc);
+}
+
+/// `winhost` 窗口消息处理：`Some(result)` 拦截，`None` 交默认窗口过程。
+fn wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: usize,
+    lparam: isize,
+    ws_cell: &Rc<RefCell<Option<Rc<w::HWND>>>>,
+) -> Option<isize> {
+    let current_ws = || -> Option<Rc<w::HWND>> { ws_cell.borrow().clone() };
     match msg {
-        WM_PAINT => {
-            if kf_win::state::with(hwnd, |st: &mut PanelState| paint(hwnd, st)).is_none() {
-                // 状态缺失或重入借用失败：交默认过程完成更新区校验，避免 WM_PAINT 死循环。
-                return DefWindowProcW(hwnd, msg, wparam, lparam);
-            }
-            LRESULT(0)
+        m if m == co::WM::PAINT.raw() => {
+            let ws = current_ws()?;
+            // 状态缺失或重入借用失败：交默认过程完成更新区校验，避免 WM_PAINT 死循环。
+            kf_win::state::with(hwnd, |st: &mut PanelState| paint(&ws, st))?;
+            Some(0)
         }
-        WM_MOUSEWHEEL => {
-            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+        m if m == co::WM::MOUSEWHEEL.raw() => {
+            let delta = ((wparam >> 16) & 0xFFFF) as i16 as i32;
+            let ws = current_ws();
             // 🔴 max_scroll 只在 paint 里算出来。若窗口刚建好还没画过，
             //    它是 0 ⇒ clamp(0,0) 把滚动整个吃掉，用户第一次滚轮**毫无反应**。
-            //    UpdateWindow 会同步触发 WM_PAINT，所以必须在释放状态借用之后再调，
-            //    否则会重入 RefCell 借用。
+            //    以前用 UpdateWindow 同步触发 WM_PAINT，但 winhost 的窗口过程
+            //    做了防重入借用，同步重入拿不到我们的回调；这里直接用 GetDC
+            //    画一帧把 max_scroll 算出来（不经过重入窗口过程）。
             let need_force_paint =
                 kf_win::state::with(hwnd, |st: &mut PanelState| st.max_scroll == 0)
                     .unwrap_or(false);
             if need_force_paint {
-                let _ = InvalidateRect(Some(hwnd), None, false);
-                let _ = UpdateWindow(hwnd);
+                if let Some(ws) = ws.as_ref() {
+                    let _ = ws.InvalidateRect(None, false);
+                    kf_win::state::with(hwnd, |st: &mut PanelState| {
+                        if let Ok(hdc) = ws.GetDC() {
+                            if let Ok(rc) = ws.GetClientRect() {
+                                if rc.right > 0 && rc.bottom > 0 {
+                                    render(&hdc, st, rc);
+                                }
+                            }
+                        }
+                    });
+                }
             }
             kf_win::state::with(hwnd, |st: &mut PanelState| {
                 st.scroll = (st.scroll - (delta / 120) * 48).clamp(0, st.max_scroll);
-                let _ = InvalidateRect(Some(hwnd), None, false);
             });
-            LRESULT(0)
-        }
-        WM_KEYDOWN => {
-            if wparam.0 == 0x1B {
-                let _ = DestroyWindow(hwnd);
+            if let Some(ws) = ws.as_ref() {
+                let _ = ws.InvalidateRect(None, false);
             }
-            LRESULT(0)
+            Some(0)
+        }
+        m if m == co::WM::KEYDOWN.raw() => {
+            if wparam == 0x1B {
+                if let Some(ws) = current_ws() {
+                    let _ = ws.DestroyWindow();
+                } else {
+                    let _ = winhost::destroy_window(hwnd);
+                }
+            }
+            Some(0)
         }
         // 无编辑控件的自绘窗口：吞掉字符消息，否则 DefWindowProc 会发出系统「叮」声。
-        m if m == WM_CHAR || m == WM_SYSCHAR || m == WM_IME_CHAR => LRESULT(0),
-        WM_NCHITTEST => {
+        m if m == co::WM::CHAR.raw()
+            || m == co::WM::SYSCHAR.raw()
+            || m == co::WM::IME_CHAR.raw() =>
+        {
+            Some(0)
+        }
+        m if m == co::WM::NCHITTEST.raw() => {
             // 有按钮/列表：客户区必须返回 HTCLIENT，否则收不到点击。
             let _ = lparam;
-            LRESULT(HTCLIENT as isize)
+            Some(co::HT::CLIENT.raw() as isize)
         }
-        WM_LBUTTONDOWN => {
+        m if m == co::WM::LBUTTONDOWN.raw() => {
             // 标题栏 44px 内拖动窗口；正文区域留给按钮/列表点击。
-            let mut point = POINT::default();
-            let _ = GetCursorPos(&mut point);
-            let mut window_rect = RECT::default();
-            let _ = GetWindowRect(hwnd, &mut window_rect);
-            if point.y - window_rect.top < 44 {
-                let _ = SendMessageW(
-                    hwnd,
-                    WM_NCLBUTTONDOWN,
-                    Some(WPARAM(HTCAPTION as usize)),
-                    Some(LPARAM(0)),
-                );
+            //
+            // 原实现发 WM_NCLBUTTONDOWN(HTCAPTION) 进入系统移动循环；winsafe 0.0.29
+            // 的 `SendMessage` 是 unsafe，这里改成自管理的捕获 + SetWindowPos 拖动。
+            if let Some(ws) = current_ws() {
+                if let (Ok(point), Ok(window_rect)) = (w::GetCursorPos(), ws.GetWindowRect()) {
+                    if point.y - window_rect.top < 44 {
+                        let capture = ws.SetCapture();
+                        kf_win::state::with(hwnd, move |st: &mut PanelState| {
+                            st.dragging =
+                                Some(((point.x, point.y), (window_rect.left, window_rect.top)));
+                            st.capture = Some(capture);
+                        });
+                    }
+                }
             }
-            LRESULT(0)
+            Some(0)
         }
-        WM_LBUTTONUP => {
-            let mut point = POINT::default();
-            let _ = GetCursorPos(&mut point);
-            let mut window_rect = RECT::default();
-            let _ = GetWindowRect(hwnd, &mut window_rect);
-            point.x -= window_rect.left;
-            point.y -= window_rect.top;
-            if let Some(event) = kf_win::state::with(hwnd, |st: &mut PanelState| {
-                st.hits
-                    .iter()
-                    .find(|(rect, _)| {
-                        point.x >= rect.left
-                            && point.x < rect.right
-                            && point.y >= rect.top
-                            && point.y < rect.bottom
-                    })
-                    .map(|(_, event)| event.clone())
+        m if m == co::WM::MOUSEMOVE.raw() => {
+            let dragging = kf_win::state::with(hwnd, |st: &mut PanelState| st.dragging).flatten();
+            if let Some(((sx, sy), (wx, wy))) = dragging {
+                if let Some(ws) = current_ws() {
+                    if let Ok(p) = w::GetCursorPos() {
+                        let nx = wx + (p.x - sx);
+                        let ny = wy + (p.y - sy);
+                        let _ = ws.SetWindowPos(
+                            w::HwndPlace::None,
+                            w::POINT { x: nx, y: ny },
+                            w::SIZE::default(),
+                            co::SWP::NOSIZE | co::SWP::NOZORDER | co::SWP::NOACTIVATE,
+                        );
+                    }
+                }
+            }
+            Some(0)
+        }
+        m if m == co::WM::LBUTTONUP.raw() => {
+            let had_drag = kf_win::state::with(hwnd, |st: &mut PanelState| {
+                let was = st.dragging.take().is_some();
+                let _ = st.capture.take();
+                was
             })
-            .flatten()
-            {
+            .unwrap_or(false);
+            if had_drag {
+                // 拖过标题栏后松手不算点击。
+                return Some(0);
+            }
+            let Some(ws) = current_ws() else {
+                return Some(0);
+            };
+            let hit =
+                if let (Ok(mut point), Ok(window_rect)) = (w::GetCursorPos(), ws.GetWindowRect()) {
+                    point.x -= window_rect.left;
+                    point.y -= window_rect.top;
+                    kf_win::state::with(hwnd, |st: &mut PanelState| {
+                        st.hits
+                            .iter()
+                            .find(|(rect, _)| {
+                                point.x >= rect.left
+                                    && point.x < rect.right
+                                    && point.y >= rect.top
+                                    && point.y < rect.bottom
+                            })
+                            .map(|(_, event)| event.clone())
+                    })
+                    .flatten()
+                } else {
+                    None
+                };
+            if let Some(event) = hit {
                 push_event(event);
             }
-            LRESULT(0)
+            Some(0)
         }
-        WM_DESTROY => {
+        m if m == co::WM::DESTROY.raw() => {
             // 窗口销毁时显式移除状态。
             let _ = kf_win::state::remove::<PanelState>(hwnd);
-            PostQuitMessage(0);
-            LRESULT(0)
+            let _ = ws_cell.borrow_mut().take();
+            winhost::quit_message();
+            Some(0)
         }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        _ => None,
     }
-}
-
-fn register_class() {
-    use std::sync::OnceLock;
-    static REG: OnceLock<()> = OnceLock::new();
-    REG.get_or_init(|| {
-        let name = wide(CLASS_NAME);
-        let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW | CS_DROPSHADOW,
-            lpfnWndProc: Some(wndproc),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: PCWSTR(name.as_ptr()),
-            ..Default::default()
-        };
-        let _ = RegisterClassW(&wc);
-    });
 }
 
 /// 显示一个插件面板（独立线程，立即返回）。
 pub fn show(panel: Panel) {
     std::thread::spawn(move || {
-        register_class();
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
+        let class_style = (co::CS::HREDRAW | co::CS::VREDRAW | co::CS::DROPSHADOW).raw();
+        let _ = winhost::register_class(CLASS_NAME, class_style);
+
+        let pt = w::GetCursorPos().unwrap_or_default();
         // 放在鼠标附近并夹紧到显示器工作区
-        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let _ = GetMonitorInfoW(mon, &mut mi);
-        let work = mi.rcWork;
+        let mon = w::HMONITOR::MonitorFromPoint(pt, co::MONITOR::DEFAULTTONEAREST);
+        let work = mon.GetMonitorInfo().map(|mi| mi.rcWork).unwrap_or(w::RECT {
+            left: 0,
+            top: 0,
+            right: 1920,
+            bottom: 1080,
+        });
         let mut x = pt.x + 20;
         let mut y = pt.y + 20;
         if x + WIN_W > work.right {
@@ -507,44 +540,50 @@ pub fn show(panel: Panel) {
             y = work.top + 8;
         }
 
-        let cls = wide(CLASS_NAME);
-        let title = wide("KeyFlux");
-        // 先以隐藏状态建窗，绑定状态后再显示，确保首次 WM_PAINT 能取到状态。
-        let hwnd = CreateWindowExW(
-            WS_EX_TOPMOST,
-            PCWSTR(cls.as_ptr()),
-            PCWSTR(title.as_ptr()),
-            WS_POPUP,
+        let ws_cell: Rc<RefCell<Option<Rc<w::HWND>>>> = Rc::new(RefCell::new(None));
+        let handler_cell = Rc::clone(&ws_cell);
+        let opts = WindowOpts {
+            class_name: CLASS_NAME,
+            title: "KeyFlux",
+            visible: false,
+            style: co::WS::POPUP.raw(),
+            ex_style: co::WS_EX::TOPMOST.raw(),
             x,
             y,
-            WIN_W,
-            WIN_H,
-            None,
-            None,
-            None,
-            None,
-        );
-        let Ok(hwnd) = hwnd else {
-            kf_log::try_log_owned(
-                kf_log::Level::Warn,
-                module_path!(),
-                format!("    · [panel] CreateWindowExW 失败: {hwnd:?}"),
-            );
-            return;
+            width: WIN_W,
+            height: WIN_H,
         };
-        if hwnd.0.is_null() {
-            kf_log::try_log_owned(
-                kf_log::Level::Warn,
-                module_path!(),
-                "    · [panel] CreateWindowExW 返回空句柄".to_string(),
-            );
-            return;
-        }
+        let hwnd =
+            match winhost::create_window(opts, move |h: HWND, msg: u32, wp: usize, lp: isize| {
+                wndproc(h, msg, wp, lp, &handler_cell)
+            }) {
+                Ok(h) => h,
+                Err(e) => {
+                    kf_log::try_log_owned(
+                        kf_log::Level::Warn,
+                        module_path!(),
+                        format!("    · [panel] 创建窗口失败: {e}"),
+                    );
+                    return;
+                }
+            };
         kf_log::try_log_owned(
             kf_log::Level::Info,
             module_path!(),
             format!("    · [panel] 窗口已创建 hwnd={:?}", hwnd.0),
         );
+        let Some(ws) = winhost::to_winsafe(hwnd) else {
+            kf_log::try_log_owned(
+                kf_log::Level::Warn,
+                module_path!(),
+                "    · [panel] 无法取得 winsafe 窗口句柄".to_string(),
+            );
+            let _ = winhost::destroy_window(hwnd);
+            return;
+        };
+        let ws = Rc::new(ws);
+        *ws_cell.borrow_mut() = Some(Rc::clone(&ws));
+
         kf_win::state::set(
             hwnd,
             PanelState {
@@ -552,20 +591,16 @@ pub fn show(panel: Panel) {
                 scroll: 0,
                 max_scroll: 0,
                 hits: Vec::new(),
+                dragging: None,
+                capture: None,
             },
         );
-        // 圆角交给 DWM（见 dwmround.rs 的说明：区域裁剪与分层窗口
-        // 都在微软「永远不给圆角」的名单里）。
-        crate::dwmround::apply_round_corners(hwnd);
-        let _ = ShowWindow(hwnd, SW_SHOW);
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE,
+        ws.ShowWindow(co::SW::SHOW);
+        let _ = ws.SetWindowPos(
+            w::HwndPlace::Place(co::HWND_PLACE::TOPMOST),
+            w::POINT::default(),
+            w::SIZE::default(),
+            co::SWP::NOMOVE | co::SWP::NOSIZE,
         );
 
         kf_log::try_log_owned(
@@ -573,20 +608,12 @@ pub fn show(panel: Panel) {
             module_path!(),
             "    · [panel] 进入消息循环".to_string(),
         );
-        let mut msg = MSG::default();
-        loop {
-            let r = GetMessageW(&mut msg, None, 0, 0);
-            if r.0 <= 0 {
-                kf_log::try_log_owned(
-                    kf_log::Level::Info,
-                    module_path!(),
-                    format!("    · [panel] 消息循环退出 ret={}", r.0),
-                );
-                break;
-            }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
+        let result = winhost::run_loop(|| false);
+        kf_log::try_log_owned(
+            kf_log::Level::Info,
+            module_path!(),
+            format!("    · [panel] 消息循环退出 ret={result:?}"),
+        );
     });
 }
 

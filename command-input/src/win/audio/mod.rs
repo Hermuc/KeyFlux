@@ -1,15 +1,15 @@
-//! winmm 音效后端。
+//! cpal（WASAPI）音效后端。
 //!
 //! # 分层
 //!
 //! ```text
-//! mod.rs      — SoundKey 映射、WAV 解析、组装 WaveOutSound
-//! device.rs   — waveOut 设备：打开一次、多缓冲、写入
+//! mod.rs      — SoundKey 映射、WAV 解析、组装 WinmmSound
+//! device.rs   — cpal 设备：预打开输出流、内部混音、4 缓冲/音效
 //! policy.rs   — 策略：哪个音效独占、哪个可重叠
 //! ```
 //!
 //! 为什么这样分见 `policy.rs` 与 `device.rs` 的模块文档 —— 简言之：
-//! **设备约束来自 Win32，策略语义来自产品，两者混在一起就是前六轮返工的形态。**
+//! **设备约束来自音频 API，策略语义来自产品，两者混在一起就是前六轮返工的形态。**
 //!
 //! # 对外只有一个入口
 //!
@@ -24,7 +24,7 @@ use std::path::Path;
 use crate::sound::{SoundBackend, SoundKey};
 use crate::win::resources;
 
-use device::WaveOutDevice;
+use device::AudioDevice;
 
 /// 音效诊断日志（**仅失败时写**，正常路径零开销）。
 ///
@@ -35,8 +35,8 @@ use device::WaveOutDevice;
 /// |---|---|
 /// | `missing: <path>` | 音效文件不在 exe 目录的 `sound\` 下（部署漏了） |
 /// | `bad wav: <path>` | 文件在但不是可用的 WAV |
-/// | `waveOutOpen failed` | 设备打不开（被独占/驱动问题） |
-/// | `prepare/write failed` | 缓冲准备或写入失败 |
+/// | `stream open failed` | 输出流打不开（被独占/驱动问题） |
+/// | `stream play failed` / `stream error` | 输出流启动或运行失败 |
 /// | **日志为空** | `play()` 根本没被调用 —— 查协议/触发链路 |
 fn log_fail(msg: &str) {
     use std::io::Write;
@@ -92,17 +92,17 @@ fn parse_wav(bytes: &[u8]) -> Option<(&[u8], u32, u16, u16)> {
     None
 }
 
-/// `waveOut` 音效后端。
+/// 音效后端（保留历史名 `WinmmSound` 以兼容调用方）。
 ///
-/// 构造期打开设备并准备全部缓冲；播放只是往空闲缓冲写一次。
+/// 构造期打开 cpal 输出流并预加载全部音效；播放只是在混音器里占用一条空闲声道。
 pub struct WinmmSound {
-    device: WaveOutDevice,
+    device: AudioDevice,
 }
 
 impl WinmmSound {
     pub fn new(exe_dir: &Path) -> Self {
         Self {
-            device: WaveOutDevice::open(exe_dir),
+            device: AudioDevice::open(exe_dir),
         }
     }
 }

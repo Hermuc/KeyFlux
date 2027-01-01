@@ -37,7 +37,7 @@
 //! | `context/SelectionContext.ahk` | [`selection_platform`] + [`execctx`] |
 //! | `rules/SelectedAction/Matching.ahk` | [`textmatch`] |
 //! | `actions/builtins/type1~9` | [`actionplan`] |
-//! | `Monitor.ahk` | [`brightness`] + [`audiosession`] |
+//! | `Monitor.ahk` | [`brightness`] |
 //! | `plugins/APIBridge.ahk` | [`apibridge`] |
 //! | `plugins/PluginManager.ahk` | [`pluginmgr`] |
 //! | `plugins/ConfigProvider.ahk` | [`pluginconfig`] |
@@ -64,7 +64,6 @@ pub mod abbrsuggest;
 pub mod action;
 pub mod actionplan;
 pub mod apibridge;
-pub mod audiosession;
 pub mod binding;
 pub mod brightness;
 pub mod builtincode;

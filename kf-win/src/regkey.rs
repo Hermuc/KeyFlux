@@ -1,9 +1,9 @@
 //! 注册表字符串读写（REG_SZ）与键删除，原为 AHK `RegRead` / `RegWrite` 的 Rust 实现。
 //!
-//! # 为什么自己写而不是引 winreg crate
+//! # 实现
 //!
-//! 只需要读/写/删三个操作，`windows` crate 已经带了 `Win32_System_Registry`。
-//! 多引一个 crate 只为了几个函数不值得。
+//! 经 winsafe `advapi` 的安全 `HKEY` 封装访问注册表，本模块保持 AHK `RegRead` /
+//! `RegWrite` 的语义，调用方只拿到 `Result` 字符串。
 //!
 //! # 🔴 `RegWrite` 会自动建键，`RegSetValueEx` 不会
 //!
@@ -12,18 +12,7 @@
 //! 少写第一步，`Applets\Regedit` 这种「从未打开过注册表编辑器就不存在」的键
 //! 会让首次使用**必定失败**。
 
-use crate::api::{
-    RegCloseKey, RegCreateKeyExW, RegDeleteKeyW, RegDeleteTreeW, RegOpenKeyExW, RegQueryValueExW,
-    RegSetValueExW,
-};
-use crate::wide;
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
-use windows::Win32::System::Registry::{
-    HKEY, HKEY_CLASSES_ROOT, HKEY_CURRENT_CONFIG, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE,
-    HKEY_USERS, KEY_READ, KEY_WRITE, REG_CREATE_KEY_DISPOSITION, REG_OPTION_NON_VOLATILE, REG_SZ,
-    REG_VALUE_TYPE,
-};
+use winsafe::{self as w, co, RegistryValue};
 
 /// 把 `HKEY_CURRENT_USER\Software\X` 拆成 (根键句柄, 子路径)。
 ///
@@ -40,18 +29,18 @@ use windows::Win32::System::Registry::{
 /// | `HKEY_CURRENT_CONFIG` | `HKCC` |
 ///
 /// 无法识别的根键返回 `None`。
-fn split_root(path: &str) -> Option<(HKEY, String)> {
-    const ROOTS: [(&str, HKEY); 10] = [
-        ("HKEY_CLASSES_ROOT", HKEY_CLASSES_ROOT),
-        ("HKEY_CURRENT_USER", HKEY_CURRENT_USER),
-        ("HKEY_LOCAL_MACHINE", HKEY_LOCAL_MACHINE),
-        ("HKEY_USERS", HKEY_USERS),
-        ("HKEY_CURRENT_CONFIG", HKEY_CURRENT_CONFIG),
-        ("HKCR", HKEY_CLASSES_ROOT),
-        ("HKCU", HKEY_CURRENT_USER),
-        ("HKLM", HKEY_LOCAL_MACHINE),
-        ("HKU", HKEY_USERS),
-        ("HKCC", HKEY_CURRENT_CONFIG),
+fn split_root(path: &str) -> Option<(w::HKEY, String)> {
+    const ROOTS: [(&str, w::HKEY); 10] = [
+        ("HKEY_CLASSES_ROOT", w::HKEY::CLASSES_ROOT),
+        ("HKEY_CURRENT_USER", w::HKEY::CURRENT_USER),
+        ("HKEY_LOCAL_MACHINE", w::HKEY::LOCAL_MACHINE),
+        ("HKEY_USERS", w::HKEY::USERS),
+        ("HKEY_CURRENT_CONFIG", w::HKEY::CURRENT_CONFIG),
+        ("HKCR", w::HKEY::CLASSES_ROOT),
+        ("HKCU", w::HKEY::CURRENT_USER),
+        ("HKLM", w::HKEY::LOCAL_MACHINE),
+        ("HKU", w::HKEY::USERS),
+        ("HKCC", w::HKEY::CURRENT_CONFIG),
     ];
     // 长名必须先匹配：HKCR 是 HKEY_CLASSES_ROOT 的前缀，反过来会错。
     // 但这里两边都是完整比较，所以顺序只影响「HKCR\x」被 HKEY_ 匹配的可能 ——
@@ -105,50 +94,50 @@ pub fn read_string(key_path: &str, value_name: Option<&str>) -> Result<Option<St
         Some(v) => v,
         None => return Ok(None),
     };
-    let sub_w = wide(&sub);
-    let mut hkey = HKEY::default();
-    // 宽字符串在调用期间存活；hkey 由系统写入。
-    let rc = RegOpenKeyExW(root, PCWSTR(sub_w.as_ptr()), None, KEY_READ, &mut hkey);
-    if rc != ERROR_SUCCESS {
+    let sub_opt = if sub.is_empty() {
+        None
+    } else {
+        Some(sub.as_str())
+    };
+    let Ok(key) = root.RegOpenKeyEx(sub_opt, co::REG_OPTION::NON_VOLATILE, co::KEY::READ) else {
         return Ok(None);
-    }
-    let value_w = value_name.map(wide);
-    let name_ptr = value_w
-        .as_ref()
-        .map_or(PCWSTR::null(), |v| PCWSTR(v.as_ptr()));
-    // 先查大小，再分配缓冲区 —— 固定大小会在长值上截断。
-    let mut size: u32 = 0;
-    let mut ty = REG_VALUE_TYPE::default();
-    // 传 None 只查大小。
-    let rc = RegQueryValueExW(hkey, name_ptr, None, Some(&mut ty), None, Some(&mut size));
-    if rc != ERROR_SUCCESS || size == 0 {
-        let _ = RegCloseKey(hkey);
+    };
+    let name = value_name.filter(|n| !n.is_empty());
+    let Ok(value) = key.RegQueryValueEx(name) else {
         return Ok(None);
-    }
-    let mut buf = vec![0u8; size as usize];
-    let mut size2 = size;
-    // buf 有 size 字节；size2 传回实际写入量。
-    let rc = RegQueryValueExW(
-        hkey,
-        name_ptr,
-        None,
-        Some(&mut ty),
-        Some(buf.as_mut_ptr()),
-        Some(&mut size2),
-    );
-    let _ = RegCloseKey(hkey);
-    if rc != ERROR_SUCCESS {
+    };
+    Ok(match value {
+        RegistryValue::Sz(s) | RegistryValue::ExpandSz(s) => Some(s),
+        _ => None,
+    })
+}
+
+/// 读 REG_DWORD 值；键/值不存在或类型不符都返回 `Ok(None)`。
+pub fn read_u32(key_path: &str, value_name: &str) -> Result<Option<u32>, String> {
+    let (root, sub) = match split_root(key_path) {
+        Some(v) => v,
+        None => return Ok(None),
+    };
+    let sub_opt = if sub.is_empty() {
+        None
+    } else {
+        Some(sub.as_str())
+    };
+    let Ok(key) = root.RegOpenKeyEx(sub_opt, co::REG_OPTION::NON_VOLATILE, co::KEY::READ) else {
         return Ok(None);
-    }
-    // REG_SZ 是 UTF-16LE，末尾带 NUL。按 u16 解读再转 String。
-    let units: Vec<u16> = buf
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|c| u16::from_le_bytes(*c))
-        .take_while(|&u| u != 0)
-        .collect();
-    Ok(Some(String::from_utf16_lossy(&units)))
+    };
+    let name = if value_name.is_empty() {
+        None
+    } else {
+        Some(value_name)
+    };
+    let Ok(value) = key.RegQueryValueEx(name) else {
+        return Ok(None);
+    };
+    Ok(match value {
+        RegistryValue::Dword(n) => Some(n),
+        _ => None,
+    })
 }
 
 /// 写 REG_SZ 值，**键不存在则自动创建**。
@@ -164,37 +153,22 @@ pub fn write_string(key_path: &str, value_name: &str, value: &str) -> Result<(),
         Some(v) => v,
         None => return Err(format!("无法识别的注册表根键: {key_path}")),
     };
-    let sub_w = wide(&sub);
-    let mut hkey = HKEY::default();
-    let mut disposition = REG_CREATE_KEY_DISPOSITION::default();
-    // 宽字符串存活；hkey 由系统写入。
-    let rc = RegCreateKeyExW(
-        root,
-        PCWSTR(sub_w.as_ptr()),
-        None,
-        PCWSTR::null(),
-        REG_OPTION_NON_VOLATILE,
-        KEY_WRITE,
-        None,
-        &mut hkey,
-        Some(&mut disposition),
-    );
-    if rc != ERROR_SUCCESS {
-        return Err(format!("创建/打开键失败: {key_path} (code {})", rc.0));
-    }
-    let name_w = wide(value_name);
-    let data_w = wide(value);
-    // REG_SZ 的字节数**包含**结尾 NUL。少算这一个字节，读回来会少一个字符。
-    let bytes: Vec<u8> = data_w.iter().flat_map(|u| u.to_le_bytes()).collect();
-    // bytes 长度与传入的 cbData 一致。
-    let rc = RegSetValueExW(hkey, PCWSTR(name_w.as_ptr()), None, REG_SZ, Some(&bytes));
-    let _ = RegCloseKey(hkey);
-    if rc != ERROR_SUCCESS {
-        return Err(format!(
-            "写入值失败: {key_path}\\{value_name} (code {})",
-            rc.0
-        ));
-    }
+    let (key, _) = root
+        .RegCreateKeyEx(
+            &sub,
+            None,
+            co::REG_OPTION::NON_VOLATILE,
+            co::KEY::WRITE,
+            None,
+        )
+        .map_err(|e| format!("创建/打开键失败: {key_path} (code {})", e.raw()))?;
+    let name = if value_name.is_empty() {
+        None
+    } else {
+        Some(value_name)
+    };
+    key.RegSetValueEx(name, RegistryValue::Sz(value.to_owned()))
+        .map_err(|e| format!("写入值失败: {key_path}\\{value_name} (code {})", e.raw()))?;
     Ok(())
 }
 
@@ -207,15 +181,21 @@ pub fn delete_key(key_path: &str) -> Result<(), String> {
         Some(v) => v,
         None => return Err(format!("无法识别的注册表根键: {key_path}")),
     };
-    let sub_w = wide(&sub);
+    let sub_opt = if sub.is_empty() {
+        None
+    } else {
+        Some(sub.as_str())
+    };
     // RegDeleteTreeW 递归删子键 + 值，键本身留下 —— 再单独删一次空键。
-    let rc = RegDeleteTreeW(root, PCWSTR(sub_w.as_ptr()));
-    if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
-        return Err(format!("删除子键/值失败: {key_path} (code {})", rc.0));
+    if let Err(e) = root.RegDeleteTree(sub_opt) {
+        if e.raw() != 2 {
+            return Err(format!("删除子键/值失败: {key_path} (code {})", e.raw()));
+        }
     }
-    let rc = RegDeleteKeyW(root, PCWSTR(sub_w.as_ptr()));
-    if rc != ERROR_SUCCESS && rc != ERROR_FILE_NOT_FOUND {
-        return Err(format!("删除键失败: {key_path} (code {})", rc.0));
+    if let Err(e) = root.RegDeleteKey(&sub) {
+        if e.raw() != 2 {
+            return Err(format!("删除键失败: {key_path} (code {})", e.raw()));
+        }
     }
     Ok(())
 }
@@ -314,14 +294,14 @@ mod tests {
     #[test]
     fn splits_long_root_names() {
         let (k, sub) = split_root(r"HKEY_CURRENT_USER\Software\X").unwrap();
-        assert_eq!(k, HKEY_CURRENT_USER);
+        assert_eq!(k, w::HKEY::CURRENT_USER);
         assert_eq!(sub, r"Software\X");
     }
 
     #[test]
     fn splits_short_root_names() {
         let (k, sub) = split_root(r"HKCU\Software\X").unwrap();
-        assert_eq!(k, HKEY_CURRENT_USER);
+        assert_eq!(k, w::HKEY::CURRENT_USER);
         assert_eq!(sub, r"Software\X");
     }
 
@@ -347,7 +327,7 @@ mod tests {
     #[test]
     fn root_alone_has_empty_subpath() {
         let (k, sub) = split_root("HKCU").unwrap();
-        assert_eq!(k, HKEY_CURRENT_USER);
+        assert_eq!(k, w::HKEY::CURRENT_USER);
         assert!(sub.is_empty());
     }
 

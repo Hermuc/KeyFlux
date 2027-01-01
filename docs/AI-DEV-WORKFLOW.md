@@ -3,7 +3,7 @@
 > 面向 AI 编码代理的 KeyFlux 开发指南。目标：用最短墙钟时间交付，同时一个门禁都不减。
 > 依据：2026-12-19 本机实测 + 仓库现有构建约定（`Makefile`、`tools/cargo-gates.ps1`、`AGENTS.md`）。
 > 适用范围：由 AI 主导的源码修改、修复、新功能、发布。只读调研与纯答疑不强制套用。
-> 最后核对：2026-12-31（unsafe 归零：Win32 FFI 原语层迁出主仓到独立仓库 `D:\Repos\kf-win-ffi`；本仓 12 个自有 crate 全部 `unsafe_code = "forbid"` 且 0 sites，`tools/unsafe-baseline.json` 全 0；**后续开发禁新增 unsafe，基线保持 0**；设计记录 `docs/design/2026-12-31-unsafe-zero.md`）。
+> 最后核对：2027-01-01（unsafe 归零并移除旧独立 FFI 层：全部平台调用经 winsafe / windows-window / win-win 与安全 crate；本仓 12 个自有 crate 全部 `unsafe_code = "forbid"` 且 0 sites，`tools/unsafe-baseline.json` 全 0；**后续开发禁新增 unsafe，基线保持 0**；设计记录 `docs/design/2027-01-01-winsafe-migration.md`）。
 >
 > **文档自优化约定（每次 KeyFlux 任务必做）**：见 §0.1。AI 在每次 KeyFlux 任务收尾时必须按实际改动核对并更新本文件，避免文档与仓库漂移。
 >
@@ -74,7 +74,6 @@ graph LR
   kf-log --> config-ui-reactor
   kf-log --> config-ui-gpui
   kf-log --> launcher
-  kf-win-ffi --> kf-win
   kf-win --> kf-core
   kf-win --> kf-engine
   kf-win --> command-input
@@ -92,7 +91,7 @@ graph LR
 
 > 2026-12-19 WinUI 退役后：`config-ui-reactor` 只保留共享控制器 / 服务 / 生成器 + `settings.exe` / `build-tools.exe` 两个 bin；设置面板 UI 是 `config-ui-gpui`（gpui-kit）；`windows-reactor`、`vendor/windows-reactor`、`winui` feature 与 `keyflux-settings` bin 均已删除。
 >
-> Win32 FFI 安全边界：薄 FFI 原语层在独立仓库 `D:\Repos\kf-win-ffi`（11 张 crate 私有 Win32 函数指针表、跨 crate 只导出安全函数与 RAII 类型 `DibSection`/`MemoryMapping`/`Dxva2`/`PhysicalMonitor`、`with_window_user_data`/`with_lparam_mut`、`get_proc_address_as`/`new_kill_on_close_job`/`resume_process_threads`、`dxva2` 动态加载；20 sites，逐处 `// SAFETY:`）。`kf-win` 是安全封装层（保留业务/安全逻辑，0 sites）；本仓所有自有 crate 均 `[lints.rust] unsafe_code = "forbid"` 且 0 sites，审计含 `examples/` 与 `tests/`。`config-ui-reactor` 依赖 `kf-win` + `windows 0.62`，已移除 `windows-sys` 依赖。**后续开发禁止新增 unsafe**（见下「unsafe 禁令」）。
+> Win32 安全边界（2027-01-01）：旧的独立 FFI 原语层已删除；全部平台调用经 `winsafe 0.0.29` / `windows-window` / `win-win` / 安全 crate（rfd、tokio 命名管道、win32job、single-instance、sys-locale、ctrlc、cpal、image、tiny-gdi、gdi-capture、clipboard-win 等）。`kf-win` 提供 `winhost`（自定义类窗口/消息过程/消息泵/COPYDATA/WM_GETTEXT 安全辅助）与 `paint`（winsafe HDC 绘制）等安全封装；本仓所有自有 crate 均 `[lints.rust] unsafe_code = "forbid"` 且 0 sites，审计含 `examples/` 与 `tests/`。**后续开发禁止新增 unsafe**。
 
 「改哪里 → 至少复验谁」：
 
@@ -100,7 +99,7 @@ graph LR
 |---|---|---|
 | `kf-log/` | kf-core、kf-engine、command-input、config-ui-reactor、config-ui-gpui、launcher | 最高（扇出 6） |
 | `kf-win/` | kf-core、kf-engine、command-input、kf-plugin-host、launcher、config-ui-reactor、config-ui-gpui（经 reactor） | 最高（扇出 6：kf-core、kf-engine、command-input、config-ui-reactor、kf-plugin-host、launcher） |
-| 外部仓库 `kf-win-ffi/`（`D:\Repos\kf-win-ffi`） | kf-win 及其全部下游：kf-core、kf-engine、command-input、config-ui-reactor、config-ui-gpui、kf-plugin-host、launcher | 最高（唯一 unsafe 载体，扇出 7；不在本仓审计范围） |
+| 平台安全依赖（winsafe / windows-window / win-win / 安全 crate） | kf-win 及其全部下游：kf-core、kf-engine、command-input、config-ui-reactor、config-ui-gpui、kf-plugin-host、launcher | 高（unsafe 仅隔离在第三方依赖内部；本仓审计范围外） |
 | `kf-plugin-protocol/`、`kf-plugin-sdk/` | kf-plugin-host、kf-engine、plugins workspace 的 Rust 成员 `examples/hello_rust`（其余示例插件是配置/脚本，不参与 cargo 门禁） | 高 |
 | `kf-core/` | kf-core 自身、kf-engine、`kf-core/tests/kfr3cross`（独立测试工程，依赖 kf-core + cmdinput） | 高 |
 | `config-ui-reactor/` | 自身（`settings` / `build-tools`）、config-ui-gpui、settings 后端（api-parity） | 中高 |
@@ -138,7 +137,7 @@ graph LR
 - **门禁单一真源** `tools/cargo-gates.ps1`：`fmt --check` → `clippy --all-targets -- -D warnings` → `test` →（`-Release` 时）`build --release`，串行 fail-fast。参数：`-Project <目录>`、`-EnvScript config-ui-reactor/env.ps1`（本机 MSVC/SDK）、`-Version`（**只**注入 release 构建）；**不再有 `-NoDefaultFeatures` 参数**（`config-ui-reactor` 已无任何 feature）。
 - `settings.exe` 必须带 `KEYFLUX_VERSION=1.0-beta1` 构建（`option_env!` 编译期注入），否则 `api-parity` 假红。走 `cargo-gates.ps1 -Release -Version 1.0-beta1`，不要手写裸 `cargo build --release`。
 - **`make check`**：5 个检查目标（`check-kf-log`、`check-kf-win`、`check-command-input`、`check-engine` = kf-core + kf-engine、`check-plugins-rust` 仅 `cargo test`；前四者走 `cargo-gates` 三闸）+ 插件镜像、文本类型、freshness 等非 Rust 校验；**不含**已删除的 `check-kf-win-ffi` / `check-vendor` / `check-upstream`；**不覆盖** config-ui-reactor / config-ui-gpui / launcher / devtools；会改部署脚本，须先停引擎。
-- **`make analyzers`**：仅对 kf-log、kf-win、config-ui-reactor、command-input、devtools 跑 `cargo-gates.ps1 -NoTest`（fmt + clippy）并执行 `tools/unsafe-audit.ps1`；**不含** kf-core / kf-engine / launcher / config-ui-gpui / 已迁出的 kf-win-ffi。
+- **`make analyzers`**：仅对 kf-log、kf-win、config-ui-reactor、command-input、devtools 跑 `cargo-gates.ps1 -NoTest`（fmt + clippy）并执行 `tools/unsafe-audit.ps1`；**不含** kf-core / kf-engine / launcher / config-ui-gpui。
 - **门禁覆盖矩阵（2026-12-19 按 `Makefile` / `.github/workflows/analyzers.yml` 核对）**：
 
 | 工程 | `make check` | `make analyzers` | 其它全三闸入口 |
@@ -156,7 +155,7 @@ graph LR
 
 - **`make buildClientReactor`**：构建 GPUI 面板（`config-ui-gpui`，1.100.1）与共享后端（`config-ui-reactor`，无 feature），stage 为 `bin/ui/KeyFlux.Settings.exe` + `bin/settings.exe` + 4 个字体；不再编译 WinUI，也不落 Windows App Runtime。
 - **`make deploy` 顺序已固定**：`buildClientReactor → kf-engine → launcher → command-input → check → sync-out`（先建后检，避免在旧产物上 check 后用新产物上线）。`sync-out` 用 `/XF KeyFlux-CommandInput.exe` 排除命令框，部署树的 `bin\KeyFlux-CommandInput.exe` 仍需**手工复制**。`make` 必须在 Git Bash 里跑。
-- **unsafe 禁令（2026-12-31）**：后续开发**不得新增任何 `unsafe`**（`unsafe {}` / `unsafe fn` / `unsafe impl` / `unsafe extern`，含 `#[cfg(test)]` 测试与 examples 代码）。Win32/COM 调用先查 `kf-win` 是否已有 safe 封装；本仓 12 个自有 crate 全部 `unsafe_code = "forbid"` 且 0 sites；Win32 FFI 原语层已迁到独立仓库 `D:\Repos\kf-win-ffi`（薄原语层 20 sites，逐处 `// SAFETY:`），缺 FFI 原语只能经用户批准在该独立仓库新增，不得写回本仓。不得放宽自有 crate 的 `unsafe_code = "forbid"`、加 `#[allow(unsafe_code)]` 或调高 `tools/unsafe-baseline.json`（当前全 0）。
+- **unsafe 禁令（2027-01-01）**：后续开发**不得新增任何 `unsafe`**（`unsafe {}` / `unsafe fn` / `unsafe impl` / `unsafe extern`，含 `#[cfg(test)]` 测试与 examples 代码）。Win32/COM 调用先查 `kf-win` 是否已有 safe 封装，再选 `winsafe` 安全 API 或安全 crate；本仓 12 个自有 crate 全部 `unsafe_code = "forbid"` 且 0 sites；旧独立 FFI 原语层已移除，不得恢复。不得放宽自有 crate 的 `unsafe_code = "forbid"`、加 `#[allow(unsafe_code)]` 或调高 `tools/unsafe-baseline.json`（当前全 0）。
   基线 `tools/unsafe-audit.ps1`（扫描本仓 12 个 crate 的 `src/` + `examples/` + `tests/`）= **0** sites；所有自有 crate 均以 `unsafe_code = "forbid"` 锁死。`make analyzers` 含 `unsafe-audit`，单独跑 `make unsafe-audit`。
 - 部署收尾：`Start-ScheduledTask -Name KeyFlux` → 核对 `logs\kf-engine.log` 格式、`logs\engine_error.log` 无新增错误 → `make verify-deploy` 验证 built == staged 且两腿互异。
 - **面板单独部署**：`make deploy-panel` → `tools/deploy_panel.ps1`（默认跑 gpui 门禁 + release；`-SkipGates` 只跳过 fmt/clippy/test，仍做 probe 标记守卫、staging 哈希校验、停旧面板、同步到部署树并比 sha256、重启后检查可见窗口）。
@@ -186,7 +185,7 @@ graph LR
 - 只在该 crate 目录用 `cargo check`（要覆盖测试目标用 `cargo check --all-targets`）。**不跑** clippy、fmt、release、部署。
 - 只跑与改动相关的定向测试：`cargo test <过滤词> --quiet`；不要在每个编辑循环跑全套。
 - 同一个 crate 的同类改动在一个编辑窗口批量完成再 check；保持每步可编译的小步 diff，避免长时间「全红」。
-- 写代码前核对 clippy 口径（`-D warnings`、`too_many_lines` 等）与 unsafe 禁令：不得新增 `unsafe`（含测试），Win32 能力先查 `kf-win` 安全封装，FFI 原语只能经用户批准加到独立仓库 `D:\Repos\kf-win-ffi`（薄原语层，写 `// SAFETY:`）；`kf-win` 只保留安全封装，减少 L2 返工。
+- 写代码前核对 clippy 口径（`-D warnings`、`too_many_lines` 等）与 unsafe 禁令：不得新增 `unsafe`（含测试），Win32 能力先查 `kf-win` 安全封装与既有安全 crate（winsafe / windows-window / win-win / rfd / tokio / tiny-gdi 等）；`kf-win` 只保留安全封装，减少 L2 返工。
 
 ### L2 中环：受影响 crate 门禁（按 §2.1 展开）
 
@@ -194,7 +193,7 @@ graph LR
   - 本机：`pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project <crate目录> -EnvScript config-ui-reactor/env.ps1`
   - CI 不传 `-EnvScript`（runner 的 cargo 已在 PATH）。
   - `config-ui-reactor` 已无任何 feature（`winui` 退役后只剩 `settings` / `build-tools` 两个 bin），**不再传 `-NoDefaultFeatures`**；`config-ui-gpui` 用自带 1.100.1 工具链。
-- 公共底座（`kf-log` / 外部 `kf-win-ffi` / `kf-win` / `kf-plugin-protocol` / `kf-core`）改动：先改底座 → 通过底座门禁 → **一次性**适配全部下游，再逐个下游门禁；不要在下游报错里反复猜底座意图。
+- 公共底座（`kf-log` / `kf-win` / `kf-plugin-protocol` / `kf-core`）改动：先改底座 → 通过底座门禁 → **一次性**适配全部下游，再逐个下游门禁；不要在下游报错里反复猜底座意图。
 - 只改库内部/注释等非行为变更：最小组可缩到 `cargo check` + 定向测试；但交付门禁不豁免。
 
 ### L3 外环：全量门禁、release、部署、活体验收
@@ -259,7 +258,7 @@ subagent 与 worktree：
 - 把文档、看板、清理等有松弛时间的工作排在编译前，挤占关键路径。
 - 任务收尾不核对 `docs/AI-DEV-WORKFLOW.md`，让依赖图、命令、测试数或基线停留在旧口径。
 - 对已无 feature 的 `config-ui-reactor` 继续传 `-NoDefaultFeatures`，或继续引用已删除的 `check-vendor` / `check-upstream` / WinUI 面板流程。
-- 在自有 crate 新增 `unsafe`（含测试/示例）、把 `unsafe_code = "forbid"` 改回 `warn`/`allow`、加 `#[allow(unsafe_code)]` 绕过，把 FFI 原语写回本仓 `kf-win` 而非独立仓库 `kf-win-ffi`，或调高 `tools/unsafe-baseline.json` 来「过门」。
+- 在自有 crate 新增 `unsafe`（含测试/示例）、把 `unsafe_code = "forbid"` 改回 `warn`/`allow`、加 `#[allow(unsafe_code)]` 绕过，或调高 `tools/unsafe-baseline.json` 来「过门」。
 - 把 `make check` / `make analyzers` 当全覆盖，漏掉 `config-ui-gpui` / `launcher`（二者都要单独跑 `cargo-gates`，见 §2.2 矩阵）。
 - 在文档里引用仓库中不存在的脚本/工具路径（如已删除的 `kf_mouse.py`）。
 

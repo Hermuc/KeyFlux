@@ -948,8 +948,8 @@ pub(crate) fn esearch_run_query(box_hwnd: HWND, query: &str) -> Vec<crate::searc
             ///
             /// # 判定规则
             ///
-            /// 取 `GetUserDefaultUILanguage` 的低 10 位（`PRIMARYLANGID`），
-            /// 等于 `LANG_CHINESE`（0x04）即为中文 —— 简繁都是 0x04，只差 Sublang。
+            /// 经 `kf_win::api::ui_language_is_chinese`（`sys-locale` 读取用户首选
+            /// UI 语言，BCP 47 主标签为 `zh` 即中文，简繁都算）。
             ///
             /// 与 AHK 插件侧的 `EverythingHost.IsChinese()` 语义一致（它最终也走
             /// 系统 UI 语言），所以两个版本在同一台机器上会选同一种语言。
@@ -961,14 +961,7 @@ pub(crate) fn esearch_run_query(box_hwnd: HWND, query: &str) -> Vec<crate::searc
             /// 的提示是给开发者看的错误信息，英文更通用。
             #[cfg(windows)]
             fn ui_language_is_chinese() -> bool {
-                use kf_win::api::GetUserDefaultUILanguage;
-                /// `LANG_CHINESE`（`winnt.h` 的宏，`windows` crate 未导出常量）。
-                const LANG_CHINESE_ID: u16 = 0x04;
-                /// `PRIMARYLANGID` 掩码（`winnt.h`）。
-                const PRIMARY_MASK: u16 = 0x3FF;
-                // 返回值低 10 位是 PRIMARYLANGID。
-                let lang = GetUserDefaultUILanguage();
-                (lang & PRIMARY_MASK) == LANG_CHINESE_ID
+                kf_win::api::ui_language_is_chinese()
             }
 
             #[cfg(not(windows))]

@@ -33,11 +33,7 @@ use crate::clipboard::{ClipboardSnapshot, RestoreReport, SavedFormat};
 #[cfg(windows)]
 mod win {
     use super::*;
-    use kf_win::api::{
-        alloc_global_bytes, read_global_bytes, CloseClipboard, EmptyClipboard,
-        EnumClipboardFormats, GetClipboardData, GlobalFree, OpenClipboard, SetClipboardData,
-    };
-    use windows::Win32::Foundation::{HANDLE, HGLOBAL};
+    use clipboard_win::{formats::RawData, Clipboard, EnumFormats, Getter};
 
     /// 打开剪贴板的尝试次数。
     ///
@@ -49,19 +45,19 @@ mod win {
     const OPEN_ATTEMPTS: u32 = 10;
     const OPEN_RETRY_MS: u64 = 10;
 
-    fn open_with_retry() -> bool {
+    fn open_with_retry() -> Option<Clipboard> {
         for _ in 0..OPEN_ATTEMPTS {
-            if OpenClipboard(None).is_ok() {
-                return true;
+            if let Ok(clip) = Clipboard::new() {
+                return Some(clip);
             }
             std::thread::sleep(std::time::Duration::from_millis(OPEN_RETRY_MS));
         }
-        false
+        None
     }
 
     /// 读单个格式的全部字节。
     ///
-    /// 返回 `None` 表示该格式存在但复制不了（GDI 句柄类，或 `GlobalLock` 失败）。
+    /// 返回 `None` 表示该格式存在但复制不了（GDI 句柄类，或读取失败）。
     fn read_format(format: u32) -> Option<Vec<u8>> {
         // ── GDI 句柄类格式直接标记为「无法复制」
         //
@@ -76,58 +72,35 @@ mod win {
         if crate::clipboard::needs_gdi_copy(format) {
             return None;
         }
-
-        let h = GetClipboardData(format).ok()?;
-        let hglobal = HGLOBAL(h.0);
-        // 🔴 用 GlobalSize 而不是数 \0 —— 二进制格式必须拿准确字节数
-        read_global_bytes(hglobal)
+        let mut data = Vec::new();
+        RawData(format).read_clipboard(&mut data).ok()?;
+        Some(data)
     }
 
     pub fn snapshot() -> Option<ClipboardSnapshot> {
-        if !open_with_retry() {
-            return None;
-        }
+        let _clip = open_with_retry()?;
 
         let mut formats = Vec::new();
-        {
-            let mut fmt = EnumClipboardFormats(0);
-            while fmt != 0 {
-                // ── 跳过系统合成格式
-                //
-                // 🔴 实测：剪贴板里有 6 个格式时，其中 CF_TEXT(1) 与
-                //    CF_OEMTEXT(7) 是 Windows 从 CF_UNICODETEXT 自动生成的
-                //    影子副本。写回它们会产生内容不一致的副本（ANSI 版丢
-                //    非 ASCII），而系统会在 SetClipboardData(CF_UNICODETEXT)
-                //    时重新合成。
-                //
-                //    不跳过不会立刻报错，但会让剪贴板里出现两个版本的同一段
-                //    文字，粘贴时取哪个取决于目标程序 —— 这是静默的错误行为。
-                if !crate::clipboard::is_synthesized(fmt) {
-                    formats.push(SavedFormat {
-                        format: fmt,
-                        data: read_format(fmt),
-                    });
-                }
-                fmt = EnumClipboardFormats(fmt);
+        for fmt in EnumFormats::new() {
+            // ── 跳过系统合成格式
+            //
+            // 🔴 实测：剪贴板里有 6 个格式时，其中 CF_TEXT(1) 与
+            //    CF_OEMTEXT(7) 是 Windows 从 CF_UNICODETEXT 自动生成的
+            //    影子副本。写回它们会产生内容不一致的副本（ANSI 版丢
+            //    非 ASCII），而系统会在 SetClipboardData(CF_UNICODETEXT)
+            //    时重新合成。
+            //
+            //    不跳过不会立刻报错，但会让剪贴板里出现两个版本的同一段
+            //    文字，粘贴时取哪个取决于目标程序 —— 这是静默的错误行为。
+            if !crate::clipboard::is_synthesized(fmt) {
+                formats.push(SavedFormat {
+                    format: fmt,
+                    data: read_format(fmt),
+                });
             }
-            let _ = CloseClipboard();
         }
 
         Some(ClipboardSnapshot { formats })
-    }
-
-    /// 把一份数据写回剪贴板的某个格式。
-    fn write_format(format: u32, data: &[u8]) -> bool {
-        let Some(h) = alloc_global_bytes(data) else {
-            return false;
-        };
-        // 成功后所有权归系统，不能再释放 h；失败则仍归我们，必须释放。
-        if SetClipboardData(format, Some(HANDLE(h.0))).is_ok() {
-            true
-        } else {
-            let _ = GlobalFree(Some(h));
-            false
-        }
     }
 
     pub fn restore(snap: &ClipboardSnapshot) -> Option<RestoreReport> {
@@ -136,27 +109,22 @@ mod win {
         if snap.formats.iter().all(|f| f.data.is_none()) && !snap.formats.is_empty() {
             return None;
         }
-        if !open_with_retry() {
-            return None;
-        }
+        let _clip = open_with_retry()?;
 
         let mut report = RestoreReport::default();
-        {
-            let _ = EmptyClipboard();
-            for f in &snap.formats {
-                match &f.data {
-                    Some(bytes) => {
-                        if write_format(f.format, bytes) {
-                            report.restored += 1;
-                        } else {
-                            report.failed += 1;
-                        }
+        let _ = ::clipboard_win::empty();
+        for f in &snap.formats {
+            match &f.data {
+                Some(bytes) => {
+                    if ::clipboard_win::raw::set_without_clear(f.format, bytes).is_ok() {
+                        report.restored += 1;
+                    } else {
+                        report.failed += 1;
                     }
-                    // 快照时就复制不了的格式（GDI 句柄类），恢复阶段必然也写不回
-                    None => report.failed += 1,
                 }
+                // 快照时就复制不了的格式（GDI 句柄类），恢复阶段必然也写不回
+                None => report.failed += 1,
             }
-            let _ = CloseClipboard();
         }
 
         Some(report)

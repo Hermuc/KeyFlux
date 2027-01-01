@@ -23,24 +23,16 @@
 
 #![cfg(windows)]
 
+use std::cell::RefCell;
 use std::sync::OnceLock;
 
-use kf_win::api::{
-    BeginPaint, CreateFontW, CreateWindowExW, DefWindowProcW, DestroyWindow, DrawTextW, EndPaint,
-    GetClientRect, GetDC, GetMonitorInfoW, GetPixel, GetWindowLongW, LoadCursorW,
-    MonitorFromWindow, RegisterClassW, ReleaseDC, SelectObject, SetBkMode, SetCursor, SetTextColor,
-    SetWindowPos, ShowWindow,
-};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT,
-    FF_DONTCARE, HDC, HFONT, OUT_DEFAULT_PRECIS, PAINTSTRUCT, TRANSPARENT,
-};
+use kf_win::winhost::{self, WindowOpts};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, SWP_NOACTIVATE, SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CS_HREDRAW, CS_VREDRAW, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
+use winsafe::{self as w, co};
 
 use crate::gdi::fill_rect;
 use crate::quickswitchui::{anchor_rect, hit_test, HitResult, LayoutSpec, PanelRect, Rect};
@@ -55,9 +47,9 @@ static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
 
 /// 当前要绘制的候选（行文本）。
 ///
-/// # 为什么用 `Mutex<Vec<String>>` 而不是传进 wndproc
+/// # 为什么用 `Mutex<Vec<String>>` 而不是传进窗口过程
 ///
-/// `wndproc` 是 `extern "system"` 自由函数，拿不到 `self`。
+/// 窗口过程由 `winhost` 托管，回调拿不到 `self`。
 /// 与 `tipwin` 用同一套做法：模块级状态 + 锁。
 /// 锁的代价在 `WM_PAINT` 里可以忽略（绘制比加锁慢几个数量级）。
 static ROWS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
@@ -77,56 +69,35 @@ fn theme_dark() -> bool {
     *THEME_DARK.get_or_init(crate::theme::system_prefers_dark)
 }
 
-/// 绘制字体句柄缓存（首次创建，之后跨帧复用；进程退出时随进程回收）。
+/// 绘制字体缓存（首次创建，之后跨帧复用；线程结束时随进程回收）。
 ///
-/// 存 `isize` 是为了让静态 `Mutex` 满足 `Send`/`Sync`；句柄只在窗口线程使用。
-static FONT_CACHE: std::sync::Mutex<Option<(isize, isize, isize)>> = std::sync::Mutex::new(None);
+/// 窗口消息在创建窗口的线程上派发，字体句柄也只在那个线程使用，
+/// 因此用 thread_local 即可安全缓存 `DeleteObjectGuard<HFONT>`。
+struct CachedFonts {
+    font: w::guard::DeleteObjectGuard<w::HFONT>,
+    small: w::guard::DeleteObjectGuard<w::HFONT>,
+    title: w::guard::DeleteObjectGuard<w::HFONT>,
+}
 
-/// 取缓存的三个字体句柄：常规行、小字（父路径/面包屑）、标题。
-fn cached_fonts() -> (HFONT, HFONT, HFONT) {
-    let mut g = FONT_CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some((a, b, c)) = *g {
-        return (
-            HFONT(a as *mut std::ffi::c_void),
-            HFONT(b as *mut std::ffi::c_void),
-            HFONT(c as *mut std::ffi::c_void),
-        );
-    }
-    let face: Vec<u16> = crate::theme::FONT_FAMILY
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let make = |height: i32, weight: i32| -> HFONT {
-        CreateFontW(
-            -height,
-            0,
-            0,
-            0,
-            weight,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            CLEARTYPE_QUALITY,
-            u32::from(DEFAULT_PITCH.0) | u32::from(FF_DONTCARE.0),
-            PCWSTR(face.as_ptr()),
-        )
-    };
-    let font = make(13, 400);
-    let small = make(12, 400);
-    let title = make(13, 600);
-    *g = Some((font.0 as isize, small.0 as isize, title.0 as isize));
-    (font, small, title)
+thread_local! {
+    static FONT_CACHE: RefCell<Option<CachedFonts>> = const { RefCell::new(None) };
+}
+
+fn make_cached_font(height_px: i32, weight: i32) -> Option<w::guard::DeleteObjectGuard<w::HFONT>> {
+    kf_win::paint::make_font(
+        crate::theme::FONT_FAMILY,
+        height_px,
+        weight,
+        co::QUALITY::CLEARTYPE,
+    )
+    .ok()
 }
 
 /// 最近一次点击命中的行。
 ///
 /// # 为什么用全局而不是 `&mut self`
 ///
-/// `wndproc` 是 `extern "system"` 自由函数，拿不到 `self`。
-/// 主循环每轮调 [`OverlayWindow::take_click`] 取走这个值。
+/// 窗口过程拿不到 `self`。主循环每轮调 [`OverlayWindow::take_click`] 取走这个值。
 static CLICKED: std::sync::Mutex<Option<Option<usize>>> = std::sync::Mutex::new(None);
 
 /// 取窗口的屏幕矩形。
@@ -150,30 +121,67 @@ pub fn window_rect(hwnd: HWND) -> Option<Rect> {
 /// 那个只返回**主显示器**的工作区。多显示器时对话框可能在副屏，
 /// 用主屏的矩形算锚点会把浮层放到另一块屏幕上。
 ///
-/// `MonitorFromWindow` + `GetMonitorInfoW` 拿的是**该窗口所在**显示器的
+/// `MonitorFromWindow` + `GetMonitorInfo` 拿的是**该窗口所在**显示器的
 /// 工作区，这才是正确的锚点参考系。
 pub fn work_area(hwnd: HWND) -> Option<Rect> {
-    use windows::Win32::Graphics::Gdi::{MONITORINFO, MONITOR_DEFAULTTONEAREST};
-
-    // hwnd 由调用方保证有效；MONITORINFO 按文档先设 cbSize。
-    let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-    if mon.0.is_null() {
-        return None;
-    }
-    let mut mi = MONITORINFO {
-        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-        ..Default::default()
-    };
-    if !GetMonitorInfoW(mon, &mut mi).as_bool() {
-        return None;
-    }
-    let r = mi.rcWork;
+    let ws = winhost::to_winsafe(hwnd)?;
+    let mon = ws.MonitorFromWindow(co::MONITOR::DEFAULTTONEAREST);
+    let info = mon.GetMonitorInfo().ok()?;
+    let r = info.rcWork;
     Some(Rect {
         x: r.left,
         y: r.top,
         w: r.right - r.left,
         h: r.bottom - r.top,
     })
+}
+
+/// 把窗口客户区截图（`gdi-capture` 安全 API）后按每 3px 采样成直方图。
+///
+/// 返回 COLORREF 颜色 → 采样数；抓取失败（GDI 错误/尺寸非法）返回 `None`。
+/// `rect` 是窗口的物理屏幕矩形（`GetWindowRect`）。
+fn capture_histogram(rect: &w::RECT) -> Option<std::collections::HashMap<u32, usize>> {
+    let w = rect.right - rect.left;
+    let h = rect.bottom - rect.top;
+    if w <= 0 || h <= 0 {
+        return None;
+    }
+    // 捕获整张窗口矩形（WS_POPUP 无边框，窗口矩形 == 客户区）。
+    let capture_once = || -> Option<Vec<u8>> {
+        let mut surface = gdi_capture::CaptureSurface::new(w, h).ok()?;
+        let data = surface.copy_desktop(rect.left, rect.top).ok()?;
+        Some(data.to_vec())
+    };
+    // 刚显示/重绘的窗口在桌面上可能要片刻才出现：短重试几次。
+    let mut data = None;
+    for attempt in 0..10 {
+        if let Some(captured) = capture_once() {
+            data = Some(captured);
+            break;
+        }
+        if attempt < 9 {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+    let data = data?;
+
+    let mut hist: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
+    // 每 3px 采一个点，够用且快。
+    for y in (0..h).step_by(3) {
+        for x in (0..w).step_by(3) {
+            let idx = ((y * w + x) * 4) as usize;
+            if idx + 3 > data.len() {
+                continue;
+            }
+            // gdi-capture 输出 BGRA（字节序 B,G,R,保留）；转成 COLORREF 0x00BBGGRR。
+            let b = data[idx] as u32;
+            let g = data[idx + 1] as u32;
+            let r = data[idx + 2] as u32;
+            let c = (b << 16) | (g << 8) | r;
+            *hist.entry(c).or_insert(0) += 1;
+        }
+    }
+    Some(hist)
 }
 
 /// 浮层窗口。
@@ -194,22 +202,7 @@ impl OverlayWindow {
 
     fn ensure_class() {
         CLASS_REGISTERED.get_or_init(|| {
-            let name: Vec<u16> = CLASS_NAME
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let wc = WNDCLASSW {
-                style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: Some(wndproc),
-                // 标准箭头光标：类没设 hCursor 时系统会沿用上一个窗口的光标，
-                // 悬停时短暂显示忙碌/旧光标（用户实测「圆圈几秒」）。
-                hCursor: LoadCursorW(None, windows::Win32::UI::WindowsAndMessaging::IDC_ARROW)
-                    .unwrap_or_default(),
-                lpszClassName: PCWSTR(name.as_ptr()),
-                ..Default::default()
-            };
-            // wc 是本栈结构，name 在 wc 存活期间一直有效（上面的 Vec）。
-            RegisterClassW(&wc);
+            let _ = winhost::register_class(CLASS_NAME, (CS_HREDRAW | CS_VREDRAW).0);
         });
     }
 
@@ -247,7 +240,9 @@ impl OverlayWindow {
         if let Ok(mut h) = HOVER.lock() {
             if *h != row {
                 *h = row;
-                let _ = kf_win::api::InvalidateRect(Some(hwnd), None, false);
+                if let Some(ws) = winhost::to_winsafe(hwnd) {
+                    let _ = ws.InvalidateRect(None, false);
+                }
             }
         }
     }
@@ -304,52 +299,39 @@ impl OverlayWindow {
             *c = None;
         }
 
-        let name: Vec<u16> = CLASS_NAME
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-
         // 🔴 不加 WS_EX_LAYERED：分层窗口拿不到 DWM 系统圆角；
         //    WS_EX_NOACTIVATE 是「不抢对话框焦点」的硬要求。
-        let ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-
-        let hwnd = self.hwnd.unwrap_or_else(|| {
-            CreateWindowExW(
-                ex_style,
-                PCWSTR(name.as_ptr()),
-                PCWSTR(name.as_ptr()),
-                WS_POPUP,
-                panel.x,
-                panel.y,
-                panel.w,
-                panel.h,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap_or(HWND(std::ptr::null_mut()))
-        });
-
-        if hwnd.0.is_null() {
-            return None;
+        let ex_style = (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST).0;
+        let hwnd = match self.hwnd {
+            Some(h) => h,
+            None => {
+                let opts = WindowOpts {
+                    class_name: CLASS_NAME,
+                    title: CLASS_NAME,
+                    visible: false,
+                    style: WS_POPUP.0,
+                    ex_style,
+                    x: panel.x,
+                    y: panel.y,
+                    width: panel.w,
+                    height: panel.h,
+                };
+                let h = winhost::create_window(opts, overlay_proc).ok()?;
+                self.hwnd = Some(h);
+                h
+            }
+        };
+        if let Some(ws) = winhost::to_winsafe(hwnd) {
+            let _ = ws.SetWindowPos(
+                w::HwndPlace::Place(co::HWND_PLACE::TOPMOST),
+                w::POINT::with(panel.x, panel.y),
+                w::SIZE::with(panel.w, panel.h),
+                co::SWP::NOACTIVATE,
+            );
+            // 🔴 SW_SHOWNOACTIVATE 而不是 SW_SHOW：后者会把焦点抢过来。
+            ws.ShowWindow(co::SW::SHOWNOACTIVATE);
+            let _ = ws.InvalidateRect(None, true);
         }
-        self.hwnd = Some(hwnd);
-        // 外框圆角交给 DWM（与翻译窗 / Tip 窗一致）。
-        let _ = crate::dwmround::apply_round_corners(hwnd);
-
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            panel.x,
-            panel.y,
-            panel.w,
-            panel.h,
-            SWP_NOACTIVATE,
-        );
-        // 🔴 SW_SHOWNOACTIVATE 而不是 SW_SHOW：后者会把焦点抢过来。
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        let _ = kf_win::api::InvalidateRect(Some(hwnd), None, true);
 
         Some(panel)
     }
@@ -357,14 +339,17 @@ impl OverlayWindow {
     /// 隐藏浮层（不销毁窗口，下次复用）。
     pub fn hide(&mut self) {
         if let Some(hwnd) = self.hwnd {
-            let _ = ShowWindow(hwnd, SW_HIDE);
+            if let Some(ws) = winhost::to_winsafe(hwnd) {
+                ws.ShowWindow(co::SW::HIDE);
+            }
         }
         if let Ok(mut h) = HOVER.lock() {
             *h = None;
         }
     }
 
-    /// 原始窗口句柄（自检用：需要向它投递消息）。
+    /// 原始窗口句柄（自检用）。
+    #[allow(dead_code)]
     pub fn raw_hwnd(&self) -> Option<HWND> {
         self.hwnd
     }
@@ -385,6 +370,18 @@ impl OverlayWindow {
         CLICKED.lock().ok()?.take()
     }
 
+    /// 安全的点击模拟入口（自检/测试用，免去跨窗口投递 `WM_LBUTTONUP`）。
+    ///
+    /// 参数是浮层客户区坐标，内部执行与窗口过程 `WM_LBUTTONUP` 完全相同的
+    /// 命中测试并记录点击结果（`take_click` 可取走）；返回命中的行号。
+    pub fn simulate_left_up(&mut self, x: i32, y: i32) -> Option<usize> {
+        let row = hit_row(x, y);
+        if let Ok(mut c) = CLICKED.lock() {
+            *c = Some(row);
+        }
+        row
+    }
+
     /// 把客户区坐标换成命中结果。
     ///
     /// `px`/`py` 是 `WM_LBUTTONUP` 的 lParam 解出的**客户区**坐标。
@@ -401,45 +398,20 @@ impl OverlayWindow {
         ROWS.lock().ok()?.get(row).cloned()
     }
 
-    /// 回读窗口客户区的像素统计（自检用）。
+    /// 回读窗口的像素统计（自检用）。
     ///
     /// 返回像素颜色直方图（颜色 → 采样数）。
     ///
-    /// # 为什么在进程内回读，而不是外部抓屏
+    /// # 实现说明
     ///
-    /// 外部抓屏有两个坑：125% DPI 下逻辑/物理坐标换算，以及跨进程的时序竞争
-    /// （截图时窗口可能还没画完）。
-    ///
-    /// 进程内 `GetDC(hwnd)` 拿的是**该窗口自己的客户区**，坐标与 DPI 无关，
-    /// 且调用时 `WM_PAINT` 已经跑过 —— 两个坑一次绕开。
-    ///
-    /// 这不是「截图给人看」的替代品（那仍需外部抓屏），
-    /// 而是「证明真的画了东西」的机器可判定证据。
+    /// winsafe 0.0.29 没有安全的 `GetPixel`，改用 `gdi-capture` 的安全
+    /// `CaptureSurface::copy_desktop` 抓取窗口屏幕矩形（BGRA），再按每 3px
+    /// 采样转回 COLORREF 累加。失败（窗口不可见/GDI 错误）返回 `None`。
     pub fn read_back_pixels(&self) -> Option<std::collections::HashMap<u32, usize>> {
         let hwnd = self.hwnd?;
-        let (w, h) = self.client_size()?;
-        if w <= 0 || h <= 0 {
-            return None;
-        }
-        // hwnd 有效；ReleaseDC 与 GetDC 成对。
-        let hdc = GetDC(Some(hwnd));
-        if hdc.is_invalid() {
-            return None;
-        }
-        let mut hist: std::collections::HashMap<u32, usize> = std::collections::HashMap::new();
-        // 每 3px 采一个点，够用且快。
-        for y in (0..h).step_by(3) {
-            for x in (0..w).step_by(3) {
-                let c = GetPixel(hdc, x, y);
-                // CLR_INVALID = 0xFFFFFFFF
-                if c.0 == 0xFFFF_FFFF {
-                    continue;
-                }
-                *hist.entry(c.0).or_insert(0) += 1;
-            }
-        }
-        let _ = ReleaseDC(Some(hwnd), hdc);
-        Some(hist)
+        let ws = winhost::to_winsafe(hwnd)?;
+        let rect = ws.GetWindowRect().ok()?;
+        capture_histogram(&rect)
     }
 
     /// 背景色在 `GetPixel` 里的值（COLORREF = 0x00BBGGRR）。
@@ -454,11 +426,11 @@ impl OverlayWindow {
     /// 自检用。抓屏抓到别的窗口时，必须先分清「没显示」还是「显示了但在别处」。
     pub fn debug_state(&self) -> Option<(bool, Rect, bool)> {
         let hwnd = self.hwnd?;
-        let visible = kf_win::window_visible(hwnd);
+        let ws = winhost::to_winsafe(hwnd)?;
+        let visible = ws.IsWindowVisible();
         let r = window_rect(hwnd)?;
         // 是否真的「在屏幕上层」：检查窗口样式是否带 WS_VISIBLE。
-        let has_style =
-            GetWindowLongW(hwnd, windows::Win32::UI::WindowsAndMessaging::GWL_STYLE) as u32;
+        let has_style = ws.GetWindowLongPtr(co::GWLP::STYLE) as u32;
         let ws_visible = has_style & 0x1000_0000 != 0;
         Some((visible, r, ws_visible))
     }
@@ -466,9 +438,8 @@ impl OverlayWindow {
     /// 客户区尺寸（自检用）。
     pub fn client_size(&self) -> Option<(i32, i32)> {
         let hwnd = self.hwnd?;
-        let mut r = RECT::default();
-        // hwnd 非空，r 是本栈结构。
-        GetClientRect(hwnd, &mut r).ok()?;
+        let ws = winhost::to_winsafe(hwnd)?;
+        let r = ws.GetClientRect().ok()?;
         Some((r.right - r.left, r.bottom - r.top))
     }
 }
@@ -481,47 +452,37 @@ impl Default for OverlayWindow {
 
 impl Drop for OverlayWindow {
     fn drop(&mut self) {
-        // 🔴 必须显式销毁：CreateWindowExW 创建的窗口不会随进程退出自动释放资源。
+        // 🔴 必须显式销毁：系统创建的窗口不会随进程退出自动释放资源。
         if let Some(h) = self.hwnd.take() {
-            let _ = DestroyWindow(h);
+            let _ = winhost::destroy_window(h);
         }
     }
 }
 
-/// 窗口过程：只处理 `WM_PAINT`，其余交默认。
+/// 窗口过程：只处理 `WM_PAINT` 与鼠标消息，其余交默认。
 ///
 /// # 🔴 必须 `BeginPaint`/`EndPaint`
 ///
 /// 缺了 `BeginPaint`，窗口的更新区域永远不被清空 ⇒ `WM_PAINT` 无限重发 ⇒
 /// 引擎主循环卡死（表现为整个程序假挂）。`tipwin` 里记着同一条。
-extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    use windows::Win32::UI::WindowsAndMessaging::WM_PAINT;
-
-    use windows::Win32::UI::WindowsAndMessaging::{WM_LBUTTONUP, WM_MOUSEMOVE};
-
-    // 显式设标准箭头光标：类 hCursor 缺失时系统会沿用上一个窗口的光标，
-    // 悬停时短暂显示忙碌/旧光标（用户实测「圆圈几秒」）。
-    if msg == windows::Win32::UI::WindowsAndMessaging::WM_SETCURSOR {
-        if let Ok(cur) = LoadCursorW(None, windows::Win32::UI::WindowsAndMessaging::IDC_ARROW) {
-            SetCursor(Some(cur));
-        }
-        return LRESULT(1);
-    }
-
+///
+/// 光标：默认窗口过程在 `HTCLIENT` 上设置标准箭头光标，无需自定义处理。
+fn overlay_proc(hwnd: HWND, msg: u32, _w: usize, l: isize) -> Option<isize> {
     if msg == WM_PAINT {
-        let mut ps = PAINTSTRUCT::default();
-        let hdc = BeginPaint(hwnd, &mut ps);
-        if !hdc.is_invalid() {
-            let (w, h) = PANEL
-                .lock()
-                .ok()
-                .and_then(|p| *p)
-                .map(|p| (p.w, p.h))
-                .unwrap_or((400, 220));
-            paint(hdc, w, h);
-            let _ = EndPaint(hwnd, &ps);
+        if let Some(ws) = winhost::to_winsafe(hwnd) {
+            if let Ok(guard) = ws.BeginPaint() {
+                let (w, h) = PANEL
+                    .lock()
+                    .ok()
+                    .and_then(|p| *p)
+                    .map(|p| (p.w, p.h))
+                    .unwrap_or((400, 220));
+                let hdc: &w::HDC = &guard;
+                paint(hdc, w, h);
+                // EndPaint 由 `guard` 的 Drop 自动调用。
+            }
         }
-        return LRESULT(0);
+        return Some(0);
     }
 
     // ── 鼠标：悬停高亮 + 点击选行
@@ -531,7 +492,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESUL
     //    但点击仍然落在浮层上。
     if msg == WM_MOUSEMOVE {
         // lParam 低 16 位 = x，高 16 位 = y（有符号）。
-        let raw = l.0 as i32;
+        let raw = l as i32;
         let x = raw & 0xFFFF;
         let y = (raw >> 16) & 0xFFFF;
         let row = hit_row(x, y);
@@ -539,27 +500,29 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESUL
             if *h != row {
                 *h = row;
                 // 只重绘，不改变可见性。
-                let _ = kf_win::api::InvalidateRect(Some(hwnd), None, false);
+                if let Some(ws) = winhost::to_winsafe(hwnd) {
+                    let _ = ws.InvalidateRect(None, false);
+                }
             }
         }
-        return LRESULT(0);
+        return Some(0);
     }
     if msg == WM_LBUTTONUP {
-        let raw = l.0 as i32;
+        let raw = l as i32;
         let x = raw & 0xFFFF;
         let y = (raw >> 16) & 0xFFFF;
         let row = hit_row(x, y);
-        // 记录点击结果，供主循环取走（wndproc 拿不到 &mut self）。
+        // 记录点击结果，供主循环取走（窗口过程拿不到 &mut self）。
         if let Ok(mut c) = CLICKED.lock() {
             *c = Some(row);
         }
-        return LRESULT(0);
+        return Some(0);
     }
 
-    DefWindowProcW(hwnd, msg, w, l)
+    None
 }
 
-/// 窗口内坐标 → 行号（wndproc 用，拿不到 `&self`）。
+/// 窗口内坐标 → 行号（窗口过程用，拿不到 `&self`）。
 fn hit_row(px: i32, py: i32) -> Option<usize> {
     let spec = SPEC.lock().ok().and_then(|s| *s)?;
     let count = ROWS.lock().map(|r| r.len()).unwrap_or(0);
@@ -574,7 +537,6 @@ fn hit_row(px: i32, py: i32) -> Option<usize> {
 ///
 /// 失败返回空串（调用方显示默认标题、不画面包屑）。
 pub fn dialog_dir_text(hwnd: isize) -> String {
-    use windows::Win32::Foundation::HWND;
     let h = HWND(hwnd as *mut std::ffi::c_void);
     if h.0.is_null() {
         return String::new();
@@ -608,38 +570,35 @@ fn split_name_parent(path: &str) -> (String, String) {
     reason = "GDI 绘制 helper：参数就是坐标与颜色"
 )]
 fn draw_text(
-    hdc: HDC,
+    hdc: &w::HDC,
     text: &str,
     left: i32,
     top: i32,
     right: i32,
     bottom: i32,
     color: u32,
-    flags: u32,
+    flags: co::DT,
 ) {
     if text.is_empty() || right <= left {
         return;
     }
-    SetTextColor(hdc, COLORREF(color));
-    let mut wide: Vec<u16> = text.encode_utf16().collect();
-    let mut rc = RECT {
+    let mut rc = w::RECT {
         left,
         top,
         right,
         bottom,
     };
-    DrawTextW(hdc, &mut wide, &mut rc, DRAW_TEXT_FORMAT(flags));
+    kf_win::paint::draw_text(hdc, text, &mut rc, color, flags);
 }
 
 /// 实际绘制：Listary V7 风格卡片（搜索栏标题 + 图标行 + 底部面包屑）。
-fn paint(hdc: HDC, panel_w: i32, panel_h: i32) {
+fn paint(hdc: &w::HDC, panel_w: i32, panel_h: i32) {
     let spec = SPEC.lock().ok().and_then(|s| *s).unwrap_or_default();
     let rows = ROWS.lock().map(|r| r.clone()).unwrap_or_default();
     let hover = HOVER.lock().ok().and_then(|h| *h);
     let title = TITLE.lock().ok().map(|t| t.clone()).unwrap_or_default();
     let footer = FOOTER.lock().ok().map(|f| f.clone()).unwrap_or_default();
-    // 主题与字体句柄跨帧缓存：悬停跨行时每帧都重绘，若每帧读注册表并重建
-    // 3 个 HFONT，会把窗口线程拖住（用户实测光标变圆圈几秒）。
+    // 主题跨帧缓存：悬停跨行时每帧都重绘，若每帧读注册表会拖住窗口线程。
     let th = crate::theme::of(theme_dark());
 
     // ① 卡片：整窗先铺卡片底色（圆角外沿由 DWM 裁掉），再画 1px 边框。
@@ -655,167 +614,189 @@ fn paint(hdc: HDC, panel_w: i32, panel_h: i32) {
         th.border,
     );
 
-    // ② 字体：缓存句柄（首次创建，之后复用；进程退出时随进程回收）。
-    let (font, small_font, title_font) = cached_fonts();
-    let old_font = SelectObject(hdc, font.into());
-    SetBkMode(hdc, TRANSPARENT);
-
-    // ③ 顶部搜索栏样式的标题区（圆角胶囊 + 左侧搜索图标 + 标题 + 右侧星标/时钟图标）。
-    let bar_l = 8;
-    let bar_t = 8;
-    let bar_r = panel_w - 8;
-    let bar_b = spec.chrome_h - 8;
-    card_rect_px(
-        hdc,
-        bar_l,
-        bar_t,
-        bar_r,
-        bar_b,
-        crate::theme::CARD_RADIUS,
-        th.chip,
-        th.border,
-    );
-    // 放大镜图标（用 Unicode 符号近似）。
-    draw_text(
-        hdc,
-        "\u{1F50D}",
-        bar_l + 8,
-        bar_t,
-        bar_l + 30,
-        bar_b,
-        th.muted,
-        0x0020 | 0x0004,
-    );
-    // 标题。
-    SelectObject(hdc, title_font.into());
-    draw_text(
-        hdc,
-        &title,
-        bar_l + 30,
-        bar_t,
-        bar_r - 70,
-        bar_b,
-        th.text,
-        0x0020 | 0x0004 | 0x8000,
-    );
-    // 右侧：收藏（星标）与历史（时钟）图标。
-    draw_text(
-        hdc,
-        "\u{2605}",
-        bar_r - 64,
-        bar_t,
-        bar_r - 38,
-        bar_b,
-        th.muted,
-        0x0020 | 0x0004,
-    );
-    draw_text(
-        hdc,
-        "\u{1F552}",
-        bar_r - 38,
-        bar_t,
-        bar_r - 10,
-        bar_b,
-        th.muted,
-        0x0020 | 0x0004,
-    );
-    SelectObject(hdc, font.into());
-
-    // ④ 逐行绘制：悬停浅蓝圆角底 + 文件夹图标 + 目录名 + 父路径 + 右侧附加信息。
-    for (i, text) in rows.iter().enumerate() {
-        if i as i32 >= spec.rows {
-            break;
+    // ② 字体：缓存句柄（首次创建，之后复用；线程结束时随进程回收）。
+    FONT_CACHE.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            if let (Some(font), Some(small), Some(title_font)) = (
+                make_cached_font(13, 400),
+                make_cached_font(12, 400),
+                make_cached_font(13, 600),
+            ) {
+                *slot = Some(CachedFonts {
+                    font,
+                    small,
+                    title: title_font,
+                });
+            }
         }
-        let y = spec.chrome_h + i as i32 * spec.row_h;
-        if hover == Some(i) {
-            card_rect_px(
-                hdc,
-                4,
-                y + 1,
-                panel_w - 4,
-                y + spec.row_h - 1,
-                crate::theme::CARD_RADIUS,
-                th.accent_soft,
-                th.accent_soft,
-            );
-        }
-
-        let (main, extra) = match text.split_once('\t') {
-            Some((a, b)) => (a, b),
-            None => (text.as_str(), ""),
+        let Some(fonts) = slot.as_ref() else {
+            return;
         };
-        let (name, parent) = split_name_parent(main);
+        let font: &w::HFONT = &fonts.font;
+        let small_font: &w::HFONT = &fonts.small;
+        let title_font: &w::HFONT = &fonts.title;
 
-        // 文件夹图标：用 emoji 近似（📁）。
-        draw_text(
+        let _selected_font = hdc.SelectObject(font).ok();
+        kf_win::paint::set_transparent_mode(hdc);
+
+        // ③ 顶部搜索栏样式的标题区（圆角胶囊 + 左侧搜索图标 + 标题 + 右侧星标/时钟图标）。
+        let bar_l = 8;
+        let bar_t = 8;
+        let bar_r = panel_w - 8;
+        let bar_b = spec.chrome_h - 8;
+        card_rect_px(
             hdc,
-            "\u{1F4C1}",
-            10,
-            y,
-            30,
-            y + spec.row_h,
-            th.text,
-            0x0020 | 0x0004,
+            bar_l,
+            bar_t,
+            bar_r,
+            bar_b,
+            crate::theme::CARD_RADIUS,
+            th.chip,
+            th.border,
         );
-
-        // 目录名（主色）+ 父路径（灰字，紧跟其后）。
-        let name_right = (panel_w - 110).max(120);
-        SelectObject(hdc, font.into());
+        // 放大镜图标（用 Unicode 符号近似）。
         draw_text(
             hdc,
-            &name,
-            32,
-            y,
-            name_right,
-            y + spec.row_h,
-            th.text,
-            0x0020 | 0x0004 | 0x8000,
-        );
-        SelectObject(hdc, small_font.into());
-        if !parent.is_empty() {
-            // 父路径放在右侧区域靠左，与附加信息共用右侧空间。
-            draw_text(
-                hdc,
-                &parent,
-                panel_w / 2,
-                y,
-                panel_w - 92,
-                y + spec.row_h,
-                th.muted,
-                0x0020 | 0x0004 | 0x8000,
-            );
-        }
-        if !extra.is_empty() {
-            draw_text(
-                hdc,
-                extra,
-                panel_w - 92,
-                y,
-                panel_w - 6,
-                y + spec.row_h,
-                th.muted,
-                0x0020 | 0x0004 | 0x0002,
-            );
-        }
-        SelectObject(hdc, font.into());
-    }
-
-    // ⑤ 底部面包屑：分隔线 + 当前目录路径。
-    if !footer.is_empty() && spec.footer_h > 0 {
-        let fy = panel_h - spec.footer_h;
-        fill_rect(hdc, 1, fy, panel_w - 1, fy + 1, th.border);
-        SelectObject(hdc, small_font.into());
-        draw_text(
-            hdc,
-            &footer,
-            10,
-            fy + 2,
-            panel_w - 8,
-            panel_h - 2,
+            "\u{1F50D}",
+            bar_l + 8,
+            bar_t,
+            bar_l + 30,
+            bar_b,
             th.muted,
-            0x0020 | 0x0004 | 0x8000,
+            co::DT::SINGLELINE | co::DT::VCENTER,
         );
-    }
+        // 标题与右侧图标（标题字体）。
+        {
+            let _selected_title = hdc.SelectObject(title_font).ok();
+            // 标题。
+            draw_text(
+                hdc,
+                &title,
+                bar_l + 30,
+                bar_t,
+                bar_r - 70,
+                bar_b,
+                th.text,
+                co::DT::SINGLELINE | co::DT::VCENTER | co::DT::END_ELLIPSIS,
+            );
+            // 右侧：收藏（星标）与历史（时钟）图标。
+            draw_text(
+                hdc,
+                "\u{2605}",
+                bar_r - 64,
+                bar_t,
+                bar_r - 38,
+                bar_b,
+                th.muted,
+                co::DT::SINGLELINE | co::DT::VCENTER,
+            );
+            draw_text(
+                hdc,
+                "\u{1F552}",
+                bar_r - 38,
+                bar_t,
+                bar_r - 10,
+                bar_b,
+                th.muted,
+                co::DT::SINGLELINE | co::DT::VCENTER,
+            );
+        }
 
-    SelectObject(hdc, old_font);
+        // ④ 逐行绘制：悬停浅蓝圆角底 + 文件夹图标 + 目录名 + 父路径 + 右侧附加信息。
+        for (i, text) in rows.iter().enumerate() {
+            if i as i32 >= spec.rows {
+                break;
+            }
+            let y = spec.chrome_h + i as i32 * spec.row_h;
+            if hover == Some(i) {
+                card_rect_px(
+                    hdc,
+                    4,
+                    y + 1,
+                    panel_w - 4,
+                    y + spec.row_h - 1,
+                    crate::theme::CARD_RADIUS,
+                    th.accent_soft,
+                    th.accent_soft,
+                );
+            }
+
+            let (main, extra) = match text.split_once('\t') {
+                Some((a, b)) => (a, b),
+                None => (text.as_str(), ""),
+            };
+            let (name, parent) = split_name_parent(main);
+
+            // 文件夹图标：用 emoji 近似（📁）。
+            draw_text(
+                hdc,
+                "\u{1F4C1}",
+                10,
+                y,
+                30,
+                y + spec.row_h,
+                th.text,
+                co::DT::SINGLELINE | co::DT::VCENTER,
+            );
+
+            // 目录名（主色）+ 父路径（灰字，紧跟其后）。
+            let name_right = (panel_w - 110).max(120);
+            draw_text(
+                hdc,
+                &name,
+                32,
+                y,
+                name_right,
+                y + spec.row_h,
+                th.text,
+                co::DT::SINGLELINE | co::DT::VCENTER | co::DT::END_ELLIPSIS,
+            );
+            {
+                let _selected_small = hdc.SelectObject(small_font).ok();
+                if !parent.is_empty() {
+                    // 父路径放在右侧区域靠左，与附加信息共用右侧空间。
+                    draw_text(
+                        hdc,
+                        &parent,
+                        panel_w / 2,
+                        y,
+                        panel_w - 92,
+                        y + spec.row_h,
+                        th.muted,
+                        co::DT::SINGLELINE | co::DT::VCENTER | co::DT::END_ELLIPSIS,
+                    );
+                }
+                if !extra.is_empty() {
+                    draw_text(
+                        hdc,
+                        extra,
+                        panel_w - 92,
+                        y,
+                        panel_w - 6,
+                        y + spec.row_h,
+                        th.muted,
+                        co::DT::SINGLELINE | co::DT::VCENTER | co::DT::RIGHT,
+                    );
+                }
+            }
+        }
+
+        // ⑤ 底部面包屑：分隔线 + 当前目录路径。
+        if !footer.is_empty() && spec.footer_h > 0 {
+            let fy = panel_h - spec.footer_h;
+            fill_rect(hdc, 1, fy, panel_w - 1, fy + 1, th.border);
+            let _selected_small = hdc.SelectObject(small_font).ok();
+            draw_text(
+                hdc,
+                &footer,
+                10,
+                fy + 2,
+                panel_w - 8,
+                panel_h - 2,
+                th.muted,
+                co::DT::SINGLELINE | co::DT::VCENTER | co::DT::END_ELLIPSIS,
+            );
+        }
+    });
 }

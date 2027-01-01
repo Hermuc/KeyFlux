@@ -34,28 +34,36 @@
 
 #![cfg(windows)]
 
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 
-use kf_win::api::{
-    AddClipboardFormatListener, BeginPaint, CreateFontW, CreateSolidBrush, CreateWindowExW,
-    DefWindowProcW, DeleteObject, DestroyWindow, DispatchMessageW, DrawTextW, EndPaint, FillRect,
-    GetMessageW, InvalidateRect, PostQuitMessage, RegisterClassW, RemoveClipboardFormatListener,
-    SelectObject, SetBkMode, SetTextColor, SetWindowTextW, ShowWindow, TranslateMessage,
-};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{
-    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DRAW_TEXT_FORMAT, FF_DONTCARE, HDC,
-    OUT_DEFAULT_PRECIS, PAINTSTRUCT, PROOF_QUALITY, TRANSPARENT,
-};
+use kf_win::winhost::{self, WindowOpts};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, MSG, SW_SHOW, WM_CLIPBOARDUPDATE, WM_KEYDOWN, WNDCLASSW, WS_EX_TOPMOST,
-    WS_OVERLAPPEDWINDOW, WS_VISIBLE,
+    CS_HREDRAW, CS_VREDRAW, WM_DESTROY, WM_KEYDOWN, WM_PAINT, WM_TIMER, WS_EX_TOPMOST,
+    WS_OVERLAPPEDWINDOW,
 };
+use winsafe::{self as w, co};
 
 const CLASS_NAME: &str = "KeyFlux_CollectText";
 const WINDOW_TITLE: &str = "连续复制后, 在本窗口内按空格或 C 键";
 const TITLE_DONE_PREFIX: &str = "已把收集到的";
+
+/// 上次看到的剪贴板序列号（winsafe 无 AddClipboardFormatListener，改用定时轮询）。
+static LAST_CLIP_SEQ: AtomicU32 = AtomicU32::new(0);
+const CLIP_POLL_MS: u32 = 200;
+
+/// 轮询剪贴板序列号；变了就通知收集器追加内容（WM_TIMER 分支调用）。
+fn poll_clipboard(hwnd: HWND) {
+    let current = match kf_win::clipboard::sequence_number() {
+        Some(seq) => seq,
+        None => return,
+    };
+    let previous = LAST_CLIP_SEQ.swap(current, Ordering::AcqRel);
+    if previous != 0 && previous != current {
+        on_clipboard_update(hwnd);
+    }
+}
 
 /// 窗口宽度（AHK 用 700）。
 const WIN_W: i32 = 700;
@@ -75,7 +83,7 @@ static CLASS_REGISTERED: OnceLock<()> = OnceLock::new();
 
 /// 已收集的文本行。
 ///
-/// `wndproc` 拿不到 `&mut self`，与 `quickswitchoverlay` / `tipwin` 同一套做法。
+/// 窗口过程拿不到 `&mut self`，与 `quickswitchoverlay` / `tipwin` 同一套做法。
 static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 /// 上一次的剪贴板内容，用于去重（AHK 的 `last`）。
 static LAST: Mutex<String> = Mutex::new(String::new());
@@ -134,38 +142,42 @@ fn join_lines(lines: &[String]) -> String {
 }
 
 /// 收集器的窗口过程。
-extern "system" fn wndproc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
-    use windows::Win32::UI::WindowsAndMessaging::{WM_DESTROY, WM_PAINT};
-
+fn collect_proc(hwnd: HWND, msg: u32, wparam: usize, _lparam: isize) -> Option<isize> {
     match msg {
         WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            if !hdc.is_invalid() {
-                paint(hdc, &ps);
-                let _ = EndPaint(hwnd, &ps);
+            if let Some(ws) = winhost::to_winsafe(hwnd) {
+                if let Ok(guard) = ws.BeginPaint() {
+                    let hdc: &w::HDC = &guard;
+                    let ps = guard.paintstruct();
+                    let rc = w::RECT {
+                        left: ps.rcPaint.left,
+                        top: ps.rcPaint.top,
+                        right: ps.rcPaint.right,
+                        bottom: ps.rcPaint.bottom,
+                    };
+                    paint(hdc, rc);
+                    // EndPaint 由 `guard` 的 Drop 自动调用。
+                }
             }
-            LRESULT(0)
-        }
-        WM_CLIPBOARDUPDATE => {
-            on_clipboard_update(hwnd);
-            LRESULT(0)
+            Some(0)
         }
         WM_KEYDOWN => {
-            on_key_down(hwnd, w.0 as u32);
-            LRESULT(0)
+            on_key_down(hwnd, wparam as u32);
+            Some(0)
+        }
+        WM_TIMER => {
+            poll_clipboard(hwnd);
+            Some(0)
         }
         WM_DESTROY => {
             // 🔴 这里曾有一个 `QUIT` 静态标志（置 true 后无人读取）。
-            //    删掉的理由：消息循环靠 `GetMessageW` 返回 0 自然结束，
-            //    收尾工作（RemoveClipboardFormatListener / DestroyWindow）
-            //    在循环之后无条件执行 —— 那个标志从未参与任何判断，
-            //    是纯粹的死代码。留着会让下一个读代码的人以为「退出时还有
-            //    依赖它的分支没写」。
-            PostQuitMessage(0);
-            LRESULT(0)
+            //    删掉的理由：消息循环靠收到 WM_QUIT 自然结束，
+            //    收尾工作（KillTimer / DestroyWindow）在循环之后无条件执行 ——
+            //    那个标志从未参与任何判断，是纯粹的死代码。
+            winhost::quit_message();
+            Some(0)
         }
-        _ => DefWindowProcW(hwnd, msg, w, l),
+        _ => None,
     }
 }
 
@@ -188,7 +200,9 @@ fn on_clipboard_update(hwnd: HWND) {
     if let Ok(mut lines) = LINES.lock() {
         lines.push(text);
     }
-    let _ = InvalidateRect(Some(hwnd), None, true);
+    if let Some(ws) = winhost::to_winsafe(hwnd) {
+        let _ = ws.InvalidateRect(None, true);
+    }
 }
 
 /// 按键：空格/C 合并写回并清空，Esc 退出。
@@ -202,11 +216,11 @@ fn on_key_down(hwnd: HWND, vk: u32) {
             join_and_restart(hwnd);
             // `C` 额外退出（AHK 的 `case "c"` 两条都做）。
             if vk == VK_C {
-                let _ = DestroyWindow(hwnd);
+                let _ = winhost::destroy_window(hwnd);
             }
         }
         VK_ESCAPE => {
-            let _ = DestroyWindow(hwnd);
+            let _ = winhost::destroy_window(hwnd);
         }
         _ => {}
     }
@@ -263,79 +277,68 @@ fn join_and_restart(hwnd: HWND) {
     } else {
         format!("{TITLE_DONE_PREFIX} 剪贴板被占用，{count} 行未写入（请重试）")
     };
-    let wide: Vec<u16> = done.encode_utf16().chain(std::iter::once(0)).collect();
-    let _ = SetWindowTextW(hwnd, PCWSTR(wide.as_ptr()));
-    let _ = InvalidateRect(Some(hwnd), None, true);
+    if let Some(ws) = winhost::to_winsafe(hwnd) {
+        let _ = ws.SetWindowText(&done);
+        let _ = ws.InvalidateRect(None, true);
+    }
 }
 
 /// 绘制：米白底 + 顶部提示 + 每行文本。
-fn paint(hdc: HDC, ps: &PAINTSTRUCT) {
+fn paint(hdc: &w::HDC, rc_paint: w::RECT) {
     let lines = LINES.lock().map(|l| l.clone()).unwrap_or_default();
 
-    let bg = CreateSolidBrush(COLORREF(BG));
-    FillRect(hdc, &ps.rcPaint, bg);
-    let _ = DeleteObject(bg.into());
-
-    let face: Vec<u16> = "Microsoft YaHei UI"
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let font = CreateFontW(
-        -16,
-        0,
-        0,
-        0,
-        400,
-        0,
-        0,
-        0,
-        DEFAULT_CHARSET,
-        OUT_DEFAULT_PRECIS,
-        CLIP_DEFAULT_PRECIS,
-        PROOF_QUALITY,
-        u32::from(DEFAULT_PITCH.0) | u32::from(FF_DONTCARE.0),
-        PCWSTR(face.as_ptr()),
+    kf_win::paint::fill_rect(
+        hdc,
+        rc_paint.left,
+        rc_paint.top,
+        rc_paint.right,
+        rc_paint.bottom,
+        BG,
     );
-    let old_font = SelectObject(hdc, font.into());
-    SetBkMode(hdc, TRANSPARENT);
+
+    let Ok(font) = kf_win::paint::make_font("Microsoft YaHei UI", 16, 400, co::QUALITY::PROOF)
+    else {
+        return;
+    };
+    let Ok(_selected) = hdc.SelectObject(&*font) else {
+        return;
+    };
 
     // 顶部提示。
-    SetTextColor(hdc, COLORREF(HINT));
-    let mut hint: Vec<u16> = "连续复制后，在本窗口按空格键复制下面的文本"
-        .encode_utf16()
-        .collect();
-    let mut rc = RECT {
+    let mut rc = w::RECT {
         left: 12,
         top: 8,
         right: WIN_W - 12,
         bottom: HEADER_H,
     };
-    DrawTextW(hdc, &mut hint, &mut rc, DRAW_TEXT_FORMAT(0x0010));
+    kf_win::paint::draw_text(
+        hdc,
+        "连续复制后，在本窗口按空格键复制下面的文本",
+        &mut rc,
+        HINT,
+        co::DT::WORDBREAK,
+    );
 
     // 内容行。
-    SetTextColor(hdc, COLORREF(TEXT));
     for (i, line) in lines.iter().enumerate() {
         let y = HEADER_H + i as i32 * ROW_H;
         if y > WIN_H {
             break;
         }
-        let mut w: Vec<u16> = line.encode_utf16().collect();
-        let mut r = RECT {
+        let mut r = w::RECT {
             left: 12,
             top: y,
             right: WIN_W - 12,
             bottom: y + ROW_H,
         };
-        DrawTextW(
+        kf_win::paint::draw_text(
             hdc,
-            &mut w,
+            line,
             &mut r,
-            DRAW_TEXT_FORMAT(0x0020 | 0x0004 | 0x8000),
+            TEXT,
+            co::DT::SINGLELINE | co::DT::VCENTER | co::DT::END_ELLIPSIS,
         );
     }
-
-    SelectObject(hdc, old_font);
-    let _ = DeleteObject(font.into());
 }
 
 /// 运行收集器，直到用户按 Esc/C 或关窗。
@@ -343,64 +346,42 @@ fn paint(hdc: HDC, ps: &PAINTSTRUCT) {
 /// 返回值：`Ok(())` 正常退出。
 pub fn run() -> Result<(), String> {
     CLASS_REGISTERED.get_or_init(|| {
-        let name: Vec<u16> = CLASS_NAME
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(wndproc),
-            lpszClassName: PCWSTR(name.as_ptr()),
-            ..Default::default()
-        };
-        RegisterClassW(&wc);
+        let _ = winhost::register_class(CLASS_NAME, (CS_HREDRAW | CS_VREDRAW).0);
     });
 
-    let name: Vec<u16> = CLASS_NAME
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    let title: Vec<u16> = WINDOW_TITLE
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
+    let opts = WindowOpts {
+        class_name: CLASS_NAME,
+        title: WINDOW_TITLE,
+        visible: true,
+        style: WS_OVERLAPPEDWINDOW.0,
+        ex_style: WS_EX_TOPMOST.0,
+        x: 100,
+        y: 100,
+        width: WIN_W,
+        height: WIN_H,
+    };
+    let hwnd =
+        winhost::create_window(opts, collect_proc).map_err(|e| format!("创建窗口失败: {e}"))?;
 
-    let hwnd = CreateWindowExW(
-        WS_EX_TOPMOST,
-        PCWSTR(name.as_ptr()),
-        PCWSTR(title.as_ptr()),
-        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
-        100,
-        100,
-        WIN_W,
-        WIN_H,
-        None,
-        None,
-        None,
-        None,
-    )
-    .map_err(|e| format!("创建窗口失败: {e}"))?;
-
-    if hwnd.0.is_null() {
+    LAST_CLIP_SEQ.store(
+        kf_win::clipboard::sequence_number().unwrap_or(0),
+        Ordering::Release,
+    );
+    let Some(ws) = winhost::to_winsafe(hwnd) else {
+        let _ = winhost::destroy_window(hwnd);
         return Err("创建窗口失败：句柄为空".to_string());
+    };
+    // 窗口定时器：每 200ms 收到一次 WM_TIMER，在窗口过程里轮询剪贴板序列号。
+    let timer = ws.SetTimer(1, CLIP_POLL_MS, None).unwrap_or(0);
+    ws.ShowWindow(co::SW::SHOW);
+
+    // 消息循环（阻塞等待消息，直到 WM_QUIT）。
+    let _ = winhost::run_loop(|| false);
+
+    if timer != 0 {
+        let _ = ws.KillTimer(timer);
     }
-
-    let _ = AddClipboardFormatListener(hwnd);
-    let _ = ShowWindow(hwnd, SW_SHOW);
-
-    // 消息循环。
-    let mut msg = MSG::default();
-    loop {
-        let ret = GetMessageW(&mut msg, None, 0, 0);
-        if ret.0 <= 0 {
-            break;
-        }
-        let _ = TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
-
-    let _ = RemoveClipboardFormatListener(hwnd);
-    let _ = DestroyWindow(hwnd);
+    let _ = winhost::destroy_window(hwnd);
     Ok(())
 }
 

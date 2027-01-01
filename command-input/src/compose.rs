@@ -324,10 +324,10 @@ fn to_u8(v: f64) -> u8 {
     v.round().clamp(0.0, 255.0) as u8
 }
 
-/// 就地合成: 读 GDI 画好的内容色, 写入**预乘**色 (`UpdateLayeredWindow` + `AC_SRC_ALPHA` 的要求)。
+/// 就地合成: 读离屏画布（tiny-gdi，BGRA）画好的内容色, 写入**预乘**色 (`UpdateLayeredWindow` + `AC_SRC_ALPHA` 的要求)。
 /// `gain` = 整体不透明度增益 (0..1; 淡出动效用), `dib` 必须与 `plan.w×plan.h` 同尺寸。
 /// 通道口径 (🔴 唯一真源, 两端都必须遵守):
-///   * DIB 内存序 = **B,G,R,A** (32bpp `BI_RGB` 的小端像素布局, GDI/`DrawIconEx` 同此);
+///   * 像素内存序 = **B,G,R,A** (32bpp `BI_RGB` 小端像素布局, tiny-gdi 画布同此);
 ///   * [`Plan::pixel`] 的 `drawn_rgb` 语义 = **[R,G,B]** (与其 `Rgb(R,G,B)` 字段序一致),
 ///     返回的预乘 RGB 同为 [R,G,B]。
 ///   * ⇒ 读入时首尾交换一次, 写回时 `pm[0]→R 槽 / pm[2]→B 槽`。历史上两端各错半边
@@ -776,7 +776,7 @@ mod tests {
 
     /// 回归 (2026-10-05 用户报障「文件图标颜色和实际不同」): 非**灰**内容色不得被
     /// R/B 互换。旧实现读入把 DIB 的 B,G,R 内存序当 [R,G,B] 喂给 `Plan::pixel`,
-    /// 视觉上 = 所有 GDI/DrawIconEx 落盘的彩色像素红蓝互换 (蓝青图标变橙绿)。
+    /// 视觉上 = 所有内容画布渲染的彩色像素红蓝互换 (蓝青图标变橙绿)。
     /// 本测试用框内的非灰内容色锁定通道序: R/G/B 的相对大小必须原样保留。
     #[test]
     fn composite_keeps_channel_order() {

@@ -97,9 +97,7 @@ pub fn prev_monitor(current: usize, count: usize) -> usize {
 ///
 /// 纯数据，不含 Win32 —— 「点在滑块哪个位置」可以在非 Windows 上测。
 ///
-/// 与 `audiosession::SliderGeom` 形状相同但**不复用**：
-/// 那个按 `f32`（音频 0.0..=1.0），这个按 `i32` 百分比（亮度 0..=100）。
-/// 强行统一会让两边都要做无意义的类型转换。
+/// 按 `i32` 百分比（0..=100）建模，不需要为音量场景的 `f32` 做类型转换。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BrightnessSlider {
     /// 滑块左边缘 x（客户区坐标）。

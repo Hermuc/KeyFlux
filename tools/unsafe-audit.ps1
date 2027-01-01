@@ -12,8 +12,8 @@
 #   kf-plugin-sdk, launcher, devtools.
 #   All repo-owned crates are at 0 sites and carry `[lints.rust]
 #   unsafe_code = "forbid"`; examples and tests are audited too. The Win32 FFI
-#   primitive layer lives in a separate repository (kf-win-ffi) outside this
-#   repository's audit scope.
+#   old external FFI primitive layer has been removed; all platform calls go
+#   through winsafe / windows-window / win-win and safe crates.
 #
 # WHAT IS COUNTED:
 #   - unsafe blocks      `unsafe {`

@@ -65,15 +65,14 @@ impl SystemAction {
     /// | 4 重启 | `Shutdown(2)` | ✅ 纯 Win32 |
     /// | 7 重启 Explorer | `Run("tools\Rexplorer_x64.exe")` | ✅ 自己杀进程重启即可 |
     /// | 8 复制纯文本 | 清空剪贴板 + `Send "^c"` | ✅ 纯 Win32 |
-    /// | 9 静音当前应用 | `SoundControl.exe ToggleMute` | ❌ **第三方 exe** |
+    /// | 9 静音当前应用 | `SoundControl.exe ToggleMute` | ❌ **已移除（winsafe 无安全封装）** |
     /// | 10 在文件夹中显示 | `ShowFileInFolder(path)` | ✅ `SHOpenFolderAndSelectItems` |
-    /// | 5 音量面板 | `ActivateOrRun(, "bin\SoundControl.exe")` | ❌ **第三方 exe** |
+    /// | 5 音量面板 | `ActivateOrRun(, "bin\SoundControl.exe")` | ❌ **已移除（winsafe 无安全封装）** |
     /// | 6 亮度 | `Run("KeyFlux.exe /script bin\ChangeBrightness.ahk")` | ❌ **依赖 AHK 脚本** |
     ///
-    /// 🔴 `SoundControl.exe` 与 `Rexplorer_x64.exe` 都是**预编译二进制**，
-    /// 仓库里没有源码（`Rexplorer` 的版本信息指向 sordum.org）。
-    /// 它们不属于「AHK 退场」的范围 —— 换掉它们需要重写第三方软件，
-    /// 那是另一个项目。所以 5 和 9 保持 `NotImplemented`，显式报错。
+    /// 🔴 按 0 unsafe 迁移方案，逐应用音频会话/音量面板已整体移除
+    /// （winsafe 无 Core Audio 会话安全封装），所以 5 和 9 回到
+    /// `NotImplemented`，由执行器显式报错。
     pub fn is_implemented(&self) -> bool {
         matches!(
             self,
@@ -85,8 +84,6 @@ impl SystemAction {
                 | Self::CopySelectedAsPlainText
                 | Self::ShowActiveProcessInFolder
                 | Self::BrightnessControl
-                | Self::SoundControl
-                | Self::MuteActiveApp
         )
     }
 
@@ -94,7 +91,7 @@ impl SystemAction {
     ///
     /// 🔴 已全部为 false。`SoundControl` 与 `MuteActiveApp` 曾都调
     /// `bin\SoundControl.exe`（仓库里的预编译 .NET GUI，无源码），
-    /// 现已改用 Core Audio COM（`kf-engine/src/audio.rs`）。
+    /// 后一度改用 Core Audio COM，现已随 0 unsafe 迁移整体移除。
     ///
     /// 保留此方法是为了让「还有没有第三方 exe 依赖」可以被测试断言 ——
     /// 与 `needs_ahk_script` 同理，答案为空集也要能验证。
@@ -295,20 +292,18 @@ mod tests {
         ] {
             assert!(a.is_implemented(), "{a:?} 应已实现");
         }
-        // 以下三个已不再依赖 AHK 脚本或第三方 exe：
-        //   BrightnessControl → WMI（kf-engine/src/brightness.rs）
-        //   SoundControl / MuteActiveApp → Core Audio COM（kf-engine/src/audio.rs）
-        for a in [BrightnessControl, SoundControl, MuteActiveApp] {
-            assert!(a.is_implemented(), "{a:?} 已用 Win32/COM 重写");
-        }
+        // BrightnessControl → WMI（kf-engine/src/brightness.rs）
+        assert!(BrightnessControl.is_implemented(), "已用 WMI 重写");
+        // SoundControl / MuteActiveApp 按 0 unsafe 迁移方案移除
+        assert!(!SoundControl.is_implemented());
+        assert!(!MuteActiveApp.is_implemented());
     }
 
     #[test]
     fn third_party_actions_are_named_explicitly() {
         use SystemAction::*;
         // 曾经 SoundControl 与 MuteActiveApp 都调 bin\SoundControl.exe，
-        // 那是仓库里的预编译 .NET GUI、无源码。
-        // 现已改用 Core Audio COM（kf-engine/src/audio.rs），不再需要它。
+        // 那是仓库里的预编译 .NET GUI、无源码；现已随逐应用音频功能移除。
         assert!(!SoundControl.needs_third_party_binary());
         assert!(!MuteActiveApp.needs_third_party_binary());
         assert!(!LockScreen.needs_third_party_binary());

@@ -22,24 +22,17 @@
 
 #![cfg(windows)]
 
+use std::ffi::c_void;
 use std::sync::OnceLock;
 
 use kf_core::samenu::{MenuSurface, WindowId};
-use kf_win::api::{
-    BeginPaint, CreateSolidBrush, CreateWindowExW, DefWindowProcW, DeleteObject, DestroyWindow,
-    DispatchMessageW, EndPaint, FillRect, GetClientRect, GetStockObject, GetWindowTextLengthW,
-    GetWindowTextW, InvalidateRect, IsWindow, PeekMessageW, RegisterClassW, SelectObject,
-    SetBkMode, SetLayeredWindowAttributes, SetTextColor, SetWindowPos, SetWindowTextW, ShowWindow,
-    TextOutW, TranslateMessage,
-};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{HDC, HFONT};
+use kf_win::winhost::{self, WindowOpts};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, LWA_ALPHA, MSG, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SW_HIDE, SW_SHOWNOACTIVATE, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    CS_HREDRAW, CS_VREDRAW, WM_PAINT, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_POPUP,
 };
+use winsafe::{self as w, co};
 
 const CLASS_NAME: &str = "KeyFlux_ActionMenu";
 
@@ -59,17 +52,7 @@ impl WinMenuSurface {
 
     fn ensure_class() {
         CLASS_REGISTERED.get_or_init(|| {
-            let name: Vec<u16> = CLASS_NAME
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let wc = WNDCLASSW {
-                style: CS_HREDRAW | CS_VREDRAW,
-                lpfnWndProc: Some(wndproc),
-                lpszClassName: PCWSTR(name.as_ptr()),
-                ..Default::default()
-            };
-            RegisterClassW(&wc);
+            let _ = winhost::register_class(CLASS_NAME, (CS_HREDRAW | CS_VREDRAW).0);
         });
     }
 }
@@ -80,157 +63,139 @@ impl Default for WinMenuSurface {
     }
 }
 
+/// `WindowId`（句柄整数值）转回原始 `windows::HWND`。
+fn hwnd_of(win: WindowId) -> HWND {
+    HWND(win as usize as *mut c_void)
+}
+
 impl MenuSurface for WinMenuSurface {
     fn open_window(&mut self, text: &str, initial_alpha: i32) -> Option<WindowId> {
         Self::ensure_class();
 
         if let Some(old) = self.hwnd.take() {
-            let _ = DestroyWindow(old);
+            let _ = winhost::destroy_window(old);
         }
-
-        let name: Vec<u16> = CLASS_NAME
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
 
         // 🔴 WS_EX_LAYERED 是 SetLayeredWindowAttributes 的前提。
         //    没有它，SetLayeredWindowAttributes 返回 ERROR_INVALID_PARAMETER，
         //    窗口以完全不透明出现 —— 淡入淡出静默失效。
-        let ex_style = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-
-        let hwnd = CreateWindowExW(
+        let ex_style = (WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST).0;
+        let opts = WindowOpts {
+            class_name: CLASS_NAME,
+            title: CLASS_NAME,
+            visible: false,
+            style: WS_POPUP.0,
             ex_style,
-            PCWSTR(name.as_ptr()),
-            PCWSTR(name.as_ptr()),
-            WS_POPUP,
-            0,
-            0,
-            240,
-            60,
-            None,
-            None,
-            None,
-            None,
-        );
-
-        let Ok(h) = hwnd else {
-            return None;
+            x: 0,
+            y: 0,
+            width: 240,
+            height: 60,
         };
-        if h.is_invalid() {
-            return None;
+        let h = winhost::create_window(opts, menu_proc).ok()?;
+        self.hwnd = Some(h);
+
+        if let Some(ws) = winhost::to_winsafe(h) {
+            let _ = ws.SetWindowText(text);
+
+            // 先置透明度再显示 —— 与 AHK 顺序一致（Menu.ahk:55 在 Show() 之前）。
+            let _ = ws.SetLayeredWindowAttributes(
+                kf_win::paint::colorref(0),
+                initial_alpha.clamp(0, 255) as u8,
+                co::LWA::ALPHA,
+            );
+            ws.ShowWindow(co::SW::SHOWNOACTIVATE);
+            let _ = ws.SetWindowPos(
+                w::HwndPlace::Place(co::HWND_PLACE::TOPMOST),
+                w::POINT::default(),
+                w::SIZE::default(),
+                co::SWP::NOMOVE | co::SWP::NOSIZE | co::SWP::NOACTIVATE,
+            );
+            let _ = ws.InvalidateRect(None, true);
         }
 
-        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        let _ = SetWindowTextW(h, PCWSTR(wide.as_ptr()));
-
-        // 先置透明度再显示 —— 与 AHK 顺序一致（Menu.ahk:55 在 Show() 之前）。
-        let _ = SetLayeredWindowAttributes(
-            h,
-            COLORREF(0),
-            initial_alpha.clamp(0, 255) as u8,
-            LWA_ALPHA,
-        );
-        let _ = ShowWindow(h, SW_SHOWNOACTIVATE);
-        let _ = SetWindowPos(
-            h,
-            Some(HWND_TOPMOST),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        );
-        let _ = InvalidateRect(Some(h), None, true);
-
-        self.hwnd = Some(h);
         Some(h.0 as u64)
     }
 
     fn set_alpha(&mut self, win: WindowId, alpha: i32) {
-        let h = HWND(win as usize as *mut std::ffi::c_void);
-        if !IsWindow(Some(h)).as_bool() {
+        let h = hwnd_of(win);
+        let Some(ws) = winhost::to_winsafe(h) else {
             return;
-        }
-        let _ = SetLayeredWindowAttributes(h, COLORREF(0), alpha.clamp(0, 255) as u8, LWA_ALPHA);
+        };
+        let _ = ws.SetLayeredWindowAttributes(
+            kf_win::paint::colorref(0),
+            alpha.clamp(0, 255) as u8,
+            co::LWA::ALPHA,
+        );
     }
 
     fn hide_window(&mut self, win: WindowId) {
-        let h = HWND(win as usize as *mut std::ffi::c_void);
-        if !IsWindow(Some(h)).as_bool() {
+        let h = hwnd_of(win);
+        let Some(ws) = winhost::to_winsafe(h) else {
             return;
-        }
+        };
         // 🔴 复位透明度再隐藏（Menu.ahk:234 的 WinSetTransparent("Off")）。
         //    只隐藏不复位，下次显示会从上次的 alpha 开始 —— 淡入第一帧就是半透明。
-        let _ = SetLayeredWindowAttributes(h, COLORREF(0), 255, LWA_ALPHA);
-        let _ = ShowWindow(h, SW_HIDE);
-        let _ = DestroyWindow(h);
+        let _ = ws.SetLayeredWindowAttributes(kf_win::paint::colorref(0), 255, co::LWA::ALPHA);
+        ws.ShowWindow(co::SW::HIDE);
+        let _ = ws.DestroyWindow();
         if self.hwnd == Some(h) {
             self.hwnd = None;
         }
     }
 
     fn window_alive(&self, win: WindowId) -> bool {
-        let h = HWND(win as usize as *mut std::ffi::c_void);
-        IsWindow(Some(h)).as_bool()
+        let h = hwnd_of(win);
+        winhost::to_winsafe(h).is_some()
     }
 }
 
 impl Drop for WinMenuSurface {
     fn drop(&mut self) {
         if let Some(h) = self.hwnd.take() {
-            let _ = DestroyWindow(h);
+            let _ = winhost::destroy_window(h);
         }
     }
 }
 
-extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    match msg {
-        windows::Win32::UI::WindowsAndMessaging::WM_PAINT => {
-            paint(hwnd);
-            LRESULT(0)
-        }
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+fn menu_proc(hwnd: HWND, msg: u32, _wparam: usize, _lparam: isize) -> Option<isize> {
+    if msg == WM_PAINT {
+        paint(hwnd);
+        Some(0)
+    } else {
+        None
     }
 }
 
 fn paint(hwnd: HWND) {
-    use windows::Win32::Graphics::Gdi::{DEFAULT_GUI_FONT, PAINTSTRUCT, TRANSPARENT};
-
-    let mut ps = PAINTSTRUCT::default();
-    let hdc: HDC = BeginPaint(hwnd, &mut ps);
-    if hdc.is_invalid() {
+    let Some(ws) = winhost::to_winsafe(hwnd) else {
         return;
-    }
+    };
+    let Ok(guard) = ws.BeginPaint() else {
+        return;
+    };
+    let hdc: &w::HDC = &guard;
 
     // 外观取「素笺 · Sujian」共享卡片主题（与翻译窗 / Tip 窗 / QuickSwitch 浮层同源，跟随系统深浅色）。
     let th = crate::theme::of(crate::theme::system_prefers_dark());
-    let brush = CreateSolidBrush(COLORREF(th.card));
-    let mut rect = windows::Win32::Foundation::RECT::default();
-    let _ = GetClientRect(hwnd, &mut rect);
-    FillRect(hdc, &rect, brush);
-    let _ = DeleteObject(brush.into());
+    let rect = ws.GetClientRect().unwrap_or_default();
+    kf_win::paint::fill_rect(hdc, rect.left, rect.top, rect.right, rect.bottom, th.card);
 
-    let len = GetWindowTextLengthW(hwnd);
-    if len > 0 {
-        let mut buf = vec![0u16; (len + 1) as usize];
-        let n = GetWindowTextW(hwnd, &mut buf);
-        let text = String::from_utf16_lossy(&buf[..n as usize]);
+    if let Ok(text) = ws.GetWindowText() {
+        if !text.is_empty() {
+            if let Ok(font) = w::HFONT::GetStockObject(co::STOCK_FONT::DEFAULT_GUI) {
+                if let Ok(_selected) = hdc.SelectObject(&font) {
+                    kf_win::paint::set_transparent_mode(hdc);
+                    let _ = hdc.SetTextColor(kf_win::paint::colorref(th.text));
 
-        let font = HFONT(GetStockObject(DEFAULT_GUI_FONT).0);
-        let old = SelectObject(hdc, font.into());
-        let _ = SetBkMode(hdc, TRANSPARENT);
-        let _ = SetTextColor(hdc, COLORREF(th.text));
-
-        let mut y = 4;
-        for line in text.lines() {
-            let wide: Vec<u16> = line.encode_utf16().collect();
-            let _ = TextOutW(hdc, 6, y, &wide);
-            y += 20;
+                    let mut y = 4;
+                    for line in text.lines() {
+                        let _ = hdc.TextOut(6, y, line);
+                        y += 20;
+                    }
+                }
+            }
         }
-        SelectObject(hdc, old);
     }
-
-    let _ = EndPaint(hwnd, &ps);
 }
 
 /// 处理一轮待处理消息（非阻塞），供菜单的等待循环调用。
@@ -239,16 +204,7 @@ fn paint(hwnd: HWND) {
 /// 如果等待循环只 sleep 不泵消息，用户会看到「菜单没出现」但按键确实被吃掉了 ——
 /// 这正是 AHK 用 `ih.Wait()` 内部跑消息循环的原因。
 pub fn pump_once() {
-    use windows::Win32::UI::WindowsAndMessaging::PM_REMOVE;
-
-    let mut msg = MSG::default();
-    // 一次最多处理 8 条，避免菜单循环被消息洪水卡住（超时判定要准时）。
-    for _ in 0..8 {
-        let has = PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE);
-        if !has.as_bool() {
-            break;
-        }
-        let _ = TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-    }
+    // 抽干当前线程消息队列（不阻塞）；牺牲了旧实现「一次最多 8 条」的限额，
+    // 但分层窗口只在 WM_PAINT 被泵到时才会真正画出来，行为目的保持一致。
+    let _ = winhost::pump();
 }

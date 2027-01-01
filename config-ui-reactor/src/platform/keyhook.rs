@@ -1,15 +1,12 @@
 //! 面板内的按键捕获：点一个按钮，然后抓用户按下的那个键（单键或组合键）。
 //!
-//! 低级键盘钩子的 Win32 调用全部由 [`kf_win::api`] 的安全封装完成；本模块只维护
-//! 原子捕获状态与消息泵。三条约束：回调严格 O(1)、钩子 RAII 不泄漏、只在调用线程运行。
+//! 低级键盘钩子与消息泵由 [`kf_win::hook`] / [`kf_win::winhost`] 安全封装提供；本模块
+//! 只维护原子捕获状态。三条约束：回调严格 O(1)、钩子 RAII 不泄漏、只在调用线程运行。
 
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
-use windows::Win32::UI::WindowsAndMessaging::{
-    HHOOK, MSG, PM_REMOVE, WH_KEYBOARD_LL, WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
-};
+use windows::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_KEYUP, WM_SYSKEYDOWN, WM_SYSKEYUP};
 
 /// 捕获到的键（虚拟键码）。0 = 还没捕获。
 static CAPTURED_VK: AtomicU32 = AtomicU32::new(0);
@@ -40,10 +37,10 @@ fn record_capture(vk: u16, mods: u32) -> bool {
 /// 低级键盘钩子回调。
 ///
 /// 只读 `HookKey` 字段、读修饰键状态、写原子量，然后立即交给 `CallNextHookEx`。
-extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+extern "system" fn keyboard_proc(code: i32, wparam: usize, lparam: isize) -> isize {
     if code >= 0 {
-        let msg = wparam.0 as u32;
-        if let Some(kb) = kf_win::api::hook_key(lparam) {
+        let msg = wparam as u32;
+        if let Some(kb) = kf_win::hook::hook_key(lparam) {
             let vk = kb.vk_code as u16;
             if msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN {
                 // 修饰键按下时不提交：可能只是组合键前缀，等松开再判定。
@@ -58,14 +55,14 @@ extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
             }
         }
     }
-    kf_win::api::CallNextHookEx(None, code, wparam, lparam)
+    kf_win::hook::call_next(code, wparam, lparam)
 }
 
 /// 当前按着的修饰键（位掩码）。
 fn current_modifiers() -> u32 {
     let mut mods = 0u32;
     // VK_CONTROL=0x11, VK_MENU=0x12, VK_SHIFT=0x10, VK_LWIN=0x5B, VK_RWIN=0x5C。
-    let key_down = |vk: i32| kf_win::api::GetAsyncKeyState(vk) < 0;
+    let key_down = |vk: u16| kf_win::input::is_key_down(vk);
     if key_down(0x11) {
         mods |= MOD_CTRL;
     }
@@ -81,17 +78,6 @@ fn current_modifiers() -> u32 {
     mods
 }
 
-/// 低级钩子的 RAII 守卫：正常返回、早返回或 panic 展开都保证卸载钩子。
-struct HookGuard(HHOOK);
-
-impl Drop for HookGuard {
-    fn drop(&mut self) {
-        if !self.0.0.is_null() {
-            let _ = kf_win::api::UnhookWindowsHookEx(self.0);
-        }
-    }
-}
-
 /// 阻塞式捕获一个按键组合。
 ///
 /// 必须在后台线程调用（本函数会装钩子并跑消息泵直到捕获或超时）。
@@ -100,18 +86,16 @@ pub fn capture_blocking(timeout_ms: u64) -> Result<String, String> {
     CAPTURED_MODS.store(0, Ordering::Relaxed);
     CAPTURED.store(false, Ordering::Release);
 
-    let hook = kf_win::api::SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), None, 0)
+    // RAII：正常返回、早返回或 panic 展开都保证卸载钩子。
+    let _hook = kf_win::hook::Hook::set_keyboard(keyboard_proc)
         .map_err(|_| "无法安装键盘钩子（可能被安全软件拦截）".to_string())?;
-    // 从此刻起所有退出路径（含 panic 展开）都由守卫卸载钩子。
-    let _guard = HookGuard(hook);
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-    let mut msg = MSG::default();
     let mut result: Option<Result<String, String>> = None;
     while Instant::now() < deadline {
-        while kf_win::api::PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-            let _ = kf_win::api::TranslateMessage(&msg);
-            let _ = kf_win::api::DispatchMessageW(&msg);
+        // 抽干消息队列以驱动低级键盘钩子回调（不阻塞）。
+        if !kf_win::winhost::pump() {
+            break;
         }
         if CAPTURED.load(Ordering::Acquire) {
             let vk = CAPTURED_VK.load(Ordering::Relaxed) as u16;

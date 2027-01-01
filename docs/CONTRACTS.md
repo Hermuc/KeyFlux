@@ -931,8 +931,19 @@ SHA256 `e074b78c4e02cd80…b75963f023`, 17,042,900 B, 族名 `JetBrains Maple Mo
 (path = 完整路径; NUL 不计入长度 —— 沿用旧 AHK `StrGet` 按 NUL 停的格式口径)。
 容量 256KiB, 超限截断; 引擎侧解析上限 100000 条 (双端同值)。
 
+**2027-01-01 安全 IPC 路径（引擎侧新路径）**: 为满足全仓 `unsafe=0`，引擎与命令框不再用
+`PostMessage/SendMessage/SendMessageTimeout`，改为三条命名管道（旧窗口消息 handler 仍保留在
+命令框窗口过程以兼容 AHK/混合部署）：
+- 控制管道 `\\.\pipe\KeyFlux-CommandInput-Control-v1`：请求 `[len u32 LE][op u8][payload]`，
+  应答 `[len u32 LE][status u8][payload]`（0=ok/1=error/2=timeout）；承载 show/hide/cancel/
+  activate/IME 查询/结果整表(KFR2/KFR3)/高亮/徽标/读文本/窗口矩形/关闭等。
+- 查询管道 `\\.\pipe\KeyFlux-CommandInput-Query-v1`：`[len u32 LE][KFC1 载荷]` →
+  `[status u32 LE]`（3500ms 整次截止时间）；status=1 后读共享内存镜像，失败回落 `es.exe`。
+- 通知管道 `\\.\pipe\KeyFlux-CommandInput-Notify-v1`：框→引擎 8 字节小端
+  `[row u32][kind i32]`（row>=1，kind 1=点选/2=高亮变化）。
 **协议源文件** (逐字节格式由两端单测锁定): 框侧 `command-input/src/search/bridge.rs` +
-`results.rs::encode_payload`; 引擎侧 `kf-engine/src/searchbridge.rs` + `kf-core/src/resultpayload.rs`
+`results.rs::encode_payload`、`command-input/src/win/control.rs`；引擎侧
+`kf-engine/src/searchbridge.rs` + `kf-engine/src/commandbox.rs` + `kf-core/src/resultpayload.rs`
 (旧 AHK `EverythingHost.ahk` 与探针已随 AHK 退役删除)。
 
 ### 3.12 ImeInputHost —— 命令框透传模式开关 / 恒可见 hook (2026-09-19 v4.2 冻结, 焦点修复 + 缩写执行恢复)

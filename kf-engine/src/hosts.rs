@@ -89,7 +89,7 @@ impl Host for RealHost {
 /// 本地时间 (年, 月, 日, 时, 分)。
 #[cfg(windows)]
 pub(crate) fn local_time() -> (u16, u16, u16, u16, u16) {
-    let st = kf_win::api::GetLocalTime();
+    let st = kf_win::winsafe::GetLocalTime();
     (st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute)
 }
 

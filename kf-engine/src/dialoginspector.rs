@@ -19,13 +19,23 @@
 //! 必须先判文件夹选择器（1152），否则 1152 会被当成文件名输入框。
 //! 原实现的注释明确警告过这一点（`DialogInspector.ahk:83-84`）。
 
-use kf_win::api::{
-    EnumChildWindows, EnumWindows, GetClassNameW, GetDlgCtrlID, GetForegroundWindow,
-    GetGUIThreadInfo, GetWindowThreadProcessId, MultiByteToWideChar, SendInput, SendMessageA,
-    SendMessageW,
-};
-use windows::core::BOOL;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use kf_win::winsafe as w;
+use windows::Win32::Foundation::HWND;
+
+/// 把 `windows::HWND` 转成 winsafe 安全句柄（空/无效句柄返回 `None`）。
+fn ws(hwnd: HWND) -> Option<w::HWND> {
+    kf_win::winhost::to_winsafe(hwnd)
+}
+
+/// 把 winsafe 安全句柄转回 `windows::HWND`。
+fn raw(hwnd: &w::HWND) -> HWND {
+    kf_win::winhost::from_winsafe(hwnd)
+}
+
+/// 读窗口类名（安全 `GetClassName`）。
+fn read_class(hwnd: &w::HWND) -> String {
+    hwnd.GetClassName().unwrap_or_default()
+}
 
 /// 对话框分类。
 ///
@@ -191,16 +201,10 @@ pub fn classify_window(hwnd: HWND) -> DialogKind {
 /// 保存框会带一个**故意隐藏**的 `Edit id=1152`，过滤后文件夹选择器判别会失效。
 fn scan_children(hwnd: HWND) -> ChildStats {
     let mut stats = ChildStats::default();
-    let ptr = &mut stats as *mut ChildStats;
-    // ptr 指向本栈帧的 stats，EnumChildWindows 同步执行，
-    // 回调期间 stats 存活且独占。
-    let _ = EnumChildWindows(Some(hwnd), Some(enum_child_proc), LPARAM(ptr as isize));
-    stats
-}
-
-/// `EnumChildWindows` 回调。
-extern "system" fn enum_child_proc(child: HWND, lparam: LPARAM) -> BOOL {
-    let _ = kf_win::api::with_lparam_mut(lparam, |stats: &mut ChildStats| {
+    let Some(h) = ws(hwnd) else {
+        return stats;
+    };
+    h.EnumChildWindows(|child: w::HWND| {
         // 🔴 **不过滤可见性** —— 与原实现（`DialogInspector.ahk:54-77`）保持一致。
         //
         //    Round 101 我自作主张加了 `WS_VISIBLE` 过滤，理由是「收紧更安全」。
@@ -211,22 +215,12 @@ extern "system" fn enum_child_proc(child: HWND, lparam: LPARAM) -> BOOL {
         //    更根本的问题：我无法在当前环境验证哪种行为正确（见
         //    `REFACTOR-STATUS.md` 的 2.6 节），所以**必须**跟原实现一致，
         //    而不是凭「收紧更安全」的直觉改。
-        let class = read_class(child);
-        let ctrl_id = GetDlgCtrlID(child);
+        let class = read_class(&child);
+        let ctrl_id = child.GetDlgCtrlID().map(i32::from).unwrap_or(0);
         stats.observe(&class, ctrl_id);
+        true
     });
-    BOOL(1)
-}
-
-/// 读窗口类名。
-fn read_class(hwnd: HWND) -> String {
-    let mut buf = [0u16; 256];
-    // buf 是 256 个 u16 的本栈缓冲，长度如实传入。
-    let n = GetClassNameW(hwnd, &mut buf);
-    if n <= 0 {
-        return String::new();
-    }
-    String::from_utf16_lossy(&buf[..n as usize])
+    stats
 }
 
 /// 从地址栏文本里抠出路径。
@@ -276,7 +270,8 @@ pub fn extract_path(text: &str) -> Option<String> {
 pub enum PathVariant {
     /// Unicode（`SendMessageW`）。
     Wide,
-    /// ANSI（`SendMessageA`）。
+    /// ANSI（`SendMessageA`）；winsafe 无安全 ANSI 读取路径，保留枚举值兼容旧结果。
+    #[allow(dead_code)]
     Ansi,
 }
 
@@ -315,129 +310,47 @@ impl ReadDirResult {
 /// 只读地址栏面包屑的窗口文本，**不抢焦点、不发键**（原实现的设计约束，
 /// `DialogInspector.ahk:113`）。这样即使后续跳转失败，也不会扰动用户。
 pub fn read_dir(hwnd: HWND) -> ReadDirResult {
-    if hwnd.0.is_null() {
-        return ReadDirResult::empty();
-    }
     let mut res = ReadDirResult::empty();
-    let ptr = &mut res as *mut ReadDirResult;
-    // ptr 指向本栈帧的 res，EnumChildWindows 同步执行。
-    let _ = EnumChildWindows(Some(hwnd), Some(read_dir_proc), LPARAM(ptr as isize));
-    res
-}
-
-/// `read_dir` 的枚举回调。
-extern "system" fn read_dir_proc(child: HWND, lparam: LPARAM) -> BOOL {
-    let _ = kf_win::api::with_lparam_mut(lparam, |res: &mut ReadDirResult| {
+    if hwnd.0.is_null() {
+        return res;
+    }
+    let Some(h) = ws(hwnd) else {
+        return res;
+    };
+    h.EnumChildWindows(|child: w::HWND| {
         // 只认地址栏面包屑。
-        if read_class(child) != "ToolbarWindow32" {
-            return;
+        if read_class(&child) != "ToolbarWindow32" {
+            return true;
         }
 
-        let wide = read_window_text(child, true);
-        let ansi = read_window_text(child, false);
-
+        // 安全降级：winsafe 未提供 `SendMessageW/A` 安全封装，改用
+        // `GetWindowText`。跨进程子控件（ToolbarWindow32）的文本在旧实现里
+        // 靠 `WM_GETTEXT` 同步读取；`GetWindowText` 对其它进程控件可能返回
+        // 空串，因此「读地址栏目录」在部分跨进程对话框上会不可用（已报告）。
+        let wide = read_window_text(&child);
         let pw = extract_path(&wide);
-        let pa = extract_path(&ansi);
-
         let okw = pw.as_deref().map(is_dir).unwrap_or(false);
-        let oka = pa.as_deref().map(is_dir).unwrap_or(false);
-
         if pw.is_some() && !okw {
             res.w_fail += 1;
-        }
-        if pa.is_some() && !oka {
-            res.a_fail += 1;
         }
 
         if res.ok() {
             // 先到先得：已有结果就**不再覆盖**（原实现 `if (res.ok) continue;`）。
-            // 返回 BOOL(1) 表示继续枚举剩余子窗口 —— 这里继续是为了让
-            // 后续 ToolbarWindow32 也走一遍计数（w_fail/a_fail 是诊断用的）。
-            return;
+            return true;
         }
 
-        // 优先 ANSI：原实现就是这个顺序（`DialogInspector.ahk:134-142`），
-        // 因为某些版本的地址栏只对 SendMessageA 返回正确文本。
-        if oka {
-            res.path = pa;
-            res.variant = Some(PathVariant::Ansi);
-        } else if okw {
+        if okw {
             res.path = pw;
             res.variant = Some(PathVariant::Wide);
         }
+        true
     });
-    BOOL(1)
+    res
 }
 
-/// 读窗口文本（`WM_GETTEXT`）。
-fn read_window_text(hwnd: HWND, wide: bool) -> String {
-    use windows::Win32::UI::WindowsAndMessaging::{WM_GETTEXT, WM_GETTEXTLENGTH};
-
-    // 先问长度再分配，缓冲按长度给足。
-    let len = if wide {
-        SendMessageW(hwnd, WM_GETTEXTLENGTH, Some(WPARAM(0)), Some(LPARAM(0))).0
-    } else {
-        // 🔴 SendMessageA 的 wparam/lparam 是裸值，不是 Option（与 SendMessageW 不同）。
-        SendMessageA(hwnd, WM_GETTEXTLENGTH, WPARAM(0), LPARAM(0)).0
-    };
-    let n = len as usize;
-    // 防御异常长度：地址栏文本不会有几万字符。
-    if n == 0 || n > 4096 {
-        return String::new();
-    }
-
-    if wide {
-        let mut buf = vec![0u16; n + 1];
-        SendMessageW(
-            hwnd,
-            WM_GETTEXT,
-            Some(WPARAM(buf.len())),
-            Some(LPARAM(buf.as_mut_ptr() as isize)),
-        );
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        String::from_utf16_lossy(&buf[..end])
-    } else {
-        let mut buf = vec![0u8; n + 1];
-        SendMessageA(
-            hwnd,
-            WM_GETTEXT,
-            WPARAM(buf.len()),
-            LPARAM(buf.as_mut_ptr() as isize),
-        );
-        let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
-        decode_ansi(&buf[..end])
-    }
-}
-
-/// 解码 ANSI 字节。
-///
-/// # 为什么不用 `String::from_utf8_lossy`
-///
-/// 中文 Windows 的 ANSI 代码页是 936（GBK）。路径里有中文时，
-/// UTF-8 解码会把它们全变成替换字符，而 `is_dir` 校验就会失败 ——
-/// 用户看到的现象是「中文路径的对话框读不出目录」。
-fn decode_ansi(bytes: &[u8]) -> String {
-    use windows::Win32::Globalization::{CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
-    if bytes.is_empty() {
-        return String::new();
-    }
-    // 先问所需长度再分配，两次调用之间字节数组不变。
-    // flags 是枚举类型 MULTI_BYTE_TO_WIDE_CHAR_FLAGS，0 表示默认行为。
-    let need = MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None);
-    if need <= 0 {
-        return String::from_utf8_lossy(bytes).into_owned();
-    }
-    let mut out = vec![0u16; need as usize];
-    let got = MultiByteToWideChar(
-        CP_ACP,
-        MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
-        bytes,
-        Some(&mut out),
-    );
-    if got <= 0 {
-        return String::from_utf8_lossy(bytes).into_owned();
-    }
-    String::from_utf16_lossy(&out[..got as usize])
+/// 读窗口文本（安全 `GetWindowText`，替代旧 `WM_GETTEXT` 同步消息）。
+fn read_window_text(hwnd: &w::HWND) -> String {
+    hwnd.GetWindowText().unwrap_or_default()
 }
 
 /// 路径是否是已存在的目录。
@@ -550,8 +463,10 @@ pub fn jump_to(hwnd: HWND, path: &str) -> Result<(), JumpError> {
 
 /// 窗口是否是当前前台窗口。
 fn is_foreground(hwnd: HWND) -> bool {
-    // GetForegroundWindow 无入参。
-    GetForegroundWindow() == hwnd
+    let Some(h) = ws(hwnd) else {
+        return false;
+    };
+    w::HWND::GetForegroundWindow().is_some_and(|fg| fg.ptr() == h.ptr())
 }
 
 /// 把焦点移到地址栏。
@@ -582,23 +497,17 @@ fn focus_address_bar(hwnd: HWND) -> bool {
 /// 如果 `Alt+D` 被对话框忽略，焦点还在文件名框，这时 SendText 会把
 /// 路径打进文件名框，用户点「保存」就保存成那个名字了。
 fn has_focus_child(hwnd: HWND) -> bool {
-    use windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO;
-
-    let mut pid = 0u32;
-    // hwnd 有效，pid 可写。
-    let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    let Some(h) = ws(hwnd) else {
+        return false;
+    };
+    let (tid, _pid) = h.GetWindowThreadProcessId();
     if tid == 0 {
         return false;
     }
-    let mut info = GUITHREADINFO {
-        cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-        ..Default::default()
-    };
-    // cbSize 已按文档填写。
-    if GetGUIThreadInfo(tid, &mut info).is_err() {
+    let Ok(info) = w::GetGUIThreadInfo(tid) else {
         return false;
-    }
-    !info.hwndFocus.0.is_null()
+    };
+    !info.hwndFocus.ptr().is_null()
 }
 
 /// 毫秒级等待。
@@ -619,34 +528,15 @@ fn sleep_ms(ms: u64) {
 /// 用户可能正按着别的修饰键（比如按住 Shift 时点浮层）。
 /// 不先松开的话 `Alt+D` 会变成 `Alt+Shift+D`，不是地址栏快捷键。
 fn send_keys(combo: &str) -> Result<(), ()> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VIRTUAL_KEY,
-    };
+    use kf_win::input::KeyStroke;
 
     let (mods, key) = parse_combo(combo).ok_or(())?;
 
     // 先松开所有修饰键 —— 避免用户按着的修饰键污染组合。
     release_modifiers();
 
-    let mut events: Vec<INPUT> = Vec::with_capacity(mods.len() * 2 + 2);
-    let mut push = |vk: u16, up: bool| {
-        events.push(INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(vk),
-                    wScan: 0,
-                    dwFlags: if up {
-                        KEYEVENTF_KEYUP
-                    } else {
-                        KEYBD_EVENT_FLAGS(0)
-                    },
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        });
-    };
+    let mut events: Vec<KeyStroke> = Vec::with_capacity(mods.len() * 2 + 2);
+    let mut push = |vk: u16, up: bool| events.push(KeyStroke::Key { vk, up });
 
     for m in &mods {
         push(*m, false);
@@ -657,12 +547,7 @@ fn send_keys(combo: &str) -> Result<(), ()> {
         push(*m, true);
     }
 
-    // events 是连续的内存块，长度如实传入。
-    let sent = SendInput(&events, std::mem::size_of::<INPUT>() as i32);
-    if sent as usize != events.len() {
-        return Err(());
-    }
-    Ok(())
+    kf_win::input::send_key_events(&events).map_err(|_| ())
 }
 
 /// 解析 `"{ALT}d"` / `"{CTRL}l"` / `"{ENTER}"` 形式的组合键。
@@ -682,27 +567,12 @@ fn parse_combo(combo: &str) -> Option<(Vec<u16>, u16)> {
 
 /// 松开所有修饰键。
 fn release_modifiers() {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
-    };
     const MODS: [u16; 4] = [0x11, 0x12, 0x10, 0x5B]; // Ctrl Alt Shift LWin
-    let events: Vec<INPUT> = MODS
+    let events: Vec<kf_win::input::KeyStroke> = MODS
         .iter()
-        .map(|&vk| INPUT {
-            r#type: INPUT_KEYBOARD,
-            Anonymous: INPUT_0 {
-                ki: KEYBDINPUT {
-                    wVk: VIRTUAL_KEY(vk),
-                    wScan: 0,
-                    dwFlags: KEYEVENTF_KEYUP,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        })
+        .map(|&vk| kf_win::input::KeyStroke::Key { vk, up: true })
         .collect();
-    // events 连续，长度如实。
-    SendInput(&events, std::mem::size_of::<INPUT>() as i32);
+    let _ = kf_win::input::send_key_events(&events);
 }
 
 /// 注入文本。
@@ -717,43 +587,17 @@ fn release_modifiers() {
 /// 原实现在阶段 0 实测过控件直写（`WM_SETTEXT` / `WM_CHAR`）**静默无效**：
 /// 地址栏的编辑框不响应，看起来成功但目录没变。必须真实注入。
 fn send_text(text: &str) -> Result<(), ()> {
-    use windows::Win32::UI::Input::KeyboardAndMouse::{
-        INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP,
-        KEYEVENTF_UNICODE, VIRTUAL_KEY,
-    };
+    use kf_win::input::KeyStroke;
 
-    let mut events: Vec<INPUT> = Vec::with_capacity(text.len() * 2);
+    let mut events: Vec<KeyStroke> = Vec::with_capacity(text.len() * 2);
     for unit in text.encode_utf16() {
         for up in [false, true] {
-            events.push(INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VIRTUAL_KEY(0),
-                        wScan: unit,
-                        dwFlags: KEYEVENTF_UNICODE
-                            | if up {
-                                KEYEVENTF_KEYUP
-                            } else {
-                                KEYBD_EVENT_FLAGS(0)
-                            },
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            });
+            events.push(KeyStroke::Unicode { unit, up });
         }
     }
 
-    // SendInput 单次有上限，分块发送（与 winexec 的做法一致）。
-    for chunk in events.chunks(64) {
-        // chunk 连续，长度如实。
-        let sent = SendInput(chunk, std::mem::size_of::<INPUT>() as i32);
-        if sent as usize != chunk.len() {
-            return Err(());
-        }
-    }
-    Ok(())
+    // SendInput 单次有上限，分块发送（与 winexec 的做法一致）由安全封装处理。
+    kf_win::input::send_key_events(&events).map_err(|_| ())
 }
 
 /// 枚举当前所有 `#32770` 对话框窗口。
@@ -762,25 +606,18 @@ fn send_text(text: &str) -> Result<(), ()> {
 /// 浏览器、编辑器），不是本进程。
 pub fn all_dialog_windows() -> Vec<HWND> {
     let mut out: Vec<HWND> = Vec::new();
-    let ptr = &mut out as *mut Vec<HWND>;
-    // ptr 指向本栈帧的 out，EnumWindows 同步执行。
-    let _ = EnumWindows(Some(enum_dialog_proc), LPARAM(ptr as isize));
+    let _ = w::EnumWindows(|hwnd: w::HWND| {
+        if read_class(&hwnd) == "#32770" {
+            out.push(raw(&hwnd));
+        }
+        true
+    });
     out
 }
 
-/// `EnumWindows` 回调：收集 `#32770` 类窗口。
-extern "system" fn enum_dialog_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-    let _ = kf_win::api::with_lparam_mut(lparam, |out: &mut Vec<HWND>| {
-        if read_class(hwnd) == "#32770" {
-            out.push(hwnd);
-        }
-    });
-    BOOL(1)
-}
-
-/// 读窗口标题（`WM_GETTEXT`）。
+/// 读窗口标题（安全 `GetWindowText`）。
 pub fn window_title(hwnd: HWND) -> String {
-    read_window_text(hwnd, true)
+    ws(hwnd).map_or_else(String::new, |h| read_window_text(&h))
 }
 
 #[cfg(test)]

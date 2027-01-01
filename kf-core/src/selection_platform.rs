@@ -8,7 +8,7 @@
 //! |---|---|
 //! | `snapshot` | `clipboard_win::snapshot` |
 //! | `clear` | `OpenClipboard` + `EmptyClipboard` |
-//! | `send_copy` | `SendInput` 发 Ctrl 按下 / C 按下 / C 抬起 / Ctrl 抬起 |
+//! | `send_copy` | `kf_win::input::send_ctrl_c` 发 Ctrl 按下 / C 按下 / C 抬起 / Ctrl 抬起 |
 //! | `poll_snapshot` | `clipboard_win::snapshot` |
 //! | `restore` | `clipboard_win::restore` |
 //!
@@ -25,13 +25,9 @@ mod win {
 
     /// 清空剪贴板；返回是否成功（失败时旧内容仍在，不能继续取选区）。
     fn clear() -> bool {
-        use kf_win::api::{CloseClipboard, EmptyClipboard, OpenClipboard};
-        if OpenClipboard(None).is_ok() {
-            let ok = EmptyClipboard().is_ok();
-            let _ = CloseClipboard();
-            ok
-        } else {
-            false
+        match ::clipboard_win::Clipboard::new() {
+            Ok(_clip) => ::clipboard_win::empty().is_ok(),
+            Err(_) => false,
         }
     }
 
@@ -39,47 +35,8 @@ mod win {
     ///
     /// 🔴 全程持有 `InjectGuard`，否则 KeyFlux 自己的钩子会收到这四个事件。
     fn send_copy() -> bool {
-        use kf_win::api::SendInput;
-        use windows::Win32::UI::Input::KeyboardAndMouse::{
-            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_C,
-            VK_CONTROL,
-        };
-
-        // 0x11 = VK_CONTROL, 0x43 = VK_C
-        fn key(vk: u16, up: bool) -> INPUT {
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(vk),
-                        wScan: 0,
-                        dwFlags: if up {
-                            KEYEVENTF_KEYUP
-                        } else {
-                            KEYBD_EVENT_FLAGS(0)
-                        },
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            }
-        }
-
-        let _ctrl = VK_CONTROL;
-        let _c = VK_C;
-
-        // 四个事件：Ctrl↓ C↓ C↑ Ctrl↑
-        // 🔴 顺序不能错：Ctrl 必须最先按下、最后抬起
-        let inputs = [
-            key(0x11, false),
-            key(0x43, false),
-            key(0x43, true),
-            key(0x11, true),
-        ];
-
         let _guard = InjectGuard::enter();
-        let sent = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-        if sent as usize != inputs.len() {
+        if !kf_win::input::send_ctrl_c() {
             return false;
         }
         // keybd_event/SendInput 是异步入队：记录全部被注入键，供钩子跳过。

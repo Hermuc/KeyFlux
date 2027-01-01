@@ -4,12 +4,11 @@
 //! - 消息帧 / 命令码 / 响应码 / SEARCH 请求与结果流格式：
 //!   voidtools/ES `src/ipc3.{h,c}` 与 `src/es.c`
 //!   Copyright (c) 2025 voidtools / David Carpenter
-//! - overlapped 传输层形态（事件 + WaitForSingleObject + GetOverlappedResult）：
-//!   Chaoses-Ib/IbEverythingLib `everything-ipc/src/pipe/mod.rs`
-//!   Copyright (c) 2025 Chaoses-Ib
+//! - 传输层：`kf-win` 的安全命名管道客户端（tokio Windows named pipe，
+//!   内部 overlapped IO），同步阻塞调用 + 共享截止时间。
 //!
-//! 此处按 KeyFlux 需要重写为纯同步实现：单自动复位事件、带超时等待、超时即
-//! CancelIoEx 并报错（对端异常时命令框线程不会被无限挂住），无 tokio/无后台线程。
+//! 对外仍是纯同步 API：连接区分「忙 / 不存在」，读写带超时（对端异常时
+//! 调用线程不会被无限挂住）；运行时的异步细节收在 `kf-win::api::io` 内部。
 //!
 //! 约定：任何 `Err` 返回后连接状态不可再信，调用方应丢弃该 [`Client`] 并重连。
 
@@ -34,7 +33,7 @@ pub enum Error {
     Server(u32),
     /// 响应内容与协议不符。
     BadResponse,
-    /// 系统资源不足（创建事件等内核对象失败）。
+    /// 系统资源不足（创建运行时/内核对象失败）。
     OutOfMemory,
 }
 

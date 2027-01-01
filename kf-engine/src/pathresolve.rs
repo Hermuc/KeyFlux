@@ -13,7 +13,7 @@
 //!
 //! # 32/64 位注册表视图
 //!
-//! 引擎是 64 位进程，`RegOpenKeyExW` 默认读 `HKLM\SOFTWARE`（64 位视图）。
+//! 引擎是 64 位进程，注册表访问默认读取 `HKLM\SOFTWARE`（64 位视图）。
 //! 32 位程序的 App Paths 在 `HKLM\SOFTWARE\WOW6432Node\...` 下 —— AHK 侧
 //! 同样只读 64 位视图（AutoHotkey64.exe），所以这里保持一致，不额外回退。
 
@@ -78,62 +78,8 @@ impl PathResolver for WinPathResolver {
 /// 认为该级未命中。这里**去掉首尾引号**再返回 —— 那是更合理的行为，
 /// 且不会让一个真实存在的程序被漏掉。
 fn read_app_path(name: &str) -> Option<String> {
-    use kf_win::api::{RegCloseKey, RegOpenKeyExW, RegQueryValueExW};
-    use windows::core::PCWSTR;
-    use windows::Win32::System::Registry::{HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_SZ};
-
-    let sub = format!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{name}");
-    let sub_w: Vec<u16> = sub.encode_utf16().chain(std::iter::once(0)).collect();
-    // 默认值（空名字）。
-    let value_w: Vec<u16> = std::iter::once(0).collect();
-
-    let mut hkey = HKEY::default();
-    // sub_w / value_w 以 NUL 结尾且在本函数存活；hkey 是本地变量。
-    let rc = RegOpenKeyExW(
-        HKEY_LOCAL_MACHINE,
-        PCWSTR(sub_w.as_ptr()),
-        Some(0),
-        KEY_READ,
-        &mut hkey,
-    );
-    if rc.is_err() {
-        return None;
-    }
-
-    // 先问大小，再读。路径长度不会超过 32K。
-    let mut buf = vec![0u8; 32 * 1024];
-    let mut size = buf.len() as u32;
-    let mut ty = REG_SZ;
-    // buf 是本地 Vec，size 是其字节长度；hkey 已成功打开。
-    let rc = RegQueryValueExW(
-        hkey,
-        PCWSTR(value_w.as_ptr()),
-        None,
-        Some(&mut ty),
-        Some(buf.as_mut_ptr()),
-        Some(&mut size),
-    );
-    // hkey 由 RegOpenKeyExW 成功返回，必须关闭。
-    let _ = RegCloseKey(hkey);
-    if rc.is_err() || size < 2 {
-        return None;
-    }
-
-    // REG_SZ 是 UTF-16LE。按 `u16` 重新解释缓冲区，截到结尾 NUL。
-    //
-    // `size` 是字节数，必须偶数；奇数说明注册表值损坏，直接放弃。
-    let bytes = &buf[..size as usize];
-    if !bytes.len().is_multiple_of(2) {
-        return None;
-    }
-    let units: Vec<u16> = bytes
-        .as_chunks::<2>()
-        .0
-        .iter()
-        .map(|c| u16::from_le_bytes(*c))
-        .take_while(|&u| u != 0)
-        .collect();
-    let s = String::from_utf16_lossy(&units);
+    let key = format!("HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\{name}");
+    let s = kf_win::regkey::read_string(&key, None).ok().flatten()?;
     let s = s.trim().trim_matches('"').trim().to_string();
     if s.is_empty() {
         None

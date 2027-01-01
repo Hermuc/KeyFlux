@@ -13,7 +13,9 @@
 **需求**：预览功能仿照 Flow Launcher / PowerToys Peek 等软件，放弃调用 QuickLook，但**仍必须是独立窗口**。
 
 **结论**：采用 **PowerToys Peek 的分层工厂路线** ——
-自绘文本/图片/文件夹，重量级格式交给系统 `IPreviewHandler`（COM）。
+> 2027-01-01 注：系统 `IPreviewHandler` 预览已按 winsafe 迁移方案移除（无安全 COM 封装），`External` 类型直接显示可读降级提示；以下为历史设计记录。
+
+> 自绘文本/图片/文件夹，重量级格式交给系统 `IPreviewHandler`（COM）。
 
 ### 为什么是这条路（9 款产品调研）
 

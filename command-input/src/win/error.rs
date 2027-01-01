@@ -5,11 +5,7 @@
 //! 格式串复刻原版断言宏 @0x1BC40:
 //! `Error: {msg}\n\nHRESULT: {:#X}\n\nCode: {}\n\nFile: {}\n\nLine: {}`
 
-use kf_win::api::MessageBoxW;
-use windows::core::PCWSTR;
-use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK};
-
-use crate::win::wide;
+use kf_win::winsafe::{self as w, co, prelude::Handle};
 
 /// 弹错误详情框并终止进程 (永不返回)。`file`/`line` 由调用方传 `file!()`/`line!()`。
 pub fn fatal(file: &str, line: u32, message: &str, hresult: u32) -> ! {
@@ -23,13 +19,10 @@ pub fn fatal(file: &str, line: u32, message: &str, hresult: u32) -> ! {
         hresult as i32
     );
     kf_log::flush();
-    let text_w = wide(&text);
-    let caption_w = wide("KeyFlux-CommandInput");
-    MessageBoxW(
-        None,
-        PCWSTR::from_raw(text_w.as_ptr()),
-        PCWSTR::from_raw(caption_w.as_ptr()),
-        MB_OK | MB_ICONERROR,
+    let _ = w::HWND::NULL.MessageBox(
+        &text,
+        "KeyFlux-CommandInput",
+        co::MB::OK | co::MB::ICONERROR,
     );
     std::process::exit(1);
 }

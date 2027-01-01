@@ -1,4 +1,6 @@
-# 2026-12-31 unsafe 归零重构（仓库自有源码）
+# 2026-12-31 unsafe 归零设计（历史；已被 2027-01-01 winsafe 全量迁移取代）
+
+> 2027-01-01 注：旧独立 `kf-win-ffi` 已删除，全部平台调用改经 winsafe / windows-window / win-win 与安全 crate；最新方案见 `docs/design/2027-01-01-winsafe-migration.md`。以下保留为历史设计记录。
 
 ## 目标与口径（已确认）
 

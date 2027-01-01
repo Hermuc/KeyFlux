@@ -9,15 +9,10 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use kf_win::api::{
-    hook_key as api_hook_key, CallNextHookEx, GetAsyncKeyState, SetWindowsHookExW,
-    UnhookWindowsHookEx,
-};
-use windows::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     VK_BACK, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_RETURN, VK_SHIFT, VK_UP,
 };
-use windows::Win32::UI::WindowsAndMessaging::{HHOOK, WH_KEYBOARD_LL, WM_KEYDOWN, WM_SYSKEYDOWN};
+use windows::Win32::UI::WindowsAndMessaging::{WM_KEYDOWN, WM_SYSKEYDOWN};
 
 /// 钩子捕获的按键编码（0 = 无）。
 ///
@@ -54,11 +49,11 @@ static KEY_TAIL: AtomicU32 = AtomicU32::new(0);
 
 /// 排队的可打印字符（环形缓冲，单生产者单消费者）。
 ///
-/// # 为什么要锁存字符而不是让主循环读 `ToUnicode`
+/// # 为什么要锁存字符而不是让主循环再翻译
 ///
 /// 钩子回调里**不能**做重活（`LowLevelHooksTimeout` 会卸载钩子）。
 /// 但字符又必须在按键那一刻翻译（之后键盘状态可能已变）。
-/// 折中：回调里只做 `ToUnicodeEx` 这类纯计算 + 写缓冲，主循环批量取走。
+/// 折中：回调里只做安全键码→字符计算 + 写缓冲，主循环批量取走。
 const CHAR_CAP: usize = 256;
 static CHAR_BUF: [AtomicU32; CHAR_CAP] = {
     #[allow(clippy::declare_interior_mutable_const)]
@@ -130,15 +125,14 @@ fn push_char(ch: char) {
 
 /// 低级键盘钩子。`install` 到 `drop` 之间生效。
 pub struct ListHook {
-    hook: HHOOK,
+    _hook: kf_win::hook::Hook,
 }
 
 impl ListHook {
     pub fn install() -> Option<Self> {
         reset();
-        let hook = SetWindowsHookExW(WH_KEYBOARD_LL, Some(proc_hook), None, 0);
-        match hook {
-            Ok(h) => Some(Self { hook: h }),
+        match kf_win::hook::Hook::set_keyboard(proc_hook) {
+            Ok(h) => Some(Self { _hook: h }),
             Err(e) => {
                 kf_log::try_log_owned(
                     kf_log::Level::Warn,
@@ -148,12 +142,6 @@ impl ListHook {
                 None
             }
         }
-    }
-}
-
-impl Drop for ListHook {
-    fn drop(&mut self) {
-        let _ = UnhookWindowsHookEx(self.hook);
     }
 }
 
@@ -269,26 +257,26 @@ fn vk_to_char(vk: u32, shift: bool) -> Option<char> {
     Some(c)
 }
 
-extern "system" fn proc_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+extern "system" fn proc_hook(code: i32, wparam: usize, lparam: isize) -> isize {
     if code < 0 {
-        return CallNextHookEx(None, code, wparam, lparam);
+        return kf_win::hook::call_next(code, wparam, lparam);
     }
-    let is_down = wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN;
+    let is_down = wparam as u32 == WM_KEYDOWN || wparam as u32 == WM_SYSKEYDOWN;
     if !is_down {
         // 只处理按下：Up 事件放行，避免影响别的程序
-        return CallNextHookEx(None, code, wparam, lparam);
+        return kf_win::hook::call_next(code, wparam, lparam);
     }
 
-    let Some(data) = api_hook_key(lparam) else {
-        return CallNextHookEx(None, code, wparam, lparam);
+    let Some(data) = kf_win::hook::hook_key(lparam) else {
+        return kf_win::hook::call_next(code, wparam, lparam);
     };
     let vk = data.vk_code;
 
     // Ctrl+数字 → 直接选中
-    let ctrl = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16) & 0x8000 != 0;
+    let ctrl = kf_win::input::is_key_down(VK_CONTROL.0);
     if ctrl && (0x30..=0x39).contains(&vk) {
         push_key(HK_DIGIT_BASE + (vk - 0x30));
-        return LRESULT(1); // 吞掉，不让数字漏进下面的窗口
+        return 1; // 吞掉，不让数字漏进下面的窗口
     }
 
     let hk = match vk {
@@ -301,17 +289,17 @@ extern "system" fn proc_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESU
     };
     if let Some(k) = hk {
         push_key(k);
-        return LRESULT(1);
+        return 1;
     }
 
     // Shift 状态决定上档符号（Shift+2 = '@'）
-    let shift = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16) & 0x8000 != 0;
+    let shift = kf_win::input::is_key_down(VK_SHIFT.0);
 
     // 可打印字符：存起来供搜索框用，但**不吞掉**（用户可能只是想打字）
     if let Some(c) = vk_to_char(vk, shift) {
         push_char(c);
     }
-    CallNextHookEx(None, code, wparam, lparam)
+    kf_win::hook::call_next(code, wparam, lparam)
 }
 
 #[cfg(test)]
@@ -323,6 +311,7 @@ mod tests {
     /// 快速连按（↓ 然后立即 Enter）会丢掉前面的键。
     #[test]
     fn keys_are_queued_in_order() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         reset();
         push_key(HK_DOWN);
         push_key(HK_ENTER);
@@ -336,6 +325,7 @@ mod tests {
     /// 队列满时丢弃**最新**的键，已排队的不受影响（与字符缓冲同策略）。
     #[test]
     fn key_queue_drops_when_full() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         reset();
         for _ in 0..KEY_CAP {
             push_key(HK_DOWN);
@@ -351,6 +341,7 @@ mod tests {
     /// 空队列取键返回 0（不是 panic）。
     #[test]
     fn empty_queue_returns_zero() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         reset();
         assert_eq!(take_key(), 0);
     }
@@ -358,6 +349,7 @@ mod tests {
     /// reset 清空队列。
     #[test]
     fn reset_clears_key_queue() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         push_key(HK_ENTER);
         reset();
         assert_eq!(take_key(), 0);

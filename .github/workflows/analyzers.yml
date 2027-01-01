@@ -28,7 +28,7 @@ name: analyzers
 # 2026-12-19 A+ 分拆后补口:
 #   - reactor-gates 末尾保留 unsafe-audit 步骤 (此前 CI 从未跑过 tools/unsafe-audit.ps1),
 #     与 make analyzers 同一判据, 守住「仓库自有 crate 全 0 sites」。
-#   - Win32 FFI 原语层 kf-win-ffi 已迁出本仓（独立仓库 kf-win-ffi）。
+#   - 旧 Win32 FFI 原语层已移除：全部平台调用经 winsafe / windows-window / win-win 与安全 crate。
 
 on:
   push:

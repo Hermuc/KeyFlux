@@ -12,32 +12,18 @@
 //! 所以保留为子命令供人工/脚本调用。真正的纯逻辑断言在各自模块的
 //! `mod tests` 里。
 
-/// 泵若干条线程消息（自检用）。
+/// 泵本线程消息队列（自检用）。
 ///
-/// 返回本轮分发的消息数。
+/// `kf_win::winhost::pump` 一次抽干当前队列且不阻塞（等价于旧
+/// `PeekMessage` + `TranslateMessage` + `DispatchMessage` 循环）；
+/// 返回 `1` 表示正常抽完，`0` 表示收到 `WM_QUIT`。
 ///
 /// # 为什么需要它
 ///
-/// `WM_PAINT` / `WM_LBUTTONUP` 都是投递到线程消息队列的，
-/// 没有 `PeekMessage`+`DispatchMessage` 就不会到达窗口过程。
+/// `WM_PAINT` 等都是投递到线程消息队列的，没有消息泵就不会到达窗口过程。
 /// 自检路径没有主循环，必须自己泵。
-pub(crate) fn pump_messages_for(budget: usize) -> usize {
-    use kf_win::api::{DispatchMessageW, PeekMessageW, TranslateMessage};
-    use windows::Win32::UI::WindowsAndMessaging::{MSG, PM_REMOVE};
-
-    let mut n = 0;
-    for _ in 0..budget {
-        let mut msg = MSG::default();
-        // msg 是本栈结构；PM_REMOVE 表示取走。
-        let got = PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE);
-        if !got.as_bool() {
-            break;
-        }
-        let _ = TranslateMessage(&msg);
-        DispatchMessageW(&msg);
-        n += 1;
-    }
-    n
+pub(crate) fn pump_messages_for(_budget: usize) -> usize {
+    usize::from(kf_win::winhost::pump())
 }
 
 /// `--qs-overlay-test` 自检入口（原 `main()` 内联块，抽出以缩小 main）。
@@ -105,34 +91,29 @@ pub(crate) fn run_qs_overlay_test() {
                 ),
                 None => println!("  诊断: 无窗口句柄"),
             }
-            // ── 光标自检：类光标必须是标准箭头（悬停时不能沿用旧光标/圆圈）。
-            if let Some(h) = ow.raw_hwnd() {
-                use kf_win::api::{GetClassLongPtrW, LoadCursorW, SendMessageW};
-                use windows::Win32::UI::WindowsAndMessaging::{
-                    GCLP_HCURSOR, IDC_ARROW, WM_SETCURSOR,
-                };
-                let class_cursor = GetClassLongPtrW(h, GCLP_HCURSOR);
-                let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
-                println!(
-                    "  类光标: 0x{:X} (IDC_ARROW 0x{:X})",
-                    class_cursor, arrow.0 as usize
-                );
-                if class_cursor == arrow.0 as usize {
-                    println!("  ✓ 类光标是标准箭头");
+            // ── 光标自检：悬停时必须是标准箭头（不能沿用旧光标/圆圈）。
+            //
+            // OverlayWindow 改用 winhost 注册类后没有自定义类光标，
+            // `WM_SETCURSOR` 交默认窗口过程处理。旧实现用 `SendMessageW`
+            // 合成 `WM_SETCURSOR` 已无安全封装，改为真实悬停并回读当前光标。
+            {
+                use kf_win::input::MouseStroke;
+                use kf_win::winsafe::{self as w, co, prelude::*};
+
+                let arrow = w::HINSTANCE::NULL
+                    .LoadCursor(w::IdIdcStr::Idc(co::IDC::ARROW))
+                    .map(|mut guard| guard.leak().ptr() as usize)
+                    .unwrap_or(0);
+                let _ = kf_win::input::set_cursor_pos(p.x + 10, p.y + 5);
+                let _ = kf_win::input::send_mouse_events(&[MouseStroke::Move { dx: 1, dy: 0 }]);
+                pump_messages_for(20);
+                let current = w::HCURSOR::GetCursor()
+                    .map(|c| c.ptr() as usize)
+                    .unwrap_or(0);
+                if current == arrow && arrow != 0 {
+                    println!("  ✓ 悬停光标已设为标准箭头");
                 } else {
-                    println!("  ✗ 类光标不是标准箭头");
-                }
-                // 同一线程发 WM_SETCURSOR：wndproc 应显式 SetCursor 并返回 1。
-                let ret = SendMessageW(
-                    h,
-                    WM_SETCURSOR,
-                    Some(windows::Win32::Foundation::WPARAM(0)),
-                    Some(windows::Win32::Foundation::LPARAM(0x0200_0000)),
-                );
-                if ret.0 == 1 {
-                    println!("  ✓ WM_SETCURSOR 返回 1");
-                } else {
-                    println!("  ✗ WM_SETCURSOR 返回 {}（期望 1）", ret.0);
+                    println!("  ✗ 悬停光标 0x{current:X}（期望 IDC_ARROW 0x{arrow:X}）");
                 }
             }
 
@@ -185,29 +166,23 @@ pub(crate) fn run_qs_overlay_test() {
 
             // ── 点击链路自检：模拟点第 1 行，确认能取回行号与路径
             //
-            // 不真的发鼠标事件（那需要屏幕坐标且会受 DPI 影响），
-            // 而是直接投递 `WM_LBUTTONUP` 到浮层窗口 ——
-            // 走的正是真实点击会走的那条 wndproc 分支。
+            // 旧实现向浮层窗口 PostMessage(WM_LBUTTONUP)（无安全封装，已移除）。
+            // 改用 OverlayWindow 的安全测试入口 `simulate_left_up`，它走与
+            // wndproc 的 WM_LBUTTONUP 分支相同的命中/记录逻辑。
             {
-                use kf_win::api::PostMessageW;
-                use windows::Win32::Foundation::{LPARAM, WPARAM};
-                use windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP;
                 let s = crate::quickswitchui::LayoutSpec::default();
                 let click_y = s.chrome_h + s.row_h + 5; // 第 1 行
-                let lp = ((click_y as isize) << 16) | 10isize;
-                if let Some(h) = ow.raw_hwnd() {
-                    let posted = PostMessageW(Some(h), WM_LBUTTONUP, WPARAM(0), LPARAM(lp));
-                    println!("  投递 WM_LBUTTONUP(第1行) -> {posted:?}");
-                    pump_messages_for(20);
-                    match ow.take_click() {
-                        Some(Some(row)) => {
-                            let text = ow.row_text(row).unwrap_or_default();
-                            let path = text.split('\t').next().unwrap_or("");
-                            println!("  ✓ 点击命中第 {row} 行，路径={path}");
-                        }
-                        Some(None) => println!("  ✗ 点击未命中任何行"),
-                        None => println!("  ✗ 没取到点击记录"),
+                let simulated = ow.simulate_left_up(10, click_y);
+                println!("  模拟点击(第1行) 客户区(10,{click_y}) -> 命中={simulated:?}");
+                pump_messages_for(20);
+                match ow.take_click() {
+                    Some(Some(row)) => {
+                        let text = ow.row_text(row).unwrap_or_default();
+                        let path = text.split('\t').next().unwrap_or("");
+                        println!("  ✓ 点击命中第 {row} 行，路径={path}");
                     }
+                    Some(None) => println!("  ✗ 点击未命中任何行"),
+                    None => println!("  ✗ 没取到点击记录"),
                 }
             }
 

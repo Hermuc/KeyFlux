@@ -47,7 +47,7 @@ pub fn is_exclusive(key: SoundKey) -> bool {
 
 /// 音效在设备里的槽位下标。
 ///
-/// 顺序与 `WaveOutDevice::open` 里读文件的顺序**必须一致**：
+/// 顺序与 `AudioDevice::open` 里读文件的顺序**必须一致**：
 /// `[show, cancel, spaceKey, keydown]`。
 pub fn slot_of(key: SoundKey) -> usize {
     match key {

@@ -31,25 +31,15 @@
 //! 这里全是 Win32 GDI 调用，所以属 `kf-engine`，不进 `kf-core`
 //! （后者要保持「不碰 Win32、任意平台可测」）。
 
-use kf_win::api::{CreateSolidBrush, DeleteObject, FillRect};
-use windows::Win32::Foundation::{COLORREF, RECT};
-use windows::Win32::Graphics::Gdi::HDC;
+use winsafe as w;
 
 /// 用纯色填充一个矩形（无边框）。
 ///
 /// `color` 必须是 `COLORREF`（见模块头注释）。
 ///
 /// `hdc` 必须是有效的设备上下文。
-pub fn fill_rect(hdc: HDC, l: i32, t: i32, r: i32, b: i32, color: u32) {
-    let brush = CreateSolidBrush(COLORREF(color));
-    let rc = RECT {
-        left: l,
-        top: t,
-        right: r,
-        bottom: b,
-    };
-    FillRect(hdc, &rc, brush);
-    let _ = DeleteObject(brush.into());
+pub fn fill_rect(hdc: &w::HDC, l: i32, t: i32, r: i32, b: i32, color: u32) {
+    kf_win::paint::fill_rect(hdc, l, t, r, b, color);
 }
 
 #[cfg(test)]

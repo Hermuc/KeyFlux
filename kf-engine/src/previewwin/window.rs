@@ -11,33 +11,13 @@
 //! 用户仍能在命令框里打字。这是预览窗的基本要求。
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::Mutex;
 
-use kf_win::api::{
-    BeginPaint, CreateWindowExW, DefWindowProcW, DestroyWindow, EndPaint, GetClientRect,
-    GetCursorPos, GetWindowRect, InvalidateRect, LoadCursorW, PostQuitMessage, RegisterClassW,
-    ReleaseCapture, SetCapture, SetWindowPos, ShowWindow, SystemParametersInfoW, TrackMouseEvent,
-};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::PAINTSTRUCT;
-use windows::Win32::UI::Input::KeyboardAndMouse::{TME_LEAVE, TRACKMOUSEEVENT};
-
-/// `WM_MOUSELEAVE` = 675。
-///
-/// # 为什么写字面量
-///
-/// 它在 `windows` crate 里被 `Win32_UI_Controls` feature 门控，而本项目
-/// 没开那个 feature —— 为一个常量新增整块 feature 不划算。
-///
-/// 值取自 `Win32/UI/Controls/mod.rs:11518`（`pub const WM_MOUSELEAVE: u32 = 675`）。
-const WM_MOUSELEAVE: u32 = 675;
-use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_VREDRAW, IDC_ARROW, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER, SW_SHOWNOACTIVATE,
-    WM_CLOSE, WM_DESTROY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
-};
+use kf_win::winhost::{self, WindowOpts};
+use windows::Win32::Foundation::HWND;
+use winsafe::{self as w, co};
 
 use super::content;
 use super::layout::{self, Placement, ScreenArea};
@@ -46,6 +26,18 @@ use super::paint::{self, DrawCtx};
 use super::theme;
 
 pub const CLASS_NAME: &str = "KeyFlux_Preview";
+
+/// 轮询定时器 id：负责把钩子线程标记的重绘做掉，并清理悬停路径栏。
+///
+/// # 为什么需要定时器
+///
+/// - `hook_key` 跑在钩子线程，winsafe 0.0.29 没有安全的跨线程 `PostMessage`/
+///   `InvalidateRect` 入口（且钩子回调不能做 `EnumWindows`），所以只置原子标志，
+///   由窗口线程的 `WM_TIMER` 消费。
+/// - `TrackMouseEvent`（`WM_MOUSELEAVE`）在 winsafe 0.0.29 没有安全封装，
+///   悬停离开改为定时检查鼠标是否还在标题栏。
+const TIMER_ID: usize = 1;
+const TIMER_INTERVAL_MS: u32 = 30;
 
 /// 窗口状态（存在模块级 `STATE` Mutex 里，`hwnd` 用于识别所属窗口）。
 struct State {
@@ -61,15 +53,12 @@ struct State {
     /// `None` = 未在拖动。用「起始锚点 + 累计位移」而不是「上一帧增量」，
     /// 避免累计误差（快速拖动时 `WM_MOUSEMOVE` 会丢帧）。
     dragging: Option<((i32, i32), (i32, i32))>,
+    /// 鼠标捕获守卫：拖动期间持有，Drop 时自动 `ReleaseCapture`。
+    capture: Option<w::guard::ReleaseCaptureGuard>,
     /// 鼠标是否悬停在标题栏区域（决定是否显示完整路径栏）。
     ///
     /// 只认标题栏，不认整个窗口：鼠标在正文里滚动时路径栏不该反复闪现。
     hover_header: bool,
-    /// 是否已向系统注册 `TrackMouseEvent` 等待 `WM_MOUSELEAVE`。
-    ///
-    /// 🔴 `TrackMouseEvent` 是一次性的：收到 `WM_MOUSELEAVE` 后必须重新注册，
-    ///    否则鼠标再次进入就再也收不到离开消息，路径栏会一直挂着。
-    tracking_leave: bool,
 }
 
 /// 全局单例句柄（0 = 未创建）。
@@ -81,13 +70,32 @@ static PREVIEW_HWND: AtomicIsize = AtomicIsize::new(0);
 /// 改为模块级 `Mutex` 后全程安全访问；销毁窗口时置 `None` 释放）。
 static STATE: Mutex<Option<State>> = Mutex::new(None);
 
+/// 钩子线程置位、窗口线程 `WM_TIMER` 消费的重绘请求。
+static PENDING_REPAINT: AtomicBool = AtomicBool::new(false);
+
 thread_local! {
-    /// 系统预览处理器（`IPreviewHandler` 不是 `Send`，留在创建它的窗口线程）。
-    static HANDLER: RefCell<Option<super::handler::ActiveHandler>> = const { RefCell::new(None) };
+    /// 当前线程上预览窗的 winsafe 句柄（创建后填入；`WM_DESTROY` 清空）。
+    static WINDOW: RefCell<Option<Rc<w::HWND>>> = const { RefCell::new(None) };
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
+fn current_ws() -> Option<Rc<w::HWND>> {
+    WINDOW.with(|cell| cell.borrow().clone())
+}
+
+fn clear_ws() {
+    WINDOW.with(|cell| {
+        let _ = cell.borrow_mut().take();
+    });
+}
+
+/// 取当前预览窗的 winsafe 句柄：优先线程缓存，必要时按原始句柄反查。
+fn ws_for(raw: HWND) -> Option<Rc<w::HWND>> {
+    if let Some(ws) = current_ws() {
+        if ws.ptr() == raw.0 {
+            return Some(ws);
+        }
+    }
+    winhost::to_winsafe(raw).map(Rc::new)
 }
 
 /// 仅在 `hwnd` 正是当前预览窗时访问状态。
@@ -98,17 +106,6 @@ fn with_state<R>(hwnd: HWND, f: impl FnOnce(&mut State) -> R) -> Option<R> {
         return None;
     }
     Some(f(st))
-}
-
-/// 替换/清空系统预览处理器；旧对象在 `RefCell` 借用释放后再 Drop（避免 Unload 重入 panic）。
-fn replace_handler(new: Option<super::handler::ActiveHandler>) {
-    let old = HANDLER.with(move |slot| {
-        let mut b = slot.borrow_mut();
-        let old = b.take();
-        *b = new;
-        old
-    });
-    drop(old);
 }
 
 /// 诊断输出到临时文件。
@@ -134,15 +131,8 @@ fn register_class() {
     use std::sync::OnceLock;
     static REG: OnceLock<()> = OnceLock::new();
     REG.get_or_init(|| {
-        let name = wide(CLASS_NAME);
-        let wc = WNDCLASSW {
-            style: CS_HREDRAW | CS_VREDRAW,
-            lpfnWndProc: Some(wndproc),
-            hCursor: LoadCursorW(None, IDC_ARROW).unwrap_or_default(),
-            lpszClassName: PCWSTR(name.as_ptr()),
-            ..Default::default()
-        };
-        let _ = RegisterClassW(&wc);
+        let style = (co::CS::HREDRAW | co::CS::VREDRAW).raw();
+        let _ = winhost::register_class(CLASS_NAME, style);
     });
 }
 
@@ -185,20 +175,22 @@ pub fn show_or_update(path: &str, is_folder: bool, box_rect: Option<(i32, i32, i
         })
         .is_some();
         if updated {
-            // 旧处理器先卸载（Drop 里 Unload），再按新内容决定是否重建
-            replace_handler(None);
-            let _ = SetWindowPos(
-                hwnd,
-                None,
-                place.x,
-                place.y,
-                place.w,
-                place.h,
-                SWP_NOACTIVATE | SWP_NOZORDER,
-            );
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            attach_handler_if_needed(hwnd);
-            let _ = InvalidateRect(Some(hwnd), None, false);
+            if let Some(ws) = ws_for(hwnd) {
+                let _ = ws.SetWindowPos(
+                    w::HwndPlace::None,
+                    w::POINT {
+                        x: place.x,
+                        y: place.y,
+                    },
+                    w::SIZE {
+                        cx: place.w,
+                        cy: place.h,
+                    },
+                    co::SWP::NOACTIVATE | co::SWP::NOZORDER,
+                );
+                let _ = ws.ShowWindow(co::SW::SHOWNOACTIVATE);
+                let _ = ws.InvalidateRect(None, false);
+            }
             return;
         }
         // 窗口已失效 → 重建
@@ -217,51 +209,44 @@ pub fn show_or_update(path: &str, is_folder: bool, box_rect: Option<(i32, i32, i
         dark,
         place,
         dragging: None,
+        capture: None,
         hover_header: false,
-        tracking_leave: false,
     };
 
-    let name = wide(CLASS_NAME);
-    let title = wide("KeyFlux 预览");
     pv_dbg(&format!(
         "创建窗口 at ({},{}) {}x{}",
         place.x, place.y, place.w, place.h
     ));
 
-    let hwnd = match CreateWindowExW(
-        WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-        PCWSTR(name.as_ptr()),
-        PCWSTR(title.as_ptr()),
-        WS_POPUP,
-        place.x,
-        place.y,
-        place.w,
-        place.h,
-        None,
-        None,
-        None,
-        None,
-    ) {
-        Ok(h) => {
-            // 🔴 在这里（而不是 WM_CREATE 里）写入状态。
-            //
-            // # 为什么不用 WM_CREATE（2026-12-06 实测）
-            //
-            // 在 WM_CREATE 里读 lpCreateParams 再 SetWindowLongPtrW，
-            // 实测导致 CreateWindowExW 直接返回 NULL（GetLastError=0，
-            // 报「操作成功完成」这种自相矛盾的错误）。窗口建不出来，
-            // 且没有任何可读的失败原因。
-            //
-            // 改在创建成功之后立刻写入：语义相同，路径更短，
-            // 不依赖窗口过程在创建期的调用时序。
-            pv_dbg(&format!("窗口创建成功 hwnd={:?}", h));
-            h
-        }
+    let opts = WindowOpts {
+        class_name: CLASS_NAME,
+        title: "KeyFlux 预览",
+        visible: false,
+        style: co::WS::POPUP.raw(),
+        ex_style: (co::WS_EX::NOACTIVATE | co::WS_EX::TOOLWINDOW | co::WS_EX::TOPMOST).raw(),
+        x: place.x,
+        y: place.y,
+        width: place.w,
+        height: place.h,
+    };
+    let hwnd = match winhost::create_window(opts, |hwnd: HWND, msg: u32, wp: usize, lp: isize| {
+        handle_message(hwnd, msg, wp, lp)
+    }) {
+        Ok(h) => h,
         Err(e) => {
             pv_dbg(&format!("窗口创建失败: {e}"));
             return;
         }
     };
+
+    pv_dbg(&format!("窗口创建成功 hwnd={:?}", hwnd));
+    let Some(ws) = winhost::to_winsafe(hwnd) else {
+        pv_dbg("窗口创建成功但无法取得 winsafe HWND");
+        let _ = winhost::destroy_window(hwnd);
+        return;
+    };
+    let ws = Rc::new(ws);
+    WINDOW.with(|cell| *cell.borrow_mut() = Some(Rc::clone(&ws)));
 
     let mut st = st;
     st.hwnd = hwnd.0 as isize;
@@ -270,17 +255,17 @@ pub fn show_or_update(path: &str, is_folder: bool, box_rect: Option<(i32, i32, i
         let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
         *g = Some(st);
     }
-    replace_handler(None);
-    let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-    attach_handler_if_needed(hwnd);
-    let _ = InvalidateRect(Some(hwnd), None, false);
+    PENDING_REPAINT.store(false, Ordering::SeqCst);
+    let _ = ws.SetTimer(TIMER_ID, TIMER_INTERVAL_MS, None);
+    let _ = ws.ShowWindow(co::SW::SHOWNOACTIVATE);
+    let _ = ws.InvalidateRect(None, false);
 }
 
 /// 关闭预览窗。
 pub fn close() {
     let h = PREVIEW_HWND.load(Ordering::SeqCst);
     if h != 0 {
-        let _ = DestroyWindow(HWND(h as *mut std::ffi::c_void));
+        let _ = winhost::destroy_window(HWND(h as *mut std::ffi::c_void));
         PREVIEW_HWND.store(0, Ordering::SeqCst);
     }
 }
@@ -290,91 +275,30 @@ pub fn is_visible() -> bool {
     PREVIEW_HWND.load(Ordering::SeqCst) != 0
 }
 
-/// 当前内容若是 `External`，创建并绑定系统预览处理器。
-///
-/// # 为什么在窗口线程内做
-///
-/// `IPreviewHandler` 是 STA 对象，`SetWindow`/`DoPreview` 必须在
-/// 创建它的线程上调用。本函数只在窗口消息线程里被调用。
-///
-/// # 失败处理
-///
-/// 把失败原因写进 `content`，让窗口显示「系统未注册 .docx 的预览处理器」
-/// 这类可读信息，而不是一片空白。
-fn attach_handler_if_needed(hwnd: HWND) {
-    let path = match with_state(hwnd, |st| match &st.content {
-        PreviewContent::External { path } => Some(path.clone()),
-        _ => None,
-    }) {
-        Some(Some(path)) => path,
-        _ => {
-            replace_handler(None);
-            return;
-        }
-    };
-
-    let mut rc = RECT::default();
-    let _ = GetClientRect(hwnd, &mut rc);
-    // 正文区（扣掉标题栏与内边距）
-    let body = RECT {
-        left: super::theme::METRICS.pad,
-        top: super::theme::METRICS.header_h + super::theme::METRICS.pad,
-        right: (rc.right - super::theme::METRICS.pad).max(1),
-        bottom: (rc.bottom - super::theme::METRICS.pad).max(1),
-    };
-
-    match super::handler::ActiveHandler::attach(std::path::Path::new(&path), hwnd, &body) {
-        Ok(h) => {
-            replace_handler(Some(h));
-            // 处理器会自己画到窗口上，我们不需要再画正文
-        }
-        Err(e) => {
-            replace_handler(None);
-            let _ = with_state(hwnd, |st| {
-                st.content = PreviewContent::Message {
-                    text: format!("无法预览此格式\n\n{e}"),
-                };
-            });
-        }
-    }
-}
-
 fn work_area() -> Option<ScreenArea> {
-    use windows::Win32::UI::WindowsAndMessaging::{
-        SPI_GETWORKAREA, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    };
-    let mut r = RECT::default();
-    let ok = SystemParametersInfoW(
-        SPI_GETWORKAREA,
-        0,
-        Some(&mut r as *mut RECT as *mut std::ffi::c_void),
-        SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
-    );
-    if ok.is_err() {
-        return None;
-    }
+    let monitor =
+        w::HMONITOR::MonitorFromPoint(w::POINT { x: 0, y: 0 }, co::MONITOR::DEFAULTTOPRIMARY);
+    let info = monitor.GetMonitorInfo().ok()?;
+    let rc = info.rcWork;
     Some(ScreenArea {
-        x: r.left,
-        y: r.top,
-        w: r.right - r.left,
-        h: r.bottom - r.top,
+        x: rc.left,
+        y: rc.top,
+        w: rc.right - rc.left,
+        h: rc.bottom - rc.top,
     })
 }
 
-extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+/// `winhost` 窗口消息处理：`Some(result)` 拦截，`None` 交默认窗口过程。
+fn handle_message(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> Option<isize> {
     match msg {
-        WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
-            let _ = hdc;
+        m if m == co::WM::PAINT.raw() => {
+            let ws = current_ws()?;
+            let hdc = ws.BeginPaint().ok()?;
 
-            // COM 处理器自己往窗口上画，我们只画标题栏
-            let com_owns_body = HANDLER.with(|slot| slot.borrow().is_some());
             let _ = with_state(hwnd, |st| {
                 let mut w = 0i32;
                 let mut h = 0i32;
-                let mut rc = RECT::default();
-                if GetClientRect(hwnd, &mut rc).is_ok() {
+                if let Ok(rc) = ws.GetClientRect() {
                     w = rc.right - rc.left;
                     h = rc.bottom - rc.top;
                 }
@@ -398,30 +322,27 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                     st.place.w = w;
                     st.place.h = h;
                     let p = st.place;
-                    if com_owns_body {
-                        paint::paint_header_only(hwnd, p, &ctx);
-                    } else {
-                        paint::paint(hwnd, p, &ctx);
-                    }
+                    paint::paint(&hdc, p, &ctx);
                 }
             });
 
-            let _ = EndPaint(hwnd, &ps);
-            LRESULT(0)
+            Some(0)
         }
-        WM_MOUSEWHEEL => {
+        m if m == co::WM::MOUSEWHEEL.raw() => {
             let _ = with_state(hwnd, |st| {
-                let delta = ((wp.0 as i32) >> 16) as i16;
+                let delta = ((wp as i32) >> 16) as i16;
                 let total = item_count(&st.content);
                 let vis = visible_lines_for(st);
                 let step = if delta > 0 { -3 } else { 3 };
                 let next = (st.scroll_first as i32 + step).max(0) as usize;
                 st.scroll_first = layout::clamp_first(next, total, vis);
-                let _ = InvalidateRect(Some(hwnd), None, false);
+                if let Some(ws) = current_ws() {
+                    let _ = ws.InvalidateRect(None, false);
+                }
             });
-            LRESULT(0)
+            Some(0)
         }
-        WM_KEYDOWN => {
+        m if m == co::WM::KEYDOWN.raw() => {
             const VK_DOWN: usize = 0x28;
             const VK_UP: usize = 0x26;
             const VK_NEXT: usize = 0x22;
@@ -429,7 +350,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
             let _ = with_state(hwnd, |st| {
                 let total = item_count(&st.content);
                 let vis = visible_lines_for(st);
-                let step = match wp.0 {
+                let step = match wp {
                     VK_DOWN => 1,
                     VK_UP => -1,
                     VK_NEXT => vis as i32,
@@ -439,106 +360,127 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
                 if step != 0 {
                     let next = (st.scroll_first as i32 + step).max(0) as usize;
                     st.scroll_first = layout::clamp_first(next, total, vis);
-                    let _ = InvalidateRect(Some(hwnd), None, false);
+                    if let Some(ws) = current_ws() {
+                        let _ = ws.InvalidateRect(None, false);
+                    }
                 }
             });
-            LRESULT(0)
+            Some(0)
         }
-        WM_MOUSELEAVE => {
-            let _ = with_state(hwnd, |st| {
-                st.tracking_leave = false;
-                if st.hover_header {
-                    st.hover_header = false;
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
-            });
-            LRESULT(0)
-        }
-        WM_LBUTTONDOWN => {
+        m if m == co::WM::LBUTTONDOWN.raw() => {
             // 🔴 必须取**屏幕坐标**做锚点（GetCursorPos），不能用 lParam。
             //
             // lParam 是**客户区**坐标，拖动时窗口在动，客户区原点跟着动，
             // 用它算位移会形成正反馈（窗口越拖越快）。
-            let _ = with_state(hwnd, |st| {
-                let mut p = POINT::default();
-                if GetCursorPos(&mut p).is_ok() {
-                    let mut rc = RECT::default();
-                    let _ = GetWindowRect(hwnd, &mut rc);
-                    st.dragging = Some(((p.x, p.y), (rc.left, rc.top)));
+            let capture = current_ws().map(|ws| ws.SetCapture());
+            let _ = with_state(hwnd, move |st| {
+                if let Ok(p) = w::GetCursorPos() {
+                    if let Some(rc) = current_ws().and_then(|ws| ws.GetWindowRect().ok()) {
+                        st.dragging = Some(((p.x, p.y), (rc.left, rc.top)));
+                    }
                 }
+                st.capture = capture;
             });
-            let _ = SetCapture(hwnd);
-            LRESULT(0)
+            Some(0)
         }
-        WM_MOUSEMOVE => {
+        m if m == co::WM::MOUSEMOVE.raw() => {
             let _ = with_state(hwnd, |st| {
                 // ── 悬停标题栏 → 显示完整路径
                 //
                 // 客户区坐标：y < header_h 即标题栏。拖动时不显示
                 // （用户正在挪窗口，路径栏会让窗口抖动）。
-                let cy = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
-                let want = st.dragging.is_none() && cy < super::theme::METRICS.header_h;
+                let cy = ((lp >> 16) & 0xFFFF) as i16 as i32;
+                let want = st.dragging.is_none() && cy < theme::METRICS.header_h;
                 if want != st.hover_header {
                     st.hover_header = want;
-                    let _ = InvalidateRect(Some(hwnd), None, false);
-                }
-                // TrackMouseEvent 是一次性的，必须每次重新注册
-                if !st.tracking_leave {
-                    let mut tme = TRACKMOUSEEVENT {
-                        cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                        dwFlags: TME_LEAVE,
-                        hwndTrack: hwnd,
-                        dwHoverTime: 0,
-                    };
-                    if TrackMouseEvent(&mut tme).is_ok() {
-                        st.tracking_leave = true;
+                    if let Some(ws) = current_ws() {
+                        let _ = ws.InvalidateRect(None, false);
                     }
                 }
 
                 if let Some(((sx, sy), (wx, wy))) = st.dragging {
-                    let mut p = POINT::default();
-                    if GetCursorPos(&mut p).is_ok() {
+                    if let Ok(p) = w::GetCursorPos() {
                         let nx = wx + (p.x - sx);
                         let ny = wy + (p.y - sy);
-                        let _ = SetWindowPos(
-                            hwnd,
-                            None,
-                            nx,
-                            ny,
-                            0,
-                            0,
-                            SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-                        );
+                        if let Some(ws) = current_ws() {
+                            let _ = ws.SetWindowPos(
+                                w::HwndPlace::None,
+                                w::POINT { x: nx, y: ny },
+                                w::SIZE::default(),
+                                co::SWP::NOSIZE | co::SWP::NOZORDER | co::SWP::NOACTIVATE,
+                            );
+                        }
                         // 同步 place，避免后续 WM_PAINT 用旧尺寸
                         st.place.x = nx;
                         st.place.y = ny;
                     }
                 }
             });
-            LRESULT(0)
+            Some(0)
         }
-        WM_LBUTTONUP => {
+        m if m == co::WM::LBUTTONUP.raw() => {
             let _ = with_state(hwnd, |st| {
                 st.dragging = None;
+                let _ = st.capture.take();
             });
-            let _ = ReleaseCapture();
-            LRESULT(0)
+            Some(0)
         }
-        WM_CLOSE => {
-            let _ = DestroyWindow(hwnd);
-            LRESULT(0)
+        m if m == co::WM::TIMER.raw() => {
+            if wp != TIMER_ID {
+                return None;
+            }
+            let pending = PENDING_REPAINT.swap(false, Ordering::SeqCst);
+            let Some(ws) = current_ws() else {
+                return Some(0);
+            };
+            // 鼠标离开窗口后不会再收到 WM_MOUSEMOVE；定时检查悬停是否还成立
+            //（替代 winsafe 0.0.29 缺失安全封装的 TrackMouseEvent）。
+            let mut leave_header = false;
+            let _ = with_state(hwnd, |st| {
+                if st.hover_header && st.dragging.is_none() {
+                    let inside = match (w::GetCursorPos(), ws.GetWindowRect()) {
+                        (Ok(pt), Ok(rc)) => {
+                            pt.x >= rc.left
+                                && pt.x < rc.right
+                                && pt.y >= rc.top
+                                && pt.y < rc.top + theme::METRICS.header_h
+                        }
+                        _ => false,
+                    };
+                    if !inside {
+                        st.hover_header = false;
+                        leave_header = true;
+                    }
+                }
+            });
+            if pending || leave_header {
+                let _ = ws.InvalidateRect(None, false);
+            }
+            Some(0)
         }
-        WM_DESTROY => {
-            replace_handler(None);
+        m if m == co::WM::CLOSE.raw() => {
+            if let Some(ws) = current_ws() {
+                let _ = ws.DestroyWindow();
+            } else {
+                let _ = winhost::destroy_window(hwnd);
+            }
+            Some(0)
+        }
+        m if m == co::WM::DESTROY.raw() => {
+            if let Some(ws) = current_ws() {
+                let _ = ws.KillTimer(TIMER_ID);
+            }
             {
                 let mut g = STATE.lock().unwrap_or_else(|e| e.into_inner());
                 *g = None;
             }
             PREVIEW_HWND.store(0, Ordering::SeqCst);
-            PostQuitMessage(0);
-            LRESULT(0)
+            PENDING_REPAINT.store(false, Ordering::SeqCst);
+            clear_ws();
+            winhost::quit_message();
+            Some(0)
         }
-        _ => DefWindowProcW(hwnd, msg, wp, lp),
+        _ => None,
     }
 }
 
@@ -566,7 +508,7 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRES
 /// 钩子回调有 300ms 硬超时（`LowLevelHooksTimeout`），所以这里：
 /// - 原子读句柄判断窗口是否存在；
 /// - 状态锁用 `try_lock`：主线程正在绘制/加载时直接返回 false，绝不阻塞钩子回调；
-/// - 不分配、不做 `EnumWindows`。
+/// - 不分配、不做 `EnumWindows`；重绘交给窗口线程的 `WM_TIMER`。
 pub fn hook_key(vk: u16, down: bool) -> bool {
     if !down {
         return false;
@@ -616,7 +558,8 @@ pub fn hook_key(vk: u16, down: bool) -> bool {
     }
     drop(guard);
     if changed {
-        let _ = InvalidateRect(Some(HWND(h as *mut std::ffi::c_void)), None, false);
+        // 钩子线程不能安全调 winsafe 窗口方法；置位后由窗口线程 WM_TIMER 重绘。
+        PENDING_REPAINT.store(true, Ordering::SeqCst);
     }
     true
 }

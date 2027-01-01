@@ -16,7 +16,7 @@
 ///
 /// * `title`    = 文件名 (含后缀) —— 上行, 主文字色 (黑);
 /// * `subtitle` = 完整路径 —— 下行, 灰 (小一号); 同时是**图标提取键**
-///   (命令框按路径经 `SHGetFileInfoW` 取系统文件图标, 与 Flow Launcher 的
+///   (命令框按路径经 `SHGetFileInfo` 取系统文件图标, 与 Flow Launcher 的
 ///   「UI 层自提图标」同架构; 空 = 无图标无路径, 单行居中, 供提示行)。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Item {
@@ -67,7 +67,7 @@ pub enum RowStyle {
     Stacked,
     /// 单行: 标题靠左、副标题(=备注)靠右并右对齐、无图标。
     /// 缩写候选用这一档: 候选词只有 2~3 字符, 双行会把行高浪费在空白上;
-    /// 且备注不是路径, 交给 `SHGetFileInfoW` 只会白留一块图标位。
+    /// 且备注不是路径, 交给 `SHGetFileInfo` 只会白留一块图标位。
     Inline,
 }
 

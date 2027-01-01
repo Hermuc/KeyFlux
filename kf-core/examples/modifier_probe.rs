@@ -19,8 +19,7 @@ fn main() {
     use windows::Win32::UI::Input::KeyboardAndMouse::{VK_CAPITAL, VK_CONTROL, VK_SHIFT};
 
     fn is_down(vk: u16) -> bool {
-        // 经 kf-win 的安全封装读取全局键状态（原语在 kf-win-ffi）。
-        (kf_win::api::GetAsyncKeyState(vk as i32) as u16 & 0x8000) != 0
+        kf_win::input::is_key_down(vk)
     }
 
     println!("=== 当前修饰键状态 ===");

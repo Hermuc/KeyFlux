@@ -18,7 +18,28 @@ use kf_core::mouse::MouseAction;
 use kf_core::sendseq::{parse_keys_to_send, InputOp, SendStep};
 use kf_core::winaction::WindowActionId;
 use kf_core::WinMatch;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use kf_win::winsafe::{self as w, co, prelude::*};
+use windows::Win32::Foundation::HWND;
+
+/// 把 `windows::HWND` 转成 winsafe 安全句柄（空/无效句柄返回 `None`）。
+fn ws(hwnd: HWND) -> Option<w::HWND> {
+    kf_win::winhost::to_winsafe(hwnd)
+}
+
+/// 把 winsafe 安全句柄转回 `windows::HWND`。
+fn raw(hwnd: &w::HWND) -> HWND {
+    kf_win::winhost::from_winsafe(hwnd)
+}
+
+/// 读窗口标题（安全 `GetWindowText`）。
+fn ws_window_text(hwnd: &w::HWND) -> String {
+    hwnd.GetWindowText().unwrap_or_default()
+}
+
+/// 读窗口类名（安全 `GetClassName`）。
+fn ws_window_class(hwnd: &w::HWND) -> String {
+    hwnd.GetClassName().unwrap_or_default()
+}
 
 /// 实测生产配置 `options.mouse` 的 fast 档：single=110 repeat=70 delay1=0.13s delay2=0.01s。
 const FAST_REPEAT: kf_core::mouserepeat::RepeatSpec = kf_core::mouserepeat::RepeatSpec {
@@ -66,58 +87,35 @@ pub(crate) struct TaskViewWindowProbe;
 
 impl kf_core::taskswitch::TaskViewProbe for TaskViewWindowProbe {
     fn is_active(&self) -> bool {
-        use windows::core::PCWSTR;
-
         for class in ["MultitaskingViewFrame", "XamlExplorerHostIslandWindow"] {
-            let wide = to_wide(class);
-            let hwnd = kf_win::api::FindWindowW(PCWSTR(wide.as_ptr()), None);
-            if let Ok(h) = hwnd {
-                if !h.0.is_null() {
-                    return true;
-                }
+            let class = w::AtomStr::from_str(class);
+            if let Ok(Some(_)) = w::HWND::FindWindow(Some(class), None) {
+                return true;
             }
         }
         false
     }
 }
 
-// ───────────────────────── 工具 ─────────────────────────
-
-fn to_wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
-
 // ───────────────────── 系统动作辅助函数 ─────────────────────
 
 /// 挂起系统（睡眠）。对应 AHK `DllCall("PowrProf\SetSuspendState")`。
 ///
-/// 参数 `(false, false, false)` = 不休眠到磁盘、不强制、允许唤醒事件。
+/// 安全实现经 `rundll32.exe powrprof.dll,SetSuspendState 0,1,0` 发起
+/// （不休眠到磁盘、不强制、允许唤醒事件）；启动失败返回平台错误。
 fn suspend_system() -> Result<(), ExecError> {
-    let ok = kf_win::api::SetSuspendState(false, false, false);
-    if ok {
-        Ok(())
-    } else {
-        Err(ExecError::Platform(
-            "SetSuspendState 失败（可能被策略禁用）".into(),
-        ))
-    }
+    kf_win::api::suspend_system().map_err(|error| {
+        ExecError::Platform(format!("SetSuspendState 失败（可能被策略禁用）: {error}"))
+    })
 }
 
 /// 重启系统。
 ///
 /// 🔴 需要 `SE_SHUTDOWN_NAME` 特权，否则 `ExitWindowsEx` 返回失败。
 /// 普通权限进程**拿不到**这个特权 —— 引擎以 `RunLevel: Highest` 运行才能用。
-fn exit_windows(
-    flags: windows::Win32::System::Shutdown::EXIT_WINDOWS_FLAGS,
-) -> Result<(), ExecError> {
-    use windows::Win32::System::Shutdown::{
-        EWX_FORCEIFHUNG, EXIT_WINDOWS_FLAGS, SHTDN_REASON_MAJOR_OTHER,
-    };
-    kf_win::api::ExitWindowsEx(
-        EXIT_WINDOWS_FLAGS(flags.0 | EWX_FORCEIFHUNG.0),
-        SHTDN_REASON_MAJOR_OTHER,
-    )
-    .map_err(|e| {
+fn exit_windows(flags: kf_win::winsafe::co::EWX) -> Result<(), ExecError> {
+    use kf_win::winsafe::{self as w, co};
+    w::ExitWindowsEx(flags | co::EWX::FORCEIFHUNG, co::SHTDN_REASON::MAJOR_OTHER).map_err(|e| {
         ExecError::Platform(format!(
             "ExitWindowsEx 失败（需要 SE_SHUTDOWN_NAME 特权，引擎须以管理员运行）: {e}"
         ))
@@ -129,39 +127,26 @@ fn exit_windows(
 /// AHK 用 `tools\Rexplorer_x64.exe`（第三方，sordum.org）。
 /// 我们自己做同样的事，不需要那个 exe。
 fn restart_explorer() -> Result<(), ExecError> {
-    use kf_win::api::{
-        CloseHandle, CreateToolhelp32Snapshot, OpenProcess, Process32FirstW, Process32NextW,
-        TerminateProcess,
-    };
-    use windows::Win32::System::Diagnostics::ToolHelp::{PROCESSENTRY32W, TH32CS_SNAPPROCESS};
-    use windows::Win32::System::Threading::PROCESS_TERMINATE;
+    use kf_win::winsafe::{self as w, co};
 
     let mut killed = 0usize;
-    let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+    let Ok(mut snap) = w::HPROCESSLIST::CreateToolhelp32Snapshot(co::TH32CS::SNAPPROCESS, None)
+    else {
         return Err(ExecError::Platform("进程快照失败".into()));
     };
-    let mut entry = PROCESSENTRY32W {
-        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-        ..Default::default()
-    };
-    let mut ok = Process32FirstW(snap, &mut entry).is_ok();
-    while ok {
-        let end = entry
-            .szExeFile
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(entry.szExeFile.len());
-        let exe = String::from_utf16_lossy(&entry.szExeFile[..end]);
-        if exe.eq_ignore_ascii_case("explorer.exe") {
-            if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, entry.th32ProcessID) {
-                let _ = TerminateProcess(h, 1);
-                let _ = CloseHandle(h);
+    for entry in snap.iter_processes() {
+        let Ok(entry) = entry else {
+            break;
+        };
+        if entry.szExeFile().eq_ignore_ascii_case("explorer.exe") {
+            if let Ok(process) =
+                w::HPROCESS::OpenProcess(co::PROCESS::TERMINATE, false, entry.th32ProcessID)
+            {
+                let _ = process.TerminateProcess(1);
                 killed += 1;
             }
         }
-        ok = Process32NextW(snap, &mut entry).is_ok();
     }
-    let _ = CloseHandle(snap);
 
     if killed == 0 {
         return Err(ExecError::Platform("没找到 explorer.exe".into()));
@@ -200,91 +185,23 @@ fn show_active_process_in_folder() -> Result<(), ExecError> {
     Ok(())
 }
 
-/// 剪贴板格式号：Unicode 文本。
-///
-/// windows crate 不导出这个常量（它是 `windows-sys` 里的 `CF_UNICODETEXT`），
-/// Win32 文档固定值 13。
-const CF_UNICODETEXT: u32 = 13;
-
 /// 清空剪贴板。
 fn clear_clipboard() {
-    use kf_win::api::{CloseClipboard, EmptyClipboard, OpenClipboard};
-    if OpenClipboard(None).is_ok() {
-        let _ = EmptyClipboard();
-        let _ = CloseClipboard();
-    }
+    kf_win::clipboard::clear();
 }
 
 /// 读剪贴板纯文本（无内容返回 None）。
 pub fn read_clipboard_text() -> Option<String> {
-    use kf_win::api::{
-        read_global_bytes, CloseClipboard, GetClipboardData, IsClipboardFormatAvailable,
-        OpenClipboard,
-    };
-    use windows::Win32::Foundation::HGLOBAL;
-
-    if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() {
-        return None;
-    }
-    if OpenClipboard(None).is_err() {
-        return None;
-    }
-    let mut out = None;
-    if let Ok(h) = GetClipboardData(CF_UNICODETEXT) {
-        if let Some(bytes) = read_global_bytes(HGLOBAL(h.0)) {
-            let units: Vec<u16> = bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| u16::from_ne_bytes(*b))
-                .take_while(|&c| c != 0)
-                .collect();
-            out = Some(String::from_utf16_lossy(&units));
-        }
-    }
-    let _ = CloseClipboard();
-    out
+    kf_win::clipboard::read_text()
 }
 
 /// 写纯文本到剪贴板。返回是否**确实写入成功**。
 ///
-/// # 为什么返回 bool 而不是 ()
-///
 /// `OpenClipboard` 会失败 —— 别的程序正占用剪贴板是常见情况
 /// （剪贴板管理器、输入法、某些编辑器的「粘贴中」状态）。
-/// 早期签名是 `()`，调用方无法知道失败，只能假定成功；
-/// 剪贴板历史这类插件会把「没写进去」记成「已复制」，用户粘贴时才发现是旧的。
+/// 早期签名是 `()`，调用方无法知道失败，只能假定成功。
 pub fn write_clipboard_text(text: &str) -> bool {
-    use kf_win::api::{
-        alloc_global_bytes, CloseClipboard, EmptyClipboard, GlobalFree, OpenClipboard,
-        SetClipboardData,
-    };
-    use windows::Win32::Foundation::HANDLE;
-
-    let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-    let bytes: Vec<u8> = wide.iter().flat_map(|u| u.to_ne_bytes()).collect();
-    if OpenClipboard(None).is_err() {
-        return false;
-    }
-    let _ = EmptyClipboard();
-    let mut ok = false;
-    if let Some(h) = alloc_global_bytes(&bytes) {
-        ok = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(h.0))).is_ok();
-        // 🔴 失败路径必须自己释放 h，否则泄漏一块 GMEM 内存。
-        //
-        // SetClipboardData **成功**时系统接管这块内存，调用方不能再释放；
-        // 失败时所有权仍在我们手上。原实现两条失败路径都不释放：
-        //   - GlobalLock 返回 NULL（内存紧张/句柄无效）
-        //   - SetClipboardData 失败（剪贴板被别的程序抢走）
-        //
-        // 这类泄漏不会立刻显现，但剪贴板管理器是长期驻留进程，
-        // 反复「选中历史 → 粘贴」会累积。
-        if !ok {
-            let _ = GlobalFree(Some(h));
-        }
-    }
-    let _ = CloseClipboard();
-    ok
+    kf_win::clipboard::write_text(text)
 }
 
 // ───────────────────── RunEnv 需要的辅助函数 ─────────────────────
@@ -359,19 +276,19 @@ pub enum SwitchOutcome {
 /// 「最小化成功」时窗口**不在前台**，与「激活失败」在 `bool` 上无法区分 ——
 /// 而两者对调用方意义完全相反：前者是成功，后者要让策略层继续下探。
 fn activate_or_minimize(hwnd: windows::Win32::Foundation::HWND) -> SwitchOutcome {
-    use kf_win::api::{GetForegroundWindow, IsIconic, ShowWindow};
-    use windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE;
-
-    let is_fg = GetForegroundWindow() == hwnd;
+    let Some(h) = ws(hwnd) else {
+        return SwitchOutcome::Failed;
+    };
+    let is_fg = w::HWND::GetForegroundWindow().is_some_and(|fg| fg.ptr() == h.ptr());
     // 🔴 已最小化时 `IsIconic` 为真，此时要**还原**而不是再最小化
     //    （AHK 的条件是 `WinGetMinMax(hwnd) = -1` ⇒ 走 WinActivate）。
-    let minimized = IsIconic(hwnd).as_bool();
+    let minimized = h.IsIconic();
 
     if is_fg && !minimized {
         // 已在前台且未最小化 ⇒ 收起来
-        let _ = ShowWindow(hwnd, SW_MINIMIZE);
+        h.ShowWindow(co::SW::MINIMIZE);
         // 回读确认：真的最小化了才算成功
-        return if IsIconic(hwnd).as_bool() {
+        return if h.IsIconic() {
             SwitchOutcome::Minimized
         } else {
             SwitchOutcome::Failed
@@ -379,7 +296,7 @@ fn activate_or_minimize(hwnd: windows::Win32::Foundation::HWND) -> SwitchOutcome
     }
 
     // 不在前台，或已最小化 ⇒ 激活（force_foreground 内含 SW_RESTORE）
-    if force_foreground(hwnd) {
+    if force_foreground_ws(&h) {
         SwitchOutcome::Activated
     } else {
         SwitchOutcome::Failed
@@ -391,36 +308,19 @@ fn activate_or_minimize(hwnd: windows::Win32::Foundation::HWND) -> SwitchOutcome
 /// 🔴 用途是「微信主窗标题是用户昵称，按标题匹配不到」这种场景
 /// （`type1_activate_or_run.ahk` 的第 2a 步）。
 pub fn activate_window_by_process(process: &str) -> Result<(), ExecError> {
-    use kf_win::api::EnumWindows;
-    use windows::core::BOOL;
-    use windows::Win32::Foundation::{HWND, LPARAM};
-
-    struct Ctx<'a> {
-        target: &'a str,
-        found: Option<HWND>,
-    }
-
-    extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        kf_win::api::with_lparam_mut(lparam, |ctx: &mut Ctx<'_>| {
-            if !kf_win::window_visible(hwnd) {
-                return windows::core::BOOL(1);
-            }
-            let exe = process_exe_name(hwnd);
-            if exe.eq_ignore_ascii_case(ctx.target) {
-                ctx.found = Some(hwnd);
-                return BOOL(0);
-            }
-            BOOL(1)
-        })
-        .unwrap_or(BOOL(1))
-    }
-
-    let mut ctx = Ctx {
-        target: process,
-        found: None,
-    };
-    let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
-    match ctx.found {
+    let mut found: Option<HWND> = None;
+    let _ = w::EnumWindows(|hwnd: w::HWND| {
+        if !hwnd.IsWindowVisible() {
+            return true;
+        }
+        let exe = process_exe_name_ws(&hwnd);
+        if exe.eq_ignore_ascii_case(process) {
+            found = Some(raw(&hwnd));
+            return false;
+        }
+        true
+    });
+    match found {
         Some(h) => {
             // 🔴 与 `activate_window_by_match` 同一语义（含「已在前台则最小化」）：
             //    它也是「切到已开窗口」的路径，用户连按两次命令的期望是一样的。
@@ -448,35 +348,18 @@ pub fn activate_window_by_process(process: &str) -> Result<(), ExecError> {
 ///
 /// 返回 `true` 表示**回读确认**拿到了前台；找不到窗口或抢不到都返回 `false`。
 pub fn focus_window_by_process(process: &str) -> bool {
-    use kf_win::api::EnumWindows;
-    use windows::core::BOOL;
-    use windows::Win32::Foundation::{HWND, LPARAM};
-
-    struct Ctx<'a> {
-        target: &'a str,
-        found: Option<HWND>,
-    }
-
-    extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        kf_win::api::with_lparam_mut(lparam, |ctx: &mut Ctx<'_>| {
-            if !kf_win::window_visible(hwnd) {
-                return BOOL(1);
-            }
-            if process_exe_name(hwnd).eq_ignore_ascii_case(ctx.target) {
-                ctx.found = Some(hwnd);
-                return BOOL(0);
-            }
-            BOOL(1)
-        })
-        .unwrap_or(BOOL(1))
-    }
-
-    let mut ctx = Ctx {
-        target: process,
-        found: None,
-    };
-    let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
-    match ctx.found {
+    let mut found: Option<HWND> = None;
+    let _ = w::EnumWindows(|hwnd: w::HWND| {
+        if !hwnd.IsWindowVisible() {
+            return true;
+        }
+        if process_exe_name_ws(&hwnd).eq_ignore_ascii_case(process) {
+            found = Some(raw(&hwnd));
+            return false;
+        }
+        true
+    });
+    match found {
         Some(h) => force_foreground(h),
         None => false,
     }
@@ -535,41 +418,78 @@ pub fn wait_and_focus_by_process(process: &str, wait_ms: u64) -> bool {
 /// 只有 `GetForegroundWindow() == hwnd` 才算成功；调用方据此决定是否继续走
 /// 策略层的下一层（等待 / 按进程名 / 提示用户）。
 pub fn force_foreground(hwnd: windows::Win32::Foundation::HWND) -> bool {
-    use kf_win::api::{AttachThreadInput, BringWindowToTop, GetCurrentThreadId, IsIconic};
+    let Some(h) = ws(hwnd) else {
+        return false;
+    };
+    force_foreground_ws(&h)
+}
 
+/// [`force_foreground`] 的 winsafe 句柄版本（枚举回调里直接调用，免反查）。
+fn force_foreground_ws(h: &w::HWND) -> bool {
     // 🔴 只有最小化时才 SW_RESTORE：对最大化窗口调用会取消最大化，
     //    用户会觉得窗口「变小了」（这是本仓库踩过的坑）。
-    if IsIconic(hwnd).as_bool() {
-        kf_win::show_restore(hwnd);
+    if h.IsIconic() {
+        h.ShowWindow(co::SW::RESTORE);
     }
 
     // 第 1 层：直接试。引擎在键盘钩子回调里时通常有前台锁豁免，一次就够。
-    let _ = kf_win::set_foreground_window(hwnd);
-    if kf_win::foreground_window() == hwnd {
+    h.SetForegroundWindow();
+    if w::HWND::GetForegroundWindow().is_some_and(|fg| fg.ptr() == h.ptr()) {
         return true;
     }
 
     // 第 2 层：AttachThreadInput 挂到当前前台线程，再试一次。
-    let fg = kf_win::foreground_window();
-    let (fg_tid, _fg_pid) = if fg.0.is_null() {
-        (0, 0)
-    } else {
-        kf_win::window_thread_process_id(fg)
-    };
-    let my_tid = GetCurrentThreadId();
+    let fg = w::HWND::GetForegroundWindow();
+    let (fg_tid, _fg_pid) = fg.map(|f| f.GetWindowThreadProcessId()).unwrap_or((0, 0));
+    let my_tid = w::GetCurrentThreadId();
     let attached =
-        fg_tid != 0 && fg_tid != my_tid && AttachThreadInput(my_tid, fg_tid, true).as_bool();
+        fg_tid != 0 && fg_tid != my_tid && kf_win::input::attach_thread_input(my_tid, fg_tid, true);
 
-    let _ = kf_win::set_foreground_window(hwnd);
-    let _ = BringWindowToTop(hwnd);
+    h.SetForegroundWindow();
+    let _ = h.BringWindowToTop();
 
     if attached {
         // 🔴 必须 Detach：共享输入队列会让按键被两个线程重复处理。
-        let _ = AttachThreadInput(my_tid, fg_tid, false);
+        let _ = kf_win::input::attach_thread_input(my_tid, fg_tid, false);
     }
 
     // 回读确认：失败就返回 false，让策略层走下一层。
-    kf_win::foreground_window() == hwnd
+    w::HWND::GetForegroundWindow().is_some_and(|fg| fg.ptr() == h.ptr())
+}
+
+/// 通过「置前 + Alt+F4」安全请求关闭目标窗口。
+///
+/// winsafe 0.0.29 没有 `PostMessageW` 安全封装，旧实现投递的
+/// `WM_CLOSE` / `WM_SYSCOMMAND(SC_CLOSE)` 一律改走系统热键。
+/// 行为差异：会先把目标窗口切到前台（旧实现不抢焦点），且调用方必须
+/// 已获 `allow_input` 授权（`SendInput` 门禁）。
+fn close_window_with_alt_f4(h: &w::HWND) -> bool {
+    if !h.IsWindow() || !h.IsWindowVisible() {
+        return false;
+    }
+    if !force_foreground_ws(h) {
+        return false;
+    }
+    use kf_win::input::KeyStroke;
+    let events = [
+        KeyStroke::Key {
+            vk: 0x12, // VK_MENU (Alt)
+            up: false,
+        },
+        KeyStroke::Key {
+            vk: 0x73, // VK_F4
+            up: false,
+        },
+        KeyStroke::Key { vk: 0x73, up: true },
+        KeyStroke::Key { vk: 0x12, up: true },
+    ];
+    // 注入期间置位 + 事件级记录，避免引擎自己的钩子把注入的 Alt+F4
+    // 当成用户按键（拦截模式会吞键，或误触其他热键）。
+    let _guard = InjectGuard::enter();
+    let sent = kf_win::input::send_key_events(&events).is_ok();
+    kf_core::inject::note_injected(0x12);
+    kf_core::inject::note_injected(0x73);
+    sent
 }
 
 /// 从 target 推进程名：`shortcuts/微信.lnk` → 尝试 `Weixin.exe`。
@@ -627,21 +547,14 @@ pub fn infer_process_name(target: &str) -> Option<String> {
 /// 那不是错误，照常显示（用户可能正想查桌面的类名）。
 /// 只有真的拿不到句柄（理论上不会）才显示「未找到窗口」。
 pub fn show_window_spy() {
-    use kf_win::api::{GetAncestor, GetCursorPos, MessageBoxW, WindowFromPoint};
-    use windows::Win32::Foundation::POINT;
-    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, MB_ICONINFORMATION, MB_OK, MB_TOPMOST};
-
-    // `GetCursorPos` 在 windows crate 里返回 `Result<()>`，不是 `BOOL`。
-    let mut pt = POINT::default();
-    if GetCursorPos(&mut pt).is_err() {
+    let Ok(pt) = w::GetCursorPos() else {
         // 拿不到鼠标位置就退回前台窗口，总比什么都不做有用。
         return show_window_spy_for_foreground();
-    }
+    };
 
-    let hwnd = WindowFromPoint(pt);
-    if hwnd.0.is_null() {
+    let Some(hwnd) = w::HWND::WindowFromPoint(pt) else {
         return show_window_spy_for_foreground();
-    }
+    };
 
     // 🔴 必须提升到**顶层**窗口，不能用 `WindowFromPoint` 的原始结果。
     //
@@ -661,56 +574,40 @@ pub fn show_window_spy() {
     // 取顶层祖先，一次调用到位。不用 `GetParent` 循环：
     // `GetParent` 在 `WS_POPUP` 窗口上返回 owner 而不是父窗，
     // 循环会走错方向。
-    let hwnd = {
-        let root = GetAncestor(hwnd, GA_ROOT);
-        if root.0.is_null() {
-            hwnd
-        } else {
-            root
-        }
-    };
+    let hwnd = hwnd.GetAncestor(co::GA::ROOT).unwrap_or(hwnd);
 
-    let facts = window_facts(hwnd);
+    let facts = window_facts_ws(&hwnd);
     let body = format_window_spy_body(&facts, pt.x, pt.y);
 
-    let text = windows::core::HSTRING::from(body);
-    let caption = windows::core::HSTRING::from("当前窗口的标识符");
-    let _ = MessageBoxW(
-        None,
-        windows::core::PCWSTR(text.as_ptr()),
-        windows::core::PCWSTR(caption.as_ptr()),
-        MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
+    let _ = w::HWND::NULL.MessageBox(
+        &body,
+        "当前窗口的标识符",
+        co::MB::OK | co::MB::ICONINFORMATION | co::MB::TOPMOST,
     );
 }
 
 /// 采集前台窗口的信息并弹窗（`show_window_spy` 的兜底路径）。
 fn show_window_spy_for_foreground() {
-    use kf_win::api::{GetForegroundWindow, MessageBoxW};
-    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONINFORMATION, MB_OK, MB_TOPMOST};
-
-    let hwnd = GetForegroundWindow();
-    let body = if hwnd.0.is_null() {
-        "未找到窗口。\n\n（鼠标不在任何窗口上，且没有前台窗口）".to_string()
-    } else {
-        let facts = window_facts(hwnd);
-        format_window_spy_body(&facts, i32::MIN, i32::MIN)
+    let body = match w::HWND::GetForegroundWindow() {
+        Some(hwnd) => {
+            let facts = window_facts_ws(&hwnd);
+            format_window_spy_body(&facts, i32::MIN, i32::MIN)
+        }
+        None => "未找到窗口。\n\n（鼠标不在任何窗口上，且没有前台窗口）".to_string(),
     };
 
-    let text = windows::core::HSTRING::from(body);
-    let caption = windows::core::HSTRING::from("当前窗口的标识符");
-    let _ = MessageBoxW(
-        None,
-        windows::core::PCWSTR(text.as_ptr()),
-        windows::core::PCWSTR(caption.as_ptr()),
-        MB_OK | MB_ICONINFORMATION | MB_TOPMOST,
+    let _ = w::HWND::NULL.MessageBox(
+        &body,
+        "当前窗口的标识符",
+        co::MB::OK | co::MB::ICONINFORMATION | co::MB::TOPMOST,
     );
 }
 
 /// 把句柄的标题/类名/进程名读成 [`kf_core::windowspy::WindowFacts`]。
-fn window_facts(hwnd: windows::Win32::Foundation::HWND) -> kf_core::windowspy::WindowFacts {
-    let title = kf_win::window_text(hwnd);
-    let class = kf_win::window_class(hwnd);
-    let exe = process_exe_name(hwnd);
+fn window_facts_ws(hwnd: &w::HWND) -> kf_core::windowspy::WindowFacts {
+    let title = ws_window_text(hwnd);
+    let class = ws_window_class(hwnd);
+    let exe = process_exe_name_ws(hwnd);
     kf_core::windowspy::WindowFacts::new(title, class, exe)
 }
 
@@ -763,40 +660,27 @@ fn format_window_spy_body(facts: &kf_core::windowspy::WindowFacts, x: i32, y: i3
 /// 是否成功让出。调用方（`runpolicy`）**不看**这个值 ——
 /// 让焦点失败不该阻断后续的 Run，而「没找到」是常态。
 pub fn activate_foreground_staging() -> bool {
-    use kf_win::api::EnumWindows;
-    use windows::core::BOOL;
-    use windows::Win32::Foundation::{HWND, LPARAM};
+    let mut found: Option<HWND> = None;
+    let _ = w::EnumWindows(|hwnd: w::HWND| {
+        let class = ws_window_class(&hwnd);
 
-    struct Ctx {
-        found: Option<HWND>,
-    }
+        // 🔴 不做 `IsWindowVisible` 过滤 —— AHK 是 `DetectHiddenWindows true`
+        //    之后才 `WinExist`，也就是**包括隐藏窗口**。
+        //    `ForegroundStaging` 本身就是隐藏窗口（本机实测 visible=false），
+        //    加可见性过滤会让这个函数永远找不到目标。
+        if class.eq_ignore_ascii_case("ForegroundStaging") {
+            found = Some(raw(&hwnd));
+            return false; // 找到即停止
+        }
+        true
+    });
 
-    extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        kf_win::api::with_lparam_mut(lparam, |ctx: &mut Ctx| {
-            let class = kf_win::window_class(hwnd);
-
-            // 🔴 不做 `IsWindowVisible` 过滤 —— AHK 是 `DetectHiddenWindows true`
-            //    之后才 `WinExist`，也就是**包括隐藏窗口**。
-            //    `ForegroundStaging` 本身就是隐藏窗口（本机实测 visible=false），
-            //    加可见性过滤会让这个函数永远找不到目标。
-            if class.eq_ignore_ascii_case("ForegroundStaging") {
-                ctx.found = Some(hwnd);
-                return BOOL(0); // 找到即停止
-            }
-            BOOL(1)
-        })
-        .unwrap_or(BOOL(1))
-    }
-
-    let mut ctx = Ctx { found: None };
-    let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
-
-    let Some(hwnd) = ctx.found else {
+    let Some(hwnd) = found else {
         // 系统没有这个类（旧版 Windows）—— 静默跳过，与 AHK 的 `if WinExist` 一致。
         return false;
     };
 
-    kf_win::set_foreground_window(hwnd)
+    ws(hwnd).is_some_and(|h| h.SetForegroundWindow())
 }
 
 /// 轮询等待窗口出现（毫秒）。
@@ -890,43 +774,28 @@ pub fn shell_execute_full(
     run_as_admin: bool,
     show_window: bool,
 ) -> Result<(), String> {
-    use kf_win::api::ShellExecuteW;
-    use windows::core::PCWSTR;
-    use windows::Win32::UI::WindowsAndMessaging::{SW_HIDE, SW_SHOWNORMAL};
+    use kf_win::winsafe::{self as w, co, prelude::*};
 
     // `ShellExecuteW` 的 `lpFile` 是**文件路径本身**，不是命令行 —— 带外层
     // 引号会被当成文件名的一部分而找不到文件。设置面板输入框允许粘贴
     // `"D:\...\app.exe"`，选中动作 `open_path` 也会传 `quote_if_space` 包过
     // 引号的路径，所以在唯一出口统一剥掉，避免每个调用方各自处理。
     let target = kf_core::programpath::strip_outer_quotes(target);
-    fn wide(s: &str) -> Vec<u16> {
-        s.encode_utf16().chain(std::iter::once(0)).collect()
-    }
-    let file = wide(target);
-    let params = args.map(wide);
     // `runas` 触发 UAC；`open` 是默认动词。
-    let op = wide(if run_as_admin { "runas" } else { "open" });
-    let cwd = if workdir.is_empty() {
-        None
-    } else {
-        Some(wide(workdir))
-    };
-    let ret = ShellExecuteW(
-        None,
-        PCWSTR(op.as_ptr()),
-        PCWSTR(file.as_ptr()),
-        params
-            .as_ref()
-            .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
-        cwd.as_ref().map_or(PCWSTR::null(), |c| PCWSTR(c.as_ptr())),
-        if show_window { SW_SHOWNORMAL } else { SW_HIDE },
-    );
-    // ShellExecuteW 返回值 <= 32 表示失败。
-    if ret.0 as isize <= 32 {
-        return Err(format!(
-            "ShellExecute 失败: {} (code {})",
-            target, ret.0 as isize
-        ));
+    let op = if run_as_admin { "runas" } else { "open" };
+    let cwd = (!workdir.is_empty()).then_some(workdir);
+    if let Err(e) = w::HWND::NULL.ShellExecute(
+        op,
+        target,
+        args,
+        cwd,
+        if show_window {
+            co::SW::SHOWNORMAL
+        } else {
+            co::SW::HIDE
+        },
+    ) {
+        return Err(format!("ShellExecute 失败: {target} ({e})"));
     }
     Ok(())
 }
@@ -954,8 +823,7 @@ pub fn shell_execute_full(
 /// 自建窗口，该函数再无调用方。当时 `esearch_end` 里那一行忘了跟着改，
 /// 导致预览窗永远不关（命令框隐藏后仍浮在最上层），已同步修复。
 pub fn close_process_and_wait(name: &str, timeout_ms: u64) -> bool {
-    use kf_win::api::{CloseHandle, OpenProcess, TerminateProcess};
-    use windows::Win32::System::Threading::PROCESS_TERMINATE;
+    use kf_win::winsafe::{self as w, co};
 
     let Some(pids) = pids_by_name(name) else {
         // 枚举失败时保守返回 true：当作「已经不在运行」，
@@ -967,9 +835,8 @@ pub fn close_process_and_wait(name: &str, timeout_ms: u64) -> bool {
         return true;
     }
     for pid in &pids {
-        if let Ok(h) = OpenProcess(PROCESS_TERMINATE, false, *pid) {
-            let _ = TerminateProcess(h, 1);
-            let _ = CloseHandle(h);
+        if let Ok(process) = w::HPROCESS::OpenProcess(co::PROCESS::TERMINATE, false, *pid) {
+            let _ = process.TerminateProcess(1);
         }
     }
     // 等所有目标进程消失
@@ -999,30 +866,17 @@ pub fn close_process_and_wait(name: &str, timeout_ms: u64) -> bool {
 /// 返回 `None` 表示枚举本身失败（拿不到快照），与「没有匹配进程」（`Some(vec![])`）
 /// 区分开。
 fn pids_by_name(name: &str) -> Option<Vec<u32>> {
-    use kf_win::api::{CloseHandle, CreateToolhelp32Snapshot, Process32FirstW, Process32NextW};
-    use windows::Win32::System::Diagnostics::ToolHelp::{PROCESSENTRY32W, TH32CS_SNAPPROCESS};
-    let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0).ok()?;
-    let mut entry = PROCESSENTRY32W {
-        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-        ..Default::default()
-    };
+    use kf_win::winsafe::{self as w, co};
+    let mut snap = w::HPROCESSLIST::CreateToolhelp32Snapshot(co::TH32CS::SNAPPROCESS, None).ok()?;
     let mut out = Vec::new();
-    let want = name.to_ascii_lowercase();
-    let mut ok = Process32FirstW(snap, &mut entry).is_ok();
-    while ok {
-        let exe = String::from_utf16_lossy(
-            &entry.szExeFile[..entry
-                .szExeFile
-                .iter()
-                .position(|&c| c == 0)
-                .unwrap_or(entry.szExeFile.len())],
-        );
-        if exe.eq_ignore_ascii_case(&want) {
+    for entry in snap.iter_processes() {
+        let Ok(entry) = entry else {
+            break;
+        };
+        if entry.szExeFile().eq_ignore_ascii_case(name) {
             out.push(entry.th32ProcessID);
         }
-        ok = Process32NextW(snap, &mut entry).is_ok();
     }
-    let _ = CloseHandle(snap);
     Some(out)
 }
 
@@ -1053,9 +907,9 @@ fn pids_by_name(name: &str) -> Option<Vec<u32>> {
 /// 它尊重重定向：用户把桌面挪到 OneDrive 或别的盘时，环境变量拼接会拿到
 /// 一个不存在的路径，而 known folder API 返回系统认为的真实位置。
 pub fn desktop_path() -> String {
-    use kf_win::api::known_folder_path_string;
-    use windows::Win32::UI::Shell::FOLDERID_Desktop;
-    known_folder_path_string(&FOLDERID_Desktop).unwrap_or_default()
+    kf_win::knownfolder::path(kf_win::knownfolder::KnownFolder::Desktop)
+        .map(|path| path.to_string_lossy().into_owned())
+        .unwrap_or_default()
 }
 
 /// 枚举当前所有可见的顶层窗口。
@@ -1075,57 +929,40 @@ pub fn desktop_path() -> String {
 /// - `limit` 是硬上限：`EnumWindows` 在桌面窗口多的机器上可能枚举上百个，
 ///   全量返回会撑爆一次调用；超出直接截断，由调用方决定够不够用。
 pub fn list_visible_windows(limit: usize) -> Vec<kf_core::WindowInfo> {
-    use kf_win::api::EnumWindows;
-    use windows::core::BOOL;
-    use windows::Win32::Foundation::LPARAM as LP;
+    let mut list: Vec<kf_core::WindowInfo> = Vec::new();
+    let _ = w::EnumWindows(|hwnd: w::HWND| {
+        if list.len() >= limit {
+            return false; // 提前停止
+        }
+        if !hwnd.IsWindowVisible() {
+            return true;
+        }
 
-    struct Ctx {
-        limit: usize,
-        list: Vec<kf_core::WindowInfo>,
-    }
+        let title = ws_window_text(&hwnd);
+        if title.trim().is_empty() {
+            return true;
+        }
+        let class = ws_window_class(&hwnd);
 
-    extern "system" fn cb(w: HWND, lp: LP) -> BOOL {
-        kf_win::api::with_lparam_mut(lp, |ctx: &mut Ctx| {
-            if ctx.list.len() >= ctx.limit {
-                return BOOL(0); // 提前停止
-            }
-            if !kf_win::window_visible(w) {
-                return BOOL(1);
-            }
-
-            let title = kf_win::window_text(w);
-            if title.trim().is_empty() {
-                return BOOL(1);
-            }
-            let class = kf_win::window_class(w);
-
-            let exe = process_exe_name(w);
-            if exe.is_empty() {
-                return BOOL(1);
-            }
-            ctx.list.push(kf_core::WindowInfo { title, class, exe });
-            BOOL(1)
-        })
-        .unwrap_or(BOOL(1))
-    }
-
-    let mut ctx = Ctx {
-        limit,
-        list: Vec::new(),
-    };
-    let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
-    ctx.list
+        let exe = process_exe_name_ws(&hwnd);
+        if exe.is_empty() {
+            return true;
+        }
+        list.push(kf_core::WindowInfo { title, class, exe });
+        true
+    });
+    list
 }
 
 pub(crate) fn foreground_window_info() -> Option<kf_core::WindowInfo> {
-    let hwnd = kf_win::foreground_window();
-    if hwnd.0.is_null() {
+    let hwnd = w::HWND::GetForegroundWindow()?;
+    if hwnd.ptr().is_null() {
         return None;
     }
 
-    let title = kf_win::window_text(hwnd);
-    let class = kf_win::window_class(hwnd);
-    let exe = process_exe_name(hwnd);
+    let title = ws_window_text(&hwnd);
+    let class = ws_window_class(&hwnd);
+    let exe = process_exe_name_ws(&hwnd);
     Some(kf_core::WindowInfo { title, class, exe })
 }
 
@@ -1151,13 +988,16 @@ pub fn try_activate_window_by_match(m: &kf_core::WinMatch, include_hidden: bool)
     let Ok(Some(hwnd)) = find_window(m, include_hidden) else {
         return false;
     };
+    let Some(h) = ws(hwnd) else {
+        return false;
+    };
 
     if include_hidden {
         // 先显示：隐藏窗口不显示就激活，用户看不到任何变化。
-        kf_win::show(hwnd);
+        h.ShowWindow(co::SW::SHOW);
     }
 
-    kf_win::set_foreground_window(hwnd)
+    h.SetForegroundWindow()
 }
 
 /// 启动一个 shell 目标后，把它的窗口**强制**带到前台。
@@ -1210,9 +1050,6 @@ pub fn launch_then_foreground(
 /// 拆开之后：启动路径用 `launch_then_foreground`（先启动再激活），
 /// 已启动路径用 `wait_and_foreground`（只激活）。
 pub fn wait_and_foreground(match_on: &kf_core::WinMatch, wait_ms: u64) -> bool {
-    use kf_win::api::ShowWindow;
-    use windows::Win32::UI::WindowsAndMessaging::SW_SHOW;
-
     // 🔴 轮询而不是 sleep 一个固定值：
     //    explorer 建窗口的耗时波动很大（冷启动 vs 已有一个实例）。
     //    固定等 300ms 在快的机器上白等，在慢的机器上不够。
@@ -1231,7 +1068,9 @@ pub fn wait_and_foreground(match_on: &kf_core::WinMatch, wait_ms: u64) -> bool {
         return false;
     };
 
-    let _ = ShowWindow(hwnd, SW_SHOW);
+    if let Some(h) = ws(hwnd) {
+        h.ShowWindow(co::SW::SHOW);
+    }
 
     // 🔴 复用 `force_foreground`：它带 `AttachThreadInput` 与回读确认。
     //    旧实现这里只调 `SetForegroundWindow`，前台锁下静默失败 ——
@@ -1277,19 +1116,14 @@ pub fn wait_and_foreground(match_on: &kf_core::WinMatch, wait_ms: u64) -> bool {
 ///
 /// `GWL_STYLE` 返回的是 32 位样式位，`GetWindowLongW` 就够。
 /// `GetWindowLongPtrW` 在 64 位下也只是个转调，没有额外收益。
-fn hidden_window_is_candidate(hwnd: windows::Win32::Foundation::HWND) -> bool {
-    use kf_win::api::GetWindowLongW;
-    use windows::Win32::UI::WindowsAndMessaging::{GWL_STYLE, WS_MINIMIZEBOX};
-
+fn hidden_window_is_candidate(hwnd: &w::HWND) -> bool {
     // 谓词 1：标题非空。
-    if kf_win::window_text(hwnd).is_empty() {
+    if ws_window_text(hwnd).is_empty() {
         return false;
     }
 
     // 谓词 2：有 WS_MINIMIZEBOX 样式位。
-    //
-    let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-    style & WS_MINIMIZEBOX.0 != 0
+    hwnd.style().has(co::WS::MINIMIZEBOX)
 }
 
 /// 枚举所有顶层窗口，返回第一个满足条件的。
@@ -1309,89 +1143,68 @@ fn find_window(
     m: &WinMatch,
     include_hidden: bool,
 ) -> Result<Option<windows::Win32::Foundation::HWND>, ExecError> {
-    use kf_win::api::EnumWindows;
-    use windows::core::BOOL;
-    use windows::Win32::Foundation::{HWND, LPARAM};
-
-    // EnumWindows 回调不能带状态，用「out 参数 + 提前停止」的经典做法。
-    struct Ctx<'a> {
-        target: &'a WinMatch,
-        found: Option<HWND>,
-        /// 是否包括隐藏窗口（HK-17）。
-        include_hidden: bool,
-    }
-
-    extern "system" fn cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        kf_win::api::with_lparam_mut(lparam, |ctx: &mut Ctx<'_>| {
-            let visible = kf_win::window_visible(hwnd);
-            if !visible {
-                // 🔴 HK-17：`include_hidden == false` 时跳过隐藏窗口（AHK 默认行为）。
-                //    `true` 时继续往下走，但要过 `FindHiddenWindows` 的两道谓词。
-                if !ctx.include_hidden {
-                    return windows::core::BOOL(1); // 继续枚举
-                }
-                // 隐藏窗口的额外谓词（AHK `WindowUtils.ahk:149-155`）：
-                // 标题非空 + 有 WS_MINIMIZEBOX。
-                //
-                // # 为什么必须有这两条
-                //
-                // 隐藏窗口的数量远大于可见窗口（本机 314 个顶层窗口里绝大多数
-                // 是隐藏的辅助窗口）。不加谓词的话，任何宽松的类名匹配都会
-                // 命中一堆看不见的辅助窗口 —— 用户按热键，激活的却是
-                // 某个后台的输入法候选窗或 IME 辅助窗。
-                //
-                // `WS_MINIMIZEBOX` 是关键的一条：它把「能最小化的正经应用窗口」
-                // 与「工具窗/弹出层/提示窗」区分开。后者没有最小化按钮，
-                // 也不该被热键激活。
-                if !hidden_window_is_candidate(hwnd) {
-                    return windows::core::BOOL(1);
-                }
+    let mut found: Option<HWND> = None;
+    let _ = w::EnumWindows(|hwnd: w::HWND| {
+        let visible = hwnd.IsWindowVisible();
+        if !visible {
+            // 🔴 HK-17：`include_hidden == false` 时跳过隐藏窗口（AHK 默认行为）。
+            //    `true` 时继续往下走，但要过 `FindHiddenWindows` 的两道谓词。
+            if !include_hidden {
+                return true; // 继续枚举
             }
-
-            let title = kf_win::window_text(hwnd);
-            let class = kf_win::window_class(hwnd);
-
-            // 🔴 HK-14（2026-11-29 审计）：先排除桌面壳窗口，再谈匹配。
+            // 隐藏窗口的额外谓词（AHK `WindowUtils.ahk:149-155`）：
+            // 标题非空 + 有 WS_MINIMIZEBOX。
             //
-            // # 对应 AHK `WindowUtils.ahk:24-32` 的 `IsShellWindow`
+            // # 为什么必须有这两条
             //
-            // # 为什么这一步必须在 `matches` 之前
+            // 隐藏窗口的数量远大于可见窗口（本机 314 个顶层窗口里绝大多数
+            // 是隐藏的辅助窗口）。不加谓词的话，任何宽松的类名匹配都会
+            // 命中一堆看不见的辅助窗口 —— 用户按热键，激活的却是
+            // 某个后台的输入法候选窗或 IME 辅助窗。
             //
-            // 宽泛匹配（`ahk_exe explorer.exe`）会把任务栏、托盘、桌面都算成
-            // 「已打开窗口」。AHK 原注释记录了后果（2026-11-14 的真实故障）：
-            //
-            // > 当 `DetectHiddenWindows` 全局泄漏成 true 时，
-            // > `ahk_exe explorer.exe` 这类宽泛匹配会把「系统托盘溢出窗口」
-            // > 当成已打开窗口 → 走 `LoopRelatedWindows` 轮换 →
-            // > 用户看到「弹系统托盘什么也没做」（fe 命令偶发失效的最深层根因）。
-            //
-            // 也就是说：漏排的后果是**动作被静默吞掉**，而不是多开一个窗口。
-            //
-            // 放在 `matches` 之前而不是之后：匹配成功后若发现是 shell 窗口再
-            // 回头找下一个，需要重新枚举，代价高且代码绕。先过滤更直接。
-            if kf_core::shellwindow::is_shell_window_class(&class) {
-                return BOOL(1); // 是壳窗口，继续枚举下一个
+            // `WS_MINIMIZEBOX` 是关键的一条：它把「能最小化的正经应用窗口」
+            // 与「工具窗/弹出层/提示窗」区分开。后者没有最小化按钮，
+            // 也不该被热键激活。
+            if !hidden_window_is_candidate(&hwnd) {
+                return true;
             }
+        }
 
-            let exe = process_exe_name(hwnd);
+        let title = ws_window_text(&hwnd);
+        let class = ws_window_class(&hwnd);
 
-            let info = kf_core::WindowInfo { title, class, exe };
-            if ctx.target.matches(&info) {
-                ctx.found = Some(hwnd);
-                return windows::core::BOOL(0); // 找到即停止
-            }
-            BOOL(1)
-        })
-        .unwrap_or(BOOL(1))
-    }
+        // 🔴 HK-14（2026-11-29 审计）：先排除桌面壳窗口，再谈匹配。
+        //
+        // # 对应 AHK `WindowUtils.ahk:24-32` 的 `IsShellWindow`
+        //
+        // # 为什么这一步必须在 `matches` 之前
+        //
+        // 宽泛匹配（`ahk_exe explorer.exe`）会把任务栏、托盘、桌面都算成
+        // 「已打开窗口」。AHK 原注释记录了后果（2026-11-14 的真实故障）：
+        //
+        // > 当 `DetectHiddenWindows` 全局泄漏成 true 时，
+        // > `ahk_exe explorer.exe` 这类宽泛匹配会把「系统托盘溢出窗口」
+        // > 当成已打开窗口 → 走 `LoopRelatedWindows` 轮换 →
+        // > 用户看到「弹系统托盘什么也没做」（fe 命令偶发失效的最深层根因）。
+        //
+        // 也就是说：漏排的后果是**动作被静默吞掉**，而不是多开一个窗口。
+        //
+        // 放在 `matches` 之前而不是之后：匹配成功后若发现是 shell 窗口再
+        // 回头找下一个，需要重新枚举，代价高且代码绕。先过滤更直接。
+        if kf_core::shellwindow::is_shell_window_class(&class) {
+            return true; // 是壳窗口，继续枚举下一个
+        }
 
-    let mut ctx = Ctx {
-        target: m,
-        found: None,
-        include_hidden,
-    };
-    let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
-    Ok(ctx.found)
+        let exe = process_exe_name_ws(&hwnd);
+
+        let info = kf_core::WindowInfo { title, class, exe };
+        if m.matches(&info) {
+            found = Some(raw(&hwnd));
+            return false; // 找到即停止
+        }
+        true
+    });
+    Ok(found)
 }
 
 /// 取窗口所属进程的**完整路径**。
@@ -1399,67 +1212,37 @@ fn find_window(
 /// 与 [`process_exe_name`] 的区别：那个只给文件名（用于匹配），
 /// 这个给全路径（用于「在文件夹中显示」）。
 fn process_exe_path(hwnd: windows::Win32::Foundation::HWND) -> Option<String> {
-    use kf_win::api::{
-        CloseHandle, GetWindowThreadProcessId, OpenProcess, QueryFullProcessImageNameW,
-    };
-    use windows::Win32::System::Threading::{
-        PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    let h = ws(hwnd)?;
+    let (_tid, pid) = h.GetWindowThreadProcessId();
     if pid == 0 {
         return None;
     }
-    let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-    let mut buf = [0u16; 1024];
-    let mut len = buf.len() as u32;
-    let ok = QueryFullProcessImageNameW(
-        h,
-        PROCESS_NAME_FORMAT(0),
-        windows::core::PWSTR(buf.as_mut_ptr()),
-        &mut len,
-    )
-    .is_ok();
-    let _ = CloseHandle(h);
-    if !ok {
-        return None;
-    }
-    Some(String::from_utf16_lossy(&buf[..len as usize]))
+    let process =
+        w::HPROCESS::OpenProcess(co::PROCESS::QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+    process
+        .QueryFullProcessImageName(co::PROCESS_NAME::WIN32)
+        .ok()
 }
 
 /// 取窗口所属进程的可执行文件名（小写）。
 fn process_exe_name(hwnd: windows::Win32::Foundation::HWND) -> String {
-    use kf_win::api::{
-        CloseHandle, GetWindowThreadProcessId, OpenProcess, QueryFullProcessImageNameW,
-    };
-    use windows::Win32::System::Threading::{
-        PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
+    ws(hwnd).map_or_else(String::new, |h| process_exe_name_ws(&h))
+}
 
-    let mut pid = 0u32;
-    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+/// [`process_exe_name`] 的 winsafe 句柄版本（枚举回调里直接调用，免反查）。
+fn process_exe_name_ws(hwnd: &w::HWND) -> String {
+    let (_tid, pid) = hwnd.GetWindowThreadProcessId();
     if pid == 0 {
         return String::new();
     }
 
-    let Ok(h) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+    let Ok(process) = w::HPROCESS::OpenProcess(co::PROCESS::QUERY_LIMITED_INFORMATION, false, pid)
+    else {
         return String::new();
     };
-    let mut buf = [0u16; 1024];
-    let mut len = buf.len() as u32;
-    let ok = QueryFullProcessImageNameW(
-        h,
-        PROCESS_NAME_FORMAT(0),
-        windows::core::PWSTR(buf.as_mut_ptr()),
-        &mut len,
-    )
-    .is_ok();
-    let _ = CloseHandle(h);
-    if !ok {
+    let Ok(full) = process.QueryFullProcessImageName(co::PROCESS_NAME::WIN32) else {
         return String::new();
-    }
-    let full = String::from_utf16_lossy(&buf[..len as usize]);
+    };
     // 只取文件名部分，并统一小写（匹配时大小写不敏感，这里统一减少分支）
     full.rsplit(['\\', '/']).next().unwrap_or("").to_lowercase()
 }
@@ -1650,57 +1433,20 @@ impl WinExecutor {
         }
     }
 
-    /// 把 [`InputOp`] 序列展开成 `INPUT` 数组。
-    fn build_inputs(ops: &[InputOp]) -> Vec<windows::Win32::UI::Input::KeyboardAndMouse::INPUT> {
-        use windows::Win32::UI::Input::KeyboardAndMouse::{
-            INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE,
-            VIRTUAL_KEY,
-        };
+    /// 把 [`InputOp`] 序列展开成 winsafe 安全键盘事件数组。
+    fn build_inputs(ops: &[InputOp]) -> Vec<kf_win::input::KeyStroke> {
+        use kf_win::input::KeyStroke;
 
         let mut out = Vec::new();
         for op in ops {
             match op {
-                InputOp::KeyDown(vk) => out.push(INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: VIRTUAL_KEY(*vk),
-                            wScan: 0,
-                            dwFlags: Default::default(),
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                }),
-                InputOp::KeyUp(vk) => out.push(INPUT {
-                    r#type: INPUT_KEYBOARD,
-                    Anonymous: INPUT_0 {
-                        ki: KEYBDINPUT {
-                            wVk: VIRTUAL_KEY(*vk),
-                            wScan: 0,
-                            dwFlags: KEYEVENTF_KEYUP,
-                            time: 0,
-                            dwExtraInfo: 0,
-                        },
-                    },
-                }),
+                InputOp::KeyDown(vk) => out.push(KeyStroke::Key { vk: *vk, up: false }),
+                InputOp::KeyUp(vk) => out.push(KeyStroke::Key { vk: *vk, up: true }),
                 InputOp::Text(s) => {
                     // Unicode 注入：每个 UTF-16 码元一对 down/up
-                    for u in s.encode_utf16() {
-                        for flags in [Default::default(), KEYEVENTF_KEYUP] {
-                            out.push(INPUT {
-                                r#type: INPUT_KEYBOARD,
-                                Anonymous: INPUT_0 {
-                                    ki: KEYBDINPUT {
-                                        wVk: VIRTUAL_KEY(0),
-                                        wScan: u,
-                                        dwFlags: KEYEVENTF_UNICODE | flags,
-                                        time: 0,
-                                        dwExtraInfo: 0,
-                                    },
-                                },
-                            });
-                        }
+                    for unit in s.encode_utf16() {
+                        out.push(KeyStroke::Unicode { unit, up: false });
+                        out.push(KeyStroke::Unicode { unit, up: true });
                     }
                 }
             }
@@ -1716,63 +1462,52 @@ impl WinExecutor {
         w: i32,
         h: i32,
     ) -> Result<(), ExecError> {
-        use kf_win::api::{GetMonitorInfoW, IsZoomed, MonitorFromWindow, SetWindowPos, ShowWindow};
-        use windows::Win32::Foundation::RECT;
-        use windows::Win32::Graphics::Gdi::{MONITORINFO, MONITOR_DEFAULTTONEAREST};
-        use windows::Win32::UI::WindowsAndMessaging::{SWP_NOACTIVATE, SWP_NOZORDER, SW_RESTORE};
-
-        if IsZoomed(hwnd).as_bool() {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+        let h_win = ws(hwnd).ok_or_else(|| ExecError::Platform("无效窗口句柄".into()))?;
+        if h_win.IsZoomed() {
+            h_win.ShowWindow(co::SW::RESTORE);
         }
-        let mon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(mon, &mut mi).as_bool() {
-            return Err(ExecError::Platform("GetMonitorInfoW failed".into()));
-        }
-        let wa: RECT = mi.rcWork;
+        let mon = h_win.MonitorFromWindow(co::MONITOR::DEFAULTTONEAREST);
+        let mi = mon
+            .GetMonitorInfo()
+            .map_err(|_| ExecError::Platform("GetMonitorInfo failed".into()))?;
+        let wa = mi.rcWork;
         let avail_w = wa.right - wa.left;
         let avail_h = wa.bottom - wa.top;
         let win_w = w.min(avail_w);
         let win_h = h.min(avail_h);
         let x = wa.left + (avail_w - win_w) / 2;
         let y = wa.top + (avail_h - win_h) / 2;
-        SetWindowPos(
-            hwnd,
-            None,
-            x,
-            y,
-            win_w,
-            win_h,
-            SWP_NOZORDER | SWP_NOACTIVATE,
-        )
-        .map_err(|e| ExecError::Platform(format!("SetWindowPos: {e}")))?;
+        h_win
+            .SetWindowPos(
+                w::HwndPlace::None,
+                w::POINT { x, y },
+                w::SIZE {
+                    cx: win_w,
+                    cy: win_h,
+                },
+                co::SWP::NOZORDER | co::SWP::NOACTIVATE,
+            )
+            .map_err(|e| ExecError::Platform(format!("SetWindowPos: {e}")))?;
         Ok(())
     }
 
     /// 切换置顶。
     fn toggle_topmost(&self, hwnd: windows::Win32::Foundation::HWND) -> Result<(), ExecError> {
-        use kf_win::api::{GetWindowLongPtrW, SetWindowPos};
-        use windows::Win32::UI::WindowsAndMessaging::{
-            GWL_EXSTYLE, HWND_NOTOPMOST, HWND_TOPMOST, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-            WS_EX_TOPMOST,
+        let h_win = ws(hwnd).ok_or_else(|| ExecError::Platform("无效窗口句柄".into()))?;
+        let is_top = h_win.style_ex().has(co::WS_EX::TOPMOST);
+        let target = if is_top {
+            co::HWND_PLACE::NOTOPMOST
+        } else {
+            co::HWND_PLACE::TOPMOST
         };
-
-        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-        let is_top = (ex & WS_EX_TOPMOST.0) != 0;
-        let target = if is_top { HWND_NOTOPMOST } else { HWND_TOPMOST };
-        SetWindowPos(
-            hwnd,
-            Some(target),
-            0,
-            0,
-            0,
-            0,
-            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-        )
-        .map_err(|e| ExecError::Platform(format!("SetWindowPos(topmost): {e}")))?;
+        h_win
+            .SetWindowPos(
+                w::HwndPlace::Place(target),
+                w::POINT { x: 0, y: 0 },
+                w::SIZE { cx: 0, cy: 0 },
+                co::SWP::NOMOVE | co::SWP::NOSIZE | co::SWP::NOACTIVATE,
+            )
+            .map_err(|e| ExecError::Platform(format!("SetWindowPos(topmost): {e}")))?;
         Ok(())
     }
 
@@ -1828,10 +1563,7 @@ impl WinExecutor {
         dir: kf_core::mouserepeat::ScrollDir,
         amount: i32,
     ) -> Result<(), ExecError> {
-        use kf_win::api::SendInput;
-        use windows::Win32::UI::Input::KeyboardAndMouse::{
-            INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_WHEEL, MOUSEINPUT,
-        };
+        use kf_win::input::MouseStroke;
         if self.dry_run {
             println!("    [dry-run] wheel {dir:?} x{amount}");
             return Ok(());
@@ -1843,68 +1575,24 @@ impl WinExecutor {
         }
         // 🔴 mouseData 是有符号的：向上/向左是正 delta，向下/向右是负。
         //    AHK 的 MouseClick("WheelDown") 等价于负 delta。
-        // WHEEL_DELTA 固定 120（一个滚轮刻度），windows crate 不导出，本地定义。
+        // WHEEL_DELTA 固定 120（一个滚轮刻度）。
         const DELTA: i32 = 120;
-        let (flags, delta) = match dir {
-            kf_core::mouserepeat::ScrollDir::Up => (MOUSEEVENTF_WHEEL, DELTA),
-            kf_core::mouserepeat::ScrollDir::Down => (MOUSEEVENTF_WHEEL, -DELTA),
-            kf_core::mouserepeat::ScrollDir::Left => (MOUSEEVENTF_HWHEEL, -DELTA),
-            kf_core::mouserepeat::ScrollDir::Right => (MOUSEEVENTF_HWHEEL, DELTA),
+        let (horizontal, delta) = match dir {
+            kf_core::mouserepeat::ScrollDir::Up => (false, DELTA),
+            kf_core::mouserepeat::ScrollDir::Down => (false, -DELTA),
+            kf_core::mouserepeat::ScrollDir::Left => (true, -DELTA),
+            kf_core::mouserepeat::ScrollDir::Right => (true, DELTA),
         };
-        let times = amount.max(1);
-        let mut inputs = Vec::with_capacity(times as usize);
-        for _ in 0..times {
-            inputs.push(INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: 0,
-                        dy: 0,
-                        mouseData: delta as u32,
-                        dwFlags: flags,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            });
-        }
+        let times = amount.max(1) as usize;
+        let inputs = vec![MouseStroke::Wheel { delta, horizontal }; times];
         let _guard = InjectGuard::enter();
-        let sent = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-        if sent as usize != inputs.len() {
-            return Err(ExecError::Platform(format!(
-                "SendInput(wheel) 只发送 {sent}/{}",
-                inputs.len()
-            )));
-        }
-        Ok(())
+        kf_win::input::send_mouse_events(&inputs).map_err(ExecError::Platform)
     }
 
     pub(crate) fn inject_mouse_move(&mut self, dx: i32, dy: i32) -> Result<(), ExecError> {
-        use kf_win::api::SendInput;
-        use windows::Win32::UI::Input::KeyboardAndMouse::{
-            INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_MOVE, MOUSEINPUT,
-        };
-        let inputs = [INPUT {
-            r#type: INPUT_MOUSE,
-            Anonymous: INPUT_0 {
-                mi: MOUSEINPUT {
-                    dx,
-                    dy,
-                    mouseData: 0,
-                    dwFlags: MOUSEEVENTF_MOVE,
-                    time: 0,
-                    dwExtraInfo: 0,
-                },
-            },
-        }];
+        let inputs = [kf_win::input::MouseStroke::Move { dx, dy }];
         let _guard = InjectGuard::enter();
-        let sent = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-        if sent != 1 {
-            return Err(ExecError::Platform(format!(
-                "SendInput(move) 发送 {sent}/1"
-            )));
-        }
-        Ok(())
+        kf_win::input::send_mouse_events(&inputs).map_err(ExecError::Platform)
     }
 
     /// 复制选中内容为纯文本：清空剪贴板 → 发 Ctrl+C → 等待 → 去格式重设。
@@ -1939,8 +1627,6 @@ impl WinExecutor {
     }
 
     fn inject(&mut self, ops: &[InputOp]) -> Result<(), ExecError> {
-        use kf_win::api::SendInput;
-
         let inputs = Self::build_inputs(ops);
         if inputs.is_empty() {
             return Ok(());
@@ -1951,21 +1637,9 @@ impl WinExecutor {
             return Ok(());
         }
 
-        // SendInput 单次调用有上限（经验值 64 足够安全），分块发送
-        const CHUNK: usize = 64;
+        // 分块（每批最多 64 条）由 kf-win 安全封装负责。
         let _guard = InjectGuard::enter();
-        for chunk in inputs.chunks(CHUNK) {
-            let sent = SendInput(
-                chunk,
-                std::mem::size_of::<windows::Win32::UI::Input::KeyboardAndMouse::INPUT>() as i32,
-            );
-            if sent as usize != chunk.len() {
-                return Err(ExecError::Platform(format!(
-                    "SendInput 只发送了 {sent}/{} 项（可能被 UIPI 阻止）",
-                    chunk.len()
-                )));
-            }
-        }
+        kf_win::input::send_key_events(&inputs).map_err(ExecError::Platform)?;
 
         // 🔴 记录本次注入的键，供钩子识别（**替代原来的 sleep(30ms)**）。
         //
@@ -2044,53 +1718,45 @@ impl WinExecutor {
 
     /// 对应 `type3_window.ahk:182-197`。
     fn close_same_class(&mut self, hwnd: HWND) -> Result<(), ExecError> {
-        use kf_win::api::{EnumWindows, GetClassNameW, IsWindowVisible, PostMessageW};
-        use windows::core::BOOL;
-        use windows::Win32::Foundation::LPARAM;
-        use windows::Win32::UI::WindowsAndMessaging::WM_CLOSE;
-
-        let exe = process_exe_name(hwnd);
-        let mut cbuf = [0u16; 256];
-        let cn = GetClassNameW(hwnd, &mut cbuf);
-        let want_class = String::from_utf16_lossy(&cbuf[..cn.max(0) as usize]);
+        if !self.allow_input {
+            return Err(ExecError::Platform(
+                "input injection disabled (set KF_ALLOW_INPUT=1 to enable)".into(),
+            ));
+        }
+        let Some(h) = ws(hwnd) else {
+            return Err(ExecError::WindowNotFound("同类窗口".into()));
+        };
+        let exe = process_exe_name_ws(&h);
+        let want_class = ws_window_class(&h);
         let by_class = exe.eq_ignore_ascii_case("explorer.exe");
 
-        struct Ctx {
-            exe: String,
-            class: String,
-            by_class: bool,
-            closed: usize,
-        }
+        // 先安全枚举出目标句柄，再在枚举外逐个关闭 —— 不边枚举边改窗口状态。
+        let mut targets: Vec<HWND> = Vec::new();
+        let _ = w::EnumWindows(|candidate: w::HWND| {
+            if !candidate.IsWindowVisible() {
+                return true;
+            }
+            let matched = if by_class {
+                ws_window_class(&candidate) == want_class
+            } else {
+                process_exe_name_ws(&candidate).eq_ignore_ascii_case(&exe)
+            };
+            if matched {
+                targets.push(raw(&candidate));
+            }
+            true
+        });
 
-        extern "system" fn cb(w: HWND, lparam: LPARAM) -> BOOL {
-            kf_win::api::with_lparam_mut(lparam, |ctx: &mut Ctx| {
-                if !IsWindowVisible(w).as_bool() {
-                    return windows::core::BOOL(1);
-                }
-                let matched = if ctx.by_class {
-                    let mut b = [0u16; 256];
-                    let n = GetClassNameW(w, &mut b);
-                    String::from_utf16_lossy(&b[..n.max(0) as usize]) == ctx.class
-                } else {
-                    process_exe_name(w).eq_ignore_ascii_case(&ctx.exe)
-                };
-                if matched {
-                    let _ = PostMessageW(Some(w), WM_CLOSE, WPARAM(0), LPARAM(0));
-                    ctx.closed += 1;
-                }
-                BOOL(1)
-            })
-            .unwrap_or(BOOL(1))
+        let mut closed = 0usize;
+        for target in targets {
+            let Some(target) = ws(target) else {
+                continue;
+            };
+            if close_window_with_alt_f4(&target) {
+                closed += 1;
+            }
         }
-
-        let mut ctx = Ctx {
-            exe,
-            class: want_class,
-            by_class,
-            closed: 0,
-        };
-        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
-        if ctx.closed == 0 {
+        if closed == 0 {
             return Err(ExecError::WindowNotFound("同类窗口".into()));
         }
         Ok(())
@@ -2106,13 +1772,11 @@ impl WinExecutor {
     /// | `ApplicationFrameWindow` / explorer | `Alt+F4` | UWP 与资源管理器不响应 `WM_CLOSE` |
     /// | 其它 | `PostMessage(WM_SYSCOMMAND, SC_CLOSE)` | 最温和，让程序自己决定 |
     fn smart_close(&mut self, hwnd: HWND) -> Result<(), ExecError> {
-        use kf_win::api::{GetClassNameW, PostMessageW};
-        use windows::Win32::UI::WindowsAndMessaging::WM_SYSCOMMAND;
-
-        let exe = process_exe_name(hwnd);
-        let mut cbuf = [0u16; 256];
-        let cn = GetClassNameW(hwnd, &mut cbuf);
-        let class = String::from_utf16_lossy(&cbuf[..cn.max(0) as usize]);
+        let Some(h) = ws(hwnd) else {
+            return Err(ExecError::WindowNotFound("当前窗口".into()));
+        };
+        let exe = process_exe_name_ws(&h);
+        let class = ws_window_class(&h);
 
         // VS：只关当前文档
         if exe.eq_ignore_ascii_case("devenv.exe") {
@@ -2122,10 +1786,19 @@ impl WinExecutor {
         if class == "ApplicationFrameWindow" || exe.eq_ignore_ascii_case("explorer.exe") {
             return self.send_keys("!{F4}");
         }
-        // 其它：最温和的关闭请求
-        const SC_CLOSE: usize = 0xF060;
-        let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(SC_CLOSE), LPARAM(0));
-        Ok(())
+        // 其它：置前 + Alt+F4（安全替代 PostMessage(WM_SYSCOMMAND, SC_CLOSE)）
+        if !self.allow_input {
+            return Err(ExecError::Platform(
+                "input injection disabled (set KF_ALLOW_INPUT=1 to enable)".into(),
+            ));
+        }
+        if close_window_with_alt_f4(&h) {
+            Ok(())
+        } else {
+            Err(ExecError::Platform(
+                "smart_close: 无法将目标窗口置前并发送 Alt+F4".into(),
+            ))
+        }
     }
 
     /// 读当前选区（AHK `SelectionContext.Get`，`SelectionContext.ahk:16-35`）。
@@ -2173,27 +1846,15 @@ impl WinExecutor {
     /// 前台线程可靠。很多现代应用（Chrome、VS Code、Electron 系）
     /// 用自绘光标，`hCaret` 为 NULL —— 这时返回错误，**不猜位置**。
     fn move_to_caret_impl(&mut self) -> Result<(), ExecError> {
-        use kf_win::api::{
-            ClientToScreen, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
-        };
-        use windows::Win32::UI::WindowsAndMessaging::GUITHREADINFO;
+        let hwnd = w::HWND::GetForegroundWindow()
+            .ok_or_else(|| ExecError::WindowNotFound("<foreground>".into()))?;
 
-        let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() {
-            return Err(ExecError::WindowNotFound("<foreground>".into()));
-        }
-
-        let mut pid = 0u32;
-        let tid = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let (tid, _pid) = hwnd.GetWindowThreadProcessId();
         if tid == 0 {
             return Err(ExecError::Platform("取不到前台线程".into()));
         }
 
-        let mut info = GUITHREADINFO {
-            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        GetGUIThreadInfo(tid, &mut info)
+        let info = w::GetGUIThreadInfo(tid)
             .map_err(|e| ExecError::Platform(format!("GetGUIThreadInfo: {e}")))?;
 
         // 🔴 HK-09（2026-11-29 审计）：没有真实插入符时**兜底到窗口中心**。
@@ -2218,24 +1879,23 @@ impl WinExecutor {
         //
         // 兜底比报错好：用户按这个键的意图是「把鼠标挪到能打字的地方」，
         // 窗口中心虽然不精确，但比「什么都没发生」有用得多。
-        if info.hwndCaret.0.is_null() {
+        if info.hwndCaret.ptr().is_null() {
             return self.move_to_window_center();
         }
 
         // rcCaret 是相对 hwndCaret 客户区的坐标，需转屏幕坐标
-        use windows::Win32::Foundation::POINT;
-        let mut pt = POINT {
+        let pt = w::POINT {
             x: info.rcCaret.left,
             y: info.rcCaret.bottom,
         };
-        // ClientToScreen 返回 BOOL（不是 Result），失败说明 hwndCaret 已失效。
+        // ClientToScreen 失败说明 hwndCaret 已失效。
         //
         // 🔴 T4-05：失效时也走窗口中心兜底，而不是报错 ——
         //    `hwndCaret` 非空但已销毁是竞态（窗口刚关闭/切走），
         //    此时报错等于「用户按了键什么都没发生」。
-        if !ClientToScreen(info.hwndCaret, &mut pt).as_bool() {
+        let Ok(pt) = info.hwndCaret.ClientToScreen(pt) else {
             return self.move_to_window_center();
-        }
+        };
 
         // 🔴 T4-06（2026-11-29 审计）：平滑移动，而不是瞬移。
         //
@@ -2271,25 +1931,20 @@ impl WinExecutor {
     /// 这里也是 —— 整个移动在同一个调用里完成，不存在「后台线程与用户抢鼠标」。
     /// 最坏情况是 600ms 内用户拖不动鼠标，这在按热键的语境下可接受。
     fn smooth_move_to(&mut self, x: i32, y: i32) -> Result<(), ExecError> {
-        use kf_win::api::{GetCursorPos, SetCursorPos};
-        use windows::Win32::Foundation::POINT;
-
         if self.dry_run {
             println!("    [dry-run] smooth_move_to {x},{y}");
             return Ok(());
         }
 
-        let mut from = POINT::default();
-        let got = GetCursorPos(&mut from).is_ok();
-        // 取不到起点就直接瞬移 —— 平滑是体验优化，不该因它而失败。
-        if !got {
-            return SetCursorPos(x, y)
+        let Ok(from) = w::GetCursorPos() else {
+            // 取不到起点就直接瞬移 —— 平滑是体验优化，不该因它而失败。
+            return kf_win::input::set_cursor_pos(x, y)
                 .map_err(|e| ExecError::Platform(format!("SetCursorPos: {e}")));
-        }
+        };
 
         let plan = kf_core::mousemove::plan_move((from.x, from.y), (x, y));
         for (px, py) in plan.points {
-            if let Err(e) = SetCursorPos(px, py) {
+            if let Err(e) = kf_win::input::set_cursor_pos(px, py) {
                 return Err(ExecError::Platform(format!("SetCursorPos({px},{py}): {e}")));
             }
             if plan.delay_ms > 0 {
@@ -2318,16 +1973,11 @@ impl WinExecutor {
     /// 用 `DWMWA_EXTENDED_FRAME_BOUNDS` 会更贴近视觉边界，但那样
     /// 结果与 AHK 不同 —— 这里的首要目标是行为一致，不是「更准」。
     fn move_to_window_center(&mut self) -> Result<(), ExecError> {
-        use kf_win::api::{GetForegroundWindow, GetWindowRect, SetCursorPos};
-        use windows::Win32::Foundation::RECT;
+        let hwnd = w::HWND::GetForegroundWindow()
+            .ok_or_else(|| ExecError::WindowNotFound("<foreground>".into()))?;
 
-        let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() {
-            return Err(ExecError::WindowNotFound("<foreground>".into()));
-        }
-
-        let mut rc = RECT::default();
-        GetWindowRect(hwnd, &mut rc)
+        let rc = hwnd
+            .GetWindowRect()
             .map_err(|e| ExecError::Platform(format!("GetWindowRect: {e}")))?;
 
         // 中心点计算走 `kf_core::windowgeom`：纯逻辑，有单测覆盖
@@ -2335,7 +1985,8 @@ impl WinExecutor {
         let geom = kf_core::windowgeom::WindowRect::new(rc.left, rc.top, rc.right, rc.bottom);
         let (cx, cy) = geom.center();
 
-        SetCursorPos(cx, cy).map_err(|e| ExecError::Platform(format!("SetCursorPos: {e}")))?;
+        kf_win::input::set_cursor_pos(cx, cy)
+            .map_err(|e| ExecError::Platform(format!("SetCursorPos: {e}")))?;
         Ok(())
     }
     /// 让当前窗口进入拖动状态。
@@ -2351,8 +2002,12 @@ impl WinExecutor {
     /// 为什么发 Right：`SC_MOVE` 之后窗口进入「等待方向键」状态，
     /// 必须有一个方向键输入才会真正开始跟随鼠标。
     fn make_draggable(&mut self, hwnd: HWND) -> Result<(), ExecError> {
-        use kf_win::api::{GetWindowPlacement, PostMessageW, ShowWindow};
-        use windows::Win32::UI::WindowsAndMessaging::{SW_RESTORE, WINDOWPLACEMENT, WM_SYSCOMMAND};
+        if !self.allow_input {
+            return Err(ExecError::Platform(
+                "input injection disabled (set KF_ALLOW_INPUT=1 to enable)".into(),
+            ));
+        }
+        let h = ws(hwnd).ok_or_else(|| ExecError::Platform("无效窗口句柄".into()))?;
 
         // 🔴 HK-33（2026-11-29 审计）：**最大化也要先还原**，不只是最小化。
         //
@@ -2372,36 +2027,51 @@ impl WinExecutor {
         //
         // 用 `GetWindowPlacement` 而不是 `IsZoomed || IsIconic`：
         // 一次调用同时覆盖两种非普通态，与 `WinGetMinMax` 的三态语义一一对应。
-        let mut wp = WINDOWPLACEMENT {
-            length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-            ..Default::default()
-        };
-        let got = GetWindowPlacement(hwnd, &mut wp).is_ok();
+        let mut wp = w::WINDOWPLACEMENT::default();
+        let got = h.GetWindowPlacement(&mut wp).is_ok();
         // showCmd: 1 = 普通，2 = 最小化，3 = 最大化 —— 非 1 都要还原。
-        if !got || wp.showCmd != 1 {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+        if !got || wp.showCmd != co::SW::SHOWNORMAL {
+            h.ShowWindow(co::SW::RESTORE);
         }
 
-        const SC_MOVE: usize = 0xF010;
-        let _ = PostMessageW(Some(hwnd), WM_SYSCOMMAND, WPARAM(SC_MOVE), LPARAM(0));
-        // AHK 用 Sleep 50 等窗口进入移动状态。这里同样要等 ——
-        // 提前发方向键的话窗口还没进入 SC_MOVE 循环，键会被吞掉。
+        // SAFE 替代（旧实现 PostMessage WM_SYSCOMMAND/SC_MOVE + Right）：
+        // winsafe 0.0.29 无 PostMessage 安全封装，改为安全模拟鼠标拖动标题栏。
+        // 行为差异：立即把窗口向右移动 20px，而不是进入系统键盘移动循环。
         std::thread::sleep(std::time::Duration::from_millis(50));
-        self.send_keys("{Right}")
+        let rc = h
+            .GetWindowRect()
+            .map_err(|e| ExecError::Platform(format!("GetWindowRect: {e}")))?;
+        let start_x = rc.left + (rc.right - rc.left) / 2;
+        let start_y = rc.top + 12;
+        kf_win::input::set_cursor_pos(start_x, start_y)
+            .map_err(|e| ExecError::Platform(format!("SetCursorPos: {e}")))?;
+        use kf_win::input::{MouseButton, MouseStroke};
+        let events = [
+            MouseStroke::Button {
+                button: MouseButton::Left,
+                down: true,
+            },
+            MouseStroke::Move { dx: 10, dy: 0 },
+            MouseStroke::Move { dx: 10, dy: 0 },
+            MouseStroke::Button {
+                button: MouseButton::Left,
+                down: false,
+            },
+        ];
+        let _guard = InjectGuard::enter();
+        kf_win::input::send_mouse_events(&events)
+            .map_err(|e| ExecError::Platform(format!("鼠标拖动注入失败: {e}")))?;
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        Ok(())
     }
 
     /// 判断窗口的类名是否等于给定值（不区分大小写）。
     ///
     /// 与 AHK 的 `WinGetClass(hwnd) = "CabinetWClass"` 等价。
     /// 类名最大 256 字符，`GetClassNameW` 返回实际长度。
-    fn window_class_is(hwnd: HWND, want: &str) -> bool {
-        use kf_win::api::GetClassNameW;
-        let mut buf = [0u16; 256];
-        let n = GetClassNameW(hwnd, &mut buf) as usize;
-        if n == 0 {
-            return false;
-        }
-        String::from_utf16_lossy(&buf[..n]).eq_ignore_ascii_case(want)
+    fn window_class_is(hwnd: &w::HWND, want: &str) -> bool {
+        let class = ws_window_class(hwnd);
+        !class.is_empty() && class.eq_ignore_ascii_case(want)
     }
 
     /// 在同应用的多个窗口之间轮换。
@@ -2415,59 +2085,42 @@ impl WinExecutor {
     /// `WindowActionId` 不带参数，所以按**当前窗口的进程**取同类窗口。
     /// 这与生产配置里的用法一致（CapsLock:*r 就是「在同应用窗口间切换」）。
     fn loop_related_windows(&mut self, hwnd: HWND) -> Result<(), ExecError> {
-        use kf_win::api::{EnumWindows, GetForegroundWindow, IsWindowVisible};
-        use windows::core::BOOL;
-        use windows::Win32::Foundation::LPARAM as LP;
         // 🔴 HK-11：`ShowWindow`/`SW_MINIMIZE` 已移除 —— 单窗口分支改为无条件激活，
         //    不再有最小化路径（AHK `type1_activate_or_run.ahk:93-97` 也没有）。
-        //    `GetClassNameW` 也不在这里导入：它只在 `window_class_is` 内部用到。
 
         let exe = process_exe_name(hwnd);
         if exe.is_empty() {
             return Err(ExecError::Platform("取不到进程名".into()));
         }
-        let fg = GetForegroundWindow();
+        let fg = w::HWND::GetForegroundWindow()
+            .map(|h| h.ptr() as isize)
+            .unwrap_or(0);
 
-        struct Ctx {
-            exe: String,
-            fg: HWND,
-            list: Vec<HWND>,
-        }
-
-        extern "system" fn cb(w: HWND, lp: LP) -> BOOL {
-            kf_win::api::with_lparam_mut(lp, |ctx: &mut Ctx| {
-                if IsWindowVisible(w).as_bool()
-                    && process_exe_name(w).eq_ignore_ascii_case(&ctx.exe)
-                {
-                    // 🔴 HK-11：explorer.exe 要额外过滤窗口类。
-                    //
-                    // AHK `type1_activate_or_run.ahk:87-89`：
-                    // ```ahk
-                    // if (GetProcessName() == "explorer.exe") {
-                    //   predicate := (hwnd) => WinGetClass(hwnd) = "CabinetWClass"
-                    // }
-                    // ```
-                    // 原因：explorer.exe 同时拥有任务栏、桌面、托盘等大量窗口，
-                    // 不过滤的话「轮换同应用窗口」会在任务栏和桌面之间乱跳。
-                    // `CabinetWClass` 才是真正的文件资源管理器窗口。
-                    let is_explorer = ctx.exe.eq_ignore_ascii_case("explorer.exe");
-                    if !is_explorer || WinExecutor::window_class_is(w, "CabinetWClass") {
-                        ctx.list.push(w);
-                    }
+        let mut list: Vec<HWND> = Vec::new();
+        let _ = w::EnumWindows(|candidate: w::HWND| {
+            if candidate.IsWindowVisible()
+                && process_exe_name_ws(&candidate).eq_ignore_ascii_case(&exe)
+            {
+                // 🔴 HK-11：explorer.exe 要额外过滤窗口类。
+                //
+                // AHK `type1_activate_or_run.ahk:87-89`：
+                // ```ahk
+                // if (GetProcessName() == "explorer.exe") {
+                //   predicate := (hwnd) => WinGetClass(hwnd) = "CabinetWClass"
+                // }
+                // ```
+                // 原因：explorer.exe 同时拥有任务栏、桌面、托盘等大量窗口，
+                // 不过滤的话「轮换同应用窗口」会在任务栏和桌面之间乱跳。
+                // `CabinetWClass` 才是真正的文件资源管理器窗口。
+                let is_explorer = exe.eq_ignore_ascii_case("explorer.exe");
+                if !is_explorer || WinExecutor::window_class_is(&candidate, "CabinetWClass") {
+                    list.push(raw(&candidate));
                 }
-                BOOL(1)
-            })
-            .unwrap_or(BOOL(1))
-        }
+            }
+            true
+        });
 
-        let mut ctx = Ctx {
-            exe,
-            fg,
-            list: Vec::new(),
-        };
-        let _ = EnumWindows(Some(cb), LPARAM(&mut ctx as *mut Ctx as isize));
-
-        match ctx.list.len() {
+        match list.len() {
             0 => Err(ExecError::WindowNotFound("同类窗口".into())),
             1 => {
                 // 🔴 HK-11（2026-11-29 审计）：单窗口时**无条件激活**，不最小化。
@@ -2485,13 +2138,13 @@ impl WinExecutor {
                 // 旧实现写的是「已在前台就最小化」—— 那不是 AHK 的行为，而且有害：
                 // 用户在某个应用的唯一窗口里按切换键，期望「回到它」，
                 // 结果窗口被最小化，看起来像引擎在捣乱。
-                self.activate_hwnd(ctx.list[0])?;
+                self.activate_hwnd(list[0])?;
                 Ok(())
             }
             _ => {
                 // 切到「当前前台之后的那个」，形成轮换
-                let pos = ctx.list.iter().position(|w| *w == ctx.fg).unwrap_or(0);
-                let next = ctx.list[(pos + 1) % ctx.list.len()];
+                let pos = list.iter().position(|w| w.0 as isize == fg).unwrap_or(0);
+                let next = list[(pos + 1) % list.len()];
                 self.activate_hwnd(next)
             }
         }
@@ -2551,9 +2204,6 @@ impl WinExecutor {
     /// 两级都找不到时不报错 —— 只提示「请长按绑定窗口」并**清掉失效绑定**，
     /// 避免用户对着一个永远不工作的键反复按。
     fn use_window_binding(&mut self, key_id: &str) -> Result<(), ExecError> {
-        use kf_win::api::{GetForegroundWindow, IsWindow, SetForegroundWindow, ShowWindow};
-        use windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE;
-
         let Some(binding) = self.bind.get(key_id).cloned() else {
             println!("    · 请长按绑定窗口（该键还没有绑定）");
             return Ok(());
@@ -2561,7 +2211,7 @@ impl WinExecutor {
 
         // ① 按句柄找。
         let hwnd = windows::Win32::Foundation::HWND(binding.hwnd as *mut std::ffi::c_void);
-        let target = if IsWindow(Some(hwnd)).as_bool() {
+        let target = if ws(hwnd).is_some_and(|h| h.IsWindow()) {
             Some(hwnd)
         } else {
             // ② 句柄失效 → 按标题找。
@@ -2584,15 +2234,19 @@ impl WinExecutor {
             return Ok(());
         }
 
-        let fg = GetForegroundWindow();
-        let outcome = kf_core::windowbind::use_outcome(fg == target);
+        let is_fg = w::HWND::GetForegroundWindow().is_some_and(|fg| fg.ptr() == target.0);
+        let outcome = kf_core::windowbind::use_outcome(is_fg);
         match outcome {
             kf_core::windowbind::BindUseOutcome::Minimize => {
-                let _ = ShowWindow(target, SW_MINIMIZE);
+                if let Some(h) = ws(target) {
+                    h.ShowWindow(co::SW::MINIMIZE);
+                }
                 println!("    · 已最小化绑定窗口");
             }
             kf_core::windowbind::BindUseOutcome::Activate => {
-                let _ = SetForegroundWindow(target);
+                if let Some(h) = ws(target) {
+                    h.SetForegroundWindow();
+                }
                 println!("    · 已激活绑定窗口");
             }
         }
@@ -2612,20 +2266,15 @@ impl WinExecutor {
 /// 判定逻辑本身在 `kf_core::desktopwin`（纯函数，有单测）；
 /// 这里只负责取类名/标题喂给它。
 fn desktop_or_no_active_window(hwnd: windows::Win32::Foundation::HWND) -> bool {
-    use kf_win::api::{GetClassNameW, GetWindowTextW};
-
     if hwnd.0.is_null() {
         // `not WinExist("A")` —— 没有活动窗口也算「不可操作」。
         return true;
     }
-
-    let mut cbuf = [0u16; 256];
-    let cn = GetClassNameW(hwnd, &mut cbuf);
-    let class = String::from_utf16_lossy(&cbuf[..cn.max(0) as usize]);
-
-    let mut tbuf = [0u16; 256];
-    let tn = GetWindowTextW(hwnd, &mut tbuf);
-    let title = String::from_utf16_lossy(&tbuf[..tn.max(0) as usize]);
+    let Some(h) = ws(hwnd) else {
+        return true;
+    };
+    let class = ws_window_class(&h);
+    let title = ws_window_text(&h);
 
     kf_core::desktopwin::not_active_win(&class, &title, true)
 }
@@ -2655,16 +2304,14 @@ impl Default for WinExecutor {
 
 impl Executor for WinExecutor {
     fn center_resize(&mut self, width: i32, height: i32) -> Result<(), ExecError> {
-        use kf_win::api::GetForegroundWindow;
-
         if self.dry_run {
             println!("    [dry-run] center_resize {width}x{height}");
             return Ok(());
         }
-        let hwnd = GetForegroundWindow();
-        if hwnd.0.is_null() {
-            return Err(ExecError::WindowNotFound("<foreground>".into()));
-        }
+        let hwnd = w::HWND::GetForegroundWindow()
+            .map(|h| raw(&h))
+            .filter(|h| !h.0.is_null())
+            .ok_or_else(|| ExecError::WindowNotFound("<foreground>".into()))?;
         self.center_window(hwnd, width, height)
     }
 
@@ -2741,10 +2388,11 @@ impl Executor for WinExecutor {
             println!("    [dry-run] activate_window {m:?}");
             return Ok(false);
         }
-        use kf_win::api::SetForegroundWindow;
         match find_window(m, false)? {
             Some(hwnd) => {
-                let _ = SetForegroundWindow(hwnd);
+                if let Some(h) = ws(hwnd) {
+                    h.SetForegroundWindow();
+                }
                 Ok(true)
             }
             None => Ok(false),
@@ -2752,9 +2400,7 @@ impl Executor for WinExecutor {
     }
 
     fn run(&mut self, target: &str, args: Option<&str>) -> Result<(), ExecError> {
-        use kf_win::api::ShellExecuteW;
-        use windows::core::PCWSTR;
-        use windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        use kf_win::winsafe::{self as w, co, prelude::*};
 
         // 与 `shell_execute_full` 同一口径：`ShellExecuteW` 的 `lpFile` 是
         // 路径本身而非命令行，带外层引号会被当成文件名的一部分。
@@ -2764,30 +2410,9 @@ impl Executor for WinExecutor {
             return Ok(());
         }
 
-        let verb = to_wide("open");
-        let t = to_wide(target);
-        let a = args.map(to_wide);
-        let a_ptr = a
-            .as_ref()
-            .map(|v| PCWSTR(v.as_ptr()))
-            .unwrap_or(PCWSTR::null());
-
-        let r = ShellExecuteW(
-            None,
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(t.as_ptr()),
-            a_ptr,
-            PCWSTR::null(),
-            SW_SHOWNORMAL,
-        );
-        // HINSTANCE 截断为 isize：<= 32 为 SE_ERR_* 失败码
-        if (r.0 as isize) <= 32 {
-            return Err(ExecError::Platform(format!(
-                "ShellExecuteW 失败: SE_ERR {}",
-                r.0 as isize
-            )));
-        }
-        Ok(())
+        w::HWND::NULL
+            .ShellExecute("open", target, args, None, co::SW::SHOWNORMAL)
+            .map_err(|e| ExecError::Platform(format!("ShellExecuteW 失败: {target}: {e}")))
     }
 
     fn process_exists(&mut self, name: &str) -> bool {
@@ -2976,9 +2601,10 @@ impl Executor for WinExecutor {
             return r;
         }
 
-        use kf_win::api::GetForegroundWindow;
-
-        let hwnd = GetForegroundWindow();
+        let Some(h_win) = w::HWND::GetForegroundWindow() else {
+            return Err(ExecError::WindowNotFound("<foreground>".into()));
+        };
+        let hwnd = raw(&h_win);
         if hwnd.0.is_null() {
             return Err(ExecError::WindowNotFound("<foreground>".into()));
         }
@@ -3015,8 +2641,6 @@ impl Executor for WinExecutor {
 
         match action {
             WindowActionId::Minimize => {
-                use kf_win::api::ShowWindow;
-                use windows::Win32::UI::WindowsAndMessaging::SW_MINIMIZE;
                 // 🔴 HK-12（2026-11-29 审计）：Rainmeter 窗口不最小化。
                 //
                 // AHK `type3_window.ahk:97-102`：
@@ -3033,17 +2657,13 @@ impl Executor for WinExecutor {
                 //
                 // 返回值用 `Ok(())` 而不是错误：这是**有意的跳过**，不是失败。
                 // 返回错误会让上层写一条「最小化失败」日志，误导排查。
-                if process_exe_name(hwnd).eq_ignore_ascii_case("Rainmeter.exe") {
+                if process_exe_name_ws(&h_win).eq_ignore_ascii_case("Rainmeter.exe") {
                     return Ok(());
                 }
-                let _ = ShowWindow(hwnd, SW_MINIMIZE);
+                h_win.ShowWindow(co::SW::MINIMIZE);
                 Ok(())
             }
             WindowActionId::Maximize => {
-                use kf_win::api::{GetWindowPlacement, ShowWindow};
-                use windows::Win32::UI::WindowsAndMessaging::{
-                    SW_MAXIMIZE, SW_RESTORE, WINDOWPLACEMENT,
-                };
                 // 🔴 HK-32（2026-11-29 审计）：`MaximizeWindow` 是 **toggle**，不是单向最大化。
                 //
                 // AHK `type3_window.ahk:82-92`：
@@ -3065,19 +2685,20 @@ impl Executor for WinExecutor {
                 // 用 `GetWindowPlacement` 而不是 `IsZoomed`：
                 // 前者同时给出 `showCmd`，能区分「最大化」与「最小化」两种非零态，
                 // 与 AHK 的 `WinGetMinMax` 三态语义一一对应。
-                let mut wp = WINDOWPLACEMENT {
-                    length: std::mem::size_of::<WINDOWPLACEMENT>() as u32,
-                    ..Default::default()
-                };
-                let ok = GetWindowPlacement(hwnd, &mut wp).is_ok();
+                let mut wp = w::WINDOWPLACEMENT::default();
+                let ok = h_win.GetWindowPlacement(&mut wp).is_ok();
                 if !ok {
                     // 取不到状态时退回「最大化」—— 与旧行为一致，不会更糟。
-                    let _ = ShowWindow(hwnd, SW_MAXIMIZE);
+                    h_win.ShowWindow(co::SW::SHOWMAXIMIZED);
                     return Ok(());
                 }
                 // showCmd: 1 = SW_SHOWNORMAL(普通)，2 = SW_SHOWMINIMIZED，3 = SW_SHOWMAXIMIZED
-                let maximized = wp.showCmd == 3;
-                let _ = ShowWindow(hwnd, if maximized { SW_RESTORE } else { SW_MAXIMIZE });
+                let maximized = wp.showCmd == co::SW::SHOWMAXIMIZED;
+                h_win.ShowWindow(if maximized {
+                    co::SW::RESTORE
+                } else {
+                    co::SW::SHOWMAXIMIZED
+                });
                 Ok(())
             }
             WindowActionId::Center1200x800 => self.center_window(hwnd, 1200, 800),
@@ -3121,22 +2742,21 @@ impl Executor for WinExecutor {
                     }
                 }
 
-                use kf_win::api::{GetForegroundWindow, GetWindowTextW};
-                let fg = GetForegroundWindow();
-                if fg.0.is_null() {
+                let Some(fg) = w::HWND::GetForegroundWindow() else {
+                    return Err(ExecError::Platform("取不到前台窗口".into()));
+                };
+                if fg.ptr().is_null() {
                     return Err(ExecError::Platform("取不到前台窗口".into()));
                 }
 
                 if self.dry_run {
-                    println!("    [dry-run] bind_window hwnd={:?}", fg.0);
+                    println!("    [dry-run] bind_window hwnd={:?}", fg.ptr());
                     return Ok(());
                 }
 
-                let mut buf = [0u16; 512];
-                let n = GetWindowTextW(fg, &mut buf);
-                let title = String::from_utf16_lossy(&buf[..n.max(0) as usize]);
+                let title = ws_window_text(&fg);
 
-                self.bind.bind(&key_id, fg.0 as isize, &title);
+                self.bind.bind(&key_id, fg.ptr() as isize, &title);
                 self.bind_guard_until = Some(
                     std::time::Instant::now()
                         + std::time::Duration::from_millis(BIND_REPEAT_GUARD_MS),
@@ -3158,12 +2778,7 @@ impl Executor for WinExecutor {
     }
 
     fn mouse_action(&mut self, action: MouseAction) -> Result<(), ExecError> {
-        use kf_win::api::SendInput;
-        use windows::Win32::UI::Input::KeyboardAndMouse::{
-            INPUT, INPUT_0, INPUT_MOUSE, MOUSEEVENTF_HWHEEL, MOUSEEVENTF_LEFTDOWN,
-            MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE,
-            MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
-        };
+        use kf_win::input::{MouseButton, MouseStroke};
 
         if self.dry_run {
             println!("    [dry-run] mouse_action {action:?}");
@@ -3194,24 +2809,6 @@ impl Executor for WinExecutor {
             return self.move_to_caret_impl();
         }
 
-        let (flags, data) = match action {
-            MouseAction::MoveUp => (MOUSEEVENTF_MOVE, -step),
-            MouseAction::MoveDown => (MOUSEEVENTF_MOVE, step),
-            MouseAction::MoveLeft => (MOUSEEVENTF_MOVE, -step),
-            MouseAction::MoveRight => (MOUSEEVENTF_MOVE, step),
-            // WHEEL_DELTA = 120 是「一个刻度」；onceLineCount 是「发几个刻度」
-            MouseAction::ScrollUp => (MOUSEEVENTF_WHEEL, 120),
-            MouseAction::ScrollDown => (MOUSEEVENTF_WHEEL, -120),
-            MouseAction::ScrollRight => (MOUSEEVENTF_HWHEEL, 120),
-            MouseAction::ScrollLeft => (MOUSEEVENTF_HWHEEL, -120),
-            MouseAction::LeftClick => (MOUSEEVENTF_LEFTDOWN, 0),
-            MouseAction::RightClick => (MOUSEEVENTF_RIGHTDOWN, 0),
-            MouseAction::MiddleClick => (MOUSEEVENTF_MIDDLEDOWN, 0),
-            MouseAction::LeftButtonDown => (MOUSEEVENTF_LEFTDOWN, 0),
-            // 已在函数开头提前 return，这里不可达；写出来只为让 match 穷尽
-            MouseAction::MoveToCaret => unreachable!("MoveToCaret 已提前处理"),
-        };
-
         let is_move = matches!(
             action,
             MouseAction::MoveUp
@@ -3219,17 +2816,6 @@ impl Executor for WinExecutor {
                 | MouseAction::MoveLeft
                 | MouseAction::MoveRight
         );
-        let (dx, dy, mdata) = if is_move {
-            let (x, y) = match action {
-                MouseAction::MoveUp => (0, -step),
-                MouseAction::MoveDown => (0, step),
-                MouseAction::MoveLeft => (-step, 0),
-                _ => (step, 0),
-            };
-            (x, y, 0u32)
-        } else {
-            (0, 0, data as u32)
-        };
 
         // 🔴 T4-07：移动类动作后要显示跟随提示窗（AHK `KeymapManager.ahk:504,511`）。
         //
@@ -3246,7 +2832,44 @@ impl Executor for WinExecutor {
             super::mousetip::request_show();
         }
 
-        let mut inputs = Vec::new();
+        // WHEEL_DELTA = 120 是「一个刻度」；onceLineCount 是「发几个刻度」
+        let stroke = match action {
+            MouseAction::MoveUp => MouseStroke::Move { dx: 0, dy: -step },
+            MouseAction::MoveDown => MouseStroke::Move { dx: 0, dy: step },
+            MouseAction::MoveLeft => MouseStroke::Move { dx: -step, dy: 0 },
+            MouseAction::MoveRight => MouseStroke::Move { dx: step, dy: 0 },
+            MouseAction::ScrollUp => MouseStroke::Wheel {
+                delta: 120,
+                horizontal: false,
+            },
+            MouseAction::ScrollDown => MouseStroke::Wheel {
+                delta: -120,
+                horizontal: false,
+            },
+            MouseAction::ScrollRight => MouseStroke::Wheel {
+                delta: 120,
+                horizontal: true,
+            },
+            MouseAction::ScrollLeft => MouseStroke::Wheel {
+                delta: -120,
+                horizontal: true,
+            },
+            MouseAction::LeftClick | MouseAction::LeftButtonDown => MouseStroke::Button {
+                button: MouseButton::Left,
+                down: true,
+            },
+            MouseAction::RightClick => MouseStroke::Button {
+                button: MouseButton::Right,
+                down: true,
+            },
+            MouseAction::MiddleClick => MouseStroke::Button {
+                button: MouseButton::Middle,
+                down: true,
+            },
+            // 已在函数开头提前 return，这里不可达；写出来只为让 match 穷尽
+            MouseAction::MoveToCaret => unreachable!("MoveToCaret 已提前处理"),
+        };
+
         // 滚动类：AHK 的 `MouseClick(..., onceLineCount)` 发的是「几个刻度」
         let repeats = if matches!(
             action,
@@ -3255,57 +2878,28 @@ impl Executor for WinExecutor {
                 | MouseAction::ScrollLeft
                 | MouseAction::ScrollRight
         ) {
-            self.scroll_lines.max(1)
+            self.scroll_lines.max(1) as usize
         } else {
             1
         };
-        for _ in 0..repeats {
-            inputs.push(INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx,
-                        dy,
-                        mouseData: mdata,
-                        dwFlags: flags,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
-            });
-        }
+        let mut inputs = vec![stroke; repeats];
 
         // 单击类补一个抬起事件（AHK 的 LButton() 是 click 不是 down）
-        let up_flag = match action {
-            MouseAction::LeftClick => Some(MOUSEEVENTF_LEFTUP),
-            MouseAction::RightClick => Some(MOUSEEVENTF_RIGHTUP),
-            MouseAction::MiddleClick => Some(MOUSEEVENTF_MIDDLEUP),
+        let up_button = match action {
+            MouseAction::LeftClick => Some(MouseButton::Left),
+            MouseAction::RightClick => Some(MouseButton::Right),
+            MouseAction::MiddleClick => Some(MouseButton::Middle),
             _ => None,
         };
-        if let Some(f) = up_flag {
-            inputs.push(INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: 0,
-                        dy: 0,
-                        mouseData: 0,
-                        dwFlags: f,
-                        time: 0,
-                        dwExtraInfo: 0,
-                    },
-                },
+        if let Some(button) = up_button {
+            inputs.push(MouseStroke::Button {
+                button,
+                down: false,
             });
         }
 
         let _guard = InjectGuard::enter();
-        let sent = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-        if sent as usize != inputs.len() {
-            return Err(ExecError::Platform(format!(
-                "SendInput(mouse) 只发送 {sent}/{}",
-                inputs.len()
-            )));
-        }
+        kf_win::input::send_mouse_events(&inputs).map_err(ExecError::Platform)?;
         // 鼠标按下事件的注入标记（ms_proc 用于跳过自身注入）。
         let vk = match action {
             MouseAction::LeftClick | MouseAction::LeftButtonDown => Some(1u16),
@@ -3320,7 +2914,7 @@ impl Executor for WinExecutor {
     }
 
     fn system_action(&mut self, action: kf_core::sysaction::SystemAction) -> Result<(), ExecError> {
-        use kf_win::api::LockWorkStation;
+        use kf_win::winsafe::{self as w, co};
 
         if self.dry_run {
             println!("    [dry-run] system_action {action:?}");
@@ -3335,7 +2929,8 @@ impl Executor for WinExecutor {
                 // AHK 先 Sleep 300 再锁屏（`type2_system.ahk:10-11`），
                 // 否则刚按下热键的那一下可能被锁屏界面吞掉。
                 std::thread::sleep(std::time::Duration::from_millis(300));
-                LockWorkStation().map_err(|e| ExecError::Platform(format!("LockWorkStation: {e}")))
+                w::LockWorkStation()
+                    .map_err(|e| ExecError::Platform(format!("LockWorkStation: {e}")))
             }
             A::Sleep => suspend_system(),
             A::Shutdown => {
@@ -3348,8 +2943,7 @@ impl Executor for WinExecutor {
             }
             A::Reboot => {
                 // AHK 的 `Shutdown(2)` = 重启（不带强制）。
-                use windows::Win32::System::Shutdown::EWX_REBOOT;
-                exit_windows(EWX_REBOOT)
+                exit_windows(co::EWX::REBOOT)
             }
             A::RestartExplorer => restart_explorer(),
             A::CopySelectedAsPlainText => self.copy_selected_as_plain_text(),
@@ -3394,37 +2988,10 @@ impl Executor for WinExecutor {
                 super::brightnesspanel::toggle();
                 Ok(())
             }
-            A::MuteActiveApp => {
-                // 对应 type2_system.ahk:60-67：静音**当前前台进程**的会话，
-                // 不是静音整台机器。见 kf-engine/src/audio.rs。
-                let pid = super::audio::foreground_pid()
-                    .ok_or(ExecError::Platform("取不到前台进程".into()))?;
-                match super::audio::toggle_mute_for_pid(pid) {
-                    Ok(true) => {
-                        println!("    已静音 (pid {pid})");
-                        Ok(())
-                    }
-                    Ok(false) => {
-                        println!("    已取消静音 (pid {pid})");
-                        Ok(())
-                    }
-                    Err(e) => Err(ExecError::Platform(e)),
-                }
-            }
-            A::SoundControl => {
-                // 🔴 T2-01：拉起自建音量面板（`super::volumepanel`）。
-                //
-                // AHK 是 `ActivateOrRun(, "bin\SoundControl.exe")` —— 一个 623 KB
-                // 的预编译 .NET GUI，无源码。改成自建的理由见 `kf_core::sysaction`
-                // 的模块文档：「AHK 退场」要求不依赖无源码的二进制。
-                //
-                // # 切换语义
-                //
-                // 面板已开时再按热键就关掉。面板是 `WS_EX_NOACTIVATE`，
-                // 拿不到键盘焦点，用户没法用 Esc 或 Alt+F4 关它 ——
-                // 热键必须是唯一的关闭途径。
-                super::volumepanel::toggle();
-                Ok(())
+            // 逐应用音频会话（MuteActiveApp）与自建音量面板（SoundControl）已移除：
+            // 当前 Win32 封装层没有 Core Audio 会话的安全接口，不再保留旧 FFI。
+            A::MuteActiveApp | A::SoundControl => {
+                Err(ExecError::NotImplemented("逐应用音频会话/音量面板已移除"))
             }
         }
     }
@@ -3482,10 +3049,7 @@ impl Executor for WinExecutor {
             }
             // ToggleCapslock 不依赖引擎状态：直接切 CapsLock 键
             K::ToggleCapslock => {
-                use kf_win::api::SendInput;
-                use windows::Win32::UI::Input::KeyboardAndMouse::{
-                    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, VIRTUAL_KEY,
-                };
+                use kf_win::input::KeyStroke;
                 if !self.allow_input {
                     return Err(ExecError::Platform(
                         "input injection disabled (set KF_ALLOW_INPUT=1 to enable)".into(),
@@ -3496,35 +3060,14 @@ impl Executor for WinExecutor {
                 // 使用钩子线程维护的按键位图（与 current_mods 同源）。
                 let alt_down = crate::win_impl::is_alt_down();
                 let plan = capslock_plan(alt_down);
-                let inputs: Vec<INPUT> = plan
+                let inputs: Vec<KeyStroke> = plan
                     .iter()
                     .copied()
-                    .map(|(vk, down)| INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VIRTUAL_KEY(vk),
-                                wScan: 0,
-                                dwFlags: if down {
-                                    Default::default()
-                                } else {
-                                    KEYEVENTF_KEYUP
-                                },
-                                time: 0,
-                                dwExtraInfo: 0,
-                            },
-                        },
-                    })
+                    .map(|(vk, down)| KeyStroke::Key { vk, up: !down })
                     .collect();
 
                 let _guard = InjectGuard::enter();
-                let sent = SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-                if sent as usize != inputs.len() {
-                    return Err(ExecError::Platform(format!(
-                        "SendInput(capslock) 只发送 {sent}/{}",
-                        inputs.len()
-                    )));
-                }
+                kf_win::input::send_key_events(&inputs).map_err(ExecError::Platform)?;
                 for (vk, down) in plan {
                     if down {
                         kf_core::inject::note_injected(vk);
@@ -3542,32 +3085,20 @@ impl Executor for WinExecutor {
 /// 独立函数而非 trait 方法：启动期的冲突检查（`--intercept` vs KeyFlux）
 /// 在构造 `WinExecutor` 之前就要用，不能依赖实例。
 pub fn process_exists_by_name(name: &str) -> bool {
-    use kf_win::api::{CloseHandle, CreateToolhelp32Snapshot, Process32FirstW, Process32NextW};
-    use windows::Win32::System::Diagnostics::ToolHelp::{PROCESSENTRY32W, TH32CS_SNAPPROCESS};
+    use kf_win::winsafe::{self as w, co};
 
-    let Ok(snap) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+    let Ok(mut snap) = w::HPROCESSLIST::CreateToolhelp32Snapshot(co::TH32CS::SNAPPROCESS, None)
+    else {
         return false;
     };
-    let mut entry = PROCESSENTRY32W {
-        dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
-        ..Default::default()
-    };
-    let mut ok = Process32FirstW(snap, &mut entry).is_ok();
-    let target = name.to_lowercase();
-    while ok {
-        let end = entry
-            .szExeFile
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(entry.szExeFile.len());
-        let exe = String::from_utf16_lossy(&entry.szExeFile[..end]).to_lowercase();
-        if exe == target {
-            let _ = CloseHandle(snap);
+    for entry in snap.iter_processes() {
+        let Ok(entry) = entry else {
+            break;
+        };
+        if entry.szExeFile().eq_ignore_ascii_case(name) {
             return true;
         }
-        ok = Process32NextW(snap, &mut entry).is_ok();
     }
-    let _ = CloseHandle(snap);
     false
 }
 
@@ -3576,78 +3107,43 @@ pub fn process_exists_by_name(name: &str) -> bool {
 /// 只找**可见**的顶层窗口，且标题**完全相等** —— 用 `Contains` 会把
 /// 「无标题 - 记事本」和「x.txt - 记事本」混起来。
 ///
-/// 按标题查找时的上下文（`EnumWindows` 的 `lparam`）。
-///
-/// 提到模块级是因为 `find_window_by_title` 和它的回调都要用 ——
-/// 在两处各定义一次会变成两个不同的类型，指针转换就是未定义行为。
-struct TitleSearchCtx<'a> {
-    title: &'a str,
-    found: Option<windows::Win32::Foundation::HWND>,
-}
-
 /// 找不到返回 `None`。
 fn find_window_by_title(title: &str) -> Option<windows::Win32::Foundation::HWND> {
-    use kf_win::api::EnumWindows;
-    use windows::Win32::Foundation::LPARAM;
-
     if title.is_empty() {
         return None;
     }
 
-    let mut ctx = TitleSearchCtx { title, found: None };
-    let ptr = &mut ctx as *mut TitleSearchCtx;
-
-    let _ = EnumWindows(Some(enum_title_proc), LPARAM(ptr as isize));
-    ctx.found
-}
-
-extern "system" fn enum_title_proc(
-    hwnd: windows::Win32::Foundation::HWND,
-    lparam: windows::Win32::Foundation::LPARAM,
-) -> windows::core::BOOL {
-    use kf_win::api::{GetWindowTextW, IsWindowVisible};
-
-    kf_win::api::with_lparam_mut(lparam, |ctx: &mut TitleSearchCtx<'_>| {
-        if !IsWindowVisible(hwnd).as_bool() {
-            return windows::core::BOOL(1);
+    let mut found: Option<HWND> = None;
+    let _ = w::EnumWindows(|hwnd: w::HWND| {
+        if !hwnd.IsWindowVisible() {
+            return true;
         }
-        let mut buf = [0u16; 512];
-        let n = GetWindowTextW(hwnd, &mut buf);
-        if n <= 0 {
-            return windows::core::BOOL(1);
+        let t = ws_window_text(&hwnd);
+        if t.is_empty() {
+            return true;
         }
-        let t = String::from_utf16_lossy(&buf[..n as usize]);
-        if t == ctx.title {
-            ctx.found = Some(hwnd);
-            return windows::core::BOOL(0); // 找到即停止
+        if t == title {
+            found = Some(raw(&hwnd));
+            return false; // 找到即停止
         }
-        windows::core::BOOL(1)
-    })
-    .unwrap_or(windows::core::BOOL(1))
+        true
+    });
+    found
 }
 /// 补发一次按键（Down + Up 成对）。
 ///
-/// # 🔴 用 `keybd_event` 而不是 `SendInput`（对齐 AHK 的 `SendMode "Event"`）
-///
-/// `KeyFlux.ahk:39`：
-/// ```text
-/// SendMode "Event"  ; 执行 SendInput 的期间会短暂卸载 Hook，这时候松开引导键
-///                    ; 会丢失 up 事件，所以 Event 模式更适合 KeyFlux
-/// ```
-///
-/// `SendInput` 把整批 INPUT 交给系统并**等待**输入队列处理完；
-/// `keybd_event` 只把一条事件异步入队、立即返回。补发走的是「按了就该立刻出字」
-/// 的路径，任何多余等待都会变成用户可感知的打字延迟。
-///
+/// winsafe 0.0.29 没有 `keybd_event` 封装，统一走 `SendInput`（两条事件）。
 /// 调用方仍必须在**非钩子线程**上调它 —— 见 `main.rs` 的 `REPLAY` 队列。
 pub(crate) fn tap_vk(vk: u16) -> Result<(), ExecError> {
-    use kf_win::api::keybd_event;
-    use windows::Win32::UI::Input::KeyboardAndMouse::{KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP};
+    use kf_win::input::KeyStroke;
 
     let _guard = InjectGuard::enter();
-    keybd_event(vk as u8, 0, KEYBD_EVENT_FLAGS(0), 0);
-    keybd_event(vk as u8, 0, KEYEVENTF_KEYUP, 0);
-    // 🔴 必须在 `keybd_event` **之后**记录：它异步入队就返回，钩子回调稍后才到。
+    let events = [
+        KeyStroke::Key { vk, up: false },
+        KeyStroke::Key { vk, up: true },
+    ];
+    kf_win::input::send_key_events(&events).map_err(ExecError::Platform)?;
+    // 🔴 必须在注入 **之后**记录：事件异步入队，钩子回调稍后才到。
     //    而 `_guard` 在本函数返回时 Drop、计数归零 —— 那时注入的键可能还没到钩子。
     //    单靠 `is_injecting()` 拦不住，见 `note_injected` 的文档。
     kf_core::inject::note_injected(vk);
@@ -3755,15 +3251,15 @@ fn capslock_plan(alt_down: bool) -> Vec<(u16, bool)> {
 /// 用户若**真的**按着 Ctrl 再按 CapsLock，这里会把 Ctrl 松开。
 /// AHK 也是这个行为（它不做区分），保持一致。
 pub(crate) fn release_lctrl_if_down() -> bool {
-    use kf_win::api::{keybd_event, GetAsyncKeyState};
-    use windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_KEYUP;
-
-    let down = (GetAsyncKeyState(VK_LCONTROL as i32) as u16 & 0x8000) != 0;
+    let down = kf_win::input::is_key_down(VK_LCONTROL);
     if !down {
         return false;
     }
     let _guard = InjectGuard::enter();
-    keybd_event(VK_LCONTROL as u8, 0, KEYEVENTF_KEYUP, 0);
+    let _ = kf_win::input::send_key_events(&[kf_win::input::KeyStroke::Key {
+        vk: VK_LCONTROL,
+        up: true,
+    }]);
     true
 }
 
@@ -4367,10 +3863,7 @@ mod tests {
             return; // 无可见窗口的环境，跳过
         };
 
-        use kf_win::api::GetClassNameW;
-        let mut cbuf = [0u16; 256];
-        let cn = GetClassNameW(hwnd, &mut cbuf);
-        let class = String::from_utf16_lossy(&cbuf[..cn.max(0) as usize]);
+        let class = ws(hwnd).map_or_else(String::new, |h| ws_window_class(&h));
 
         // 前提：空匹配拿到的那个必然不是 shell 窗口（否则第一条测试会红）。
         assert!(!kf_core::shellwindow::is_shell_window_class(&class));

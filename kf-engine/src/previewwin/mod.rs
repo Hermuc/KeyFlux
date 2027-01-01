@@ -13,15 +13,13 @@
 //! | `theme.rs` | 配色 | 是（读注册表） |
 //! | `layout.rs` | 几何纯函数 | 否 |
 //! | `content.rs` | 读文件/列目录 | 是（文件系统） |
-//! | `wic.rs` | 图片解码 | 是（COM） |
+//! | `wic.rs` | 图片解码 | 是（image 纯 Rust 解码） |
 //! | `paint.rs` | GDI 绘制 | 是 |
-//! | `handler.rs` | 系统预览处理器 | 是（COM） |
 //! | `window.rs` | 窗口与消息循环 | 是 |
 //!
 //! 纯逻辑判定在 `kf_core::preview`（零 Win32，可跨平台单测）。
 
 pub mod content;
-pub mod handler;
 pub mod layout;
 pub mod model;
 pub mod paint;
@@ -51,7 +49,7 @@ pub mod window;
 ///
 /// 第 3 道是用户 2026-12-06 的要求：「预览窗口应仅在常见的扩展名时才出现」。
 /// 没有它的话，`.xyz` / `.db` / `.bin` 会弹出窗口然后显示一句
-/// 「系统未注册处理器」—— 那正是要避免的无意义干扰。
+/// 「此类型不支持预览」—— 那正是要避免的无意义干扰。
 pub fn preview(path: &str, is_folder: bool) -> bool {
     if !kf_core::preview::looks_like_fs_path(path) {
         kf_log::try_log_owned(

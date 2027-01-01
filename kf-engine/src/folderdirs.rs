@@ -93,49 +93,122 @@ pub fn collect_explorer_dirs() -> Vec<String> {
 ///
 /// 对应 `HistNoteForegroundExplorer` 里 `win.HWND = fg` 的匹配。
 pub fn foreground_explorer_dir() -> Option<String> {
-    // 直接取前台句柄：`WindowInfo` 只有 title/class/exe，不含 hwnd。
-    let h = kf_win::api::GetForegroundWindow();
-    if h.0.is_null() {
-        return None;
+    #[cfg(windows)]
+    {
+        // 直接取前台句柄：`WindowInfo` 只有 title/class/exe，不含 hwnd。
+        let fg = winsafe::HWND::GetForegroundWindow()?.ptr() as isize;
+        enumerate_explorer_windows()
+            .into_iter()
+            .find(|(h, _)| *h == fg)
+            .map(|(_, p)| p)
     }
-    let fg = h.0 as isize;
-    enumerate_explorer_windows()
-        .into_iter()
-        .find(|(h, _)| *h == fg)
-        .map(|(_, p)| p)
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// 取 `IDispatch` 的一个无参属性，返回 winsafe 的高层 `Variant`。
+#[cfg(windows)]
+fn get_property(disp: &winsafe::IDispatch, name: &str) -> Option<winsafe::Variant> {
+    use winsafe::prelude::*;
+
+    disp.invoke_get(name, &[]).ok()
+}
+
+/// 取 `IDispatch` 的一个无参属性并期望它是 `IDispatch`。
+#[cfg(windows)]
+fn get_dispatch_property(disp: &winsafe::IDispatch, name: &str) -> Option<winsafe::IDispatch> {
+    match get_property(disp, name)? {
+        winsafe::Variant::Dispatch(d) => Some(d),
+        _ => None,
+    }
+}
+
+/// 取 `IDispatch` 的一个无参整数属性。
+///
+/// `HWND` 在不同 Shell 版本上可能以 `VT_I4` 或 `VT_I8` 返回。
+#[cfg(windows)]
+fn get_integer_property(disp: &winsafe::IDispatch, name: &str) -> Option<i64> {
+    match get_property(disp, name)? {
+        winsafe::Variant::I4(n) => Some(n.into()),
+        winsafe::Variant::I8(n) => Some(n),
+        _ => None,
+    }
+}
+
+/// 取 `IDispatch` 的一个无参字符串属性。
+#[cfg(windows)]
+fn get_bstr_property(disp: &winsafe::IDispatch, name: &str) -> Option<String> {
+    match get_property(disp, name)? {
+        winsafe::Variant::Bstr(s) => Some(s),
+        _ => None,
+    }
+}
+
+/// 调用集合的 `Item(index)`，返回元素对象。
+///
+/// `ShellWindows.Item` 是 `IDispatch` 方法（`DISPATCH_METHOD`）。
+#[cfg(windows)]
+fn item_dispatch(windows: &winsafe::IDispatch, index: i32) -> Option<winsafe::IDispatch> {
+    use winsafe::{self as w, prelude::*};
+
+    let index = w::Variant::I4(index);
+    match windows.invoke_method("Item", &[&index]).ok()? {
+        w::Variant::Dispatch(d) => Some(d),
+        _ => None,
+    }
 }
 
 /// 枚举 `Shell.Application.Windows`，返回 `(HWND, 目录路径)`。
 ///
-/// # 为什么用强类型 `IShellWindows`
-///
-/// `windows` crate 的 `Win32_UI_Shell` 特性已启用，`IShellWindows` 有完整
-/// 绑定。走 IDispatch 的 `GetIDsOfNames` + `Invoke` 也能做，但每次调用都要
-/// 拼字符串名字、手工处理 `VARIANT`，出错时是一堆 `E_FAIL` 而无从定位。
+/// 用 winsafe 的安全 COM API：`CoCreateInstance::<IDispatch>` 创建
+/// `Shell.Application`，再经 `IDispatch::invoke_method` 取 `Windows` 集合。
 ///
 /// 所有失败点都返回空 `Vec`：COM 在别人的 STA 里被占用、资源管理器没开、
 /// 权限不足 —— 都是常态，不该让调用方处理。
 #[cfg(windows)]
 fn enumerate_explorer_windows() -> Vec<(isize, String)> {
-    use kf_win::api::{
-        co_create_shell_windows, shell_windows_count, shell_windows_item_disp, CoInitializeEx,
-    };
-    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+    use winsafe::{self as w, co, prelude::*};
 
     let mut out = Vec::new();
 
-    // 重复初始化返回 S_FALSE 也算成功；失败时后面的 CoCreateInstance 也会失败。
-    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-
-    let Ok(shell) = co_create_shell_windows() else {
+    // 🔴 引擎线程可能已由别的模块初始化过 COM：
+    //    * 同模式重复初始化 → S_FALSE（guard 配对释放）
+    //    * 不同模式已初始化 → RPC_E_CHANGED_MODE，但已有 apartment 仍可用；
+    //      winsafe 的 guard 会无条件 CoUninitialize，必须 forget 以免破坏已有 apartment。
+    let Ok(com) = w::CoInitializeEx(co::COINIT::APARTMENTTHREADED) else {
         return out;
     };
-    let Ok(count) = shell_windows_count(&shell) else {
+    if com.hr() == co::HRESULT::RPC_E_CHANGED_MODE {
+        std::mem::forget(com);
+    }
+
+    let Ok(clsid) = w::CLSIDFromProgID("Shell.Application") else {
+        return out;
+    };
+    let Ok(shell) =
+        w::CoCreateInstance::<w::IDispatch>(&clsid, None::<&w::IUnknown>, co::CLSCTX::ALL)
+    else {
+        return out;
+    };
+    // `Shell.Application.Windows` 是零参方法（不是 propget）。
+    let Some(windows) = shell
+        .invoke_method("Windows", &[])
+        .ok()
+        .and_then(|v| match v {
+            w::Variant::Dispatch(d) => Some(d),
+            _ => None,
+        })
+    else {
+        return out;
+    };
+    let Some(count) = get_integer_property(&windows, "Count") else {
         return out;
     };
 
-    for i in 0..count {
-        let Ok(disp) = shell_windows_item_disp(&shell, i) else {
+    for i in 0..count as i32 {
+        let Some(disp) = item_dispatch(&windows, i) else {
             continue;
         };
         let Some((hwnd, path)) = read_window_dir(&disp) else {
@@ -163,23 +236,21 @@ fn enumerate_explorer_windows() -> Vec<(isize, String)> {
 /// 它的 `HWND` / `Document` 都是 **dispinterface 属性** —— 没有 vtable
 /// 强类型绑定，只能 `GetIDsOfNames` 拿 DISPID 再 `Invoke`。
 ///
-/// 属性链：`HWND`（VT_I4）→ `Document`（IDispatch）→ `Folder`（IDispatch）
+/// 属性链：`HWND`（VT_I4/VT_I8）→ `Document`（IDispatch）→ `Folder`（IDispatch）
 /// → `Self`（IDispatch）→ `Path`（VT_BSTR）。
 ///
 /// 任何一环失败都返回 `None`：非资源管理器的 shell 窗口（如「此电脑」
 /// 的虚拟文件夹）在这条链上会断，那是正常的。
 #[cfg(windows)]
-fn read_window_dir(disp: &windows::Win32::System::Com::IDispatch) -> Option<(isize, String)> {
-    use kf_win::api::dispatch_get_property;
-
+fn read_window_dir(disp: &winsafe::IDispatch) -> Option<(isize, String)> {
     // HWND 是整数属性。
-    let hwnd = dispatch_get_property(disp, "HWND")?.as_i4()? as isize;
+    let hwnd = get_integer_property(disp, "HWND")? as isize;
 
     // 属性链：Document → Folder → Self → Path
-    let doc = dispatch_get_property(disp, "Document")?.as_dispatch()?;
-    let folder = dispatch_get_property(&doc, "Folder")?.as_dispatch()?;
-    let self_ = dispatch_get_property(&folder, "Self")?.as_dispatch()?;
-    let path = dispatch_get_property(&self_, "Path")?.as_bstr()?;
+    let doc = get_dispatch_property(disp, "Document")?;
+    let folder = get_dispatch_property(&doc, "Folder")?;
+    let self_ = get_dispatch_property(&folder, "Self")?;
+    let path = get_bstr_property(&self_, "Path")?;
 
     Some((hwnd, path))
 }

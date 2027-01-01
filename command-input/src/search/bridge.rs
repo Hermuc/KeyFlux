@@ -1,20 +1,24 @@
 //! 0x40C 查询桥 (T0'): 引擎把查询交给本进程执行，取代"spawn es.exe → 落盘 →
 //! AHK 逐行解析 → 0x406 回推"的旧搬运链。
 //!
-//! 流程: WM_COPYDATA(dwData='KFC1') 进入 → [`super::ipc`] 查询 Everything →
-//! 写共享内存镜像 (引擎读回 items, 供其打开/导航逻辑使用) → 本体渲染
-//! (`AppEvent::SetResults`)。任何一步失败都返回 0 —— 引擎侧据此**自动回落**
-//! es.exe 旧通道，行为与升级前完全一致 (旧命令框 exe 同样不认识 'KFC1',
-//! 天然兼容混布)。
+//! 主通道（安全 IPC）: 引擎连命名管道 [`QUERY_PIPE_NAME`]，发
+//! `[len u32 LE][KFC1 载荷]` → 本进程后台服务线程（[`spawn_query_server`]）用
+//! [`super::ipc`] 查询 Everything → 排序 → 写共享内存镜像 → 回
+//! `[status u32 LE]`（1=成功, 0=失败）。引擎收到 1 后读镜像取 items。
+//! 任何一步失败都回 0 —— 引擎侧据此**自动回落** es.exe 旧通道。
 //!
-//! 为什么用共享内存而不是回发消息: 旧 AHK 引擎线程在 `DllCall(SendMessage…)`
-//! 期间不泵消息，若本进程同步 SendMessage 回推会死锁; `PostMessage` 又不能
-//! 携带跨进程内存。引擎在 0x40C 调用**返回后**读本进程已写好的镜像段，
-//! 时序天然同步 (单写单读，无需锁; 现行引擎侧实现见 `kf-engine/src/searchbridge.rs`)。
+//! 旧引擎兼容（混合部署）: 旧引擎仍发 `WM_COPYDATA(dwData='KFC1')`，本进程
+//! 窗口过程保留原处理（`wndproc::on_ipc_query`），行为不变；
+//! 新引擎 + 旧命令框时管道不存在，引擎立即回落 es.exe（降级语义与升级前一致）。
+//!
+//! 为什么用共享内存回传结果: 镜像段布局与旧 AHK/旧引擎完全一致
+//! (`Local\KeyFlux-CommandInput-Search-v1`, `KFM1`)，新引擎与旧命令框无需
+//! 改布局；写入完成与响应状态的先后顺序保证引擎读到的是本次结果。
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
-use kf_win::api::MemoryMapping;
+use kf_win::api::{MemoryMapping, PipeConn, PipeError, PipeServer};
 
 use super::ipc::{Client, Hit, SearchRequest};
 use crate::results::Item;
@@ -34,6 +38,16 @@ pub const MIRROR_CAP: usize = 256 * 1024;
 
 /// 镜像条目标志位: 目录。
 pub const MIRROR_FLAG_DIR: u8 = 0x01;
+
+/// 0x40C 查询服务命名管道名（引擎 `kf-engine/src/searchbridge.rs` 同值）。
+pub const QUERY_PIPE_NAME: &str = r"\\.\pipe\KeyFlux-CommandInput-Query-v1";
+
+/// 单次查询请求载荷上限（与旧 WM_COPYDATA 校验一致）。
+const QUERY_PAYLOAD_MAX: usize = 64 * 1024;
+/// 接收请求帧的读超时（引擎连接后立即写；避免坏连接长期占住服务）。
+const QUERY_REQUEST_TIMEOUT_MS: u64 = 3000;
+/// 回写响应状态超时。
+const QUERY_RESPONSE_TIMEOUT_MS: u64 = 1000;
 
 /// 0x40C 请求 (载荷解码产物)。
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -271,6 +285,89 @@ impl Default for Bridge {
     fn default() -> Self {
         Self::new()
     }
+}
+
+/// 启动 0x40C 查询服务后台线程（命名管道 [`QUERY_PIPE_NAME`]）。
+///
+/// 线程独占一个 [`Bridge`]（Everything IPC 客户端 + 共享内存镜像），依次
+/// 接收引擎请求：读 `[len u32 LE][KFC1 载荷]` → 查询 + 排序 → 写镜像 →
+/// 回 `[status u32 LE]`（1=成功, 0=失败）。任何失败都回 0，引擎据此回落 es.exe。
+/// 旧引擎的 `WM_COPYDATA(KFC1)` 路径仍由窗口过程处理（混合部署兼容）。
+pub fn spawn_query_server() {
+    let spawned = std::thread::Builder::new()
+        .name("kfc-query-server".into())
+        .spawn(run_query_server);
+    if let Err(e) = spawned {
+        note_channel("down", &format!("query server spawn 失败: {e}"));
+    }
+}
+
+fn run_query_server() {
+    let mut bridge = Bridge::new();
+    loop {
+        let mut server = match PipeServer::bind(QUERY_PIPE_NAME) {
+            Ok(server) => server,
+            Err(e) => {
+                note_channel("down", &format!("query server bind 失败: {e:?}"));
+                std::thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+        };
+        loop {
+            let conn = match server.accept() {
+                Ok(conn) => conn,
+                Err(e) => {
+                    note_channel("down", &format!("query server accept 失败: {e:?}"));
+                    std::thread::sleep(Duration::from_millis(50));
+                    break;
+                }
+            };
+            if let Err(e) = handle_query_conn(&conn, &mut bridge) {
+                // 读/写超时或对端中途断开：只记状态，服务继续。
+                note_channel("down", &format!("query server io 失败: {e:?}"));
+            }
+        }
+    }
+}
+
+fn handle_query_conn(conn: &PipeConn<'_>, bridge: &mut Bridge) -> Result<(), PipeError> {
+    let read_deadline = Instant::now() + Duration::from_millis(QUERY_REQUEST_TIMEOUT_MS);
+    let mut len_buf = [0u8; 4];
+    conn.read_exact(&mut len_buf, read_deadline)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > QUERY_PAYLOAD_MAX {
+        note_channel("down", &format!("query server: 非法载荷长度 {len}"));
+        return write_status(conn, 0);
+    }
+    let mut payload = vec![0u8; len];
+    conn.read_exact(&mut payload, read_deadline)?;
+    let Some(req) = decode_query(&payload) else {
+        note_channel(
+            "down",
+            &format!("query server: decode_query 失败 len={len}"),
+        );
+        return write_status(conn, 0);
+    };
+    let Some(mut hits) = bridge.query(&req) else {
+        return write_status(conn, 0);
+    };
+    // 排序（唯一真源在 search::ranking）：Everything 只按列排、结果平权，启动器要的是
+    // "最可能的那条在第 1 行"。排完再写镜像 —— 引擎侧收到的行号与框内显示一致。
+    super::ranking::rank(&mut hits, &req.text);
+    if !bridge.write_mirror(&hits) {
+        note_channel("down", "write_mirror 失败（共享内存段）");
+        return write_status(conn, 0);
+    }
+    note_channel(
+        "ok",
+        &format!("query server+mirror ok: hits={}", hits.len()),
+    );
+    write_status(conn, 1)
+}
+
+fn write_status(conn: &PipeConn<'_>, status: u32) -> Result<(), PipeError> {
+    let deadline = Instant::now() + Duration::from_millis(QUERY_RESPONSE_TIMEOUT_MS);
+    conn.write_all(&status.to_le_bytes(), deadline)
 }
 
 /// 把 IPC 命中转为本体结果行 (Flow Launcher 双行版式: 标题=文件名, 副标题=完整路径)。

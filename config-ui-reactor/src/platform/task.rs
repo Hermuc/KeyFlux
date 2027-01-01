@@ -1,16 +1,17 @@
-//! 「开机自启是否启用」与「拉起引擎」的唯一入口（`Settings` 面板后端）。
+//! 「开机自启是否启用」的唯一入口（`Settings` 面板后端）。
 //!
 //! # 为什么不再调 `schtasks.exe`
 //!
 //! 2026-12-30 实测：本机 `schtasks.exe` 对**任何**参数（含 `/?`）都立即退出 -1、
 //! stdout/stderr 全空；计划任务本身健康（COM `IRegisteredTask::Run` 能正常拉起
 //! 引擎）。面板与 launcher 因此全部失灵。改用计划任务 COM API（`Schedule.Service`）
-//! 做查询 / 回写 / 重建 / 运行四件事，不依赖任何外部进程。
+//! 做查询 / 回写 / 重建，不依赖任何外部进程。
 //!
-//! COM 细节收敛在 `kf_win::api::task`（本 crate 零 unsafe）。
+//! COM 细节收敛在 `kf_win::api::task`（本 crate 零 unsafe）；任务名真源为
+//! `kf_win::TASK_NAME`。本模块只负责「项目如何解释任务 XML」：定位
+//! `<LogonTrigger>`、读写其 `<Enabled>`、缺任务时用部署树模板重建。
 
-/// 计划任务名（与 launcher / api-parity 同一真源）。
-const TASK_NAME: &str = "KeyFlux";
+use kf_win::api::task as task_api;
 
 /// 模板相对部署树 `bin/`（`settings.exe` 的 cwd）。
 const TASK_TEMPLATE_REL: &str = "templates/KeyFlux-task.xml";
@@ -21,9 +22,7 @@ fn is_fixture() -> bool {
 
 /// 任务 XML 的拆解：声明与 `<Task …>` 开标签、内部内容、闭标签。
 ///
-/// `logon_trigger_enabled` / `set_logon_trigger_enabled` 只认 `<LogonTrigger>` 这类
-/// 子元素，直接改 `inner`；回写时按原样拼回完整 XML，保留 XML 声明与命名空间
-/// （`RegisterTask` 只收完整 XML）。
+/// 回写时按原样拼回完整 XML，保留 XML 声明与命名空间（`RegisterTask` 只收完整 XML）。
 struct TaskXml {
     /// 声明（`<?xml …?>`）与 `<Task …>` 开标签（含属性）。
     open_tag: String,
@@ -51,6 +50,62 @@ impl TaskXml {
     fn render(&self) -> String {
         format!("{}{}{}", self.open_tag, self.inner, self.close_tag)
     }
+
+    /// 读取 `LogonTrigger` 的启用状态。`None` = 任务 XML 里没有 `LogonTrigger`。
+    ///
+    /// Task Scheduler 的 `<Enabled>` 缺省为 `true`（模板与真实任务启用时都省略该节点）。
+    fn logon_trigger_enabled(&self) -> Option<bool> {
+        let (start, end) = find_element(&self.inner, "LogonTrigger")?;
+        let block = &self.inner[start..end];
+        match find_element(block, "Enabled") {
+            Some((s, e)) => {
+                let value = block[s..e]
+                    .split_once('>')
+                    .map(|(_, rest)| rest.trim_end_matches("</Enabled>").trim())
+                    .unwrap_or("");
+                Some(!value.eq_ignore_ascii_case("false"))
+            }
+            None => Some(true),
+        }
+    }
+
+    /// 改写 `LogonTrigger` 的 `<Enabled>`，返回新的任务 XML。
+    /// `None` = 任务 XML 里没有 `LogonTrigger`。
+    ///
+    /// 已有 `<Enabled>` 则原位替换（保留其它节点）；缺省则插到开标签之后（Task Scheduler
+    /// 默认启用，显式写 true 也合法）。
+    fn set_logon_trigger_enabled(mut self, enabled: bool) -> Option<Self> {
+        let (start, end) = find_element(&self.inner, "LogonTrigger")?;
+        let block = &self.inner[start..end];
+        let value = if enabled { "true" } else { "false" };
+        let new_block = match find_element(block, "Enabled") {
+            Some((s, e)) => {
+                let mut out = String::with_capacity(block.len());
+                out.push_str(&block[..s]);
+                out.push_str("<Enabled>");
+                out.push_str(value);
+                out.push_str("</Enabled>");
+                out.push_str(&block[e..]);
+                out
+            }
+            None => {
+                let open_end = block.find('>')? + 1;
+                let mut out = String::with_capacity(block.len() + 32);
+                out.push_str(&block[..open_end]);
+                out.push_str("\r\n      <Enabled>");
+                out.push_str(value);
+                out.push_str("</Enabled>");
+                out.push_str(&block[open_end..]);
+                out
+            }
+        };
+        let mut inner = String::with_capacity(self.inner.len() + 32);
+        inner.push_str(&self.inner[..start]);
+        inner.push_str(&new_block);
+        inner.push_str(&self.inner[end..]);
+        self.inner = inner;
+        Some(self)
+    }
 }
 
 /// 读取计划任务完整 XML；任务不存在 / 夹具模式回 `None`。
@@ -58,8 +113,7 @@ fn read_task_xml() -> Option<String> {
     if is_fixture() {
         return None;
     }
-    let handle = kf_win::api::task::task_connect()?;
-    kf_win::api::task::task_get_xml(&handle, TASK_NAME)
+    task_api::read_xml()
 }
 
 /// 开机自启是否生效（`LogonTrigger` 启用）。任务不存在或查询失败一律 `false`。
@@ -70,7 +124,7 @@ pub fn logon_startup_enabled() -> bool {
     read_task_xml()
         .as_deref()
         .and_then(TaskXml::parse)
-        .map(|task| logon_trigger_enabled(&task.inner).unwrap_or(false))
+        .and_then(|doc| doc.logon_trigger_enabled())
         .unwrap_or(false)
 }
 
@@ -82,15 +136,23 @@ fn build_task_xml_from_template() -> Option<String> {
     let text = decode_text(&raw);
     let root = cwd.parent()?.to_string_lossy().to_string();
     let xml = text.replace("{{DIR}}", &root);
-    set_logon_trigger_enabled(&xml, true)
+    let doc = TaskXml::parse(&xml)?;
+    Some(doc.set_logon_trigger_enabled(true)?.render())
 }
 
 /// 写回完整任务 XML（`RegisterTask` 覆盖）。返回是否成功。
 fn register_task_xml(xml: &str) -> bool {
-    let Some(handle) = kf_win::api::task::task_connect() else {
-        return false;
-    };
-    kf_win::api::task::task_register(&handle, TASK_NAME, xml)
+    match task_api::register(xml) {
+        Ok(()) => true,
+        Err(task_api::TaskError::ServiceUnavailable) => {
+            crate::devlog!("task: 无法连接计划任务服务（Schedule），注册失败");
+            false
+        }
+        Err(task_api::TaskError::Failed) => {
+            crate::devlog!("task: 注册计划任务失败");
+            false
+        }
+    }
 }
 
 /// 设置开机自启（`LogonTrigger` 启用/禁用），返回**复核后**是否生效。
@@ -100,7 +162,7 @@ pub fn set_logon_startup(enabled: bool) -> bool {
     if is_fixture() {
         return true;
     }
-    let Some(task) = read_task_xml().as_deref().and_then(TaskXml::parse) else {
+    let Some(doc) = read_task_xml().as_deref().and_then(TaskXml::parse) else {
         if !enabled {
             return true;
         }
@@ -118,17 +180,14 @@ pub fn set_logon_startup(enabled: bool) -> bool {
             }
         };
     };
-    let Some(new_inner) = set_logon_trigger_enabled(&task.inner, enabled) else {
+    let Some(xml) = doc
+        .set_logon_trigger_enabled(enabled)
+        .map(|doc| doc.render())
+    else {
         crate::devlog!("task: 现有任务 XML 缺少 LogonTrigger");
         return false;
     };
-    let xml = TaskXml {
-        inner: new_inner,
-        ..task
-    }
-    .render();
     if !register_task_xml(&xml) {
-        crate::devlog!("task: 注册计划任务失败");
         return false;
     }
     // RegisterTask 直启即生效；复核一次防假成功。
@@ -137,18 +196,6 @@ pub fn set_logon_startup(enabled: bool) -> bool {
         crate::devlog!("task: 设置开机自启 {enabled} 后复核未生效");
     }
     ok
-}
-
-/// 触发计划任务（等价于旧 `KeyFlux.exe` 里的 `schtasks /run`；launcher 与
-/// 面板「重启引擎」链路的统一下层）。夹具模式直接回 `true`。
-pub fn run_task() -> bool {
-    if is_fixture() {
-        return true;
-    }
-    let Some(handle) = kf_win::api::task::task_connect() else {
-        return false;
-    };
-    kf_win::api::task::task_run(&handle, TASK_NAME)
 }
 
 /// 找到第一个 `<name ...>…</name>` 元素在 `xml` 中的字节区间 `[start, end)`。
@@ -181,63 +228,8 @@ fn find_element(xml: &str, name: &str) -> Option<(usize, usize)> {
     None
 }
 
-/// 读取 `LogonTrigger` 的启用状态。`None` = XML 里没有 `LogonTrigger`。
-///
-/// Task Scheduler 的 `<Enabled>` 缺省为 `true`（模板与真实任务启用时都省略该节点）。
-pub fn logon_trigger_enabled(xml: &str) -> Option<bool> {
-    let (start, end) = find_element(xml, "LogonTrigger")?;
-    let block = &xml[start..end];
-    match find_element(block, "Enabled") {
-        Some((s, e)) => {
-            let inner = &block[s..e];
-            let value = inner
-                .split_once('>')
-                .map(|(_, rest)| rest.trim_end_matches("</Enabled>").trim())
-                .unwrap_or("");
-            Some(!value.eq_ignore_ascii_case("false"))
-        }
-        None => Some(true),
-    }
-}
-
-/// 改写 `LogonTrigger` 的 `<Enabled>`，返回新的 XML。`None` = XML 里没有 `LogonTrigger`。
-///
-/// 已有 `<Enabled>` 则原位替换（保留其它节点）；缺省则插到开标签之后（Task Scheduler
-/// 默认启用，显式写 true 也合法）。
-pub fn set_logon_trigger_enabled(xml: &str, enabled: bool) -> Option<String> {
-    let (start, end) = find_element(xml, "LogonTrigger")?;
-    let block = &xml[start..end];
-    let value = if enabled { "true" } else { "false" };
-    let new_block = match find_element(block, "Enabled") {
-        Some((s, e)) => {
-            let mut out = String::with_capacity(block.len());
-            out.push_str(&block[..s]);
-            out.push_str("<Enabled>");
-            out.push_str(value);
-            out.push_str("</Enabled>");
-            out.push_str(&block[e..]);
-            out
-        }
-        None => {
-            let open_end = block.find('>')? + 1;
-            let mut out = String::with_capacity(block.len() + 32);
-            out.push_str(&block[..open_end]);
-            out.push_str("\r\n      <Enabled>");
-            out.push_str(value);
-            out.push_str("</Enabled>");
-            out.push_str(&block[open_end..]);
-            out
-        }
-    };
-    let mut out = String::with_capacity(xml.len() + 32);
-    out.push_str(&xml[..start]);
-    out.push_str(&new_block);
-    out.push_str(&xml[end..]);
-    Some(out)
-}
-
 /// 解码模板文件（UTF-16LE/BE 带 BOM 或 UTF-8）。
-pub fn decode_text(raw: &[u8]) -> String {
+fn decode_text(raw: &[u8]) -> String {
     if raw.starts_with(&[0xFF, 0xFE]) {
         let (chunks, _) = raw[2..].as_chunks::<2>();
         let units: Vec<u16> = chunks
@@ -262,15 +254,17 @@ pub fn decode_text(raw: &[u8]) -> String {
 mod tests {
     use super::*;
 
-    const ENABLED_IMPLICIT: &str =
-        r#"<Triggers><LogonTrigger><Delay>PT3S</Delay></LogonTrigger></Triggers>"#;
+    const ENABLED_IMPLICIT: &str = concat!(
+        r#"<Task><Triggers><LogonTrigger><Delay>PT3S</Delay>"#,
+        r#"</LogonTrigger></Triggers></Task>"#
+    );
     const ENABLED_EXPLICIT: &str = concat!(
-        r#"<Triggers><LogonTrigger><Enabled>true</Enabled>"#,
-        r#"<Delay>PT3S</Delay></LogonTrigger></Triggers>"#
+        r#"<Task><Triggers><LogonTrigger><Enabled>true</Enabled>"#,
+        r#"<Delay>PT3S</Delay></LogonTrigger></Triggers></Task>"#
     );
     const DISABLED: &str = concat!(
-        r#"<Triggers><LogonTrigger><Delay>PT3S</Delay>"#,
-        r#"<Enabled>false</Enabled></LogonTrigger></Triggers>"#
+        r#"<Task><Triggers><LogonTrigger><Delay>PT3S</Delay>"#,
+        r#"<Enabled>false</Enabled></LogonTrigger></Triggers></Task>"#
     );
 
     const FULL_XML: &str = r#"<?xml version="1.0" encoding="UTF-16"?>
@@ -279,26 +273,44 @@ mod tests {
   <Actions Context="Author"><Exec><Command>kf-engine.exe</Command></Exec></Actions>
 </Task>"#;
 
+    /// 解析完整任务 XML 并读取 `LogonTrigger` 启用状态（测试用的统一入口）。
+    fn trigger_state(xml: &str) -> Option<bool> {
+        TaskXml::parse(xml)?.logon_trigger_enabled()
+    }
+
     #[test]
     fn parses_trigger_state_with_default_enabled() {
-        assert_eq!(logon_trigger_enabled(ENABLED_IMPLICIT), Some(true));
-        assert_eq!(logon_trigger_enabled(ENABLED_EXPLICIT), Some(true));
-        assert_eq!(logon_trigger_enabled(DISABLED), Some(false));
-        assert_eq!(logon_trigger_enabled("<Task></Task>"), None);
+        assert_eq!(trigger_state(ENABLED_IMPLICIT), Some(true));
+        assert_eq!(trigger_state(ENABLED_EXPLICIT), Some(true));
+        assert_eq!(trigger_state(DISABLED), Some(false));
+        assert_eq!(trigger_state("<Task></Task>"), None);
     }
 
     #[test]
     fn set_trigger_enabled_replaces_or_inserts_and_roundtrips() {
-        let off = set_logon_trigger_enabled(ENABLED_IMPLICIT, false).unwrap();
-        assert_eq!(logon_trigger_enabled(&off), Some(false));
+        let off = TaskXml::parse(ENABLED_IMPLICIT)
+            .unwrap()
+            .set_logon_trigger_enabled(false)
+            .unwrap()
+            .render();
+        assert_eq!(trigger_state(&off), Some(false));
         assert!(off.contains("<Enabled>false</Enabled>"));
 
-        let on = set_logon_trigger_enabled(DISABLED, true).unwrap();
-        assert_eq!(logon_trigger_enabled(&on), Some(true));
+        let on = TaskXml::parse(DISABLED)
+            .unwrap()
+            .set_logon_trigger_enabled(true)
+            .unwrap()
+            .render();
+        assert_eq!(trigger_state(&on), Some(true));
         assert!(on.contains("<Enabled>true</Enabled>"));
         assert!(!on.contains("false"));
 
-        assert_eq!(set_logon_trigger_enabled("<Task></Task>", false), None);
+        assert!(
+            TaskXml::parse("<Task></Task>")
+                .unwrap()
+                .set_logon_trigger_enabled(false)
+                .is_none()
+        );
     }
 
     #[test]
@@ -317,20 +329,22 @@ mod tests {
 
     #[test]
     fn task_xml_parse_keeps_declaration_open_tag_and_body() {
-        let task = TaskXml::parse(FULL_XML).unwrap();
-        assert!(task.open_tag.starts_with("<?xml"));
-        assert!(task.open_tag.contains("<Task version=\"1.3\""));
-        assert!(task.inner.contains("<LogonTrigger>"));
-        assert_eq!(task.close_tag, "</Task>");
-        assert_eq!(logon_trigger_enabled(&task.inner), Some(true));
+        let doc = TaskXml::parse(FULL_XML).unwrap();
+        assert!(doc.open_tag.starts_with("<?xml"));
+        assert!(doc.open_tag.contains("<Task version=\"1.3\""));
+        assert!(doc.inner.contains("<LogonTrigger>"));
+        assert_eq!(doc.close_tag, "</Task>");
+        assert_eq!(doc.logon_trigger_enabled(), Some(true));
     }
 
     #[test]
     fn task_xml_toggle_roundtrip_preserves_namespace() {
-        let task = TaskXml::parse(FULL_XML).unwrap();
-        let inner = set_logon_trigger_enabled(&task.inner, false).unwrap();
-        let rendered = TaskXml { inner, ..task }.render();
-        assert_eq!(logon_trigger_enabled(&rendered), Some(false));
+        let rendered = TaskXml::parse(FULL_XML)
+            .unwrap()
+            .set_logon_trigger_enabled(false)
+            .unwrap()
+            .render();
+        assert_eq!(trigger_state(&rendered), Some(false));
         assert!(
             rendered.contains("xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\"")
         );

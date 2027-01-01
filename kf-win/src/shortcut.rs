@@ -18,17 +18,26 @@
 /// COM 未初始化、不是合法链接、目标为空 ——
 /// 全部返回 `None`，由调用方决定退化方式。
 pub fn shortcut_target_path(path: &str) -> Option<String> {
-    use crate::api::{co_create_shell_link, shell_link_get_path, shell_link_load, CoInitializeEx};
-    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+    use winsafe::{self as w, co, prelude::*};
 
     // 🔴 引擎线程可能已由别的模块初始化过 COM：
-    //    * 同模式重复初始化 → 返回 S_FALSE（无害）
-    //    * 不同模式已初始化 → RPC_E_CHANGED_MODE，但已有 apartment 仍可用
-    let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    //    * 同模式重复初始化 → 返回 S_FALSE（guard 配对释放）
+    //    * 不同模式已初始化 → RPC_E_CHANGED_MODE，但已有 apartment 仍可用；
+    //      winsafe 的 guard 会无条件 CoUninitialize，必须 forget 以免破坏已有 apartment。
+    let com = w::CoInitializeEx(co::COINIT::APARTMENTTHREADED).ok()?;
+    if com.hr() == co::HRESULT::RPC_E_CHANGED_MODE {
+        std::mem::forget(com);
+    }
 
-    let link = co_create_shell_link().ok()?;
-    shell_link_load(&link, path).ok()?;
-    let target = shell_link_get_path(&link).ok()?;
+    let link = w::CoCreateInstance::<w::IShellLink>(
+        &co::CLSID::ShellLink,
+        None::<&w::IUnknown>,
+        co::CLSCTX::INPROC_SERVER,
+    )
+    .ok()?;
+    let file: w::IPersistFile = link.QueryInterface().ok()?;
+    file.Load(path, co::STGM::READ).ok()?;
+    let target = link.GetPath(None, co::SLGP::default()).ok()?;
     if target.trim().is_empty() {
         return None;
     }

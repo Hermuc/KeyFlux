@@ -17,21 +17,14 @@
 
 use std::sync::Mutex;
 
-use kf_win::api::{
-    BeginPaint, CreateRoundRectRgn, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, EndPaint, GetClientRect, GetCursorPos, GetMonitorInfoW, InvalidateRect,
-    MonitorFromPoint, PeekMessageW, RegisterClassW, SetLayeredWindowAttributes, SetWindowPos,
-    SetWindowRgn, ShowWindow, TranslateMessage, UpdateWindow,
-};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::Graphics::Gdi::{MONITORINFO, MONITOR_DEFAULTTONEAREST, PAINTSTRUCT};
+use kf_win::winhost::{self, WindowOpts};
+use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, HWND_TOPMOST, LWA_ALPHA, MSG, PM_REMOVE, SWP_NOACTIVATE,
-    SW_SHOWNOACTIVATE, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN,
-    WM_MOUSEWHEEL, WM_PAINT, WM_SYSKEYDOWN, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    CS_DBLCLKS, CS_HREDRAW, CS_VREDRAW, WM_DESTROY, WM_ERASEBKGND, WM_KEYDOWN, WM_LBUTTONDBLCLK,
+    WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_PAINT, WM_SYSKEYDOWN, WS_EX_LAYERED, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
+use winsafe::{self as w, co};
 
 use super::model::ListModel;
 use super::paint;
@@ -117,19 +110,9 @@ impl ListWindow {
         use std::sync::Once;
         static ONCE: Once = Once::new();
         ONCE.call_once(|| {
-            let name: Vec<u16> = CLASS_NAME
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let wc = WNDCLASSW {
-                // 🔴 必须带 CS_DBLCLKS：不带的话系统只送两次 WM_LBUTTONDOWN，
-                //    永远不会有 WM_LBUTTONDBLCLK —— 双击确认功能会「代码写了但不生效」。
-                style: CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS,
-                lpfnWndProc: Some(wndproc),
-                lpszClassName: PCWSTR(name.as_ptr()),
-                ..Default::default()
-            };
-            let _ = RegisterClassW(&wc);
+            // 🔴 必须带 CS_DBLCLKS：不带的话系统只送两次 WM_LBUTTONDOWN，
+            //    永远不会有 WM_LBUTTONDBLCLK —— 双击确认功能会「代码写了但不生效」。
+            let _ = winhost::register_class(CLASS_NAME, (CS_HREDRAW | CS_VREDRAW | CS_DBLCLKS).0);
         });
     }
 
@@ -163,24 +146,17 @@ impl ListWindow {
     ///
     /// 返回实际使用的 (x, y)。
     fn place_near(anchor: (i32, i32), w: i32, h: i32) -> (i32, i32) {
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
+        let pt = w::GetCursorPos().unwrap_or_default();
         let _ = anchor;
-        let mon = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        let ok = GetMonitorInfoW(mon, &mut mi).as_bool();
-        let (l, t, r, b) = if ok {
-            (
+        let mon = w::HMONITOR::MonitorFromPoint(pt, co::MONITOR::DEFAULTTONEAREST);
+        let (l, t, r, b) = match mon.GetMonitorInfo() {
+            Ok(mi) => (
                 mi.rcWork.left,
                 mi.rcWork.top,
                 mi.rcWork.right,
                 mi.rcWork.bottom,
-            )
-        } else {
-            (0, 0, 1920, 1080)
+            ),
+            Err(_) => (0, 0, 1920, 1080),
         };
 
         // 默认放在鼠标右下 12px，越界则翻到另一侧
@@ -210,28 +186,30 @@ impl ListWindow {
         let h = Self::layout_height(&model);
         let (x, y) = Self::place_near((0, 0), theme::WIN_W, h);
 
-        let name: Vec<u16> = CLASS_NAME
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let ex_style = WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST;
-        let hwnd = self.hwnd.unwrap_or_else(|| {
-            CreateWindowExW(
-                ex_style,
-                PCWSTR(name.as_ptr()),
-                PCWSTR(name.as_ptr()),
-                WS_POPUP,
-                x,
-                y,
-                theme::WIN_W,
-                h,
-                None,
-                None,
-                None,
-                None,
-            )
-            .unwrap_or_default()
-        });
+        let ex_style = (WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST).0;
+        let hwnd = match self.hwnd {
+            Some(h) => h,
+            None => {
+                let opts = WindowOpts {
+                    class_name: CLASS_NAME,
+                    title: CLASS_NAME,
+                    visible: false,
+                    style: WS_POPUP.0,
+                    ex_style,
+                    x,
+                    y,
+                    width: theme::WIN_W,
+                    height: h,
+                };
+                match winhost::create_window(opts, list_proc) {
+                    Ok(h) => h,
+                    Err(error) => {
+                        eprintln!("uilist: 窗口创建失败: {error}");
+                        return None;
+                    }
+                }
+            }
+        };
         if hwnd.0.is_null() {
             return None;
         }
@@ -259,21 +237,17 @@ impl ListWindow {
         // 每次显示都重置空闲计时 —— 否则第二次打开会继承上一次的时间戳而立刻超时。
         reset_activity();
 
-        {
-            let rgn = CreateRoundRectRgn(0, 0, theme::WIN_W + 1, h + 1, 16, 16);
-            let _ = SetWindowRgn(hwnd, Some(rgn), true);
-            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-            let _ = SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                theme::WIN_W,
-                h,
-                SWP_NOACTIVATE,
+        if let Some(ws) = winhost::to_winsafe(hwnd) {
+            apply_round_region(&ws, theme::WIN_W + 1, h + 1);
+            let _ = ws.SetLayeredWindowAttributes(kf_win::paint::colorref(0), 255, co::LWA::ALPHA);
+            let _ = ws.SetWindowPos(
+                w::HwndPlace::Place(co::HWND_PLACE::TOPMOST),
+                w::POINT::with(x, y),
+                w::SIZE::with(theme::WIN_W, h),
+                co::SWP::NOACTIVATE,
             );
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            let _ = UpdateWindow(hwnd);
+            ws.ShowWindow(co::SW::SHOWNOACTIVATE);
+            let _ = ws.UpdateWindow();
         }
         Some((x, y, theme::WIN_W, h))
     }
@@ -299,8 +273,10 @@ impl ListWindow {
         }
 
         {
-            let mut rc = RECT::default();
-            let _ = GetClientRect(hwnd, &mut rc);
+            let Some(ws) = winhost::to_winsafe(hwnd) else {
+                return false;
+            };
+            let rc = ws.GetClientRect().unwrap_or_default();
             let (mut x, mut y, w) = (0, 0, rc.right);
             if let Some(p) = with_state(|st| st.panel).flatten() {
                 x = p.0;
@@ -309,10 +285,14 @@ impl ListWindow {
             // 高度变了要重新做边界修正，并写回（见模块注释第 3 条）
             let (nx, ny) = Self::place_near((x - 12, y - 12), w, new_h);
             let _ = with_state(|st| st.panel = Some((nx, ny, w)));
-            let _ = SetWindowPos(hwnd, Some(HWND_TOPMOST), nx, ny, w, new_h, SWP_NOACTIVATE);
-            let rgn = CreateRoundRectRgn(0, 0, w + 1, new_h + 1, 16, 16);
-            let _ = SetWindowRgn(hwnd, Some(rgn), true);
-            let _ = InvalidateRect(Some(hwnd), None, false);
+            let _ = ws.SetWindowPos(
+                w::HwndPlace::Place(co::HWND_PLACE::TOPMOST),
+                w::POINT::with(nx, ny),
+                w::SIZE::with(w, new_h),
+                co::SWP::NOACTIVATE,
+            );
+            apply_round_region(&ws, w + 1, new_h + 1);
+            let _ = ws.InvalidateRect(None, false);
         }
         true
     }
@@ -458,7 +438,9 @@ impl ListWindow {
                 st.scroll = (st.scroll - dy).clamp(0, max);
             });
             if let Some(h) = hwnd {
-                let _ = InvalidateRect(Some(h), None, false);
+                if let Some(ws) = winhost::to_winsafe(h) {
+                    let _ = ws.InvalidateRect(None, false);
+                }
             }
         }
 
@@ -474,7 +456,9 @@ impl ListWindow {
         // 先卸钩子：窗口还没消失时钩子继续吞键会「吃掉」用户的正常输入
         self.hook = None;
         if let Some(hwnd) = self.hwnd {
-            let _ = ShowWindow(hwnd, windows::Win32::UI::WindowsAndMessaging::SW_HIDE);
+            if let Some(ws) = winhost::to_winsafe(hwnd) {
+                ws.ShowWindow(co::SW::HIDE);
+            }
         }
         if let Ok(mut g) = STATE.lock() {
             *g = None;
@@ -484,7 +468,7 @@ impl ListWindow {
     /// 销毁窗口（进程退出前调用）。
     pub fn destroy(&mut self) {
         if let Some(hwnd) = self.hwnd.take() {
-            let _ = DestroyWindow(hwnd);
+            let _ = winhost::destroy_window(hwnd);
         }
         if let Ok(mut g) = STATE.lock() {
             *g = None;
@@ -595,10 +579,44 @@ fn shown_too_long() -> bool {
 }
 
 fn pump_messages() {
-    let mut msg = MSG::default();
-    while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-        let _ = TranslateMessage(&msg);
-        DispatchMessageW(&msg);
+    let _ = winhost::pump();
+}
+
+/// 给窗口设置圆角区域（高度变化后必须重设，否则底部圆角变直角）。
+///
+/// winsafe 0.0.29 的 `HRGN::CreateRoundRectRgn` 把 `bounds.top` 误传两次
+/// （区域高度恒为 0），这里用路径 API（`BeginPath` + `RoundRect` +
+/// `EndPath` + `PathToRegion`）生成等价圆角区域；`SetWindowRgn` 成功后
+/// 区域归窗口所有，`leak()` 防止 RAII 守卫重复删除。
+fn make_round_region(w: i32, h: i32) -> Option<w::guard::DeleteObjectGuard<w::HRGN>> {
+    let screen_guard = w::HWND::DESKTOP.GetDC().ok()?;
+    let screen: &w::HDC = &screen_guard;
+    let dc_guard = screen.CreateCompatibleDC().ok()?;
+    let dc: &w::HDC = &dc_guard;
+    let brush = w::HBRUSH::CreateSolidBrush(kf_win::paint::colorref(0x00FF_FFFF)).ok()?;
+    let pen = w::HPEN::CreatePen(co::PS::SOLID, 1, kf_win::paint::colorref(0)).ok()?;
+    let _b = dc.SelectObject(&*brush);
+    let _p = dc.SelectObject(&*pen);
+    dc.BeginPath().ok()?;
+    dc.RoundRect(
+        w::RECT {
+            left: 0,
+            top: 0,
+            right: w,
+            bottom: h,
+        },
+        w::SIZE { cx: 16, cy: 16 },
+    )
+    .ok()?;
+    dc.EndPath().ok()?;
+    dc.PathToRegion().ok()
+}
+
+fn apply_round_region(ws: &w::HWND, w: i32, h: i32) {
+    if let Some(mut rgn) = make_round_region(w, h) {
+        if ws.SetWindowRgn(&rgn, true).is_ok() {
+            let _ = rgn.leak();
+        }
     }
 }
 
@@ -789,34 +807,42 @@ enum Hit {
     None,
 }
 
-extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+fn list_proc(hwnd: HWND, msg: u32, wparam: usize, lparam: isize) -> Option<isize> {
+    let ws = winhost::to_winsafe(hwnd);
     match msg {
         WM_PAINT => {
-            let mut ps = PAINTSTRUCT::default();
-            let hdc = BeginPaint(hwnd, &mut ps);
+            let Some(ws) = ws else {
+                return Some(0);
+            };
+            let Ok(guard) = ws.BeginPaint() else {
+                return Some(0);
+            };
+            let hdc: &w::HDC = &guard;
+            let rc = ws.GetClientRect().unwrap_or_default();
             let snapshot = with_state(|st| (st.model.clone(), st.selected, st.scroll));
             if let Some((model, sel, scroll)) = snapshot {
                 let vis = model.visible_indices().len();
                 let sel_opt = if vis == 0 { None } else { Some(sel) };
-                paint::paint_all(hdc, hwnd, &model, sel_opt, scroll);
+                paint::paint_all(hdc, rc.right, rc.bottom, &model, sel_opt, scroll);
             }
-            let _ = EndPaint(hwnd, &ps);
-            LRESULT(0)
+            Some(0)
         }
-        WM_ERASEBKGND => LRESULT(1),
+        WM_ERASEBKGND => Some(1),
         // 双击 = 直接确认这一行（文件管理器的通用习惯）
         WM_LBUTTONDBLCLK => {
-            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             if let Hit::Row(i) = hit_test(x, y) {
                 let _ = with_state(|st| st.double_clicked = Some(i));
             }
-            let _ = InvalidateRect(Some(hwnd), None, false);
-            LRESULT(0)
+            if let Some(ws) = ws {
+                let _ = ws.InvalidateRect(None, false);
+            }
+            Some(0)
         }
         WM_LBUTTONDOWN => {
-            let x = (lparam.0 & 0xFFFF) as i16 as i32;
-            let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let x = (lparam & 0xFFFF) as i16 as i32;
+            let y = ((lparam >> 16) & 0xFFFF) as i16 as i32;
             let __hit = hit_test(x, y);
             eprintln!("uilist: click ({x},{y}) -> {:?}", __hit);
             match __hit {
@@ -843,22 +869,26 @@ extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM)
                 }
                 Hit::None => {}
             }
-            let _ = InvalidateRect(Some(hwnd), None, false);
-            LRESULT(0)
+            if let Some(ws) = ws {
+                let _ = ws.InvalidateRect(None, false);
+            }
+            Some(0)
         }
         WM_MOUSEWHEEL => {
             // 滚轮增量：每个 notch 是 120，按 3 行折算后累加。
             // 累加而不是直接滚动：一次手势会产生多个 WM_MOUSEWHEEL，
             // 累加后由 poll_action 统一应用，避免每个消息都重算一次边界。
-            let delta = ((wparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let delta = ((wparam >> 16) & 0xFFFF) as u16 as i16 as i32;
             let step = (delta / 120) * theme::ROW_H * 3;
             WHEEL.fetch_add(step, std::sync::atomic::Ordering::Relaxed);
-            let _ = InvalidateRect(Some(hwnd), None, false);
-            LRESULT(0)
+            if let Some(ws) = ws {
+                let _ = ws.InvalidateRect(None, false);
+            }
+            Some(0)
         }
-        WM_KEYDOWN | WM_SYSKEYDOWN => LRESULT(0),
-        WM_DESTROY => LRESULT(0),
-        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+        WM_KEYDOWN | WM_SYSKEYDOWN => Some(0),
+        WM_DESTROY => Some(0),
+        _ => None,
     }
 }
 
@@ -1058,5 +1088,18 @@ mod tests {
     fn empty_list_height_within_max() {
         let m = ListModel::default();
         assert!(ListWindow::layout_height(&m) <= theme::MAX_H);
+    }
+
+    /// 圆角窗口区域必须真正非空（路径生成失败会让 SetWindowRgn 传空区域，
+    /// 窗口整体不可见 —— 这是分层浮层最隐蔽的故障）。
+    #[test]
+    fn round_region_is_nonempty_and_rounded() {
+        let rgn = make_round_region(761, 601).expect("路径生成圆角区域失败");
+        assert!(rgn.PtInRegion(380, 300), "中心必须在区域内");
+        assert!(
+            !rgn.PtInRegion(0, 0),
+            "左上角应被圆角裁掉（说明不是空区域或矩形）"
+        );
+        assert!(!rgn.PtInRegion(762, 300), "右边界外不属于区域");
     }
 }

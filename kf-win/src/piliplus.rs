@@ -32,6 +32,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{LazyLock, Mutex};
 use std::time::{Duration, Instant};
 
+use winsafe::{self as w, co, prelude::*};
+
 const EXE_NAME: &str = "piliplus.exe";
 const LNK_NAME: &str = "PiliPlus.lnk";
 const PROTOCOL_ROOT: &str = r"HKCU\Software\Classes\bilibili";
@@ -237,12 +239,18 @@ pub fn open_video(id: &str, url: &str) -> Result<Option<OpenRoute>, String> {
     let status = protocol_status();
     if status.registered && status.is_piliplus && is_protocol_video_id(id) {
         let target = format!("bilibili://video/{id}");
-        if crate::api::shell_execute_checked(Some("open"), &target, None, None) {
+        if w::HWND::NULL
+            .ShellExecute("open", &target, None, None, co::SW::SHOWNORMAL)
+            .is_ok()
+        {
             return Ok(Some(OpenRoute::Protocol));
         }
     }
     if let Some(exe) = find_exe() {
-        if crate::api::shell_execute_checked(Some("open"), &exe, Some(url), None) {
+        if w::HWND::NULL
+            .ShellExecute("open", &exe, Some(url), None, co::SW::SHOWNORMAL)
+            .is_ok()
+        {
             return Ok(Some(OpenRoute::DirectExe));
         }
         return Err(format!("ShellExecute 启动 PiliPlus 失败: {exe}"));
@@ -277,29 +285,25 @@ fn is_protocol_video_id(id: &str) -> bool {
 /// 与 `SendAppLinkToInstance` 的判据一致：用这个路径启动新进程时，
 /// `GetModuleFileNameW` 与已运行实例一致，链接才会被转发而不是新开实例。
 fn running_exe() -> Option<String> {
-    use crate::api::{process_pids_by_name, CloseHandle, OpenProcess, QueryFullProcessImageNameW};
-    use windows::Win32::System::Threading::{
-        PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
-    };
-
-    for pid in process_pids_by_name(EXE_NAME)? {
-        let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+    let mut snapshot =
+        w::HPROCESSLIST::CreateToolhelp32Snapshot(co::TH32CS::SNAPPROCESS, None).ok()?;
+    for entry in snapshot.iter_processes() {
+        let Ok(entry) = entry else {
             continue;
         };
-        let mut buf = [0u16; 1024];
-        let mut len = buf.len() as u32;
-        let ok = QueryFullProcessImageNameW(
-            handle,
-            PROCESS_NAME_FORMAT(0),
-            windows::core::PWSTR(buf.as_mut_ptr()),
-            &mut len,
-        )
-        .is_ok();
-        let _ = CloseHandle(handle);
-        if !ok {
+        if !entry.szExeFile().eq_ignore_ascii_case(EXE_NAME) {
             continue;
         }
-        let path = String::from_utf16_lossy(&buf[..len as usize]);
+        let Ok(process) = w::HPROCESS::OpenProcess(
+            co::PROCESS::QUERY_LIMITED_INFORMATION,
+            false,
+            entry.th32ProcessID,
+        ) else {
+            continue;
+        };
+        let Ok(path) = process.QueryFullProcessImageName(co::PROCESS_NAME::WIN32) else {
+            continue;
+        };
         if is_piliplus_exe_path(&path) && Path::new(&path).is_file() {
             return Some(path);
         }

@@ -18,8 +18,7 @@
 //!
 //! 2026-12-30 实测：本机 `schtasks.exe` 自身损坏 —— 对任何参数（含 `/?`）都立即
 //! 退出 -1、零输出；计划任务本身健康。改走计划任务 COM API
-//! （`kf_win::api::task::task_connect` + `task_run`），不依赖外部进程，也不再
-//! 受 `schtasks` 退出码误导。
+//! （`kf_win::api::task::run`），不依赖外部进程，也不再受 `schtasks` 退出码误导。
 //!
 //! # 实测确认（2026-11-30）
 //!
@@ -32,8 +31,9 @@
 
 use std::process::ExitCode;
 
-/// 计划任务名。与安装/设置面板 / api-parity 同一真源。
-const TASK_NAME: &str = "KeyFlux";
+#[cfg(windows)]
+use kf_win::api::task as task_api;
+use kf_win::TASK_NAME;
 
 /// 初始化本地日志：`<exe 所在目录>/logs/launcher.log`（kf-log；级别/轮转由其管理）。
 fn init_logging() {
@@ -57,7 +57,7 @@ fn init_logging() {
 /// 通过 kf-win 的安全封装弹错误框（不再在本 crate 内声明 FFI）。
 #[cfg(windows)]
 fn show_error(text: &str) {
-    kf_win::api::message_box_error(text, "KeyFlux 启动失败");
+    kf_win::message_box_error(text, "KeyFlux 启动失败");
 }
 
 #[cfg(not(windows))]
@@ -65,17 +65,14 @@ fn show_error(text: &str) {
     eprintln!("{text}");
 }
 
-/// 触发计划任务。返回 `Ok(())` = 已发出运行请求（任务状态交给 Task Scheduler
-/// 管理）；`Err(原因)` = 任务不存在 / 计划任务服务不可用。
+/// 触发计划任务。`Ok(())` = 运行请求已被任务计划程序接受；`Err(原因)` = 服务不可用
+/// 或任务不存在/无法启动。
 #[cfg(windows)]
 fn run_scheduled_task() -> Result<(), String> {
-    let handle = kf_win::api::task::task_connect()
-        .ok_or_else(|| "无法连接计划任务服务（Schedule）".to_string())?;
-    if kf_win::api::task::task_run(&handle, TASK_NAME) {
-        Ok(())
-    } else {
-        Err(format!("计划任务「{TASK_NAME}」不存在或无法启动"))
-    }
+    task_api::run().map_err(|err| match err {
+        task_api::TaskError::ServiceUnavailable => "无法连接计划任务服务（Schedule）".to_string(),
+        task_api::TaskError::Failed => format!("计划任务「{TASK_NAME}」不存在或无法启动"),
+    })
 }
 
 #[cfg(not(windows))]
@@ -94,7 +91,7 @@ fn main() -> ExitCode {
         }
         Err(reason) => {
             let msg = format!(
-                "启动失败：{reason}\n\n请确认计划任务「{TASK_NAME}」存在且未被禁用。\n\n可在终端执行：\n    schtasks /query /tn {TASK_NAME}\n\n若任务缺失，请重新运行安装脚本。"
+                "启动失败：{reason}\n\n请确认计划任务「{TASK_NAME}」存在且未被禁用；任务缺失时请重新运行安装脚本。"
             );
             kf_log::log_error!(target: "launcher", "{reason}");
             show_error(&msg);

@@ -56,7 +56,7 @@ pub fn fatal_startup(title: &str, message: &str, code: i32) -> ! {
 /// 只弹一个错误框（不退出）。供启动警告类场景使用。
 #[cfg(windows)]
 pub fn show_error(title: &str, message: &str) {
-    kf_win::api::message_box_error(message, title);
+    kf_win::message_box_error(message, title);
 }
 
 /// 非 Windows 构建：没有弹窗，退回 stderr。

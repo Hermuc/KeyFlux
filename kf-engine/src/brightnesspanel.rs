@@ -82,26 +82,18 @@ pub fn close() {}
 mod imp {
     use super::{MONITOR_INDEX, PANEL_HWND};
     use kf_core::brightness::{BrightnessSlider, DragState};
-    use kf_win::api::{
-        BeginPaint, CreateWindowExW, DefWindowProcW, DestroyWindow, EndPaint, FillRect,
-        GetModuleHandleW, GetStockObject, GetSystemMetrics, InvalidateRect, RegisterClassW,
-        SelectObject, SetBkMode, SetTextColor, ShowWindow, TextOutW,
-    };
+    use kf_win::winhost::{self, WindowOpts};
     use std::sync::atomic::Ordering;
     use std::sync::Mutex;
-    use windows::core::w;
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
-    use windows::Win32::Graphics::Gdi::{
-        BLACK_BRUSH, DEFAULT_GUI_FONT, DKGRAY_BRUSH, HBRUSH, LTGRAY_BRUSH, PAINTSTRUCT, TRANSPARENT,
-    };
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        SM_CXSCREEN, SM_CYSCREEN, SW_SHOWNOACTIVATE, WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP,
-        WM_MOUSEMOVE, WM_PAINT, WNDCLASSW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
-        WS_POPUP,
+        WM_DESTROY, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MOUSEMOVE, WM_PAINT, WS_EX_NOACTIVATE,
+        WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
     };
+    use winsafe::{self as w, co};
 
     /// 窗口类名。必须唯一。
-    const CLASS: windows::core::PCWSTR = w!("KeyFluxBrightnessPanel");
+    const CLASS: &str = "KeyFluxBrightnessPanel";
 
     const PANEL_W: i32 = 440;
     const PANEL_H: i32 = 150;
@@ -113,7 +105,7 @@ mod imp {
     /// 滑块宽度。
     const SLIDER_W: i32 = PANEL_W - SLIDER_LEFT * 2;
 
-    /// 拖拽状态。`Mutex` 因为窗口过程是 `extern "system"`，拿不到 `&mut`。
+    /// 拖拽状态。`Mutex` 因为窗口过程是自由函数，拿不到 `&mut`。
     static DRAG: Mutex<DragState> = Mutex::new(DragState {
         dragging: false,
         pending: 0,
@@ -179,48 +171,36 @@ mod imp {
             return;
         }
         refresh_snapshot();
-        // 无参。
-        let hinst = GetModuleHandleW(None).unwrap_or_default();
+        // 重复注册返回错误，类已存在时仍可建窗。
+        let _ = winhost::register_class(CLASS, 0);
 
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(wndproc),
-            hInstance: hinst.into(),
-            lpszClassName: CLASS,
-            ..Default::default()
-        };
-        // wc 有效。重复注册返回 0，类已存在时仍可建窗。
-        RegisterClassW(&wc);
-
-        // 无参。
-        let (sw, sh) = (GetSystemMetrics(SM_CXSCREEN), GetSystemMetrics(SM_CYSCREEN));
+        let (sw, sh) = (
+            w::GetSystemMetrics(co::SM::CXSCREEN),
+            w::GetSystemMetrics(co::SM::CYSCREEN),
+        );
         let x = (sw - PANEL_W) / 2;
         let y = (sh - PANEL_H) / 2;
 
-        // 参数均有效。
-        let hwnd = CreateWindowExW(
-            WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST,
-            CLASS,
-            w!("显示器亮度调节"),
-            WS_POPUP,
+        let opts = WindowOpts {
+            class_name: CLASS,
+            title: "显示器亮度调节",
+            visible: false,
+            style: WS_POPUP.0,
+            ex_style: (WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TOPMOST).0,
             x,
             y,
-            PANEL_W,
-            PANEL_H,
-            None,
-            None,
-            Some(hinst.into()),
-            None,
-        );
-        let Ok(hwnd) = hwnd else {
+            width: PANEL_W,
+            height: PANEL_H,
+        };
+        let Ok(hwnd) = winhost::create_window(opts, panel_proc) else {
             return;
         };
-        if hwnd.0.is_null() {
-            return;
-        }
         PANEL_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
 
-        // hwnd 有效。显示但不激活。
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        // 显示但不激活。
+        if let Some(ws) = winhost::to_winsafe(hwnd) {
+            ws.ShowWindow(co::SW::SHOWNOACTIVATE);
+        }
     }
 
     pub fn close() {
@@ -232,8 +212,7 @@ mod imp {
         if let Ok(mut d) = DRAG.lock() {
             d.cancel();
         }
-        // hwnd 来自本模块。
-        let _ = DestroyWindow(HWND(raw as *mut _));
+        let _ = winhost::destroy_window(HWND(raw as *mut _));
     }
 
     fn invalidate() {
@@ -241,19 +220,21 @@ mod imp {
         if raw == 0 {
             return;
         }
-        // hwnd 有效；NULL rect = 整个客户区。
-        let _ = InvalidateRect(Some(HWND(raw as *mut _)), None, true);
+        if let Some(ws) = winhost::to_winsafe(HWND(raw as *mut _)) {
+            // NULL rect = 整个客户区。
+            let _ = ws.InvalidateRect(None, true);
+        }
     }
 
-    extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    fn panel_proc(hwnd: HWND, msg: u32, _wp: usize, lp: isize) -> Option<isize> {
         match msg {
             WM_PAINT => {
                 paint(hwnd);
-                LRESULT(0)
+                Some(0)
             }
             WM_LBUTTONDOWN => {
-                let mx = (lp.0 & 0xFFFF) as i16 as i32;
-                let my = ((lp.0 >> 16) & 0xFFFF) as i16 as i32;
+                let mx = (lp & 0xFFFF) as i16 as i32;
+                let my = ((lp >> 16) & 0xFFFF) as i16 as i32;
                 if slider().hit(mx, my) {
                     let cur = current_percent();
                     ORIGINAL.store(cur, Ordering::SeqCst);
@@ -263,20 +244,20 @@ mod imp {
                     }
                     invalidate();
                 }
-                LRESULT(0)
+                Some(0)
             }
             WM_MOUSEMOVE => {
                 // 只在拖动中响应 —— `WS_EX_NOACTIVATE` 窗口也会收到
                 // 鼠标移动消息，不判拖动状态会让数字随鼠标乱跳。
                 let dragging = DRAG.lock().map(|d| d.dragging).unwrap_or(false);
                 if dragging {
-                    let mx = (lp.0 & 0xFFFF) as i16 as i32;
+                    let mx = (lp & 0xFFFF) as i16 as i32;
                     if let Ok(mut d) = DRAG.lock() {
                         d.update(slider().percent_at(mx));
                     }
                     invalidate();
                 }
-                LRESULT(0)
+                Some(0)
             }
             WM_LBUTTONUP => {
                 let orig = ORIGINAL.load(Ordering::SeqCst);
@@ -297,23 +278,24 @@ mod imp {
                     }
                 }
                 invalidate();
-                LRESULT(0)
+                Some(0)
             }
             WM_DESTROY => {
                 PANEL_HWND.store(0, Ordering::SeqCst);
-                LRESULT(0)
+                Some(0)
             }
-            _ => DefWindowProcW(hwnd, msg, wp, lp),
+            _ => None,
         }
     }
 
     fn paint(hwnd: HWND) {
-        let mut ps = PAINTSTRUCT::default();
-        // ps 可写；hwnd 有效。
-        let hdc = BeginPaint(hwnd, &mut ps);
-        if hdc.is_invalid() {
+        let Some(ws) = winhost::to_winsafe(hwnd) else {
             return;
-        }
+        };
+        let Ok(guard) = ws.BeginPaint() else {
+            return;
+        };
+        let hdc: &w::HDC = &guard;
 
         // 拖动中显示待写值，否则显示真实值 —— 用户看到的数字必须是他松手后生效的那个。
         let (percent, dragging) = match DRAG.lock() {
@@ -321,20 +303,21 @@ mod imp {
             _ => (current_percent(), false),
         };
 
-        // hdc 在 EndPaint 前有效。
-        let _ = SetBkMode(hdc, TRANSPARENT);
-        let _ = SetTextColor(hdc, windows::Win32::Foundation::COLORREF(0x00FF_FFFF));
-        let _ = FillRect(
-            hdc,
-            &RECT {
-                left: 0,
-                top: 0,
-                right: PANEL_W,
-                bottom: PANEL_H,
-            },
-            HBRUSH(GetStockObject(BLACK_BRUSH).0),
-        );
-        let _ = SelectObject(hdc, GetStockObject(DEFAULT_GUI_FONT));
+        let _ = hdc.SetBkMode(co::BKMODE::TRANSPARENT);
+        let _ = hdc.SetTextColor(kf_win::paint::colorref(0x00FF_FFFF));
+        if let Ok(black) = w::HBRUSH::GetStockObject(co::STOCK_BRUSH::BLACK) {
+            let _ = hdc.FillRect(
+                w::RECT {
+                    left: 0,
+                    top: 0,
+                    right: PANEL_W,
+                    bottom: PANEL_H,
+                },
+                &black,
+            );
+        }
+        let font = w::HFONT::GetStockObject(co::STOCK_FONT::DEFAULT_GUI).ok();
+        let _selected = font.as_ref().and_then(|f| hdc.SelectObject(f).ok());
 
         // 标题 + 当前百分比
         let head = if dragging {
@@ -342,36 +325,38 @@ mod imp {
         } else {
             format!("亮度 {percent}%")
         };
-        let hw: Vec<u16> = head.encode_utf16().chain(std::iter::once(0)).collect();
-        let _ = TextOutW(hdc, SLIDER_LEFT, 30, &hw[..hw.len() - 1]);
+        let _ = hdc.TextOut(SLIDER_LEFT, 30, &head);
 
         // 滑块底槽
         let s = slider();
-        let track = RECT {
+        let track = w::RECT {
             left: s.x,
             top: s.y - 5,
             right: s.x + s.width,
             bottom: s.y + 5,
         };
-        let _ = FillRect(hdc, &track, HBRUSH(GetStockObject(DKGRAY_BRUSH).0));
+        if let Ok(dkgray) = w::HBRUSH::GetStockObject(co::STOCK_BRUSH::DKGRAY) {
+            let _ = hdc.FillRect(track, &dkgray);
+        }
 
         // 填充
-        let filled = RECT {
+        let filled = w::RECT {
             left: s.x,
             top: s.y - 5,
             right: s.x + s.fill_width(percent),
             bottom: s.y + 5,
         };
-        let _ = FillRect(hdc, &filled, HBRUSH(GetStockObject(LTGRAY_BRUSH).0));
+        if let Ok(ltgray) = w::HBRUSH::GetStockObject(co::STOCK_BRUSH::LTGRAY) {
+            let _ = hdc.FillRect(filled, &ltgray);
+        }
 
         // 底部提示
-        let hint: Vec<u16> = "拖动滑块调节亮度；无效果说明显示器未开 DDC/CI"
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let _ = TextOutW(hdc, SLIDER_LEFT, 120, &hint[..hint.len() - 1]);
+        let _ = hdc.TextOut(
+            SLIDER_LEFT,
+            120,
+            "拖动滑块调节亮度；无效果说明显示器未开 DDC/CI",
+        );
 
-        // 与 BeginPaint 配对。
-        let _ = EndPaint(hwnd, &ps);
+        // EndPaint 由 `guard` 的 Drop 自动调用。
     }
 }

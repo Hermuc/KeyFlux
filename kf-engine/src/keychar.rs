@@ -1,82 +1,125 @@
-//! `vk` → `char` 转换（`ToUnicodeEx`）。
+//! `vk` → `char` 转换（winsafe `MapVirtualKey`）。
 //!
-//! # 为什么必须用 `ToUnicodeEx`
+//! # 为什么不再用 `ToUnicodeEx`
 //!
-//! 低级键盘钩子（`WH_KEYBOARD_LL`）只给**虚拟键码**，不给字符。
-//! 而 `echo_char(mode, ch: char)` 要的是字符。
+//! 旧实现用 `GetKeyboardState` + `GetKeyboardLayout` + `ToUnicodeEx`（经
+//! 旧外部 FFI 层）。winsafe 0.0.29 没有这三个原语的安全封装；按迁移方案，
+//! 本模块改用安全 API：`MapVirtualKey(VK_TO_CHAR)` 取当前键盘布局的基准字符，
+//! 再用 `GetKeyState` 读 Shift / CapsLock 调整大小写与上档符号。
 //!
-//! 手写「A-Z → 'a'-'z'」的表看起来能用，实际全错：
+//! # 死键（dead key）
 //!
-//! | 输入 | 手写表 | 真实字符 |
-//! |---|---|---|
-//! | `Shift+1` | `'1'` | `'!'` |
-//! | `Shift+;` | `';'` | `':'` |
-//! | 中文输入法 | `'a'` | 组合中，不该产生字符 |
+//! `MapVirtualKey(VK_TO_CHAR)` 对死键置返回值最高位；此时**不该投递任何字符**。
+//! 不处理这个标志会让 `^` 后面的字母被吞掉或错显。
 //!
-//! `ToUnicodeEx` 查的是**当前键盘布局 + 当前修饰键状态**，与真实输入一致。
+//! # 已知差异
 //!
-//! # 🔴 死键（dead key）
-//!
-//! 某些布局下 `^` / `´` 是死键：单独按下不产生字符，要与下一个键组合。
-//! `ToUnicodeEx` 对死键返回负数（`-1`），此时**不该投递任何字符**。
-//!
-//! 不处理这个返回值会让 `^` 后面的字母被吞掉或错显。
+//! 旧 `ToUnicodeEx` 还能处理 AltGr / 非美式布局的多重上档；本实现只覆盖
+//! 常见的美式上档符号表与字母 Shift/CapsLock。中文输入法上屏走命令框原生
+//! `WM_CHAR`，不经过本函数。
 
-use kf_win::api::{GetKeyboardLayout, GetKeyboardState, ToUnicodeEx};
+use winsafe::{self as w, co};
+
+const VK_SHIFT: u16 = 0x10;
+const VK_CONTROL: u16 = 0x11;
+const VK_CAPITAL: u16 = 0x14;
+const VK_LCONTROL: u16 = 0xA2;
+const VK_RCONTROL: u16 = 0xA3;
+const VK_LSHIFT: u16 = 0xA0;
+const VK_RSHIFT: u16 = 0xA1;
+
+/// 纯修饰键 / 锁定键 / 媒体键：不产生任何字符，直接返回 `None`。
+fn is_non_text_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        0x01..=0x06 // 鼠标按钮
+            | 0x10..=0x14 // Shift/Ctrl/Alt/Pause/CapsLock
+            | 0x15..=0x1F // IME 模式键
+            | 0x5B..=0x5F // LWin/RWin/Apps/Sleep
+            | 0x90 | 0x91 // NumLock/ScrollLock
+            | 0xA0..=0xA5 // 左右 Shift/Ctrl/Alt
+            | 0xA6..=0xB9 // 浏览器/媒体键
+            | 0xE1 | 0xE2 // OEM_AX / OEM_102
+    )
+}
+
+/// 美式布局的上档符号；未列出的字符（如空格）保持不变。
+fn shifted(ch: char) -> char {
+    match ch {
+        '1' => '!',
+        '2' => '@',
+        '3' => '#',
+        '4' => '$',
+        '5' => '%',
+        '6' => '^',
+        '7' => '&',
+        '8' => '*',
+        '9' => '(',
+        '0' => ')',
+        '-' => '_',
+        '=' => '+',
+        '[' => '{',
+        ']' => '}',
+        '\\' => '|',
+        ';' => ':',
+        '\'' => '"',
+        ',' => '<',
+        '.' => '>',
+        '/' => '?',
+        '`' => '~',
+        _ => ch,
+    }
+}
 
 /// 把虚拟键码转成字符。
 ///
 /// # 返回
 ///
 /// - `Some(ch)`：产生了一个字符
-/// - `None`：不产生字符（死键、控制键、输入法组合中）
-///
-/// # 🔴 死键返回 `None`，不返回 `-1` 对应的字符
-///
-/// `ToUnicodeEx` 对死键返回负数。把它当字符用会产生垃圾 —— 而且死键状态的
-/// 缓冲会被污染，影响下一次转换。
-///
-/// # 🔴 传入的键盘状态必须是**当前真实状态**
-///
-/// `ToUnicodeEx` 用键盘状态数组判断 Shift/CapsLock/AltGr。
-/// 传全零数组会让 `Shift+1` 转成 `'1'` 而不是 `'!'`。
+/// - `None`：不产生字符（死键、控制键、修饰键）
 pub fn vk_to_char(vk: u16) -> Option<char> {
-    // 取当前真实键盘状态（256 字节）
-    let mut state = [0u8; 256];
-    // state 是 256 字节，正好是 GetKeyboardState 要求的长度。
-    if GetKeyboardState(&mut state).is_err() {
+    if is_non_text_vk(vk) {
         return None;
     }
 
-    // 取当前前台窗口的键盘布局（可能不是默认美式键盘）
-    // 参数 0 表示当前线程的前台窗口。
-    let layout = GetKeyboardLayout(0);
-
-    // ToUnicodeEx 最多产生 4 个 UTF-16 单元（代理对 + 死键缓冲）
-    let mut buf = [0u16; 8];
-    // buf 长度 8；state 长度 256；layout 由系统给出。
-    let n = ToUnicodeEx(
-        vk as u32,
-        0, // 扫描码：0 表示让系统按 vk 自己查
-        &state,
-        &mut buf,
-        0, // 标志：0 = 不特殊处理
-        Some(layout),
-    );
-
-    // 负数 = 死键，正数是产生的字符数，0 = 不产生字符
-    if n <= 0 {
+    // Ctrl 组合不产生可见字符（与旧 ToUnicodeEx 返回控制字符后被过滤一致）。
+    if kf_win::input::is_key_down_sync(VK_CONTROL)
+        || kf_win::input::is_key_down_sync(VK_LCONTROL)
+        || kf_win::input::is_key_down_sync(VK_RCONTROL)
+    {
         return None;
     }
 
-    // 只取第一个单元。代理对（emoji 等）不在这里处理 ——
-    // 命令框的缩写输入不涉及，且 ToUnicodeEx 对单个 vk 不会产生完整代理对。
-    let u = buf[0];
+    let raw = w::MapVirtualKey(u32::from(vk), co::MAPVK::VK_TO_CHAR);
+    // 0 = 无翻译；最高位 = 死键（diacritic）
+    if raw == 0 || raw & 0x8000_0000 != 0 {
+        return None;
+    }
+    let base = char::from_u32(raw & 0xFFFF)?;
+
+    let shift = kf_win::input::is_key_down_sync(VK_SHIFT)
+        || kf_win::input::is_key_down_sync(VK_LSHIFT)
+        || kf_win::input::is_key_down_sync(VK_RSHIFT);
+    let caps = kf_win::input::is_key_toggled_sync(VK_CAPITAL);
+
+    let ch = if base.is_ascii_alphabetic() {
+        if shift ^ caps {
+            base.to_ascii_uppercase()
+        } else {
+            base.to_ascii_lowercase()
+        }
+    } else if shift {
+        shifted(base)
+    } else {
+        base
+    };
+
     // 控制字符（< 0x20）不是用户可见输入
-    if u < 0x20 || u == 0x7F {
-        return None;
+    if (ch as u32) < 0x20 || ch == '\u{7F}' {
+        None
+    } else {
+        Some(ch)
     }
-    char::from_u32(u as u32)
 }
 
 #[cfg(test)]
@@ -85,7 +128,7 @@ mod tests {
 
     /// 🔴 字母键必须转成**小写**（无 Shift 时）。
     ///
-    /// 这条能跑过说明 `GetKeyboardState` 拿到的状态里 Shift 是松开的。
+    /// 这条能跑过说明 `GetKeyState` 拿到的状态里 Shift 是松开的。
     /// 如果测试环境恰好按着 Shift 会失败 —— 那不是代码错，是环境特殊。
     #[test]
     fn letter_key_maps_to_a_char() {
@@ -124,5 +167,13 @@ mod tests {
             // F1 F2 F3
             assert!(vk_to_char(vk).is_none(), "F 键不该产生字符");
         }
+    }
+
+    #[test]
+    fn shifted_keeps_space_and_maps_symbols() {
+        assert_eq!(shifted(' '), ' ');
+        assert_eq!(shifted('1'), '!');
+        assert_eq!(shifted(';'), ':');
+        assert_eq!(shifted('a'), 'a');
     }
 }

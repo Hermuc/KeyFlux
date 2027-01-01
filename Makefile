@@ -3,8 +3,8 @@ folder = KeyFlux-$(version)
 zip = $(folder).7z
 
 # Rust 门禁范围: kf-win (安全封装) 等自有 crate 统一走 tools/cargo-gates.ps1。
-#   Win32 FFI 原语层 kf-win-ffi 已迁出本仓（独立仓库 kf-win-ffi），本仓全部 crate
-#   unsafe = 0。
+#   旧 Win32 FFI 原语层已移除：本仓全部 crate 经 winsafe / windows-window / win-win
+#   与安全 crate 调用平台 API，unsafe = 0。
 # ---- 前置硬门禁: 缺 sh 时**解析期**失败 (多维度优化报告 N1 / 防假绿) ----
 # 背景: 本机 PATH 无 sh 时, GNU make 退回用 **cmd** 执行配方; 而本文件配方是 POSIX sh 风格
 #   (`test` / `rm` / `cp` / `||` / `; exit 1`)。后果**不是报错, 而是假绿** —— 2026-10-08 实测:
@@ -289,7 +289,7 @@ api-parity:
 #   unsafe 并产出正式发布的 bin/KeyFlux-CommandInput.exe, 却从不在 CI/本地过 fmt/clippy;
 #   devtools 是 2026-10-08 新增的第三个 crate (原 tools/*.py 的 Rust 移植), CI 的 reactor-gates
 #   已含它, 本目标此前漏配 ⇒ 本地 analyzers 与 CI 口径不一致 (同一个 cargo-gates.ps1, 只是少一项目)。
-#   Win32 FFI 原语层已迁出本仓（独立仓库 kf-win-ffi），本目标只检查本仓自有 crate。
+#   旧 Win32 FFI 原语层已移除，本目标检查本仓全部自有 crate。
 analyzers:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -NoTest -Project kf-log -EnvScript config-ui-reactor/env.ps1
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -NoTest -Project kf-win -EnvScript config-ui-reactor/env.ps1

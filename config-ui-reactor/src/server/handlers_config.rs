@@ -108,9 +108,9 @@ impl Default for Hooks {
 
 // --------------------------------------------------------------------------- 开机自启显示态
 
-/// Go `queryStartupFromTask`（handlers.go:42-45）：`schtasks /query /tn KeyFlux`
-/// 成功且 stdout 含 "KeyFlux" ⇒ 任务存在。任何失败（任务不存在返回非零/权限等）
-/// 均回 `false`，不报错。
+/// Go `queryStartupFromTask`（handlers.go:42-45）的移植：判断 `KeyFlux` 计划任务的
+/// `LogonTrigger` 是否启用（COM 读取任务 XML，见 [`crate::platform::task`]）。
+/// 任何失败（任务不存在 / 计划任务服务不可用）均回 `false`，不报错。
 ///
 /// 夹具模式（`KEYFLUX_API_PARITY=1`）：跳过真实查询恒回 `false` —— 与 Go 侧
 /// `startupFixture` 同构。计划任务存在性是机器态，会冻进 api-parity 基线；

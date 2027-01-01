@@ -1,6 +1,6 @@
 //! 翻译窗口的布局与命中测试（纯逻辑，不碰 GDI）。
 
-use windows::Win32::Foundation::RECT;
+use winsafe::RECT;
 
 use crate::theme::sc;
 

@@ -46,17 +46,12 @@ pub struct WinFolderResolver;
 #[cfg(windows)]
 impl FolderResolver for WinFolderResolver {
     fn resolve(&self, folder: KnownFolder) -> Option<PathBuf> {
-        use kf_win::api::known_folder_path_string;
-        use windows::Win32::UI::Shell::{FOLDERID_Desktop, FOLDERID_Documents, FOLDERID_Pictures};
-
-        let id = match folder {
-            KnownFolder::Desktop => &FOLDERID_Desktop,
-            KnownFolder::Documents => &FOLDERID_Documents,
-            KnownFolder::Pictures => &FOLDERID_Pictures,
+        let folder = match folder {
+            KnownFolder::Desktop => kf_win::knownfolder::KnownFolder::Desktop,
+            KnownFolder::Documents => kf_win::knownfolder::KnownFolder::Documents,
+            KnownFolder::Pictures => kf_win::knownfolder::KnownFolder::Pictures,
         };
-
-        let s = known_folder_path_string(id)?;
-        Some(PathBuf::from(s))
+        kf_win::knownfolder::path(folder)
     }
 }
 

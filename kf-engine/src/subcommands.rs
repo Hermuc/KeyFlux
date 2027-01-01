@@ -67,14 +67,9 @@ pub(crate) fn run_brightness(spec: &str) -> i32 {
                 3
             }
         },
-        // 🔴 DDC/CI 写入（2026-12-02 补，HK-22）
-        //
-        // 此前这里是「尚未实现」直接返回 3。外接显示器多数只支持 DDC/CI
-        // （WMI 看不到它们），所以用户按亮度键毫无反应且看到一行报错。
-        //
-        // 现在走 dxva2：动态加载，拿不到符号就报错（不崩）。
-        // 本机是笔记本内置屏，**这条路径未在本机验证** —— 见 brightness.rs
-        // 模块文档的说明。
+        // DDC/CI 写入（2026-12-02 补，HK-22）已随 winsafe 迁移移除：
+        // 外接显示器 DDC/CI 需要 dxva2 动态加载，无安全封装；当前只保留 WMI
+        // 亮度路径，此分支调用 brightness::ddc_set 返回明确的「已移除」错误。
         brightness::Backend::DdcCi => match brightness::ddc_set(0, target) {
             Ok(()) => {
                 println!("亮度（DDC/CI）: {now}% -> {target}%");

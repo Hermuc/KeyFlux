@@ -15,12 +15,16 @@
 //! 因为那个窗口的 `wndproc` 已经在处理钩子相关消息，混进去会让
 //! 责任不清且难以排查。
 //!
+//! 菜单 / 图标 / `Shell_NotifyIconW` 走 winsafe 安全 API；隐藏窗口本身
+//! 经 `kf_win::winhost` 创建（进程内窗口通道统一），winsafe 不初始化 GUI
+//! 全局状态，不会把进程默认 DPI 感知改掉。
+//!
 //! # 线程
 //!
 //! 托盘窗口跑在**自己的线程**上，有自己的消息泵。
 //! 主循环继续跑钩子消息泵 —— 两者互不阻塞。
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::AtomicBool;
 
 /// 托盘菜单命令，通过通道交给主循环执行。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -39,9 +43,6 @@ pub enum TrayCommand {
 
 /// 托盘当前是否处于暂停状态（供菜单勾选显示）。
 pub static PAUSED: AtomicBool = AtomicBool::new(false);
-
-/// 托盘窗口句柄（0 = 未创建）。
-static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
 // ═══════════════════════════════════════════════════════════════
 // Win32 绑定
@@ -69,24 +70,22 @@ pub fn set_icon_by_file(_file: &str) -> bool {
 #[cfg(windows)]
 mod imp {
     use super::*;
-    use kf_win::api::{
-        AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu,
-        DispatchMessageW, GetCursorPos, GetMessageW, GetModuleHandleW, LoadImageW, PostQuitMessage,
-        RegisterClassW, Shell_NotifyIconW, TrackPopupMenu, TranslateMessage,
-    };
+    use kf_win::winhost::{self, WindowOpts};
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc::Sender;
-    use windows::core::{w, PCWSTR};
-    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
-    use windows::Win32::UI::Shell::{
-        NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
-    };
+    use std::sync::Mutex;
+    use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::WindowsAndMessaging::{
-        LR_LOADFROMFILE, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, TPM_RETURNCMD, TPM_RIGHTBUTTON,
-        WM_APP, WM_COMMAND, WM_DESTROY, WM_RBUTTONUP, WNDCLASSW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+        WM_COMMAND, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
     };
+    use winsafe::{self as w, co, prelude::*};
 
     /// 托盘回调消息号。
-    const WM_TRAYICON: u32 = WM_APP + 1;
+    ///
+    /// 直接用 `WM_APP`（0x8000）而不是原来的 `WM_APP + 1`：winsafe 的
+    /// `co::WM` 只提供已命名的安全常量，自定义消息号需要 `unsafe from_raw`。
+    /// 这个隐藏窗口是本进程私有的，回调消息号取 `WM_APP` 不会冲突。
+    const WM_TRAYICON: u32 = co::WM::APP.raw();
 
     /// 菜单项 id。
     const ID_PAUSE: usize = 1001;
@@ -107,12 +106,11 @@ mod imp {
     ///
     /// 用 `AtomicUsize` 而不是 `static mut`：托盘 wndproc 在 UI 线程，
     /// 而设置默认项可能来自主循环 —— 跨线程读必须原子。
-    static DEFAULT_ITEM: std::sync::atomic::AtomicUsize =
-        std::sync::atomic::AtomicUsize::new(ID_PAUSE);
+    static DEFAULT_ITEM: AtomicUsize = AtomicUsize::new(ID_PAUSE);
 
     /// 当前默认项 id。
     pub(super) fn default_item() -> usize {
-        DEFAULT_ITEM.load(std::sync::atomic::Ordering::SeqCst)
+        DEFAULT_ITEM.load(Ordering::SeqCst)
     }
 
     // 审计只要求「加 `DEFAULT_ITEM` 并让左键读它分发」，这里不提供 `set_default_item`：
@@ -137,7 +135,24 @@ mod imp {
     /// 全局发送端 —— 窗口过程是 C 回调，拿不到 Rust 闭包捕获。
     static CMD_TX: std::sync::OnceLock<Sender<TrayCommand>> = std::sync::OnceLock::new();
 
-    /// 找并加载托盘图标。
+    /// 托盘窗口标题（含 PID，保证 `FindWindow` 只命中本进程的托盘窗口）。
+    fn tray_title() -> String {
+        format!("KeyFluxTray {}", std::process::id())
+    }
+
+    /// 取当前托盘隐藏窗口的 winsafe `HWND`。
+    ///
+    /// 隐藏窗口仍由 `kf-win` 的 Win32 封装创建（保持引擎现有窗口/DPI 行为），
+    /// 而 winsafe 的菜单 / `Shell_NotifyIcon` 需要自己的 `HWND` 类型；
+    /// winsafe 0.0.29 没有从裸指针安全构造 `HWND` 的入口，所以用带 PID 的
+    /// 唯一标题经安全 API `FindWindow` 取回句柄。
+    fn find_tray_hwnd() -> Option<w::HWND> {
+        w::HWND::FindWindow(None, Some(&tray_title()))
+            .ok()
+            .flatten()
+    }
+
+    /// 找并加载托盘图标（winsafe `HINSTANCE::LoadImageIcon`）。
     ///
     /// 查找顺序，覆盖两种部署形态：
     ///
@@ -158,10 +173,7 @@ mod imp {
     ///
     /// 只传文件名（`"logo.ico"` / `"logo2.ico"`）而不是完整路径 ——
     /// 三处候选目录的解析逻辑对两个图标完全相同，传路径会把这段重复两遍。
-    fn load_tray_icon(file: &str) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
-        use windows::core::PCWSTR;
-        use windows::Win32::UI::WindowsAndMessaging::{HICON, IMAGE_ICON, LR_DEFAULTSIZE};
-
+    fn load_icon(file: &str) -> Option<w::HICON> {
         let exe_dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
         let candidates = [
             // 部署态：exe 与 icons 同级（KeyFlux-compiled/bin/）
@@ -184,106 +196,144 @@ mod imp {
             if !path.is_file() {
                 continue;
             }
-            let wide: Vec<u16> = path
-                .to_string_lossy()
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            // wide 在调用期间存活；失败返回 null 句柄。
-            let h = LoadImageW(
-                None,
-                PCWSTR(wide.as_ptr()),
-                IMAGE_ICON,
-                0,
-                0,
-                LR_LOADFROMFILE | LR_DEFAULTSIZE,
+            let name = path.to_string_lossy();
+            // `LR_LOADFROMFILE` 从文件读 .ico：hInst 必须是 NULL，所以用
+            // `HINSTANCE::NULL`；`LoadImageIcon` 返回 RAII guard，正常情况
+            // 作用域结束会自动 DestroyIcon，这里 leak 后交给 TrayState 持久持有。
+            let loaded = w::HINSTANCE::NULL.LoadImageIcon(
+                w::IdOicStr::from_str(&name),
+                w::SIZE::with(0, 0),
+                co::LR::LOADFROMFILE | co::LR::DEFAULTSIZE,
             );
-            if let Ok(h) = h {
-                if !h.is_invalid() {
-                    return Some(HICON(h.0));
-                }
+            if let Ok(mut guard) = loaded {
+                return Some(guard.leak());
             }
         }
         None
     }
 
-    /// 缓存两个托盘图标的 HICON，避免每次暂停/恢复都泄漏一个 USER 句柄。
-    static ICON_NORMAL: AtomicIsize = AtomicIsize::new(0);
-    static ICON_PAUSED: AtomicIsize = AtomicIsize::new(0);
+    /// 托盘图标持有状态。
+    ///
+    /// `NOTIFYICONDATA.hIcon` 需要按值持有 `winsafe::HICON`，而 winsafe 0.0.29
+    /// 的 `HICON` 不可 `Clone`，也没有安全的「把已有 HICON 重新包回
+    /// `DestroyIconGuard`」入口（`DestroyIconGuard::new` 是 `unsafe`）。
+    /// 因此两个图标各放进一个持久的 `NOTIFYICONDATA` 槽位：只在启动 /
+    /// 首次暂停时从文件加载一次，之后复用槽位，不随暂停/恢复累积句柄；
+    /// 进程退出时由系统回收这 1–2 个 USER 句柄（不引入 unsafe）。
+    static STATE: Mutex<Option<TrayState>> = Mutex::new(None);
 
-    fn load_icon_cached(file: &str) -> Option<windows::Win32::UI::WindowsAndMessaging::HICON> {
-        let slot = if file == "logo2.ico" {
-            &ICON_PAUSED
-        } else {
-            &ICON_NORMAL
+    struct TrayState {
+        normal: w::NOTIFYICONDATA,
+        /// 暂停态图标槽位；首次需要时惰性加载（`logo2.ico` 缺失则保持 `None`）。
+        paused: Option<w::NOTIFYICONDATA>,
+    }
+
+    /// 构造一个 `NOTIFYICONDATA`（cbSize 由 winsafe `Default` 填好）。
+    fn nid(hwnd: w::HWND, hicon: w::HICON) -> w::NOTIFYICONDATA {
+        let mut n = w::NOTIFYICONDATA::default();
+        n.hWnd = hwnd;
+        n.uID = ICON_ID;
+        n.uFlags = co::NIF::ICON | co::NIF::MESSAGE | co::NIF::TIP;
+        n.uCallbackMessage = co::WM::APP;
+        n.hIcon = hicon;
+        n
+    }
+
+    /// 创建托盘状态并加入图标（托盘线程里调用一次）。
+    fn init_state() -> Option<TrayState> {
+        let hwnd = find_tray_hwnd()?;
+        // 🔴 图标必须从**外部文件**加载，不能指望 exe 内嵌资源。
+        //
+        // 第一版写的是 `LoadIconW(hinst, PCWSTR(1))` —— 加载 exe 的资源 ID 1。
+        // 但 `kf-engine.exe` 没有 .rc、没有内嵌图标，那个调用返回空，
+        // 结果是**托盘里有个位置但图标是空白**（用户实测反馈）。
+        //
+        // AHK 版同样用外部文件（`KeyFlux.ahk:285`）：
+        //   TraySetIcon("./bin/icons/logo.ico", , true)
+        //
+        // `LoadImage` + `LR_LOADFROMFILE` 才能读 .ico 文件；`LoadIcon` 只认
+        // exe 内嵌资源。
+        let icon = match load_icon("logo.ico") {
+            Some(icon) => icon,
+            None => {
+                eprintln!("  ⚠ 找不到托盘图标文件，图标将为空白");
+                w::HICON::NULL
+            }
         };
-        let raw = slot.load(Ordering::SeqCst);
-        if raw != 0 {
-            return Some(windows::Win32::UI::WindowsAndMessaging::HICON(
-                raw as *mut core::ffi::c_void,
-            ));
-        }
-        let h = load_tray_icon(file)?;
-        slot.store(h.0 as isize, Ordering::SeqCst);
-        Some(h)
+        let mut normal = nid(hwnd, icon);
+        normal.set_szTip("KeyFlux");
+        Some(TrayState {
+            normal,
+            paused: None,
+        })
     }
 
     /// 供模块级 `set_icon_by_file` 调用（HK-20）。
     pub(super) fn set_icon_by_file(file: &str) -> bool {
-        let raw = TRAY_HWND.load(Ordering::SeqCst);
-        if raw == 0 {
-            return false;
-        }
-        set_icon(HWND(raw as *mut core::ffi::c_void), file)
-    }
-
-    /// 换托盘图标（HK-20）。
-    ///
-    /// AHK `Functions.ahk:101,105`：暂停时 `logo2.ico`，恢复时 `logo.ico`。
-    ///
-    /// 找不到图标文件时**保持原样**并返回 false —— 图标不变比变成空白好。
-    /// 调用方据此决定是否记日志。
-    fn set_icon(hwnd: HWND, file: &str) -> bool {
-        use windows::Win32::UI::Shell::{NIF_ICON, NIM_MODIFY};
-        let Some(h) = load_icon_cached(file) else {
+        let Ok(mut guard) = STATE.lock() else {
             return false;
         };
-        let mut n = nid(hwnd);
-        n.uFlags = NIF_ICON;
-        n.hIcon = h;
-        // n 已按 nid() 设好 cbSize/hWnd/uID，hIcon 是刚加载的有效句柄。
-        Shell_NotifyIconW(NIM_MODIFY, &n).as_bool()
-    }
-
-    fn nid(hwnd: HWND) -> NOTIFYICONDATAW {
-        NOTIFYICONDATAW {
-            cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: hwnd,
-            uID: ICON_ID,
-            ..Default::default()
+        let Some(state) = guard.as_mut() else {
+            return false;
+        };
+        if file == "logo2.ico" {
+            if state.paused.is_none() {
+                let Some(icon) = load_icon(file) else {
+                    return false;
+                };
+                let Some(hwnd) = find_tray_hwnd() else {
+                    return false;
+                };
+                let mut paused = nid(hwnd, icon);
+                paused.set_szTip(if PAUSED.load(Ordering::Relaxed) {
+                    "KeyFlux（已暂停）"
+                } else {
+                    "KeyFlux"
+                });
+                state.paused = Some(paused);
+            }
+            let Some(paused) = state.paused.as_mut() else {
+                return false;
+            };
+            paused.uFlags = co::NIF::ICON;
+            w::Shell_NotifyIcon(co::NIM::MODIFY, paused).is_ok()
+        } else {
+            // 启动时 `logo.ico` 缺失会让 normal 槽位保持空图标；后续切换时
+            // 再试一次加载（与原先惰性缓存语义一致），仍缺则返回 false。
+            if state.normal.hIcon == w::HICON::NULL {
+                let Some(icon) = load_icon(file) else {
+                    return false;
+                };
+                let Some(hwnd) = find_tray_hwnd() else {
+                    return false;
+                };
+                let mut normal = nid(hwnd, icon);
+                normal.set_szTip(if PAUSED.load(Ordering::Relaxed) {
+                    "KeyFlux（已暂停）"
+                } else {
+                    "KeyFlux"
+                });
+                state.normal = normal;
+            }
+            state.normal.uFlags = co::NIF::ICON;
+            w::Shell_NotifyIcon(co::NIM::MODIFY, &state.normal).is_ok()
         }
     }
 
-    fn set_tip(n: &mut NOTIFYICONDATAW, tip: &str) {
-        // 全零 = 空串；`utf16` 保证以 NUL 结尾
-        let utf16: Vec<u16> = tip.encode_utf16().take(127).collect();
-        n.szTip[..utf16.len()].copy_from_slice(&utf16);
-    }
-
-    extern "system" fn wndproc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    fn tray_proc(_hwnd: HWND, msg: u32, wp: usize, lp: isize) -> Option<isize> {
         match msg {
             WM_TRAYICON => {
-                let ev = lp.0 as u32;
+                let ev = lp as u32;
                 if ev == WM_RBUTTONUP {
-                    show_menu(hwnd);
-                } else if ev == windows::Win32::UI::WindowsAndMessaging::WM_LBUTTONUP {
+                    show_menu();
+                } else if ev == WM_LBUTTONUP {
                     // 🔴 HK-19：左键执行**默认项**，不是硬编码暂停。
                     //
                     // AHK `KeyFlux.ahk:281-282` 用 `A_TrayMenu.Default` +
                     // `ClickCount := 1`：单击直接触发默认项，不弹菜单。
                     // 默认值当前就是「暂停」，与旧行为等价，但这里走同一张表 ——
                     // 将来加「设为默认项」不用再改这里。
-                    match imp::default_item() {
+                    match default_item() {
                         ID_RELOAD => send(TrayCommand::Reload),
                         ID_SETTINGS => send(TrayCommand::Settings),
                         ID_WINDOWSPY => send(TrayCommand::WindowSpy),
@@ -292,24 +342,29 @@ mod imp {
                         _ => send(TrayCommand::TogglePause),
                     }
                 }
-                LRESULT(0)
+                Some(0)
             }
             WM_COMMAND => {
-                match wp.0 {
-                    ID_PAUSE => send(TrayCommand::TogglePause),
-                    ID_RELOAD => send(TrayCommand::Reload),
-                    ID_SETTINGS => send(TrayCommand::Settings),
-                    ID_WINDOWSPY => send(TrayCommand::WindowSpy),
-                    ID_EXIT => send(TrayCommand::Exit),
-                    _ => {}
-                }
-                LRESULT(0)
+                dispatch(wp);
+                Some(0)
             }
             WM_DESTROY => {
-                PostQuitMessage(0);
-                LRESULT(0)
+                winhost::quit_message();
+                Some(0)
             }
-            _ => DefWindowProcW(hwnd, msg, wp, lp),
+            _ => None,
+        }
+    }
+
+    /// 按菜单项 id 分发命令（`WM_COMMAND` 与 `TrackPopupMenu` 共用）。
+    fn dispatch(id: usize) {
+        match id {
+            ID_PAUSE => send(TrayCommand::TogglePause),
+            ID_RELOAD => send(TrayCommand::Reload),
+            ID_SETTINGS => send(TrayCommand::Settings),
+            ID_WINDOWSPY => send(TrayCommand::WindowSpy),
+            ID_EXIT => send(TrayCommand::Exit),
+            _ => {}
         }
     }
 
@@ -323,54 +378,69 @@ mod imp {
         }
     }
 
-    /// 弹出右键菜单。
+    /// 弹出右键菜单（winsafe `HMENU` 安全 API）。
     ///
     /// 🔴 `SetForegroundWindow` 是必须的：不调用的话菜单点外面不会消失，
     ///    这是 `TrackPopupMenu` 的经典陷阱。
-    fn show_menu(hwnd: HWND) {
-        let menu = match CreatePopupMenu() {
-            Ok(m) => m,
-            Err(_) => return,
+    fn show_menu() {
+        let Some(hwnd) = find_tray_hwnd() else {
+            return;
+        };
+        let Ok(mut menu) = w::HMENU::CreatePopupMenu() else {
+            return;
         };
 
         let pause_flags = if PAUSED.load(Ordering::Relaxed) {
-            MF_STRING | MF_CHECKED
+            co::MF::STRING | co::MF::CHECKED
         } else {
-            MF_STRING
+            co::MF::STRING
         };
-        let _ = AppendMenuW(menu, pause_flags, ID_PAUSE, w!("暂停 / 恢复"));
-        let _ = AppendMenuW(menu, MF_STRING, ID_RELOAD, w!("重新加载配置"));
-        let _ = AppendMenuW(menu, MF_STRING, ID_SETTINGS, w!("设置"));
+        let _ = menu.AppendMenu(
+            pause_flags,
+            w::IdMenu::Id(ID_PAUSE as u16),
+            w::BmpPtrStr::from_str("暂停 / 恢复"),
+        );
+        let _ = menu.AppendMenu(
+            co::MF::STRING,
+            w::IdMenu::Id(ID_RELOAD as u16),
+            w::BmpPtrStr::from_str("重新加载配置"),
+        );
+        let _ = menu.AppendMenu(
+            co::MF::STRING,
+            w::IdMenu::Id(ID_SETTINGS as u16),
+            w::BmpPtrStr::from_str("设置"),
+        );
         // 🔴 HK-18：窗口探测器放在「设置」之后、分隔线之前。
         //
         // 它和「设置」同属工具类，与下面「退出」这种终止操作分开。
-        let _ = AppendMenuW(menu, MF_STRING, ID_WINDOWSPY, w!("查看窗口标识符"));
-        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let _ = AppendMenuW(menu, MF_STRING, ID_EXIT, w!("退出"));
-
-        let mut pt = Default::default();
-        let _ = GetCursorPos(&mut pt);
-        kf_win::set_foreground_window(hwnd);
-        let cmd = TrackPopupMenu(
-            menu,
-            TPM_RETURNCMD | TPM_RIGHTBUTTON,
-            pt.x,
-            pt.y,
-            None,
-            hwnd,
-            None,
+        let _ = menu.AppendMenu(
+            co::MF::STRING,
+            w::IdMenu::Id(ID_WINDOWSPY as u16),
+            w::BmpPtrStr::from_str("查看窗口标识符"),
         );
-        let _ = DestroyMenu(menu);
+        let _ = menu.AppendMenu(co::MF::SEPARATOR, w::IdMenu::None, w::BmpPtrStr::None);
+        let _ = menu.AppendMenu(
+            co::MF::STRING,
+            w::IdMenu::Id(ID_EXIT as u16),
+            w::BmpPtrStr::from_str("退出"),
+        );
 
-        if cmd.0 != 0 {
+        let pt = w::GetCursorPos().unwrap_or_default();
+        let _ = hwnd.SetForegroundWindow();
+        let cmd = menu.TrackPopupMenu(co::TPM::RETURNCMD | co::TPM::RIGHTBUTTON, pt, &hwnd);
+        let _ = menu.DestroyMenu();
+
+        if let Ok(Some(cmd)) = cmd {
             // 走和 WM_COMMAND 相同的分发
-            wndproc(hwnd, WM_COMMAND, WPARAM(cmd.0 as usize), LPARAM(0));
+            if cmd > 0 {
+                dispatch(cmd as usize);
+            }
         }
     }
 
     /// 在独立线程上创建托盘图标。
     ///
-    /// 返回后托盘窗口已就绪（通过 `TRAY_HWND` 观察）。
+    /// 返回后托盘窗口异步创建（托盘图标就绪后 `STATE` 才有值）。
     pub fn spawn(tx: Sender<TrayCommand>) -> std::io::Result<()> {
         let _ = CMD_TX.set(tx);
 
@@ -381,108 +451,68 @@ mod imp {
     }
 
     fn run() {
-        let hinst = match GetModuleHandleW(None) {
-            Ok(h) => h,
-            Err(_) => return,
-        };
+        const CLASS_NAME: &str = "KeyFluxTrayWindow";
 
-        let cls = w!("KeyFluxTrayWindow");
-        let wc = WNDCLASSW {
-            lpfnWndProc: Some(wndproc),
-            hInstance: hinst.into(),
-            lpszClassName: cls,
-            ..Default::default()
-        };
-        if RegisterClassW(&wc) == 0 {
+        if winhost::register_class(CLASS_NAME, 0).is_err() {
             return;
         }
 
-        let hwnd = match CreateWindowExW(
-            WS_EX_TOOLWINDOW,
-            cls,
-            w!("KeyFlux"),
-            WS_OVERLAPPED,
-            0,
-            0,
-            0,
-            0,
-            None,
-            None,
-            Some(hinst.into()),
-            None,
-        ) {
-            Ok(h) => h,
-            Err(_) => return,
+        let title = tray_title();
+        let opts = WindowOpts {
+            class_name: CLASS_NAME,
+            title: &title,
+            visible: false,
+            style: WS_OVERLAPPED.0,
+            ex_style: WS_EX_TOOLWINDOW.0,
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 0,
         };
-        TRAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
+        let Ok(hwnd) = winhost::create_window(opts, tray_proc) else {
+            return;
+        };
 
         // 加图标
-        let mut n = nid(hwnd);
-        n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
-        n.uCallbackMessage = WM_TRAYICON;
-        set_tip(&mut n, "KeyFlux");
-        // 🔴 图标必须从**外部文件**加载，不能指望 exe 内嵌资源。
-        //
-        // 第一版写的是 `LoadIconW(hinst, PCWSTR(1))` —— 加载 exe 的资源 ID 1。
-        // 但 `kf-engine.exe` 没有 .rc、没有内嵌图标，那个调用返回空，
-        // 结果是**托盘里有个位置但图标是空白**（用户实测反馈）。
-        //
-        // AHK 版同样用外部文件（`KeyFlux.ahk:285`）：
-        //   TraySetIcon("./bin/icons/logo.ico", , true)
-        //
-        // `LoadImageW` + `LR_LOADFROMFILE` 才能读 .ico 文件；
-        // `LoadIconW` 只认 exe 内嵌资源。
-        if let Some(icon) = load_icon_cached("logo.ico") {
-            n.hIcon = icon;
-        } else {
-            eprintln!("  ⚠ 找不到托盘图标文件，图标将为空白");
-        }
-        let _ = Shell_NotifyIconW(NIM_ADD, &n);
-
-        // 消息泵
-        let mut msg = MSG::default();
-        loop {
-            let r = GetMessageW(&mut msg, None, 0, 0);
-            if r.0 <= 0 {
-                break;
-            }
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
-        }
-
-        // 退出前移除图标并释放缓存 HICON
-        let _ = Shell_NotifyIconW(NIM_DELETE, &n);
-        for slot in [&ICON_NORMAL, &ICON_PAUSED] {
-            let raw = slot.swap(0, Ordering::SeqCst);
-            if raw != 0 {
-                let _ = DestroyIcon(windows::Win32::UI::WindowsAndMessaging::HICON(
-                    raw as *mut core::ffi::c_void,
-                ));
+        if let Some(state) = init_state() {
+            let _ = w::Shell_NotifyIcon(co::NIM::ADD, &state.normal);
+            if let Ok(mut slot) = STATE.lock() {
+                *slot = Some(state);
             }
         }
-        kf_win::destroy_window(hwnd);
-        TRAY_HWND.store(0, Ordering::SeqCst);
+
+        // 消息泵（阻塞等待消息，直到 WM_QUIT）。
+        let _ = winhost::run_loop(|| false);
+
+        // 退出前移除图标
+        if let Ok(mut slot) = STATE.lock() {
+            if let Some(state) = slot.take() {
+                let _ = w::Shell_NotifyIcon(co::NIM::DELETE, &state.normal);
+            }
+        }
+        let _ = winhost::destroy_window(hwnd);
     }
 
     /// 更新提示文字（暂停时显示「已暂停」）。
     pub fn set_paused(paused: bool) {
         PAUSED.store(paused, Ordering::Relaxed);
-        let h = TRAY_HWND.load(Ordering::SeqCst);
-        if h == 0 {
+        let Ok(mut guard) = STATE.lock() else {
             return;
+        };
+        let Some(state) = guard.as_mut() else {
+            return;
+        };
+        let tip = if paused {
+            "KeyFlux（已暂停）"
+        } else {
+            "KeyFlux"
+        };
+        state.normal.set_szTip(tip);
+        if let Some(paused_slot) = state.paused.as_mut() {
+            paused_slot.set_szTip(tip);
         }
-        let hwnd = HWND(h as *mut _);
-        let mut n = nid(hwnd);
-        n.uFlags = NIF_TIP;
-        set_tip(
-            &mut n,
-            if paused {
-                "KeyFlux（已暂停）"
-            } else {
-                "KeyFlux"
-            },
-        );
-        let _ = Shell_NotifyIconW(NIM_MODIFY, &n);
+        state.normal.uFlags = co::NIF::TIP;
+        let _ = w::Shell_NotifyIcon(co::NIM::MODIFY, &state.normal);
     }
 }
 

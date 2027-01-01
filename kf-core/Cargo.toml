@@ -28,6 +28,9 @@ sha2 = "0.10"
 # Win32 只在 Windows 上编译；非 Windows 平台用 trait mock 测试纯逻辑。
 [target.'cfg(windows)'.dependencies]
 kf-win = { path = "../kf-win" }
+# 剪贴板全格式快照/恢复：BSL-1.0，安全 API 封装 EnumClipboardFormats / 原始
+# clipboard 数据读写（winsafe 无枚举与任意格式读写接口）。
+clipboard-win = "=5.5.1"
 windows = { version = "=0.62.2", features = [
     "Win32_Foundation",
     "Win32_System_Com",
@@ -57,5 +60,5 @@ windows = { version = "=0.62.2", features = [
 ] }
 
 [lints.rust]
-# 纯逻辑 + 安全封装调用：零 unsafe（Win32 原语在独立仓库 kf-win-ffi）。
+# 纯逻辑 + 安全封装调用：零 unsafe（平台调用经 kf-win / 安全 crate 完成）。
 unsafe_code = "forbid"

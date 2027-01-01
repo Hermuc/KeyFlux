@@ -11,18 +11,7 @@
 //! 命令框有自己的字体（`font/font.ttf`），预览窗用系统等宽即可，
 //! 两个窗口的字体策略**故意不同**：命令框要中英对齐，预览窗只要代码对齐。
 
-use kf_win::api::{
-    BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, DeleteDC, DeleteObject,
-    DrawTextW, GetDC, ReleaseDC, SelectObject, SetBkMode, SetTextColor, StretchDIBits, TextOutW,
-};
-use windows::core::PCWSTR;
-use windows::Win32::Foundation::HWND;
-use windows::Win32::Foundation::{COLORREF, RECT};
-use windows::Win32::Graphics::Gdi::{
-    BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_QUALITY,
-    DIB_RGB_COLORS, DRAW_TEXT_FORMAT, DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER, FF_MODERN,
-    FIXED_PITCH, FW_BOLD, FW_NORMAL, HDC, HFONT, SRCCOPY, TRANSPARENT,
-};
+use winsafe::{self as w, co};
 
 use super::layout::Placement;
 use super::model::PreviewContent;
@@ -44,123 +33,74 @@ pub struct DrawCtx<'a> {
     pub hover_path: Option<&'a str>,
 }
 
-fn wide(s: &str) -> Vec<u16> {
-    s.encode_utf16().chain(std::iter::once(0)).collect()
-}
+/// 画一帧到窗口 DC（`hdc` 来自 `BeginPaint` 守卫）。
+pub fn paint(hdc: &w::HDC, place: Placement, ctx: &DrawCtx) {
+    let Ok(mem) = hdc.CreateCompatibleDC() else {
+        return;
+    };
+    let Ok(bmp) = hdc.CreateCompatibleBitmap(place.w, place.h) else {
+        return;
+    };
+    let Ok(_old) = mem.SelectObject(&*bmp) else {
+        return;
+    };
 
-/// 画一帧到窗口。
-pub fn paint(hwnd: HWND, place: Placement, ctx: &DrawCtx) {
-    {
-        let hdc_win = GetDC(Some(hwnd));
-        if hdc_win.is_invalid() {
-            return;
+    // 背景
+    crate::gdi::fill_rect(&mem, 0, 0, place.w, place.h, ctx.theme.bg);
+
+    // 标题栏
+    paint_header(&mem, place.w, ctx);
+
+    // 分隔线
+    crate::gdi::fill_rect(
+        &mem,
+        0,
+        METRICS.header_h,
+        place.w,
+        METRICS.header_h + 1,
+        ctx.theme.border,
+    );
+
+    // 悬停时插入路径栏，正文整体下移
+    let body_top = match ctx.hover_path {
+        Some(path) => {
+            paint_path_bar(&mem, place.w, path, ctx);
+            METRICS.header_h + 1 + METRICS.path_bar_h
         }
-        let mem = CreateCompatibleDC(Some(hdc_win));
-        let bmp = CreateCompatibleBitmap(hdc_win, place.w, place.h);
-        let old = SelectObject(mem, bmp.into());
-
-        // 背景
-        crate::gdi::fill_rect(mem, 0, 0, place.w, place.h, ctx.theme.bg);
-
-        // 标题栏
-        paint_header(mem, place.w, ctx);
-
-        // 分隔线
-        crate::gdi::fill_rect(
-            mem,
-            0,
-            METRICS.header_h,
-            place.w,
-            METRICS.header_h + 1,
-            ctx.theme.border,
-        );
-
-        // 悬停时插入路径栏，正文整体下移
-        let body_top = match ctx.hover_path {
-            Some(path) => {
-                paint_path_bar(mem, place.w, path, ctx);
-                METRICS.header_h + 1 + METRICS.path_bar_h
-            }
-            None => METRICS.header_h + 1,
-        };
-        match ctx.content {
-            PreviewContent::Text {
-                lines, truncated, ..
-            } => {
-                paint_text(mem, place, body_top, lines, *truncated, ctx);
-            }
-            PreviewContent::Image {
-                width,
-                height,
-                bgra,
-            } => {
-                paint_image(mem, place, body_top, *width, *height, bgra, ctx);
-            }
-            PreviewContent::Folder { entries } => {
-                paint_folder(mem, place, body_top, entries, ctx);
-            }
-            PreviewContent::External { .. } => {
-                paint_placeholder(mem, place, body_top, "正在加载预览…", ctx);
-            }
-            PreviewContent::Message { text } => {
-                paint_message(mem, place, body_top, text, ctx);
-            }
+        None => METRICS.header_h + 1,
+    };
+    match ctx.content {
+        PreviewContent::Text {
+            lines, truncated, ..
+        } => {
+            paint_text(&mem, place, body_top, lines, *truncated, ctx);
         }
-
-        // 一次性贴到窗口
-        let _ = BitBlt(hdc_win, 0, 0, place.w, place.h, Some(mem), 0, 0, SRCCOPY);
-
-        let _ = SelectObject(mem, old);
-        let _ = DeleteObject(bmp.into());
-        let _ = DeleteDC(mem);
-        let _ = ReleaseDC(Some(hwnd), hdc_win);
+        PreviewContent::Image {
+            width,
+            height,
+            bgra,
+        } => {
+            paint_image(&mem, place, body_top, *width, *height, bgra, ctx);
+        }
+        PreviewContent::Folder { entries } => {
+            paint_folder(&mem, place, body_top, entries, ctx);
+        }
+        PreviewContent::Message { text } => {
+            paint_message(&mem, place, body_top, text, ctx);
+        }
     }
-}
 
-/// 只画标题栏与分隔线（正文由 COM 预览处理器绘制）。
-///
-/// # 为什么需要它
-///
-/// `IPreviewHandler` 直接把内容画到窗口 DC 上。如果我们也画正文，
-/// 会和它抢像素 —— 表现为闪烁或内容被覆盖。
-pub fn paint_header_only(hwnd: HWND, place: Placement, ctx: &DrawCtx) {
-    {
-        let hdc_win = GetDC(Some(hwnd));
-        if hdc_win.is_invalid() {
-            return;
-        }
-        let mem = CreateCompatibleDC(Some(hdc_win));
-        let bmp = CreateCompatibleBitmap(hdc_win, place.w, place.h);
-        let old = SelectObject(mem, bmp.into());
-
-        crate::gdi::fill_rect(mem, 0, 0, place.w, METRICS.header_h + 1, ctx.theme.bg);
-        paint_header(mem, place.w, ctx);
-        crate::gdi::fill_rect(
-            mem,
-            0,
-            METRICS.header_h,
-            place.w,
-            METRICS.header_h + 1,
-            ctx.theme.border,
-        );
-
-        let _ = BitBlt(
-            hdc_win,
-            0,
-            0,
-            place.w,
-            METRICS.header_h + 1,
-            Some(mem),
-            0,
-            0,
-            SRCCOPY,
-        );
-
-        let _ = SelectObject(mem, old);
-        let _ = DeleteObject(bmp.into());
-        let _ = DeleteDC(mem);
-        let _ = ReleaseDC(Some(hwnd), hdc_win);
-    }
+    // 一次性贴到窗口
+    let _ = hdc.BitBlt(
+        w::POINT { x: 0, y: 0 },
+        w::SIZE {
+            cx: place.w,
+            cy: place.h,
+        },
+        &mem,
+        w::POINT { x: 0, y: 0 },
+        co::ROP::SRCCOPY,
+    );
 }
 
 /// 画悬停路径栏（标题栏下方一条，占满宽度）。
@@ -175,174 +115,207 @@ pub fn paint_header_only(hwnd: HWND, place: Placement, ctx: &DrawCtx) {
 /// 换行会让路径栏高度不定，正文跟着跳 —— 悬停时内容跳动很难受。
 /// 超长用 `DT_PATH_ELLIPSIS`（保留盘符和文件名，省略中间目录），
 /// 这正是资源管理器地址栏的做法。
-fn paint_path_bar(hdc: HDC, w: i32, path: &str, ctx: &DrawCtx) {
-    {
-        let t = ctx.theme;
-        let top = METRICS.header_h + 1;
-        let bottom = top + METRICS.path_bar_h;
+fn paint_path_bar(hdc: &w::HDC, w: i32, path: &str, ctx: &DrawCtx) {
+    let t = ctx.theme;
+    let top = METRICS.header_h + 1;
+    let bottom = top + METRICS.path_bar_h;
 
-        // 背景比标题栏深一档，视觉上区分「临时出现的辅助信息」
-        crate::gdi::fill_rect(hdc, 0, top, w, bottom, t.code_bg);
+    // 背景比标题栏深一档，视觉上区分「临时出现的辅助信息」
+    crate::gdi::fill_rect(hdc, 0, top, w, bottom, t.code_bg);
 
-        // 与正文之间的细分隔线
-        crate::gdi::fill_rect(hdc, 0, bottom, w, bottom + 1, t.border);
+    // 与正文之间的细分隔线
+    crate::gdi::fill_rect(hdc, 0, bottom, w, bottom + 1, t.border);
 
-        let font = make_font(12, FW_NORMAL);
-        let old = SelectObject(hdc, font.into());
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, COLORREF(t.muted));
+    let Some(font) = make_font(12, 400) else {
+        return;
+    };
+    let _old = hdc.SelectObject(&*font);
+    let _ = hdc.SetBkMode(co::BKMODE::TRANSPARENT);
+    let _ = hdc.SetTextColor(kf_win::paint::colorref(t.muted));
 
-        let p = wide(path);
-        let mut rc = RECT {
-            left: METRICS.pad,
-            top,
-            right: w - METRICS.pad,
-            bottom,
-        };
-        // DT_PATH_ELLIPSIS = 0x4000：保留开头与结尾，省略中间
-        let _ = DrawTextW(
-            hdc,
-            &mut p.clone(),
-            &mut rc,
-            DT_SINGLELINE | DT_VCENTER | DRAW_TEXT_FORMAT(0x4000),
-        );
-
-        let _ = SelectObject(hdc, old);
-        let _ = DeleteObject(font.into());
-    }
+    let mut rc = w::RECT {
+        left: METRICS.pad,
+        top,
+        right: w - METRICS.pad,
+        bottom,
+    };
+    let _ = hdc.DrawText(
+        path,
+        &mut rc,
+        co::DT::SINGLELINE | co::DT::VCENTER | co::DT::PATH_ELLIPSIS,
+    );
 }
 
-fn paint_header(hdc: HDC, w: i32, ctx: &DrawCtx) {
-    {
-        let t = ctx.theme;
-        crate::gdi::fill_rect(hdc, 0, 0, w, METRICS.header_h, t.card);
+fn paint_header(hdc: &w::HDC, w: i32, ctx: &DrawCtx) {
+    let t = ctx.theme;
+    crate::gdi::fill_rect(hdc, 0, 0, w, METRICS.header_h, t.card);
 
-        let font = make_font(14, FW_BOLD);
-        let old = SelectObject(hdc, font.into());
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, COLORREF(t.text));
+    let Some(font) = make_font(14, 700) else {
+        return;
+    };
+    let _old = hdc.SelectObject(&*font);
+    let _ = hdc.SetBkMode(co::BKMODE::TRANSPARENT);
+    let _ = hdc.SetTextColor(kf_win::paint::colorref(t.text));
 
-        // 文件名（左侧，超长省略）
-        let name = wide(ctx.title);
-        let mut rc = RECT {
-            left: METRICS.pad,
-            top: 0,
-            right: w - METRICS.pad - 120,
-            bottom: METRICS.header_h,
-        };
-        DrawTextW(
-            hdc,
-            &mut name.clone(),
-            &mut rc,
-            DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS,
-        );
+    // 文件名（左侧，超长省略）
+    let mut rc = w::RECT {
+        left: METRICS.pad,
+        top: 0,
+        right: w - METRICS.pad - 120,
+        bottom: METRICS.header_h,
+    };
+    let _ = hdc.DrawText(
+        ctx.title,
+        &mut rc,
+        co::DT::SINGLELINE | co::DT::VCENTER | co::DT::END_ELLIPSIS,
+    );
 
-        // 副标题（右侧，灰）
-        if !ctx.detail.is_empty() {
-            let f2 = make_font(12, FW_NORMAL);
-            let old2 = SelectObject(hdc, f2.into());
-            SetTextColor(hdc, COLORREF(t.muted));
-            let det = wide(ctx.detail);
-            let mut rc2 = RECT {
+    // 副标题（右侧，灰）
+    if !ctx.detail.is_empty() {
+        if let Some(f2) = make_font(12, 400) {
+            let _old2 = hdc.SelectObject(&*f2);
+            let _ = hdc.SetTextColor(kf_win::paint::colorref(t.muted));
+            let mut rc2 = w::RECT {
                 left: w - METRICS.pad - 160,
                 top: 0,
                 right: w - METRICS.pad,
                 bottom: METRICS.header_h,
             };
-            DrawTextW(
-                hdc,
-                &mut det.clone(),
+            let _ = hdc.DrawText(
+                ctx.detail,
                 &mut rc2,
-                DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DRAW_TEXT_FORMAT(0x0002), // DT_RIGHT
+                co::DT::SINGLELINE | co::DT::VCENTER | co::DT::END_ELLIPSIS | co::DT::RIGHT,
             );
-            let _ = SelectObject(hdc, old2);
-            let _ = DeleteObject(f2.into());
         }
-
-        let _ = SelectObject(hdc, old);
-        let _ = DeleteObject(font.into());
     }
 }
 
 fn paint_text(
-    hdc: HDC,
+    hdc: &w::HDC,
     place: Placement,
     body_top: i32,
     lines: &[String],
     truncated: bool,
     ctx: &DrawCtx,
 ) {
-    {
-        let t = ctx.theme;
-        let font = make_font(13, FW_NORMAL);
-        let old = SelectObject(hdc, font.into());
-        SetBkMode(hdc, TRANSPARENT);
+    let t = ctx.theme;
+    let Some(font) = make_font(13, 400) else {
+        return;
+    };
+    let _old = hdc.SelectObject(&*font);
+    let _ = hdc.SetBkMode(co::BKMODE::TRANSPARENT);
 
-        let start_y = body_top + METRICS.pad;
-        let avail_h = place.h - start_y - METRICS.pad;
-        let max_lines = if METRICS.line_h > 0 {
-            (avail_h / METRICS.line_h).max(0) as usize
-        } else {
-            0
+    let start_y = body_top + METRICS.pad;
+    let avail_h = place.h - start_y - METRICS.pad;
+    let max_lines = if METRICS.line_h > 0 {
+        (avail_h / METRICS.line_h).max(0) as usize
+    } else {
+        0
+    };
+
+    let first = ctx.scroll_first.min(lines.len());
+    let end = (first + max_lines).min(lines.len());
+
+    for (i, line) in lines[first..end].iter().enumerate() {
+        let y = start_y + (i as i32) * METRICS.line_h;
+        let idx = first + i + 1;
+
+        // 行号
+        let _ = hdc.SetTextColor(kf_win::paint::colorref(t.line_no));
+        let mut rc_no = w::RECT {
+            left: METRICS.pad,
+            top: y,
+            right: METRICS.pad + METRICS.gutter_w - 6,
+            bottom: y + METRICS.line_h,
         };
+        let _ = hdc.DrawText(
+            &idx.to_string(),
+            &mut rc_no,
+            co::DT::SINGLELINE | co::DT::RIGHT,
+        );
 
-        let first = ctx.scroll_first.min(lines.len());
-        let end = (first + max_lines).min(lines.len());
+        // 正文
+        let _ = hdc.SetTextColor(kf_win::paint::colorref(t.text));
+        let _ = hdc.TextOut(METRICS.pad + METRICS.gutter_w, y, line);
+    }
 
-        for (i, line) in lines[first..end].iter().enumerate() {
-            let y = start_y + (i as i32) * METRICS.line_h;
-            let idx = first + i + 1;
-
-            // 行号
-            SetTextColor(hdc, COLORREF(t.line_no));
-            let no = wide(&idx.to_string());
-            let mut rc_no = RECT {
-                left: METRICS.pad,
-                top: y,
-                right: METRICS.pad + METRICS.gutter_w - 6,
-                bottom: y + METRICS.line_h,
-            };
-            DrawTextW(
-                hdc,
-                &mut no.clone(),
-                &mut rc_no,
-                DT_SINGLELINE | DRAW_TEXT_FORMAT(0x0002),
-            );
-
-            // 正文
-            SetTextColor(hdc, COLORREF(t.text));
-            let text = wide(line);
-            let _ = TextOutW(
-                hdc,
-                METRICS.pad + METRICS.gutter_w,
-                y,
-                &text[..text.len().saturating_sub(1)],
-            );
-        }
-
-        // 截断提示
-        if truncated {
-            let f2 = make_font(12, FW_NORMAL);
-            let old2 = SelectObject(hdc, f2.into());
-            SetTextColor(hdc, COLORREF(t.muted));
-            let tip = wide("（内容已截断，仅显示前部分）");
-            let _ = TextOutW(
-                hdc,
+    // 截断提示
+    if truncated {
+        if let Some(f2) = make_font(12, 400) {
+            let _old2 = hdc.SelectObject(&*f2);
+            let _ = hdc.SetTextColor(kf_win::paint::colorref(t.muted));
+            let _ = hdc.TextOut(
                 METRICS.pad + METRICS.gutter_w,
                 place.h - METRICS.pad - 14,
-                &tip[..tip.len().saturating_sub(1)],
+                "（内容已截断，仅显示前部分）",
             );
-            let _ = SelectObject(hdc, old2);
-            let _ = DeleteObject(f2.into());
         }
-
-        let _ = SelectObject(hdc, old);
-        let _ = DeleteObject(font.into());
     }
 }
 
+/// 把 32bpp 自上而下 BGRA 像素缩放到目标 DC。
+///
+/// winsafe 0.0.29 没有 `StretchDIBits` 的安全封装：这里先 `SetDIBits` 填到
+/// 兼容位图，再经临时内存 DC 用 `StretchBlt` 贴过去（等价语义）。
+#[expect(
+    clippy::too_many_arguments,
+    reason = "离屏 DIB 贴图需要目标矩形、源尺寸与像素缓冲"
+)]
+fn blit_dib(hdc: &w::HDC, dx: i32, dy: i32, dw: i32, dh: i32, w: u32, h: u32, bgra: &[u8]) {
+    if w == 0 || h == 0 || bgra.is_empty() {
+        return;
+    }
+    let Some(expected) = (w as usize)
+        .checked_mul(h as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return;
+    };
+    if bgra.len() < expected {
+        return;
+    }
+
+    // `BITMAPINFOHEADER.biSize` 在 winsafe 是私有字段，不能用结构体更新语法；
+    // 从 `Default`（宏已填好 `biSize`）开始，只改公开字段。
+    let mut bmi = w::BITMAPINFO::default();
+    bmi.bmiHeader.biWidth = w as i32;
+    // 负高度 = 自上而下（WIC/image 输出的就是这个顺序）
+    bmi.bmiHeader.biHeight = -(h as i32);
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = co::BI::RGB;
+
+    let Ok(src_dc) = hdc.CreateCompatibleDC() else {
+        return;
+    };
+    let Ok(bmp) = hdc.CreateCompatibleBitmap(w as i32, h as i32) else {
+        return;
+    };
+    if src_dc
+        .SetDIBits(&bmp, 0, h, bgra, &bmi, co::DIB::RGB_COLORS)
+        .is_err()
+    {
+        return;
+    }
+    let Ok(_old) = src_dc.SelectObject(&*bmp) else {
+        return;
+    };
+
+    let _ = hdc.StretchBlt(
+        w::POINT { x: dx, y: dy },
+        w::SIZE { cx: dw, cy: dh },
+        &src_dc,
+        w::POINT { x: 0, y: 0 },
+        w::SIZE {
+            cx: w as i32,
+            cy: h as i32,
+        },
+        co::ROP::SRCCOPY,
+    );
+}
+
 fn paint_image(
-    hdc: HDC,
+    hdc: &w::HDC,
     place: Placement,
     body_top: i32,
     w: u32,
@@ -350,194 +323,121 @@ fn paint_image(
     bgra: &[u8],
     ctx: &DrawCtx,
 ) {
-    {
-        if w == 0 || h == 0 || bgra.is_empty() {
-            return;
-        }
-        let area_l = METRICS.pad;
-        let area_t = body_top + METRICS.pad;
-        let area_r = place.w - METRICS.pad;
-        let area_b = place.h - METRICS.pad;
-        let area_w = (area_r - area_l).max(1);
-        let area_h = (area_b - area_t).max(1);
+    if w == 0 || h == 0 || bgra.is_empty() {
+        return;
+    }
+    let area_l = METRICS.pad;
+    let area_t = body_top + METRICS.pad;
+    let area_r = place.w - METRICS.pad;
+    let area_b = place.h - METRICS.pad;
+    let area_w = (area_r - area_l).max(1);
+    let area_h = (area_b - area_t).max(1);
 
-        // 保持比例缩放
-        let scale = f64::min(area_w as f64 / w as f64, area_h as f64 / h as f64).min(1.0);
-        let dw = ((w as f64) * scale).round().max(1.0) as i32;
-        let dh = ((h as f64) * scale).round().max(1.0) as i32;
-        let dx = area_l + (area_w - dw) / 2;
-        let dy = area_t + (area_h - dh) / 2;
+    // 保持比例缩放
+    let scale = f64::min(area_w as f64 / w as f64, area_h as f64 / h as f64).min(1.0);
+    let dw = ((w as f64) * scale).round().max(1.0) as i32;
+    let dh = ((h as f64) * scale).round().max(1.0) as i32;
+    let dx = area_l + (area_w - dw) / 2;
+    let dy = area_t + (area_h - dh) / 2;
 
-        let bi = BITMAPINFO {
-            bmiHeader: BITMAPINFOHEADER {
-                biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                biWidth: w as i32,
-                // 负高度 = 自上而下（WIC 输出的就是这个顺序）
-                biHeight: -(h as i32),
-                biPlanes: 1,
-                biBitCount: 32,
-                biCompression: BI_RGB.0,
-                ..Default::default()
-            },
-            ..Default::default()
-        };
+    blit_dib(hdc, dx, dy, dw, dh, w, h, bgra);
 
-        let _ = StretchDIBits(
-            hdc,
-            dx,
-            dy,
-            dw,
-            dh,
-            0,
-            0,
-            w as i32,
-            h as i32,
-            Some(bgra.as_ptr() as *const _),
-            &bi,
-            DIB_RGB_COLORS,
-            SRCCOPY,
-        );
-
-        // 底部标注原始尺寸
-        let t = ctx.theme;
-        let f2 = make_font(12, FW_NORMAL);
-        let old2 = SelectObject(hdc, f2.into());
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, COLORREF(t.muted));
-        let info = wide(&format!("{w} × {h}"));
-        let _ = TextOutW(
-            hdc,
-            area_l,
-            place.h - METRICS.pad - 14,
-            &info[..info.len() - 1],
-        );
-        let _ = SelectObject(hdc, old2);
-        let _ = DeleteObject(f2.into());
+    // 底部标注原始尺寸
+    let t = ctx.theme;
+    if let Some(f2) = make_font(12, 400) {
+        let _old2 = hdc.SelectObject(&*f2);
+        let _ = hdc.SetBkMode(co::BKMODE::TRANSPARENT);
+        let _ = hdc.SetTextColor(kf_win::paint::colorref(t.muted));
+        let _ = hdc.TextOut(area_l, place.h - METRICS.pad - 14, &format!("{w} × {h}"));
     }
 }
 
 fn paint_folder(
-    hdc: HDC,
+    hdc: &w::HDC,
     place: Placement,
     body_top: i32,
     entries: &[super::model::FolderEntry],
     ctx: &DrawCtx,
 ) {
-    {
-        let t = ctx.theme;
-        let font = make_font(13, FW_NORMAL);
-        let old = SelectObject(hdc, font.into());
-        SetBkMode(hdc, TRANSPARENT);
+    let t = ctx.theme;
+    let Some(font) = make_font(13, 400) else {
+        return;
+    };
+    let _old = hdc.SelectObject(&*font);
+    let _ = hdc.SetBkMode(co::BKMODE::TRANSPARENT);
 
-        let start_y = body_top + METRICS.pad;
-        let avail_h = place.h - start_y - METRICS.pad;
-        let max_lines = (avail_h / METRICS.line_h).max(0) as usize;
-        let first = ctx.scroll_first.min(entries.len());
-        let end = (first + max_lines).min(entries.len());
+    let start_y = body_top + METRICS.pad;
+    let avail_h = place.h - start_y - METRICS.pad;
+    let max_lines = (avail_h / METRICS.line_h).max(0) as usize;
+    let first = ctx.scroll_first.min(entries.len());
+    let end = (first + max_lines).min(entries.len());
 
-        for (i, e) in entries[first..end].iter().enumerate() {
-            let y = start_y + (i as i32) * METRICS.line_h;
-            SetTextColor(hdc, COLORREF(t.text));
-            let label = if e.is_dir {
-                format!("[DIR]  {}", e.name)
-            } else {
-                format!("       {}", e.name)
+    for (i, e) in entries[first..end].iter().enumerate() {
+        let y = start_y + (i as i32) * METRICS.line_h;
+        let _ = hdc.SetTextColor(kf_win::paint::colorref(t.text));
+        let label = if e.is_dir {
+            format!("[DIR]  {}", e.name)
+        } else {
+            format!("       {}", e.name)
+        };
+        let _ = hdc.TextOut(METRICS.pad, y, &label);
+
+        if !e.is_dir {
+            let _ = hdc.SetTextColor(kf_win::paint::colorref(t.muted));
+            let mut rc = w::RECT {
+                left: place.w - METRICS.pad - 100,
+                top: y,
+                right: place.w - METRICS.pad,
+                bottom: y + METRICS.line_h,
             };
-            let wlabel = wide(&label);
-            let _ = TextOutW(hdc, METRICS.pad, y, &wlabel[..wlabel.len() - 1]);
-
-            if !e.is_dir {
-                SetTextColor(hdc, COLORREF(t.muted));
-                let sz = wide(&kf_core::preview::human_size(e.size));
-                let mut rc = RECT {
-                    left: place.w - METRICS.pad - 100,
-                    top: y,
-                    right: place.w - METRICS.pad,
-                    bottom: y + METRICS.line_h,
-                };
-                DrawTextW(
-                    hdc,
-                    &mut sz.clone(),
-                    &mut rc,
-                    DT_SINGLELINE | DRAW_TEXT_FORMAT(0x0002),
-                );
-            }
+            let _ = hdc.DrawText(
+                &kf_core::preview::human_size(e.size),
+                &mut rc,
+                co::DT::SINGLELINE | co::DT::RIGHT,
+            );
         }
+    }
 
-        if entries.is_empty() {
-            SetTextColor(hdc, COLORREF(t.muted));
-            let s = wide("（空文件夹）");
-            let _ = TextOutW(hdc, METRICS.pad, start_y, &s[..s.len() - 1]);
-        }
-
-        let _ = SelectObject(hdc, old);
-        let _ = DeleteObject(font.into());
+    if entries.is_empty() {
+        let _ = hdc.SetTextColor(kf_win::paint::colorref(t.muted));
+        let _ = hdc.TextOut(METRICS.pad, start_y, "（空文件夹）");
     }
 }
 
-fn paint_placeholder(hdc: HDC, place: Placement, body_top: i32, text: &str, ctx: &DrawCtx) {
-    {
-        let t = ctx.theme;
-        let font = make_font(13, FW_NORMAL);
-        let old = SelectObject(hdc, font.into());
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, COLORREF(t.muted));
-        let s = wide(text);
-        let mut rc = RECT {
-            left: METRICS.pad,
-            top: body_top,
-            right: place.w - METRICS.pad,
-            bottom: place.h - METRICS.pad,
-        };
-        DrawTextW(
-            hdc,
-            &mut s.clone(),
-            &mut rc,
-            DT_SINGLELINE | DT_VCENTER | DRAW_TEXT_FORMAT(0x0001),
-        );
-        let _ = SelectObject(hdc, old);
-        let _ = DeleteObject(font.into());
-    }
+fn paint_message(hdc: &w::HDC, place: Placement, body_top: i32, text: &str, ctx: &DrawCtx) {
+    let t = ctx.theme;
+    let Some(font) = make_font(13, 400) else {
+        return;
+    };
+    let _old = hdc.SelectObject(&*font);
+    let _ = hdc.SetBkMode(co::BKMODE::TRANSPARENT);
+    let _ = hdc.SetTextColor(kf_win::paint::colorref(t.muted));
+    let mut rc = w::RECT {
+        left: METRICS.pad,
+        top: body_top + METRICS.pad,
+        right: place.w - METRICS.pad,
+        bottom: place.h - METRICS.pad,
+    };
+    let _ = hdc.DrawText(text, &mut rc, co::DT::WORDBREAK);
 }
 
-fn paint_message(hdc: HDC, place: Placement, body_top: i32, text: &str, ctx: &DrawCtx) {
-    {
-        let t = ctx.theme;
-        let font = make_font(13, FW_NORMAL);
-        let old = SelectObject(hdc, font.into());
-        SetBkMode(hdc, TRANSPARENT);
-        SetTextColor(hdc, COLORREF(t.muted));
-        let s = wide(text);
-        let mut rc = RECT {
-            left: METRICS.pad,
-            top: body_top + METRICS.pad,
-            right: place.w - METRICS.pad,
-            bottom: place.h - METRICS.pad,
-        };
-        DrawTextW(hdc, &mut s.clone(), &mut rc, DRAW_TEXT_FORMAT(0x0010)); // DT_WORDBREAK
-        let _ = SelectObject(hdc, old);
-        let _ = DeleteObject(font.into());
-    }
-}
-
-fn make_font(size: i32, weight: windows::Win32::Graphics::Gdi::FONT_WEIGHT) -> HFONT {
-    let face = wide("Consolas");
-    {
-        CreateFontW(
-            -size,
-            0,
-            0,
-            0,
-            weight.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET,
-            windows::Win32::Graphics::Gdi::OUT_DEFAULT_PRECIS,
-            CLIP_DEFAULT_PRECIS,
-            DEFAULT_QUALITY,
-            (FIXED_PITCH.0 | FF_MODERN.0) as u32,
-            PCWSTR(face.as_ptr()),
-        )
-    }
+fn make_font(size: i32, weight: i32) -> Option<w::guard::DeleteObjectGuard<w::HFONT>> {
+    let mut pitch = co::PITCH::FIXED;
+    pitch.add_family(co::FF::MODERN);
+    w::HFONT::CreateFont(
+        w::SIZE { cx: 0, cy: -size },
+        0,
+        0,
+        kf_win::paint::fw(weight),
+        false,
+        false,
+        false,
+        co::CHARSET::DEFAULT,
+        co::OUT_PRECIS::DEFAULT,
+        co::CLIP::DEFAULT_PRECIS,
+        co::QUALITY::DEFAULT,
+        pitch,
+        "Consolas",
+    )
+    .ok()
 }

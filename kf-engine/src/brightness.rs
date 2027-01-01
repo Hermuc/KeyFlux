@@ -79,173 +79,17 @@ pub fn detect() -> Result<(Backend, Vec<MonitorBrightness>), String> {
     Err("两条亮度路径都不可用（DDC/CI 与 WMI 均失败）".into())
 }
 
-/// DDC/CI 探测。
+/// DDC/CI 探测（已移除）。
 ///
-/// # 实现方式：动态加载 dxva2.dll
-///
-/// `windows` crate **不含** dxva2 绑定。静态 `#[link(name = "dxva2")]`
-/// 会让 exe 在缺少该 DLL 的机器上**启动失败**，代价太大。
-///
-/// 所以用 `LoadLibraryW` + `GetProcAddress` 动态取函数指针：
-/// 拿不到就返回 `Err`，`detect()` 自动回落到 WMI。
-///
-/// 实测（2026-12-02）本机 dxva2.dll 存在且 6 个符号全部可取到。
+/// 原实现通过 `kf_win::dxva2` 动态加载 dxva2.dll；winsafe 无 DDC/CI 安全封装，
+/// 按 0 unsafe 迁移方案移除，`detect()` 直接走 WMI 路径。
 fn ddc_probe() -> Result<Vec<MonitorBrightness>, String> {
-    imp::probe()
+    Err("DDC/CI 已移除（仅保留 WMI 亮度路径）".into())
 }
 
-/// 通过 DDC/CI 设置第 `index` 块屏的亮度（百分比）。
-///
-/// 本机是笔记本内置屏，不支持 DDC/CI —— 这条路径**未在本机验证**。
-pub fn ddc_set(index: usize, percent: i32) -> Result<(), String> {
-    imp::set(index, percent)
-}
-
-/// DDC/CI 的 Win32 实现。
-///
-/// # 为什么手写而不是用 windows crate
-///
-/// `windows` 0.62.2 没有 dxva2 模块。ABI 风险集中在
-/// `PHYSICAL_MONITOR` 的布局（264 字节 = 8 字节句柄 + 128 个 WCHAR），
-/// 用 `#[repr(C)]` + 编译期断言把大小钉死。
-#[cfg(windows)]
-mod imp {
-    use super::MonitorBrightness;
-    use kf_win::dxva2::{Dxva2, PhysicalMonitor};
-    use windows::core::BOOL;
-    use windows::Win32::Foundation::{LPARAM, RECT};
-    use windows::Win32::Graphics::Gdi::{HDC, HMONITOR};
-
-    /// 枚举回调：把每个 HMONITOR 收进 Vec。
-    extern "system" fn collect(mon: HMONITOR, _hdc: HDC, _rect: *mut RECT, data: LPARAM) -> BOOL {
-        kf_win::api::with_lparam_mut::<Vec<HMONITOR>, _>(data, |out| {
-            out.push(mon);
-            BOOL(1)
-        })
-        .unwrap_or(BOOL(0))
-    }
-
-    /// 设置第 `index` 块 DDC/CI 屏的亮度（百分比）。
-    ///
-    /// `percent` 会按该屏的 `max` 归一化：DDC/CI 的 max 不一定是 100。
-    /// 本机实测不支持 DDC/CI，这条路径**无法在本机验证**（见模块文档）。
-    pub(super) fn set(index: usize, percent: i32) -> Result<(), String> {
-        let api = Dxva2::load()?;
-        let mut monitors: Vec<HMONITOR> = Vec::new();
-        let ok = kf_win::api::EnumDisplayMonitors(
-            None,
-            None,
-            Some(collect),
-            LPARAM(&mut monitors as *mut _ as isize),
-        );
-        if !ok.as_bool() {
-            return Err("EnumDisplayMonitors 失败".into());
-        }
-
-        // 收集所有「支持 DDC/CI 的物理显示器」，顺序与 probe() 一致。
-        // 保留每块屏的 PhysicalMonitor 缓冲区，结束后统一 DestroyPhysicalMonitors。
-        let mut buffers: Vec<(u32, Vec<PhysicalMonitor>)> = Vec::new();
-        let mut targets: Vec<(usize, usize, u32)> = Vec::new();
-        for mon in monitors.iter() {
-            let mut count: u32 = 0;
-            if !(api.get_count)(*mon, &mut count).as_bool() || count == 0 {
-                continue;
-            }
-            let mut buf = vec![PhysicalMonitor::null(); count as usize];
-            if !(api.get_monitors)(*mon, count, buf.as_mut_ptr()).as_bool() {
-                continue;
-            }
-            let bi = buffers.len();
-            for (pi, pm) in buf.iter().enumerate() {
-                let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
-                if (api.get_brightness)(pm.handle(), &mut min, &mut cur, &mut max).as_bool() {
-                    targets.push((bi, pi, max));
-                }
-            }
-            buffers.push((count, buf));
-        }
-
-        let result = match targets.get(index).copied() {
-            Some((bi, pi, max)) => {
-                let handle = buffers[bi].1[pi].handle();
-                if max == 0 {
-                    Err("该屏 max 亮度为 0，无法归一化".to_string())
-                } else {
-                    let want = ((percent.clamp(0, 100) as u32) * max + 50) / 100;
-                    if (api.set_brightness)(handle, want).as_bool() {
-                        Ok(())
-                    } else {
-                        Err(format!("SetMonitorBrightness({want}) 失败"))
-                    }
-                }
-            }
-            None => Err(format!(
-                "没有第 {index} 块 DDC/CI 显示器（共 {} 块）",
-                targets.len()
-            )),
-        };
-        for (count, buf) in &mut buffers {
-            let _ = (api.destroy)(*count, buf.as_mut_ptr());
-        }
-        result
-    }
-
-    pub(super) fn probe() -> Result<Vec<MonitorBrightness>, String> {
-        let api = Dxva2::load()?;
-        let mut monitors: Vec<HMONITOR> = Vec::new();
-        let ok = kf_win::api::EnumDisplayMonitors(
-            None,
-            None,
-            Some(collect),
-            LPARAM(&mut monitors as *mut _ as isize),
-        );
-        if !ok.as_bool() || monitors.is_empty() {
-            return Err("EnumDisplayMonitors 没拿到任何显示器".into());
-        }
-
-        let mut out = Vec::new();
-        for (idx, mon) in monitors.iter().enumerate() {
-            let mut count: u32 = 0;
-            if !(api.get_count)(*mon, &mut count).as_bool() || count == 0 {
-                continue;
-            }
-            let mut buf = vec![PhysicalMonitor::null(); count as usize];
-            if !(api.get_monitors)(*mon, count, buf.as_mut_ptr()).as_bool() {
-                continue;
-            }
-            for pm in &buf {
-                let (mut min, mut cur, mut max) = (0u32, 0u32, 0u32);
-                if !(api.get_brightness)(pm.handle(), &mut min, &mut cur, &mut max).as_bool() {
-                    continue; // 这块屏不支持 DDC/CI
-                }
-                out.push(MonitorBrightness {
-                    // 「显示器序号 + 物理句柄」跨调用稳定
-                    id: format!("ddc:{idx}:{}", pm.handle() as usize),
-                    current: cur as i32,
-                    max: max as i32,
-                });
-            }
-            // 🔴 必须销毁：GetPhysicalMonitorsFromHMONITOR 会复制句柄
-            let _ = (api.destroy)(count, buf.as_mut_ptr());
-        }
-
-        if out.is_empty() {
-            return Err("没有支持 DDC/CI 的显示器".into());
-        }
-        Ok(out)
-    }
-}
-
-/// 非 Windows 平台：DDC/CI 不可用。
-#[cfg(not(windows))]
-mod imp {
-    use super::MonitorBrightness;
-    pub(super) fn probe() -> Result<Vec<MonitorBrightness>, String> {
-        Err("DDC/CI 仅 Windows 可用".into())
-    }
-    pub(super) fn set(_index: usize, _percent: i32) -> Result<(), String> {
-        Err("DDC/CI 仅 Windows 可用".into())
-    }
+/// 通过 DDC/CI 设置亮度（已移除）。
+pub fn ddc_set(_index: usize, _percent: i32) -> Result<(), String> {
+    Err("DDC/CI 已移除（仅保留 WMI 亮度路径）".into())
 }
 
 /// WMI 探测：通过 PowerShell 查询 `WmiMonitorBrightness`。
@@ -363,51 +207,11 @@ mod tests {
         assert_eq!(Backend::Wmi.name(), "WMI");
     }
 
-    /// 🔴 DDC/CI 必须真正尝试过，而不是直接返回「尚未实现」（HK-22）。
-    ///
-    /// # 这条守护什么
-    ///
-    /// `ddc_probe` 原本是：
-    /// ```rust
-    /// Err("DDC/CI 尚未实现（本机不可用，无法验证）".into())
-    /// ```
-    /// 也就是**一行代码都没跑**就放弃。外接显示器多数只支持 DDC/CI
-    /// （WMI 看不到它们），用户按亮度键毫无反应。
-    ///
-    /// 现在走 dxva2 动态加载 + 枚举 + 逐屏查询。
-    ///
-    /// # 本机的期望结果
-    ///
-    /// 本机是笔记本内置屏 `NE160WUM-NXA`（BOE），**不支持 DDC/CI**
-    /// —— 所以 `probe` 会返回 `Err("没有支持 DDC/CI 的显示器")`。
-    ///
-    /// 这与「尚未实现」有本质区别：前者证明**代码路径跑通了**
-    /// （加载 DLL → 枚举显示器 → 逐个查亮度 → 全部拒绝），
-    /// 后者只证明有人写了 `return Err`。
-    ///
-    /// # 断言什么
-    ///
-    /// 不断言成功（本机不可能成功），而是断言**错误信息不是「尚未实现」**。
-    /// 若将来有人把它改回空实现，这条测试立刻红。
+    /// DDC/CI 路径按 0 unsafe 迁移方案移除，显式返回错误。
     #[test]
-    fn ddc_probe_actually_attempts_instead_of_giving_up() {
-        match super::ddc_probe() {
-            Ok(list) => {
-                // 有外接屏的机器会走这里
-                assert!(!list.is_empty(), "成功时不该返回空列表");
-                for m in &list {
-                    assert!(m.max > 0, "max 必须 > 0，否则 percent() 无法归一化");
-                    assert!((0..=100).contains(&m.percent()), "percent 必须落在 0..=100");
-                }
-            }
-            Err(e) => {
-                assert!(
-                    !e.contains("尚未实现"),
-                    "🔴 ddc_probe 必须是真实现，不能是空壳。实际错误: {e}"
-                );
-                // 本机期望：代码跑到底，报告「没有支持 DDC/CI 的显示器」
-                eprintln!("[DDC] 本机结果（预期）: {e}");
-            }
-        }
+    fn ddc_path_is_explicitly_removed() {
+        let err = super::ddc_probe().expect_err("DDC/CI 已移除");
+        assert!(err.contains("已移除"), "应明确说明已移除: {err}");
+        assert!(super::ddc_set(0, 50).is_err());
     }
 }

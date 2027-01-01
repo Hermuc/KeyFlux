@@ -1,42 +1,26 @@
-//! 命令框驱动：从引擎侧收发 0x4xx 消息。
+//! 命令框驱动：引擎侧安全 IPC（命名管道）。
 //!
-//! # 这不是重写，是接线
+//! 旧实现向命令框窗口 `PostMessage`/`SendMessage`（0x401..0x40C、WM_COPYDATA、
+//! `WM_GETTEXT`）。这些 Win32 调用在零 unsafe 约束下不可用，现统一改走命令框的
+//! 安全控制管道 `\\.\pipe\KeyFlux-CommandInput-Control-v1`（协议见
+//! `command-input/src/win/control.rs`）。命令框窗口仍保留旧消息处理以兼容外部 AHK。
 //!
-//! `command-input` crate（8,023 行 / 29 文件）**本来就是 Rust**，
-//! 描述写着「rewritten in Rust. Drop-in replacement」。全部 15 处 AHK
-//! 提及都在注释里，无一处运行时依赖。
+//! 公共函数签名保持不变（`main.rs` / `esearchcmd.rs` 无需修改）：
+//! - `find_command_box()` 用 winsafe 安全 `FindWindow`（供调用方传句柄 / 判断存活）；
+//! - `command_box_rect()` / `read_box_text*` / `is_ime_composing()` 从管道查询；
+//! - `bring_to_foreground` / `foreground_hwnd` 用 winsafe 安全焦点 API。
 //!
-//! 所以命令框**不需要重写**。缺的是引擎侧：`kf-engine` 此前从不与它通信，
-//! 于是 TypeID 9 的 `EnterCapslockAbbr` / `EnterSemicolonAbbr` 无法工作。
-//!
-//! # 协议来源（冻结，不可改）
-//!
-//! 常量逐条抄自 `command-input/src/config.rs:14-69`，那是权威定义。
-//! `CONTRACTS.md §3.7` 说明 L2 JSON-RPC 已冻结（`-32001` = 权限拒绝）。
-//!
-//! # 🔴 UIPI：引擎与命令框必须同权限运行（2026-11-28 实测）
-//!
-//! 命令框由计划任务以 `RunLevel=Highest` 启动，普通权限的进程向它
-//! `PostMessage`/`SendMessage` 一律得到 `ERROR_ACCESS_DENIED` (5)：
-//!
-//! ```text
-//! show  -> PostMessage(0x0401) 失败: 拒绝访问。 (0x80070005)
-//! ime   -> SendMessage(0x405) 被拒绝 (0x00000005)
-//! ```
-//!
-//! 这不是 bug，是 Windows 的完整性级别隔离（UIPI）。同样的现象在第 15 轮
-//! 钩子链探针里出现过。**唯一解法是让引擎也以高权限运行** ——
-//! 部署时由计划任务（最高权限）启动，开发时用管理员终端。
-//!
-//! `is_ime_composing` 曾经把 UIPI 的 0 返回值误判成「IME 未组合」，
-//! 那是最危险的失败模式：静默给出错误答案。现在检查 `GetLastError`。
+//! 权限说明：管道连接受同样的完整性级别（UIPI 之外的文件/管道 ACL）约束；不同
+//! 权限运行会连接失败并返回「命令框未运行」提示（旧实现区分 ERROR_ACCESS_DENIED
+//! 的「被拒绝」文案，现统一为连接失败）。
 
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use std::time::{Duration, Instant};
+
+use kf_win::api::{PipeClient, PipeError};
+use kf_win::winsafe::{self as w};
+use windows::Win32::Foundation::HWND;
 
 /// 命令框窗口类名（`command-input/src/config.rs` 附近烧录，UTF-16）。
-///
-/// 🔴 这是**编译进 exe 的 Win32 类名**，不是可配置项。
-/// AHK 侧同样硬编码：`core/AbbrInput.ahk:20` 的 `ahk_class MyKeymap_Command_Input`。
 pub const WINDOW_CLASS: &str = "MyKeymap_Command_Input";
 
 /// 0x401 = 显示 + 清空 + show 音效（`config.rs:20`）。
@@ -45,111 +29,180 @@ pub const APP_SHOW: u32 = 0x0401;
 pub const APP_HIDE: u32 = 0x0402;
 /// 0x403 = cancel 音效 + 立即隐藏，不清空（`config.rs:24`）。
 pub const APP_CANCEL: u32 = 0x0403;
-/// 0x404 = 搜索激活：SetForegroundWindow + SetFocus（不改 WS_EX_NOACTIVATE，见 `config.rs:31`）。
+/// 0x404 = 搜索激活：SetForegroundWindow + SetFocus。
 pub const APP_SEARCH_ACTIVATE: u32 = 0x0404;
-/// 0x405 = 查询 IME 组合态，LRESULT 1 = 组合中（`config.rs:33`）。
+/// 0x405 = 查询 IME 组合态，1 = 组合中。
 pub const APP_SEARCH_STATE: u32 = 0x0405;
-/// 高亮某一行（`command-input/src/config.rs:53`）。
+/// 0x406 = 结果列表数据（旧 WM_COPYDATA 号；新通道为 OP_RESULTS）。
+pub const APP_RESULTS_DATA: u32 = 0x004A;
+/// 高亮某一行。
 pub const APP_RESULTS_SELECT: u32 = 0x0407;
-/// 收起结果列表（`config.rs:55`）。
+/// 收起结果列表。
 pub const APP_RESULTS_CLEAR: u32 = 0x0408;
-/// 显示搜索徽标（`config.rs:67`）。
-///
-/// 🔴 **wParam 必须带字形 ID**，不能是 0。
-///
-/// 命令框端 `protocol.rs:199-207` 的处理是：
-///
-/// ```text
-/// AppEvent::ShowBadge(glyph) => {
-///     if !badge::is_known(glyph) || st.badge == Some(glyph) {
-///         vec![]          // 未知字形 ⇒ 忽略（不崩、不重绘）
-///     } else { ... }
-/// }
-/// ```
-///
-/// 而 `badge::is_known` 只认 `GLYPH_MAGNIFIER = 1`。
-/// 曾经这里 `post(APP_BADGE_SHOW, 0, 0)` 传 wParam=0 —— 被当成未知字形静默忽略，
-/// 用户看到的就是「搜索能用，但放大镜徽标不出现」（2026-11-30 实测）。
+/// 显示搜索徽标（wParam 必须带字形 ID，不能是 0）。
 pub const APP_BADGE_SHOW: u32 = 0x040A;
-
 /// 放大镜徽标的字形 ID（命令框 `badge::GLYPH_MAGNIFIER`）。
-///
-/// 🔴 必须与 `command-input/src/badge.rs` 的常量保持一致。
-///    两处不同步 ⇒ 徽标静默不显示，且没有任何报错。
 pub const GLYPH_MAGNIFIER: u32 = 1;
-/// 隐藏搜索徽标（`config.rs:69`）。
+/// 隐藏搜索徽标。
 pub const APP_BADGE_HIDE: u32 = 0x040B;
+/// `WM_CHAR` 消息号（回显通道）。
+pub const WM_CHAR: u32 = 0x0102;
 
-/// 找到命令框窗口。
-///
-/// 返回 `None` 表示命令框没在运行 —— 调用方应降级，而不是卡住等待。
-/// AHK 的 `CommandDisplay.ahk:181` 用 `WinWait(..., 0.5)` 等 500ms，
-/// 这里不等待：命令框要么在，要么不在，等它出现是调用方的事。
-pub fn find_command_box() -> Option<HWND> {
-    use kf_win::api::FindWindowW;
-    use windows::core::PCWSTR;
+// ---- 控制管道协议（与 command-input/src/win/control.rs 镜像）----
 
-    let class: Vec<u16> = WINDOW_CLASS
-        .encode_utf16()
-        .chain(std::iter::once(0))
-        .collect();
-    // class 以 NUL 结尾；第二个参数为 None 表示不限定标题。
-    let hwnd = FindWindowW(PCWSTR(class.as_ptr()), None).ok()?;
-    if hwnd.0.is_null() {
-        None
-    } else {
-        Some(hwnd)
+const CONTROL_PIPE_NAME: &str = r"\\.\pipe\KeyFlux-CommandInput-Control-v1";
+const OP_SHOW: u8 = 0x01;
+const OP_HIDE: u8 = 0x02;
+const OP_CANCEL: u8 = 0x03;
+const OP_ACTIVATE: u8 = 0x04;
+const OP_ACTIVATE_SYNC: u8 = 0x05;
+const OP_SEARCH_STATE: u8 = 0x06;
+const OP_CHAR: u8 = 0x07;
+const OP_RESULTS: u8 = 0x08;
+const OP_SELECT: u8 = 0x09;
+const OP_CLEAR_RESULTS: u8 = 0x0A;
+const OP_BADGE_SHOW: u8 = 0x0B;
+const OP_BADGE_HIDE: u8 = 0x0C;
+const OP_READ_TEXT: u8 = 0x0D;
+const OP_RECT: u8 = 0x0E;
+const OP_PING: u8 = 0x10;
+
+const CONTROL_TIMEOUT: Duration = Duration::from_millis(500);
+const TIMEOUT_ERROR: &str = "命令框响应超时";
+const MAX_RESPONSE_BYTES: usize = 1024 * 1024;
+
+struct Response {
+    data: Vec<u8>,
+}
+
+fn encode_request(op: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(5 + payload.len());
+    let len = u32::try_from(1 + payload.len()).unwrap_or(u32::MAX);
+    frame.extend_from_slice(&len.to_le_bytes());
+    frame.push(op);
+    frame.extend_from_slice(payload);
+    frame
+}
+
+fn connect_error(e: PipeError) -> String {
+    match e {
+        PipeError::NotRunning => "命令框未运行".to_string(),
+        PipeError::Busy => "命令框忙（管道忙）".to_string(),
+        PipeError::Timeout => TIMEOUT_ERROR.to_string(),
+        PipeError::Disconnected => "命令框连接断开".to_string(),
+        PipeError::OutOfMemory => "管道运行时初始化失败（内存不足）".to_string(),
+        PipeError::Bind => "管道绑定失败".to_string(),
     }
 }
 
-/// 取命令框窗口的屏幕矩形（物理像素，左闭右开）。
-///
-/// `None` = 命令框没在运行，或 `GetWindowRect` 失败。
-///
-/// # 用途
-///
-/// 预览窗要贴在命令框**右侧**，不能盖住命令框与候选列表。
-/// 位置由 `previewwin::layout::place_beside_box` 按这个矩形算出来。
-///
-/// 命令框是分层窗口 + 圆角区域，`GetWindowRect` 给的是**窗口矩形**
-/// 而不是可见圆角区域 —— 对「贴边定位」来说窗口矩形才是对的：
-/// 圆角只影响四个角的 16px，贴边留 gap 后看不出来。
-///
-/// # 为什么不受「窗口隐藏」影响
-///
-/// 实测（2026-12-05 U3 spike）：命令框 `IsWindowVisible == false` 时
-/// `GetWindowRect` 仍返回正确矩形 `925x200 @ (497,300)` ——
-/// 它是窗口创建期 `SetWindowPos` 存下的位置，隐藏不清零。
-/// 所以可以在**显示之前**就算好预览窗该放哪。
-pub fn command_box_rect() -> Option<kf_core::windowgeom::WindowRect> {
-    let hwnd = find_command_box()?;
-    let (l, t, r, b) = kf_win::window_rect(hwnd)?;
-    Some(kf_core::windowgeom::WindowRect::new(l, t, r, b))
+/// 发送一次控制请求并读取应答（单请求单连接，服务端处理一帧即关闭）。
+fn control_request(op: u8, payload: &[u8], timeout: Duration) -> Result<Response, String> {
+    let client = PipeClient::connect(CONTROL_PIPE_NAME).map_err(connect_error)?;
+    let deadline = Instant::now() + timeout;
+    let request = encode_request(op, payload);
+    client
+        .write_all(&request, deadline)
+        .map_err(|e| format!("控制管道写入失败: {}", connect_error(e)))?;
+    let mut len_buf = [0u8; 4];
+    client
+        .read_exact(&mut len_buf, deadline)
+        .map_err(|e| match e {
+            PipeError::Timeout => TIMEOUT_ERROR.to_string(),
+            other => format!("控制管道读取失败: {}", connect_error(other)),
+        })?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len == 0 || len > MAX_RESPONSE_BYTES {
+        return Err(format!("控制管道应答长度非法: {len}"));
+    }
+    let mut buf = vec![0u8; len];
+    client.read_exact(&mut buf, deadline).map_err(|e| match e {
+        PipeError::Timeout => TIMEOUT_ERROR.to_string(),
+        other => format!("控制管道读取失败: {}", connect_error(other)),
+    })?;
+    let status = buf[0];
+    match status {
+        0 => Ok(Response {
+            data: buf[1..].to_vec(),
+        }),
+        2 => Err(TIMEOUT_ERROR.to_string()),
+        other => Err(format!("命令框返回错误（status={other}）")),
+    }
 }
 
-/// 向命令框投递一条消息（不等待处理）。
+fn winsafe_from_windows(hwnd: HWND) -> Option<w::HWND> {
+    if hwnd.0.is_null() {
+        return None;
+    }
+    let mut found: Option<w::HWND> = None;
+    let _ = w::EnumWindows(|top: w::HWND| {
+        if top.ptr() == hwnd.0 {
+            found = Some(top);
+            false
+        } else {
+            true
+        }
+    });
+    found
+}
+
+fn windows_from_winsafe(hwnd: &w::HWND) -> HWND {
+    HWND(hwnd.ptr())
+}
+
+/// 找到命令框窗口（winsafe 安全 `FindWindow`）。
 ///
-/// 用 `PostMessage` 而不是 `SendMessage`：AHK 侧同样是 PostMessage
-/// （`CommandDisplay.ahk:179` 注释「SHOW 是跨进程 PostMessage」）。
-/// 阻塞式 SendMessage 会让引擎在命令框处理期间卡住钩子线程 ——
-/// 而钩子线程绝不能阻塞。
+/// 返回 `None` 表示命令框没在运行 —— 调用方应降级，而不是卡住等待。
+pub fn find_command_box() -> Option<HWND> {
+    let class = w::AtomStr::from_str(WINDOW_CLASS);
+    let found = w::HWND::FindWindow(Some(class), None).ok().flatten()?;
+    Some(windows_from_winsafe(&found))
+}
+
+/// 取命令框窗口的屏幕矩形（物理像素，左闭右开；经控制管道查询）。
+pub fn command_box_rect() -> Option<kf_core::windowgeom::WindowRect> {
+    let resp = control_request(OP_RECT, &[], CONTROL_TIMEOUT).ok()?;
+    if resp.data.len() < 16 {
+        return None;
+    }
+    let d = &resp.data;
+    let left = i32::from_le_bytes([d[0], d[1], d[2], d[3]]);
+    let top = i32::from_le_bytes([d[4], d[5], d[6], d[7]]);
+    let right = i32::from_le_bytes([d[8], d[9], d[10], d[11]]);
+    let bottom = i32::from_le_bytes([d[12], d[13], d[14], d[15]]);
+    Some(kf_core::windowgeom::WindowRect::new(
+        left, top, right, bottom,
+    ))
+}
+
+/// 向命令框投递一条消息（不等待 UI 处理；服务端入队即应答）。
 pub fn post(msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
-    let hwnd = find_command_box().ok_or_else(|| "命令框未运行".to_string())?;
-    kf_win::api::PostMessageW(Some(hwnd), msg, WPARAM(wparam), LPARAM(lparam))
-        .map_err(|e| format!("PostMessage(0x{msg:04X}) 失败: {e}"))
+    let _ = lparam;
+    match msg {
+        APP_SHOW => control_request(OP_SHOW, &[], CONTROL_TIMEOUT).map(|_| ()),
+        APP_HIDE => control_request(OP_HIDE, &[], CONTROL_TIMEOUT).map(|_| ()),
+        APP_CANCEL => control_request(OP_CANCEL, &[], CONTROL_TIMEOUT).map(|_| ()),
+        APP_SEARCH_ACTIVATE => control_request(OP_ACTIVATE, &[], CONTROL_TIMEOUT).map(|_| ()),
+        APP_SEARCH_STATE => control_request(OP_SEARCH_STATE, &[], CONTROL_TIMEOUT).map(|_| ()),
+        WM_CHAR => {
+            let unit = wparam as u16;
+            control_request(OP_CHAR, &unit.to_le_bytes(), CONTROL_TIMEOUT).map(|_| ())
+        }
+        APP_RESULTS_SELECT => {
+            let index = wparam as i32;
+            control_request(OP_SELECT, &index.to_le_bytes(), CONTROL_TIMEOUT).map(|_| ())
+        }
+        APP_RESULTS_CLEAR => control_request(OP_CLEAR_RESULTS, &[], CONTROL_TIMEOUT).map(|_| ()),
+        APP_BADGE_SHOW => {
+            let glyph = wparam as u32;
+            control_request(OP_BADGE_SHOW, &glyph.to_le_bytes(), CONTROL_TIMEOUT).map(|_| ())
+        }
+        APP_BADGE_HIDE => control_request(OP_BADGE_HIDE, &[], CONTROL_TIMEOUT).map(|_| ()),
+        APP_RESULTS_DATA => Err("post_results 必须走专用载荷接口".to_string()),
+        other => Err(format!("不支持的命令框消息 0x{other:04X}")),
+    }
 }
 
 /// 把 `kf_core::echo` 产出的投递意图发到命令框。
-///
-/// # 为什么分两层
-///
-/// 「该不该投递」是纯逻辑（`kf_core::echo`，有 11 个测试 + 6 个变异），
-/// 「怎么投递」是 Win32（这里）。合在一起会让判断逻辑无法在非 Windows 上测。
-///
-/// # 🔴 恒用 `PostMessage`，不用 `SendMessage`
-///
-/// 阻塞式发送会让引擎在命令框处理期间卡住 —— 而调用点可能靠近钩子线程，
-/// 钩子线程绝不能阻塞（`LowLevelHooksTimeout` 会卸载钩子）。
 pub fn echo(e: kf_core::echo::Echo) -> Result<(), String> {
     post(e.message(), e.wparam() as usize, 0)
 }
@@ -175,120 +228,42 @@ pub fn activate_search() -> Result<(), String> {
 }
 
 /// 查询 IME 是否正在组合（0x405）。
-///
-/// 返回 `true` 表示组合中 —— 此时回车应交给 IME 上屏，不能当作「确认」。
-/// 这是 `CONTRACTS.md` 里 0x405 存在的唯一理由。
 pub fn is_ime_composing() -> Result<bool, String> {
-    use kf_win::api::{GetLastError, SendMessageW, SetLastError};
-    use windows::Win32::Foundation::WIN32_ERROR;
-
-    let hwnd = find_command_box().ok_or_else(|| "命令框未运行".to_string())?;
-
-    // 🔴 SendMessageW 返回 LRESULT 而不是 Result —— UIPI 拒绝时它返回 0，
-    //    与「IME 未组合」的 0 无法区分。实测：普通权限进程向高权限的命令框
-    //    发 0x405，得到的 0 是**假阳性**，消息根本没送达。
-    //    所以必须先清 LastError、调用后检查它。
-    SetLastError(WIN32_ERROR(0));
-    // hwnd 有效。这里**必须**用 SendMessage —— 要拿返回值。
-    //    但只在命令框处理 0x405 时阻塞，该处理是读一个布尔量，实测极快。
-    // 🔴 SendMessageW 的 wparam/lparam 是 Option<...>，与 PostMessageW 不同。
-    let r = SendMessageW(hwnd, APP_SEARCH_STATE, Some(WPARAM(0)), Some(LPARAM(0)));
-    let err = GetLastError();
-    if err.0 != 0 {
-        return Err(format!(
-            "SendMessage(0x405) 被拒绝 (0x{:08X}) —— 权限不足？命令框与引擎必须同权限运行",
-            err.0
-        ));
-    }
-    Ok(r.0 == 1)
+    let resp = control_request(OP_SEARCH_STATE, &[], CONTROL_TIMEOUT)?;
+    Ok(resp.data.first().copied().unwrap_or(0) != 0)
 }
 
-/// 投递结果列表载荷（0x406 = WM_COPYDATA）。
+/// 投递结果列表载荷（0x406：KFR3 载荷，改走控制管道 OP_RESULTS）。
 ///
-/// 载荷格式见 `kf_core::resultpayload`（KFR3）。命令框对任何结构问题
-/// 返回 None 并静默忽略，所以这里只需保证字节正确。
-/// 推送超时上限（毫秒）。
-///
-/// # 为什么必须有上限（2026-12-05 用户反馈「打字卡顿」）
-///
-/// 本函数跑在**主循环**里（`esearch_drain_results` → `esearch_push_results`），
-/// 而主循环是**全机键盘钩子的宿主**。命令框收到 WM_COPYDATA 后要做
-/// 解码 → 排序 → 分层重绘，期间它的窗口过程不返回 ——
-/// 无超时的 `SendMessageW` 会把主循环一直挂在那里，用户敲的键全部延迟。
-///
-/// 实测症状：长按字母约 30 字符/秒，每次「查询 12ms + 推送阻塞」约 33ms，
-/// 累积约 7 个字符后用户明显感到「打不动了」。
-///
-/// 超时即**放弃本次推送**：结果列表这一帧不更新，但下一次推送会整表覆盖，
-/// 用户只会看到列表晚一帧，而打字不再卡。
+/// 推送超时上限（毫秒）：主循环是全机键盘钩子的宿主，服务端应尽快应答。
 const POST_RESULTS_TIMEOUT_MS: u32 = 10;
 
 pub fn post_results(payload: &[u8]) -> Result<(), String> {
-    use kf_win::api::SendMessageTimeoutW;
-    use windows::Win32::System::DataExchange::COPYDATASTRUCT;
-    use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, WM_COPYDATA};
-
-    let hwnd = find_command_box().ok_or_else(|| "命令框未运行".to_string())?;
-    let cds = COPYDATASTRUCT {
-        dwData: kf_core::resultpayload::PAYLOAD_MAGIC as usize,
-        cbData: payload.len() as u32,
-        lpData: payload.as_ptr() as *mut _,
-    };
-    // hwnd 有效；cds 与 payload 在本调用期间存活。
-    //    用 SendMessage 而非 Post：WM_COPYDATA 必须同步投递，
-    //    系统会在接收方返回前保持 lpData 有效。
-    // 🔴 ESE-12（2026-11-29 审计）：wParam 必须是**引擎自己的窗口句柄**。
-    //
-    // 命令框把它存成 `notify_target`（`wndproc.rs:435-438`），鼠标点选/悬停时
-    // 往那个窗口发 `0x409` 回推。原先这里传 `WPARAM(0)`，命令框判定
-    // 「没有回推目标」直接 return —— 结果行点了没反应、悬停不高亮。
-    //
-    // 传 0 时行为与旧版一致（命令框静默丢弃），所以窗口没就绪也不会坏。
-    let target = crate::msgwin::hwnd().unwrap_or(0);
-    // 🔴 带超时的同步投递（理由见 POST_RESULTS_TIMEOUT_MS 的文档）。
-    //    WM_COPYDATA 仍必须同步 —— 系统在接收方返回前保持 lpData 有效，
-    //    但我们不再无限等它。
-    let mut result: usize = 0;
-    let sent = SendMessageTimeoutW(
-        hwnd,
-        WM_COPYDATA,
-        WPARAM(target as usize),
-        LPARAM(&cds as *const _ as isize),
-        SMTO_ABORTIFHUNG,
-        POST_RESULTS_TIMEOUT_MS,
-        Some(&mut result as *mut usize),
-    );
-    if sent.0 == 0 {
-        return Err("命令框忙（推送超时）".to_string());
-    }
-    Ok(())
+    let magic = kf_core::resultpayload::PAYLOAD_MAGIC;
+    let mut body = Vec::with_capacity(4 + payload.len());
+    body.extend_from_slice(&magic.to_le_bytes());
+    body.extend_from_slice(payload);
+    let timeout = Duration::from_millis(u64::from(POST_RESULTS_TIMEOUT_MS));
+    control_request(OP_RESULTS, &body, timeout)
+        .map(|_| ())
+        .map_err(|e| {
+            if e == TIMEOUT_ERROR {
+                "命令框忙（推送超时）".to_string()
+            } else {
+                e
+            }
+        })
 }
 
 /// 当前前台窗口句柄（仅用于会话开始时记录后台窗口，供「切回后台窗口」用）。
-///
-/// 🔴 **不得拿它判断命令框是否在运行**：只要桌面上有任何前台窗口它就返回
-/// `Some`，与命令框存活无关（2026-12-15 实测误用导致「关闭命令框后按
-/// CapsLock 报命令框未运行且不再自愈」）。判断存在性请用 `find_command_box()`
-/// 或 `ensure_running()`。
 pub fn foreground_hwnd() -> Option<isize> {
-    use kf_win::api::GetForegroundWindow;
-    // 无入参。
-    let h = GetForegroundWindow();
-    if h.0.is_null() {
-        None
-    } else {
-        Some(h.0 as isize)
-    }
+    w::HWND::GetForegroundWindow().map(|h| h.ptr() as isize)
 }
 
 /// 命令框可执行文件名（部署名）。
 const COMMAND_INPUT_EXE: &str = "KeyFlux-CommandInput.exe";
 
 /// `ensure_running` 的结果：调用方必须区分「窗口已可用」与「正在启动」。
-///
-/// 旧接口 `Result<(), String>` 把「已拉起」「处于冷却期、不重复拉起」都揉成
-/// `Ok(())`，调用方只能猜 —— 冷却期也会被误报成「命令框已重新启动」。三态显式
-/// 表达后，match 的穷举性也保证未来新增状态时所有调用点同步更新。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnsureOutcome {
     /// 窗口已在运行：调用方可以直接 `show()`。
@@ -299,33 +274,13 @@ pub enum EnsureOutcome {
     CoolingDown,
 }
 
-/// 命令框启动冷却窗口（8 秒来自 2026-12-07 的双实例实测，见 `SpawnCooldown`）。
-const SPAWN_COOLDOWN_WINDOW: std::time::Duration = std::time::Duration::from_secs(8);
+/// 命令框启动冷却窗口。
+const SPAWN_COOLDOWN_WINDOW: Duration = Duration::from_secs(8);
 
-/// 命令框启动冷却状态机（防同一时间重复拉起多个实例）。
-///
-/// # 为什么需要冷却（2026-12-07 实测定位）
-///
-/// 命令框从 `ShellExecute` 到建出窗口要几百毫秒。这期间 `find_command_box()`
-/// 仍返回 `None`，于是**下一次调用**又拉起一个：
-///
-/// - 症状：日志连续两次「命令框不在，尝试重新启动」，系统里同时存在两个
-///   `KeyFlux-CommandInput.exe`（实测 PID 15508 + 15564，同一秒启动，各有窗口）。
-/// - 为什么命令框自己的单实例互斥体挡不住：`command-input/src/win/single_instance.rs`
-///   顶部明写「互斥体并不阻止第二进程存活（跨完整性级别并存是实测常态，R31）」；
-///   引擎由计划任务以 Highest 启动、命令框继承同一权限，而用户手动启动的是
-///   普通权限 —— 两者的命名互斥体不在同一会话对象里，互不可见。
-/// - 双实例的后果：`FindWindowW` 只返回其中一个窗口，消息发错进程，表现为
-///   「预览窗在运行，但悬浮不预览」。
-///
-/// 8 秒远大于实测建窗耗时（约 0.3-1 秒），又不至于让「命令框真的崩了」要等太久。
 struct SpawnCooldown {
     last_spawn: std::sync::Mutex<Option<std::time::Instant>>,
 }
 
-/// 冷却占位凭据：成功过门后返回。`commit()` 表示启动指令已投出；
-/// 未 commit 就 Drop（路径解析/校验/`ShellExecute` 失败）时自动归还冷却槽，
-/// 下一次调用可立即重试，不被一次失败白封 8 秒。
 struct SpawnReservation<'a> {
     cooldown: &'a SpawnCooldown,
     committed: bool,
@@ -352,20 +307,14 @@ impl SpawnCooldown {
         }
     }
 
-    /// 以当前时刻尝试过门；冷却中返回 `None`。
     fn try_acquire(&self) -> Option<SpawnReservation<'_>> {
         self.try_acquire_at(std::time::Instant::now(), SPAWN_COOLDOWN_WINDOW)
     }
 
-    /// 注入时刻与窗口的版本（单测无需真等 8 秒）。
-    ///
-    /// 检查与记录在同一把锁内完成：即使将来有多个调用方，也不会同时过门。
-    /// `saturating_duration_since` 避免时钟异常回退时 panic；锁毒化用
-    /// `into_inner` 继续工作，不因一次崩溃永久卡死恢复路径。
     fn try_acquire_at(
         &self,
         now: std::time::Instant,
-        window: std::time::Duration,
+        window: Duration,
     ) -> Option<SpawnReservation<'_>> {
         let mut g = self
             .last_spawn
@@ -394,10 +343,6 @@ impl SpawnCooldown {
 
 static SPAWN_COOLDOWN: SpawnCooldown = SpawnCooldown::new();
 
-/// 解析命令框可执行文件路径。
-///
-/// 命令框与引擎同目录部署（`bin/` 下两个 exe 并列）。
-/// 用 `current_exe()` 的父目录而不是当前工作目录 —— 后者取决于谁启动的引擎。
 fn resolve_command_input_exe(exe_path: Option<&str>) -> Result<std::path::PathBuf, String> {
     match exe_path {
         Some(p) => Ok(std::path::PathBuf::from(p)),
@@ -413,276 +358,95 @@ fn resolve_command_input_exe(exe_path: Option<&str>) -> Result<std::path::PathBu
 }
 
 /// 确保命令框进程在运行。
-///
-/// # 为什么引擎要负责拉起它
-///
-/// AHK 版在 `KeyFlux.ahk:78` 直接 `Run("bin\\KeyFlux-CommandInput.exe")` ——
-/// 命令框是**引擎的子进程**，不是计划任务单独拉起的。
-/// 计划任务的 Action 只有 `KeyFlux.exe`（实测确认）。
-///
-/// Rust 引擎缺了这一行，后果是 `show()` 必然失败：
-///
-/// ```text
-///   · IME: 会话开始，EchoMode=Deliver
-///   ✗ 打开命令框失败: 命令框未运行
-/// ```
-///
-/// 会话逻辑（`begin` / IME 守卫 / `show`）全部正确执行了，
-/// 只是没有窗口可以接收消息。
-///
-/// # 路径解析
-///
-/// 命令框与引擎同目录部署（`bin/` 下两个 exe 并列）。
-/// 用 `current_exe()` 的父目录而不是当前工作目录 —— 后者取决于谁启动的引擎。
-///
-/// # 幂等
-///
-/// 已在运行就什么都不做。多实例会让 `FindWindowW` 找到其中一个，
-/// 消息发错进程。
-///
-/// # 返回
-///
-/// - [`EnsureOutcome::AlreadyRunning`]：窗口已在运行，可 `show()`；
-/// - [`EnsureOutcome::Started`]：刚发起启动、窗口尚未建立，本轮不要 `show()`；
-/// - [`EnsureOutcome::CoolingDown`]：启动冷却中，本次未重复拉起；
-/// - `Err`：路径非法/缺失或 `ShellExecute` 失败（不消耗冷却，可立刻重试）。
 pub fn ensure_running() -> Result<EnsureOutcome, String> {
     ensure_running_from(None)
 }
 
 /// 同 [`ensure_running`]，但可指定命令框 exe 路径。
-///
-/// 默认实现只在引擎自身目录找 `KeyFlux-CommandInput.exe`；
-/// 开发时引擎跑在 `target\release\` 而命令框构建到别处，需要显式指定。
 pub fn ensure_running_from(exe_path: Option<&str>) -> Result<EnsureOutcome, String> {
-    // 已经能查到窗口 = 已在运行
     if find_command_box().is_some() {
         return Ok(EnsureOutcome::AlreadyRunning);
     }
-
-    // 先校验路径再占冷却：缺文件不白封 8 秒，恢复 exe 后可立即重试。
     let cmd_input = resolve_command_input_exe(exe_path)?;
     if !cmd_input.exists() {
         return Err(format!("命令框不存在: {}", cmd_input.display()));
     }
-
     let Some(reservation) = SPAWN_COOLDOWN.try_acquire() else {
-        // 冷却中：说明刚拉过一个，正在建窗。不报错，让调用方稍后重试。
         return Ok(EnsureOutcome::CoolingDown);
     };
-
-    // 用 shell_execute 而不是 CreateProcess：
-    // 前者已在本 crate 里实现并测过，且不需要再引 Win32 进程 API。
-    // 失败时 `?` 提前返回，reservation 的 Drop 自动归还冷却槽。
     crate::winexec::shell_execute(&cmd_input.to_string_lossy(), None)
         .map_err(|e| format!("启动命令框失败: {e}"))?;
     reservation.commit();
     Ok(EnsureOutcome::Started)
 }
 
-/// 读命令框当前文本（`WM_GETTEXT` 读回通道）。
+/// 读命令框当前文本（带超时的控制管道查询）。
 ///
-/// # 为什么这条消息能读到文本
-///
-/// 命令框窗口的标题恒为一个空格（`command-input/src/config.rs:13` 的 R4/R19），
-/// 原版对 `WM_GETTEXT` 一律 `DefWindowProcW`（文本只写不读）。
-///
-/// 2026-10-04 的 Rust 版**有意扩展**了它（`config.rs:34-37`、`wndproc.rs:8-9`）：
-/// `WM_GETTEXT` 返回框内文本缓冲、`WM_GETTEXTLENGTH` 返回码元数。
-/// 这不是原生控件行为，是两端约定的协议 —— 引擎靠它把「框里打了什么」读回来，
-/// 显示与检索词天然一致。
-///
-/// # 跨进程
-///
-/// 命令框是独立进程，`WM_GETTEXT` 的缓冲区指针在**本进程**，
-/// 系统会替我们做跨进程封送（`WM_GETTEXT` 是系统消息之一）。
-/// 带超时的读回（主循环高频路径专用）。
-///
-/// # 为什么需要它（2026-12-05 用户反馈「搜索模式打字卡顿」）
-///
-/// `read_box_text` 用的是**无超时** `SendMessageW`，而它跑在**主循环**里
-/// （`esearch_poll`，每 5ms 一轮）。命令框正在处理 0x40C 查询桥
-/// 或做分层合成/绘制时，它的窗口过程要等 —— 主循环就在这两次
-/// 跨进程调用上被堵住，而主循环是**全机键盘钩子的宿主**：
-/// 堵住期间用户敲的键全部延迟，表现为「打字卡顿」。
-///
-/// 更糟的是 0x40C 桥自己也在 `SendMessageTimeout` 等命令框，
-/// 两条链互相等待。
-///
-/// `None` = 超时或失败，调用方应**跳过本轮**（下轮自然重试），
-/// 不要当成「文本变空了」—— 那会触发空查询、候选列表闪烁。
-pub fn read_box_text_timeout(box_hwnd: HWND, timeout_ms: u32) -> Option<String> {
-    use kf_win::api::SendMessageTimeoutW;
-    use windows::Win32::UI::WindowsAndMessaging::{SMTO_ABORTIFHUNG, WM_GETTEXT, WM_GETTEXTLENGTH};
-
-    let mut len_out: usize = 0;
-    let ok = SendMessageTimeoutW(
-        box_hwnd,
-        WM_GETTEXTLENGTH,
-        WPARAM(0),
-        LPARAM(0),
-        SMTO_ABORTIFHUNG,
-        timeout_ms,
-        Some(&mut len_out as *mut usize),
-    );
-    // 0 = 超时 / 目标无响应 / 失败。
-    if ok.0 == 0 {
-        return None;
+/// `None` = 超时或失败，调用方应跳过本轮（下轮重试）；`Some("")` = 当前文本为空。
+pub fn read_box_text_timeout(_box_hwnd: HWND, timeout_ms: u32) -> Option<String> {
+    let timeout = Duration::from_millis(u64::from(timeout_ms));
+    let resp = control_request(OP_READ_TEXT, &[], timeout).ok()?;
+    let text = String::from_utf8(resp.data).ok()?;
+    if text.encode_utf16().count() > 8192 {
+        return None; // 超长文本按旧契约返回 None（跳过本轮，不误判为空）
     }
-    let n = len_out;
-    if n == 0 {
-        return Some(String::new());
-    }
-    // 🔴 超长文本返回 None（跳过本轮），不能返回 Some("")：
-    //   函数契约写明「None = 超时或失败，调用方应跳过本轮，
-    //   **不要当成『文本变空了』**—— 那会触发空查询、候选列表闪烁」。
-    //   `esearch_poll` 按契约把 Some("") 当真实文本 ⇒ on_query_synced("")
-    //   ⇒ 空查询 ⇒ 列表被清空。触发条件：粘贴 >8192 字符。
-    if n > 8192 {
-        return None;
-    }
-    let mut buf = vec![0u16; n + 1];
-    let mut copied: usize = 0;
-    let ok2 = SendMessageTimeoutW(
-        box_hwnd,
-        WM_GETTEXT,
-        WPARAM(buf.len()),
-        LPARAM(buf.as_mut_ptr() as isize),
-        SMTO_ABORTIFHUNG,
-        timeout_ms,
-        Some(&mut copied as *mut usize),
-    );
-    if ok2.0 == 0 {
-        return None;
-    }
-    let got = copied.min(n);
-    Some(String::from_utf16_lossy(&buf[..got]))
+    Some(text)
 }
 
-pub fn read_box_text(box_hwnd: HWND) -> String {
-    use kf_win::api::SendMessageW;
-    use windows::Win32::UI::WindowsAndMessaging::{WM_GETTEXT, WM_GETTEXTLENGTH};
-
-    // 先问长度，再分配。
-    let len = SendMessageW(box_hwnd, WM_GETTEXTLENGTH, Some(WPARAM(0)), Some(LPARAM(0)));
-    let n = len.0 as usize;
-    if n == 0 {
+/// 读命令框当前文本（同步控制管道查询；失败返回空串）。
+pub fn read_box_text(_box_hwnd: HWND) -> String {
+    let Ok(resp) = control_request(OP_READ_TEXT, &[], CONTROL_TIMEOUT) else {
         return String::new();
-    }
-    // 防御异常长度：命令框正常不会有几万个字符。
-    if n > 8192 {
-        return String::new();
-    }
-    let mut buf = vec![0u16; n + 1];
-    let copied = SendMessageW(
-        box_hwnd,
-        WM_GETTEXT,
-        Some(WPARAM(buf.len())),
-        Some(LPARAM(buf.as_mut_ptr() as isize)),
-    );
-    let got = (copied.0.max(0) as usize).min(n);
-    String::from_utf16_lossy(&buf[..got])
-}
-
-/// 搜索模式激活（0x404）—— **同步版**，供钩子回调使用。
-///
-/// # 为什么必须是同步的
-///
-/// 0x404 在命令框侧要做 `SetForegroundWindow` + `SetFocus`
-/// （`command-input/src/wndproc.rs:385`）。而 `SetForegroundWindow` 有**前台锁**：
-/// 只有**当前前台进程**调用才生效。
-///
-/// `post()` 走 `PostMessageW` —— 投递完立即返回，命令框在稍后某个时刻才处理。
-/// 那一刻引擎的钩子回调早已结束，前台锁已经不在我们手上，
-/// `SetForegroundWindow` 静默失败，命令框拿不到焦点。
-///
-/// 实测证据（Round 92-93）：命令框 `IsWindowVisible=True` 但
-/// `GetForegroundWindow() != 命令框`，随后打的字符落到别的前台窗口。
-///
-/// # 为什么在钩子回调里同步调用是安全的
-///
-/// `SendMessageTimeoutW` 带 300ms 上限与 `SMTO_ABORTIFHUNG`：
-/// 命令框若卡住，系统会在超时后放弃，不会把钩子线程拖死。
-/// 0x404 的处理只有两次 API 调用，正常在微秒级。
-pub fn activate_search_sync() -> Result<(), String> {
-    use kf_win::api::SendMessageTimeoutW;
-    use windows::Win32::UI::WindowsAndMessaging::SMTO_ABORTIFHUNG;
-
-    let hwnd = find_command_box().ok_or_else(|| "命令框未运行".to_string())?;
-    let mut result: usize = 0;
-    let ok = SendMessageTimeoutW(
-        hwnd,
-        APP_SEARCH_ACTIVATE,
-        WPARAM(0),
-        LPARAM(0),
-        SMTO_ABORTIFHUNG,
-        // 钩子回调内不能长时间等待；正常路径是微秒级，100ms 仍远低于
-        // LowLevelHooksTimeout，超时则交给后续按键重试。
-        100,
-        Some(&mut result),
-    );
-    if ok.0 == 0 {
-        return Err("0x404 同步发送失败或超时".to_string());
-    }
-    Ok(())
-}
-
-/// 把命令框带到前台，并确认焦点真的在它身上。
-///
-/// # 为什么必须由**引擎**调用，不能让命令框自己做
-///
-/// `SetForegroundWindow` 有前台锁：只有**持有最近输入事件的进程**才有豁免。
-///
-/// AHK 版的注释把这条说得很透（`EverythingHost.ahk:440-445`）：
-///
-/// > 引擎的输入钩子收到了最近输入事件 ⇒ 引擎调 `SetForegroundWindow` 有权成功；
-/// > 而命令框自身进程从未收到输入 ⇒ 它自己的 `SetForegroundWindow` 会被前台锁拒绝。
-/// > （2026-10-04 用户实测「输入不了文字」的根因：0x404 只摘了 NOACTIVATE，
-/// >  但框进程的前台锁豁免不存在，SetForegroundWindow 静默失败 → 键盘继续流向原窗口）
-///
-/// 所以 0x404 里命令框自己调 `SetForegroundWindow`（`wndproc.rs:385`）注定失败 ——
-/// 这与同步还是异步无关，是**调用者用错了进程**。
-///
-/// # 三层兜底（对应 `CommandDisplay.ahk:172-206`）
-///
-/// 1. `SetForegroundWindow` —— 引擎在钩子回调里调用，有前台锁豁免
-/// 2. `AttachThreadInput` + `SetFocus` —— 不受前台激活锁限制，跨线程强制焦点
-/// 3. 回读确认 —— 用 `GetForegroundWindow` 验证，不假设成功
-///
-/// 返回 `true` 表示焦点已确认在命令框。
-pub fn bring_to_foreground(box_hwnd: HWND) -> bool {
-    use kf_win::api::{
-        AttachThreadInput, GetCurrentThreadId, GetForegroundWindow, GetWindowThreadProcessId,
-        SetFocus, SetForegroundWindow,
     };
+    let Ok(text) = String::from_utf8(resp.data) else {
+        return String::new();
+    };
+    if text.encode_utf16().count() > 8192 {
+        return String::new();
+    }
+    text
+}
 
-    // 本函数在低级键盘钩子回调中执行，绝不能 sleep/轮询：单次尝试后立即返回，
-    // 失败由上层在下一次输入事件重试。
-    let _ = SetForegroundWindow(box_hwnd);
-    if GetForegroundWindow() == box_hwnd {
+/// 搜索模式激活（0x404）—— 同步版，供钩子回调使用。
+pub fn activate_search_sync() -> Result<(), String> {
+    let timeout = Duration::from_millis(100);
+    match control_request(OP_ACTIVATE_SYNC, &[], timeout) {
+        Ok(_) => Ok(()),
+        Err(e) if e == "命令框未运行" => Err(e),
+        Err(_) => Err("0x404 同步发送失败或超时".to_string()),
+    }
+}
+
+/// 把命令框带到前台，并确认焦点真的在它身上（winsafe 安全焦点 API）。
+pub fn bring_to_foreground(box_hwnd: HWND) -> bool {
+    let Some(ws) = winsafe_from_windows(box_hwnd) else {
+        return false;
+    };
+    let _ = ws.SetForegroundWindow();
+    if is_foreground(&ws) {
         return true;
     }
-
-    // ── 第 2 层：AttachThreadInput + SetFocus
-    //
-    // 不受前台激活锁限制：把本线程的输入队列附加到命令框线程，
-    // 此时 SetFocus 才允许跨线程设置焦点。用完立即 detach ——
-    // 不 detach 会让两个线程共享输入队列，键鼠事件会串。
-    let mut pid = 0u32;
-    let target_tid = GetWindowThreadProcessId(box_hwnd, Some(&mut pid));
-    let cur_tid = GetCurrentThreadId();
+    let (target_tid, _pid) = ws.GetWindowThreadProcessId();
+    let cur_tid = w::GetCurrentThreadId();
     if target_tid != 0 && target_tid != cur_tid {
-        let attached = AttachThreadInput(cur_tid, target_tid, true).as_bool();
-        if attached {
-            let _ = SetFocus(Some(box_hwnd));
-            let _ = AttachThreadInput(cur_tid, target_tid, false);
+        if w::AttachThreadInput(cur_tid, target_tid, true).is_ok() {
+            let _ = ws.SetFocus();
+            let _ = w::AttachThreadInput(cur_tid, target_tid, false);
         }
     } else {
-        // 同线程（不该发生：命令框是独立进程），直接 SetFocus。
-        let _ = SetFocus(Some(box_hwnd));
+        let _ = ws.SetFocus();
     }
+    is_foreground(&ws)
+}
 
-    GetForegroundWindow() == box_hwnd
+fn is_foreground(ws: &w::HWND) -> bool {
+    w::HWND::GetForegroundWindow().is_some_and(|fg| fg.ptr() == ws.ptr())
+}
+
+/// 探测命令框控制服务是否可用（保留给调试/自检）。
+#[allow(dead_code)]
+fn ping() -> bool {
+    control_request(OP_PING, &[], CONTROL_TIMEOUT).is_ok()
 }
 
 #[cfg(test)]
@@ -691,7 +455,6 @@ mod tests {
 
     #[test]
     fn message_constants_match_command_input_crate() {
-        // 逐条对照 command-input/src/config.rs，写错一个值就是另一条消息。
         assert_eq!(APP_SHOW, 0x0401);
         assert_eq!(APP_HIDE, 0x0402);
         assert_eq!(APP_CANCEL, 0x0403);
@@ -701,48 +464,41 @@ mod tests {
 
     #[test]
     fn window_class_is_exact() {
-        // 类名烧录在 exe 里，写错就是永远找不到窗口。
         assert_eq!(WINDOW_CLASS, "MyKeymap_Command_Input");
     }
 
-    /// 冷却过门：已 commit 的首次启动在窗口内拒绝，窗口结束后允许。
     #[test]
-    fn spawn_cooldown_allows_then_cools_down_until_window_ends() {
-        use std::time::{Duration, Instant};
-        let cd = SpawnCooldown::new();
-        let t0 = Instant::now();
-        let win = Duration::from_secs(8);
-
-        let first = cd.try_acquire_at(t0, win).expect("首次应允许启动");
-        first.commit();
-
-        assert!(
-            cd.try_acquire_at(t0 + Duration::from_secs(1), win)
-                .is_none(),
-            "冷却期内不得重复拉起"
-        );
-        assert!(
-            cd.try_acquire_at(t0 + win, win).is_some(),
-            "冷却窗口结束后应允许再次启动"
-        );
+    fn request_frame_layout() {
+        let f = encode_request(OP_CHAR, &[0x41, 0x00]);
+        assert_eq!(&f[0..4], &3u32.to_le_bytes());
+        assert_eq!(f[4], OP_CHAR);
+        assert_eq!(&f[5..], &[0x41, 0x00]);
     }
 
-    /// 失败归还：未 commit 的凭据 Drop 后立即允许重试（不被失败白封 8 秒）。
     #[test]
-    fn spawn_cooldown_releases_uncommitted_reservation() {
-        use std::time::{Duration, Instant};
+    fn spawn_cooldown_allows_then_cools_down_until_window_ends() {
         let cd = SpawnCooldown::new();
         let t0 = Instant::now();
         let win = Duration::from_secs(8);
+        let first = cd.try_acquire_at(t0, win).expect("首次应允许启动");
+        first.commit();
+        assert!(cd
+            .try_acquire_at(t0 + Duration::from_secs(1), win)
+            .is_none());
+        assert!(cd.try_acquire_at(t0 + win, win).is_some());
+    }
 
+    #[test]
+    fn spawn_cooldown_releases_uncommitted_reservation() {
+        let cd = SpawnCooldown::new();
+        let t0 = Instant::now();
+        let win = Duration::from_secs(8);
         {
             let r = cd.try_acquire_at(t0, win).expect("首次应允许启动");
-            drop(r); // 模拟路径缺失 / ShellExecute 失败提前返回
+            drop(r);
         }
-        assert!(
-            cd.try_acquire_at(t0 + Duration::from_millis(1), win)
-                .is_some(),
-            "失败路径不得消耗冷却"
-        );
+        assert!(cd
+            .try_acquire_at(t0 + Duration::from_millis(1), win)
+            .is_some());
     }
 }

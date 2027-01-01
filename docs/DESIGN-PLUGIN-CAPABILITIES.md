@@ -612,6 +612,8 @@ EnumWindows 确认 `KeyFlux_PluginPanel` 窗口存在；截图确认渲染正确
 
 #### 最终方案
 
+> 2027-01-01 注：winsafe 0.0.29 未提供 `DwmSetWindowAttribute` 安全封装，`dwmround.rs` 已随 winsafe 迁移删除；窗口圆角降级为直角（不影响功能）。以下为历史方案记录。
+
 `kf-engine/src/dwmround.rs`：一次 `DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND)`。
 DWM 在合成阶段画圆角，天然抗锯齿，半径跟随系统与 DPI。
 

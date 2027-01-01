@@ -22,10 +22,6 @@ pub enum PreviewContent {
     },
     /// 文件夹：条目列表。
     Folder { entries: Vec<FolderEntry> },
-    /// 交给系统 `IPreviewHandler` 渲染（PDF 等）。
-    ///
-    /// 这里只记路径，真正的 COM 对象在 `handler.rs` 里按需创建。
-    External { path: String },
     /// 只显示一段说明（不支持 / 读取失败）。
     Message { text: String },
 }
@@ -83,19 +79,18 @@ mod tests {
         assert_eq!(h.detail, "文件夹");
     }
 
-    /// 只有 External 需要 COM 处理器 —— 这是 attach_handler_if_needed 的判据。
+    /// 已移除 COM 预览处理器：非文本/图片/文件夹类型只能产生 Message。
     #[test]
-    fn only_external_needs_com_handler() {
+    fn no_external_com_variant() {
         let t = PreviewContent::Text {
             lines: vec![],
             truncated: false,
             total_bytes: 0,
         };
-        assert!(!matches!(t, PreviewContent::External { .. }));
-
-        let e = PreviewContent::External {
-            path: "a.pdf".into(),
+        assert!(!matches!(t, PreviewContent::Message { .. }));
+        let msg = PreviewContent::Message {
+            text: "无法预览".into(),
         };
-        assert!(matches!(e, PreviewContent::External { .. }));
+        assert!(matches!(msg, PreviewContent::Message { .. }));
     }
 }

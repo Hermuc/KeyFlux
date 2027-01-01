@@ -1,6 +1,6 @@
 # KeyFlux 启动器 —— 用户双击的入口。
 #
-# 职责单一：调 `schtasks /run /tn KeyFlux`，让计划任务以最高权限拉起 kf-engine。
+# 职责单一：触发计划任务 `KeyFlux`（COM `IRegisteredTask::Run`），以最高权限拉起 kf-engine。
 #
 # 为什么不做成「直接 spawn kf-engine」：
 #   引擎要装 WH_KEYBOARD_LL，必须管理员权限。普通进程 spawn 出来的子进程
@@ -22,8 +22,7 @@ path = "src/main.rs"
 
 [dependencies]
 kf-log = { path = "../kf-log" }
-
-[target.'cfg(windows)'.dependencies]
+# kf-win 的 `TASK_NAME` 是跨平台常量（非 Windows 也可编译），api::task 为 Windows-only。
 kf-win = { path = "../kf-win" }
 
 [lints.rust]

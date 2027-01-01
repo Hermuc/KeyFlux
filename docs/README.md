@@ -12,7 +12,7 @@
 |---|---|---|
 | [CONTRACTS.md](./CONTRACTS.md) | **权威** | 行为契约：§0 总原则、约束 #1–#7、各模块接口与消息族（0x401–0x40C）。改动前先查它有没有被冻结 |
 | [pitfalls.md](./pitfalls.md) | **权威** | 踩过的坑与反直觉行为（现行门禁/部署/robocopy、GDI 细节、竞态，以及已标注退役的 AHK 时代教训），改相关代码前扫一遍 |
-| [AI-DEV-WORKFLOW.md](./AI-DEV-WORKFLOW.md) | **权威** | AI 开发工作流：分层验证、门禁命令、**禁止新增 `unsafe`**（本仓自有 crate 全 `forbid` 且 0 sites；FFI 原语层在独立仓库 `D:\Repos\kf-win-ffi`；`make unsafe-audit` 基线全 0） |
+| [AI-DEV-WORKFLOW.md](./AI-DEV-WORKFLOW.md) | **权威** | AI 开发工作流：分层验证、门禁命令、**禁止新增 `unsafe`**（本仓自有 crate 全 `forbid` 且 0 sites；平台调用经 winsafe / windows-window / win-win 与安全 crate；旧 kf-win-ffi 已移除；`make unsafe-audit` 基线全 0） |
 | [CHANGELOG.md](./CHANGELOG.md) | 流水 | 逐条变更记录（174KB）。查「某天为什么改了这个」时用关键词搜，不要通读 |
 
 ## 2. 为什么这样设计（决策记录）
