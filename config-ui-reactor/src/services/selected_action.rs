@@ -877,11 +877,11 @@ mod tests {
         // 用户包：script 语义 + 带模板 ⇒ 有参
         catalog.user.push(BehaviorPack {
             id: "es_search".to_string(),
-            name: "Everything 搜索".to_string(),
+            name: "示例工具".to_string(),
             entry: crate::models::BehaviorEntry {
                 kind: "script".to_string(),
                 params: Some(crate::models::BehaviorEntryParams {
-                    action_value: Some("es.exe {selected}".to_string()),
+                    action_value: Some("tool.exe {selected}".to_string()),
                     working_dir: None,
                 }),
                 ..Default::default()
@@ -894,7 +894,7 @@ mod tests {
         assert!(!catalog.is_no_value("es_search"));
         assert_eq!(
             catalog.default_template_for("es_search"),
-            "es.exe {selected}"
+            "tool.exe {selected}"
         );
         assert_eq!(catalog.default_template_for("open_url"), "");
         // base_action_of：builtin 用户包取 entry.action

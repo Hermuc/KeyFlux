@@ -54,7 +54,8 @@
 | [2026-12-31-unsafe-zero.md](./design/2026-12-31-unsafe-zero.md) | 历史 | unsafe 归零第一阶段设计（已由 winsafe 全量迁移取代） |
 | [2027-01-01-winsafe-migration.md](./design/2027-01-01-winsafe-migration.md) | 决策 | winsafe 全量迁移设计与 Phase 0 spike；含「明确功能差异/降级」清单 |
 | [2027-01-01-tech-debt-cleanup.md](./design/2027-01-01-tech-debt-cleanup.md) | 决策 | 过时技术债清理方案（台账/文档索引/命令框协议/亮度/工具链） |
-| [2027-01-01-file-search-backend.md](./design/2027-01-01-file-search-backend.md) | 决策 | 文件搜索脱离 Everything：kf-index + usn-journal-rs MFT 枚举/USN，FileTable（name+parent）与协议清理、实施与实测 |
+| [2027-01-01-file-search-backend.md](./design/2027-01-01-file-search-backend.md) | 决策 | 文件搜索改用本地索引：kf-index + usn-journal-rs MFT 枚举/USN，FileTable（name+parent）与协议清理、实施与实测 |
+| [2027-01-01-retire-everything.md](./design/2027-01-01-retire-everything.md) | 决策 | 退役旧搜索标识：插件切到 file_search、清理配置/快捷方式/部署遗留 |
 
 ## 5. 各模块就地面文档
 
@@ -63,7 +64,7 @@
 | 文档 | 覆盖内容 |
 |---|---|
 | [command-input/README.md](../command-input/README.md) | 命令框：构建、协议接线、渲染分层、部署注意 |
-| [command-input/doc/reference/README.md](../command-input/doc/reference/README.md) | 参考实现收编说明（`EverythingQueryEdit.txt` 只读移植源快照，禁改行号/行数） |
+| [command-input/doc/reference/README.md](../command-input/doc/reference/README.md) | 参考实现收编说明（`QueryEditRef.txt` 只读移植源快照，禁改行号/行数） |
 | [config-ui-reactor/README.md](../config-ui-reactor/README.md) | 设置共享后端/控制器：分层、生成器、构建与闸门 |
 | [tools/parity/README.md](../tools/parity/README.md) | 生成端差分对账闸门：语料、基线、重录方法 |
 | [tools/api-parity/README.md](../tools/api-parity/README.md) | API 逐位对账：23 条路由的基线口径 |
@@ -75,7 +76,7 @@
 
 | 文档 | 说明 |
 |---|---|
-| [plugins/examples/everything_search/README.md](../plugins/examples/everything_search/README.md) | 文件搜索插件唯一开发文档（本地索引、查询语义、结果协议） |
+| [plugins/examples/file_search/README.md](../plugins/examples/file_search/README.md) | 文件搜索插件唯一开发文档（本地索引、查询语义、结果协议） |
 | [plugins/examples/quick_switch/README.md](../plugins/examples/quick_switch/README.md) | QuickSwitch 插件说明 |
 | `data/plugins/*/README.md` | 上述两份的镜像副本，内容完全相同 |
 

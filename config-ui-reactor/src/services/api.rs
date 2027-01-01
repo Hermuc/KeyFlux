@@ -563,10 +563,9 @@ mod tests {
     #[test]
     fn plugin_settings_request_serializes_values() {
         // ⚠️ 有序映射：同一份值表多次序列化逐字节可复现（诊断/测试都更稳）
-        let values =
-            BTreeMap::from([("everything_search:triggerKey".to_string(), " ".to_string())]);
+        let values = BTreeMap::from([("file_search:triggerKey".to_string(), " ".to_string())]);
         let body = serde_json::to_value(PluginSettingsRequest { values }).unwrap();
-        assert_eq!(body["values"]["everything_search:triggerKey"], " ");
+        assert_eq!(body["values"]["file_search:triggerKey"], " ");
     }
 
     /// 本地假 HTTP 服务：接受一个请求，读完整头与 Content-Length body，

@@ -119,7 +119,7 @@ fn myplugin_query(q: &str) -> bool {
 | killproc | `kill` | builtin provider |
 | bookmarks | `b` | builtin provider |
 | appsearch | `a` | builtin provider（MVP 收窄） |
-| everything_search | 引擎内置通道 | builtin 占位 |
+| file_search | 引擎内置通道 | builtin 占位 |
 | quick_switch | 引擎内置 | builtin |
 | translate | 动作 | `translateplugin.rs` |
 | clip_policy | — | **随剪贴板历史一并删除** |
@@ -131,7 +131,7 @@ fn myplugin_query(q: &str) -> bool {
 | 坑 | 教训 |
 |---|---|
 | `unitconv` 丢了 `10km mi` 紧贴写法 | 迁移要逐条对照旧测试用例，不能只看主干路径 |
-| `appsearch` 用开始菜单 MVP 替代 Everything IPC | 行为收窄必须**明确写进文档**，不能当成「等价迁移」 |
-| `everything_search` 切 builtin 后不注册动作 | 真实插件测试误判为「空插件」——需要 `has_provider` 或特殊放行 |
+| `appsearch` 用开始菜单 MVP 替代外置搜索 IPC | 行为收窄必须**明确写进文档**，不能当成「等价迁移」 |
+| `file_search` 切 builtin 后不注册动作 | 真实插件测试误判为「空插件」——需要 `has_provider` 或特殊放行 |
 | 面板测试仍断言 `kind == "lua"` | 迁移后要同步更新断言，否则 CI 红 |
 | `data/plugins` 镜像没同步 | `kf-core/tests/real_plugins.rs` 读的是镜像，不是源 |

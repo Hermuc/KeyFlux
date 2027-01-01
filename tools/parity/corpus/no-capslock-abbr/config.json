@@ -375,15 +375,6 @@
             "target": "shortcuts\\PowerPoint.lnk"
           }
         ],
-        "*q": [
-          {
-            "windowGroupID": 0,
-            "actionTypeID": 1,
-            "comment": "Everything",
-            "winTitle": "ahk_class EVERYTHING",
-            "target": "shortcuts\\Everything.lnk"
-          }
-        ],
         "*r": [
           {
             "windowGroupID": 0,

@@ -219,7 +219,7 @@ mod tests {
     #[test]
     fn prefix_alone_is_a_prefix_with_empty_text() {
         // 只打一个 `=` 应当**立刻**被识别为前缀（text 为空），
-        // 这样计算器能马上显示「请输入表达式」，而不是让 Everything 去搜 `=`。
+        // 这样计算器能马上显示「请输入表达式」，而不是让文件搜索去搜 `=`。
         let known = k(&["="]);
         let r = parse("=", &known);
         assert_eq!(r.prefix.as_deref(), Some("="));

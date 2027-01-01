@@ -19,7 +19,7 @@ use kf_core::pluginload::{parse_manifest, ParseError};
 //
 // 原来的路径是生产树（`D:\PortableApps\KeyFlux-compiled\data\plugins`），
 // 但生产树的 plugin.json 是**部署时会被改写**的运行配置 ——
-// 2026-11-30 把 everything_search 切成 lua 入口后，这条测试立刻红了，
+// 2026-11-30 把文件搜索插件切成 lua 入口后，这条测试立刻红了，
 // 而源码树里的清单一个字节都没动。
 //
 // 测试要守的是「仓库里的真实清单能被解析」，不是「当前部署的是什么入口」。
@@ -39,18 +39,18 @@ fn read_plugin(id: &str) -> Option<(String, String)> {
 }
 
 #[test]
-fn everything_search_parses_from_the_real_file() {
-    let Some((text, dir)) = read_plugin("everything_search") else {
+fn file_search_parses_from_the_real_file() {
+    let Some((text, dir)) = read_plugin("file_search") else {
         return;
     };
     let p = parse_manifest(&text, &dir).expect("真实清单应能解析");
 
-    assert_eq!(p.manifest.id, "everything_search");
+    assert_eq!(p.manifest.id, "file_search");
     // 🔴 2026-12-12: 随包插件已切内置 Rust（kind = builtin + func）。
     assert_eq!(p.entry_kind, "builtin", "真实清单的 kind 是 builtin");
     assert_eq!(
         p.manifest.entry.as_ref().map(|e| e.func.as_str()),
-        Some("EverythingSearchMain")
+        Some("FileSearchMain")
     );
     assert_eq!(p.entry_late, "", "该插件没有 late");
     // 真实权限列表
@@ -84,7 +84,7 @@ fn quick_switch_parses_from_the_real_file() {
 ///
 /// # 为什么改为动态扫描
 ///
-/// 原来硬编码 `for id in ["everything_search", "quick_switch"]`。
+/// 原来硬编码 `for id in ["file_search", "quick_switch"]`。
 /// 新增插件**不会**被这条测试覆盖 —— 正是 2026-12-03 `sync-plugin-mirror`
 /// 硬编码 ID 的同类问题：新加的东西没人守。
 ///

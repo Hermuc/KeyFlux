@@ -59,7 +59,7 @@ kf-engine/src/
 
 ## 5. 内置 provider 一览
 
-`has_provider()` 认这 8 个 id（见 `builtinquery.rs`）。`everything_search` / `quick_switch` / `translate` 走别的入口，不在其中。
+`has_provider()` 认这 8 个 id（见 `builtinquery.rs`）。`file_search` / `quick_switch` / `translate` 走别的入口，不在其中。
 
 ```
 try_query(text)
@@ -73,7 +73,7 @@ try_query(text)
 └── "a"     → appsearch_query      应用搜索（开始菜单 MVP）
 ```
 
-命中后通过 `suggest::set_builtin(rows, actions)` 投递候选并置「已认领」标志，引擎随即跳过内置 Everything 查询——避免两条链写同一个候选框。
+命中后通过 `suggest::set_builtin(rows, actions)` 投递候选并置「已认领」标志，引擎随即跳过内置文件搜索查询——避免两条链写同一个候选框。
 
 ## 6. 插件生命周期
 

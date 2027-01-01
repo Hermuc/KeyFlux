@@ -189,7 +189,7 @@ pub fn join_errors(errors: Option<&Vec<String>>) -> Option<String> {
 // `plugin_setting_row`）。已知代价：清空历史入口暂缺（可作插件动作/工具项后续回归）；
 // history.tsv 手工可清。
 
-/// 把插件声明的 `filter`（如 `"everything.exe"`）转成 Win32 `GetOpenFileNameW` 的
+/// 把插件声明的 `filter`（如 `"app.exe"`）转成 Win32 `GetOpenFileNameW` 的
 /// 双 NUL 过滤器串（复刻旧 `PluginSettingsDialogWindow.axaml.cs:102-107` 的 `ExtOf`）：
 ///
 /// * 取声明中**最后一个 `.` 之后**的段拼 `*.<ext>` 模式，描述 = 声明原文；

@@ -7,7 +7,7 @@
 #   so rustc cannot locate link.exe or the Windows SDK libs. Symptoms, in order:
 #     error: linker `link.exe` not found
 #     LINK : fatal error LNK1158: cannot run 'mt.exe'      (mt.exe lives in the SDK bin dir)
-#   Everything below is required; omitting any line reproduces one of those errors.
+#   All lines below are required; omitting any line reproduces one of those errors.
 #
 # NOTE: keep this file ASCII-only (PowerShell 5.1 would mis-decode non-BOM UTF-8).
 

@@ -195,7 +195,7 @@ pub struct PluginActionDecl {
 ///
 /// # 为什么默认是 `Builtin`
 ///
-/// 两个随包插件（`everything_search` / `quick_switch`）的清单里
+/// 两个随包插件（`file_search` / `quick_switch`）的清单里
 /// `entry.kind` 仍是 `"script"`（AHK 时代遗留）。解析层把它映射为
 /// `Builtin`，于是 `PluginEntry::default()` 与既有清单的行为完全一致，
 /// 29 个既有测试无需改动语义。
@@ -320,11 +320,11 @@ pub struct PluginManifest {
     ///
     /// # 语义（对应 Flow Launcher 的 `ActionKeyword`）
     ///
-    /// - 空：无前缀输入时参与检索（现有 `everything_search` 就是这种）。
+    /// - 空：无前缀输入时参与检索（现有 `file_search` 就是这种）。
     /// - 非空：只有输入命中其中之一时才被调用，其余时候**完全不被调用**。
     ///
     /// 这解决了「多 provider 串行叠加延迟」：打 `=1+1` 时只跑计算器，
-    /// `everything_search` 根本不执行（其入口是引擎内置通道）。
+    /// `file_search` 根本不执行（其入口是引擎内置通道）。
     pub action_keywords: Vec<String>,
 }
 

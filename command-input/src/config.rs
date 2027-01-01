@@ -6,7 +6,7 @@
 //! - `WM_CHAR_VAL` —— R7 文本输入通道 (系统 `WM_CHAR`), 绝对值锁定。
 //!
 //! 2027-01-01 起命令框与引擎/插件之间**只有两条命名管道**（控制/通知，见 `win::control`）；
-//! 原查询管道（KFC1→KFM1，命令框代查 Everything）已随本地索引接入删除；AHK 时代的窗口消息族 0x401..0x40C、
+//! 原查询管道（KFC1→KFM1，命令框代查外部搜索）已随本地索引接入删除；AHK 时代的窗口消息族 0x401..0x40C、
 //! COPYDATA 载荷通道、GETTEXT 文本读取通道已整体退役删除（无消费者；契约标记见 `docs/CONTRACTS.md`）。
 //!
 //! 「标定类」常数来自反汇编常量与参考实现实测口径 (spec R11/R13/R23/R28), 修改需活体对拍。
@@ -168,9 +168,9 @@ pub const SCREEN_CENTER_RATIO: f64 = 0.5;
 /// R11 公式中的 96.0 DIP 基准。
 pub const DIP_BASE_DPI: f64 = 96.0;
 
-// ---- R13/R23/R28 渲染标定常数 (参考实现 doc/reference/EverythingQueryEdit.txt 实测口径) ----
+// ---- R13/R23/R28 渲染标定常数 (参考实现 doc/reference/QueryEditRef.txt 实测口径) ----
 /// R13: 白框缩进 = 42px @125% → DIP 化 33.6 (band = round(33.6 × dpi / 96))。
-/// 引擎锚点常数 margin := 42 (EverythingHost.ahk:111) 依赖此几何。
+/// 引擎锚点常数 margin := 42 依赖此几何。
 pub const BAND_INSET_DIP: f64 = 33.6;
 /// R28: 网格间距 = 20 DIP 按 DPI 缩放 (@125% = 25px 实测)。
 pub const GRID_STEP_DIP: f64 = 20.0;

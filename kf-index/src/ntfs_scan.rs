@@ -1,4 +1,4 @@
-//! NTFS 首扫：借鉴 Everything 的做法，用 `usn-journal-rs` 的 MFT 枚举
+//! NTFS 首扫：借鉴紧凑文件索引的做法，用 `usn-journal-rs` 的 MFT 枚举
 //! （`FSCTL_ENUM_USN_DATA`）一次顺序读出卷上的全部文件记录，直接写进 [`FileTable`]。
 //!
 //! 只读；需要管理员（`Volume::from_drive_letter` 打开 `\\.\X:`）。

@@ -30,7 +30,7 @@ impl Shell {
     // ------------------------------------------------------- 抽取的纯逻辑（可测）
 
     fn ps_pick_file(&mut self, index: usize) {
-        // 过滤器来自后端声明；转成 Win32 双 NUL 串（复刻 ExtOf：`"everything.exe"`
+        // 过滤器来自后端声明；转成 Win32 双 NUL 串（复刻 ExtOf：`"app.exe"`
         // → 描述 + `*.exe`，此前原样直传导致对话框异常）
         let filter = self
             .ps_rows

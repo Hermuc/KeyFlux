@@ -405,11 +405,10 @@ mod win_impl {
                             return 1;
                         }
 
-                        // 🔴 Everything 搜索模式下**放行物理键**。
+                        // 🔴 文件搜索模式下**放行物理键**。
                         //
-                        //    AHK 版靠 `EverythingHost.UnlockForSearch(ih)` 让物理键
-                        //    透传到命令框（`EverythingSession.ahk:188`），框内文本是
-                        //    检索词唯一真源，引擎靠 WM_GETTEXT 轮询读回。
+                        //    旧 AHK 实现靠解锁钩子让物理键透传到命令框，
+                        //    框内文本是检索词唯一真源，引擎靠 WM_GETTEXT 轮询读回。
                         //
                         //    Rust 版若不在这里放行，钩子会把字符吞掉，命令框一个字符
                         //    都收不到 —— 检索词永远是空的，搜索结果永远是空的。
@@ -486,8 +485,7 @@ mod win_impl {
                             //         抢前台若写在那之后，字符键永远走不到。
                             //
                             //    实测证据：命令框 `IsWindowVisible=True` 但没有焦点，放行的字符
-                            //    落到了别的前台窗口。AHK 版也在钩子里调 `SetForegroundWindow`
-                            //    （`EverythingHost.ahk:448-451`）。
+                            //    落到了别的前台窗口。旧 AHK 实现也在钩子里调 `SetForegroundWindow`。
                             //
                             //    只做一次：`swap(false)` 语义保证。
                             if esearchcmd::ESEARCH_NEEDS_FOCUS
@@ -498,7 +496,7 @@ mod win_impl {
                                 //    `SetForegroundWindow` 的前台锁只豁免「持有最近输入事件的进程」
                                 //    = 引擎（它的钩子刚收到按键）。命令框进程从未收到输入，它自己调
                                 //    必然被拒 —— 这与同步/异步无关，是**调用者用错了进程**。
-                                //    AHK 版的注释记录了这次真机实测（`EverythingHost.ahk:440-445`）。
+                                //    旧 AHK 实现的注释记录了这次真机实测。
                                 //
                                 //    只直接抢前台（`bring_to_foreground` 内做 SetForegroundWindow
                                 //    + 失败时 AttachThreadInput 回退），不走任何同步 IPC：
@@ -2308,17 +2306,17 @@ fn main() {
         .unwrap_or_else(|| std::path::PathBuf::from("plugin-settings.json"));
     crate::builtinquery::init(settings_path.clone());
     crate::translateplugin::init(settings_path.clone());
-    // 本地文件索引（替代 Everything）：数据目录与 plugin-settings.json 同源。
+    // 本地文件索引：数据目录与 plugin-settings.json 同源。
     let index_dir = std::path::Path::new(&config_path)
         .parent()
         .map(|p| p.join("file-index"))
         .unwrap_or_else(|| std::path::PathBuf::from("file-index"));
     fileindex::init(&index_dir);
-    // ── Everything 搜索通道：**引擎自己**兜底
+    // ── 文件搜索通道：**引擎自己**兜底
     //
     // 🔴 必须在插件加载**之前**做（见 `ensure_esearch_channel` 的文档）：
     //    通道是搜索会话的前提，不能依赖某个可能被换掉的插件来设置。
-    //    实测症状（2026-11-30）：everything_search 入口被切走后，
+    //    实测症状（2026-11-30）：插件入口被切走后，
     //    命令框里按空格毫无反应 —— 因为 Rust 入口不再被调用，
     //    `ESEARCH` 永远是 None，`esearch_begin` 第一行就 return。
     pluginhost::ensure_esearch_channel(&settings_path);
@@ -2696,7 +2694,7 @@ fn main() {
                     abbr_session = kf_core::session::InputSession::new(scope);
                     abbr_scope = scope;
                     abbr_session.begin(backend_hwnd);
-                    // Everything 搜索会话与缩写会话同生命周期（AHK 的
+                    // 文件搜索会话与缩写会话同生命周期（旧 AHK 的
                     // `CommandInputHooks.BeginSession` 会通知所有 provider）。
                     esearchcmd::esearch_begin();
                     // 🔴 注册顺序决定最终效果：ImeInputHost 先置「透传」，
@@ -2817,7 +2815,7 @@ fn main() {
         // ── ESE-02：采集搜索种子（选中内容 → 初始检索词）
         //
         // 🔴 **必须起线程**。采集链是「切前台 → ^C → 等剪贴板 → 还原 → 切回」，
-        //    实测占 0.4~0.6s（AHK `EverythingSession.ahk:193-195` 的教训）。
+        //    实测占 0.4~0.6s（旧 AHK 搜索会话的教训）。
         //    在主循环里同步做会让整个引擎卡住半秒 —— 按键全部积压。
         // ── HK-02：TaskSwitch 的任务视图跟随
         //
@@ -2875,7 +2873,7 @@ fn main() {
         // ── HK-11：进入搜索模式时放开中文输入
         //
         // 对应 AHK `CommandImeGuard.UnlockForSearch(ih)`（`CommandImeGuard.ahk:85-98`），
-        // 由 `EverythingSession` 在进搜索时调用。
+        // 由搜索会话在进搜索时调用。
         //
         // 两件事：
         //   ① `ime_guard.unlock_for_search` 置 `search_mode`（逻辑事实）；
@@ -3156,9 +3154,9 @@ fn main() {
             }
         }
 
-        // ── Everything 搜索：检索词轮询
+        // ── 文件搜索：检索词轮询
         //
-        // 对应 AHK 的 `_SyncQuery`（`EverythingSession.ahk:460`，SetTimer 40ms）。
+        // 对应旧 AHK 的 `_SyncQuery`（SetTimer 40ms）。
         // 命令框自己持有输入缓冲，引擎靠 WM_GETTEXT 读回 —— 不轮询的话
         // 用户打字后结果列表不更新。
         //
@@ -3230,9 +3228,9 @@ fn main() {
                     continue;
                 }
 
-                // ── Everything 搜索：触发键必须**先于**缩写模糊匹配截获
+                // ── 文件搜索：触发键必须**先于**缩写模糊匹配截获
                 //
-                //    AHK 版由 `CommandInputHooks` 的 OnChar 拦截（`EverythingSession.ahk:162`），
+                //    旧 AHK 版由 `CommandInputHooks` 的 OnChar 拦截，
                 //    它排在引擎原有语义之前。这里同理：用户在命令框按空格想搜索，
                 //    不能被当成缩写检索词。
                 if esearchcmd::handle_esearch_char(ch).is_some() {
@@ -3507,7 +3505,7 @@ fn main() {
             }
 
             if raw.down && abbr_session.is_active() {
-                // Everything 搜索模式下，↑↓/回车要先被搜索层拿走。
+                // 文件搜索模式下，↑↓/回车要先被搜索层拿走。
                 //
                 // 否则这些键会走缩写逻辑（↑↓ 在缩写里无意义，回车会提交缩写），
                 // 而用户此刻的意图是「在搜索结果里选一项」。

@@ -398,15 +398,6 @@
           "comment": "PowerPoint"
         },
         {
-          "hotkey": "*q",
-          "typeID": 1,
-          "valueID": 0,
-          "windowGroupID": 0,
-          "conditionType": 0,
-          "winTitle": "\"\"",
-          "comment": "Everything"
-        },
-        {
           "hotkey": "*r",
           "typeID": 1,
           "valueID": 0,

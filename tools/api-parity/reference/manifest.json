@@ -1,14 +1,14 @@
 {
   "schema": "api-parity-manifest/2",
   "transport": "Call",
-  "sourceExeSha256": "bf5e2ef7d38735f4974f2868bfad75f465956d9aae205ee3c7360641282316c4",
+  "sourceExeSha256": "b93513fbd43524da4633b64b626b28606db509bb0ffeb894d3de6b419ff590a6",
   "items": [
     { "step": 1, "method": "GET", "path": "/health", "corpus": null, "multipart": false, "bodyFrom": null, "stateful": false, "ref": "GET_health.json" },
     { "step": 2, "method": "GET", "path": "/config", "corpus": null, "multipart": false, "bodyFrom": null, "stateful": false, "ref": "GET_config.json" },
     { "step": 3, "method": "GET", "path": "/shortcuts", "corpus": null, "multipart": false, "bodyFrom": null, "stateful": false, "ref": "GET_shortcuts.json" },
     { "step": 4, "method": "GET", "path": "/api/behaviors", "corpus": null, "multipart": false, "bodyFrom": null, "stateful": false, "ref": "GET_api_behaviors.json" },
     { "step": 5, "method": "GET", "path": "/api/plugins", "corpus": null, "multipart": false, "bodyFrom": null, "stateful": false, "ref": "GET_api_plugins.json" },
-    { "step": 6, "method": "GET", "path": "/api/plugins/everything_search/settings", "corpus": null, "multipart": false, "bodyFrom": null, "stateful": false, "ref": "GET_api_plugins_everything_search_settings.json" },
+    { "step": 6, "method": "GET", "path": "/api/plugins/file_search/settings", "corpus": null, "multipart": false, "bodyFrom": null, "stateful": false, "ref": "GET_api_plugins_file_search_settings.json" },
     { "step": 7, "method": "POST", "path": "/api/selected-action/test", "corpus": "test_selected-action_url_hit.json", "multipart": false, "bodyFrom": null, "stateful": false, "ref": "POST_api_selected-action_test.test_selected-action_url_hit.json" },
     { "step": 8, "method": "POST", "path": "/api/selected-action/test", "corpus": "test_selected-action_textfeature_hit.json", "multipart": false, "bodyFrom": null, "stateful": false, "ref": "POST_api_selected-action_test.test_selected-action_textfeature_hit.json" },
     { "step": 9, "method": "POST", "path": "/api/selected-action/test", "corpus": "test_selected-action_nomatch.json", "multipart": false, "bodyFrom": null, "stateful": false, "ref": "POST_api_selected-action_test.test_selected-action_nomatch.json" },

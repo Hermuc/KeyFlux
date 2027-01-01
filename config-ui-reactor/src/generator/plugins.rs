@@ -731,7 +731,7 @@ mod tests {
         }
     }
 
-    /// 目录扫描：读到 everything_search + quick_switch（2026-10-01 P2 起
+    /// 目录扫描：读到 file_search + quick_switch（2026-10-01 P2 起
     /// quick_switch 以标准插件形态随包分发），且字段/权限/设置解析正确。
     #[test]
     fn loads_example_plugin() {
@@ -745,7 +745,7 @@ mod tests {
         //    改为：至少两个随包插件 + 按 ID 字典序 + 逐个字段正确。
         assert!(
             catalog.plugins.len() >= 2,
-            "至少应有 everything_search 与 quick_switch，实际 {}",
+            "至少应有 file_search 与 quick_switch，实际 {}",
             catalog.plugins.len()
         );
         // 排序稳定：ID 字典序
@@ -757,12 +757,12 @@ mod tests {
         let plugin = catalog
             .plugins
             .iter()
-            .find(|p| p.id == "everything_search")
-            .expect("everything_search 必须在目录里");
+            .find(|p| p.id == "file_search")
+            .expect("file_search 必须在目录里");
         // 2026-12-12: 随包插件已切内置 Rust（entry.kind = "builtin"），
         // entry.file 用占位值 "builtin"（生成端要求非空，但没有真实脚本文件）。
         assert_eq!(plugin.entry.kind, "builtin");
-        assert_eq!(plugin.entry.func, "EverythingSearchMain");
+        assert_eq!(plugin.entry.func, "FileSearchMain");
         assert_eq!(plugin.entry.file, "builtin");
         assert!(plugin.has_permission("settings"));
         // 2026-10-05: limit 设置随「结果条数固定上限 1000」移除 (管线策略, 非用户设置);

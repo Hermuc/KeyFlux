@@ -202,7 +202,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_string_matches_everything() {
+    fn empty_string_matches_all() {
         assert!(WinMatch::parse("").is_empty());
         assert!(WinMatch::parse("   ").is_empty());
     }

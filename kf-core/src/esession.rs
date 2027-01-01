@@ -1,8 +1,8 @@
 //! 文件搜索会话的状态机（纯逻辑，不碰 Win32；后端为 kf-index 本地索引）。
 //!
-//! # 对应 AHK
+//! # 对应旧 AHK 实现
 //!
-//! `plugins/examples/everything_search/src/EverythingSession.ahk`（491 行）。
+//! 早期的文件搜索会话实现（历史出处见 `docs/design/2027-01-01-file-search-backend.md`）。
 //! 那个文件把「状态机」「命令框交互」「结果列表」「explorer 启动」全塞在一个类里，
 //! 任何一条判定都无法单独验证 —— 想测「按空格第二次会不会重复触发」得真的开命令框。
 //!
@@ -22,7 +22,7 @@
 //!   --Esc----> 取消
 //! ```
 //!
-//! # 两条实测硬约束（`EverythingSession.ahk:35-48`）
+//! # 两条实测硬约束
 //!
 //! 1. **回车在 OnChar 里以换行字符出现（Ord=10）** —— 必须过滤控制字符，
 //!    否则检索词被塞进换行。
@@ -45,7 +45,7 @@ pub const MAX_RESULTS: u32 = 1000;
 
 /// 「打开选中项」的去抖窗口（毫秒）。
 ///
-/// 对应 AHK `EverythingSession.DEBOUNCE_MS`（`EverythingSession.ahk:393` 引用）。
+/// 对应旧 AHK 文件搜索会话的 `DEBOUNCE_MS`。
 ///
 /// # 为什么需要
 ///
@@ -163,7 +163,7 @@ impl Session {
         self.state == State::Active
     }
 
-    /// 会话开始（命令框弹出）。对应 `OnSessionBegin`（`EverythingSession.ahk:77`）。
+    /// 会话开始（命令框弹出）。对应旧 AHK 实现的 `OnSessionBegin`。
     pub fn begin(&mut self) {
         self.state = State::Armed;
         self.chars_in_session = 0;
@@ -275,7 +275,7 @@ impl Session {
 
     /// 尝试「打开选中项」。返回要打开的路径，或 `None` 表示被守卫挡下。
     ///
-    /// # 守卫链（`EverythingSession.ahk:388`）
+    /// # 守卫链
     ///
     /// 真实事故：用户连点/按住 Enter，成批弹出「文档 - 文件资源管理器」窗口。
     /// 原因是长按 Enter 产生多次 OnKeyDown，每次 `explorer.exe ""`（路径为空时）
@@ -294,9 +294,9 @@ impl Session {
         }
         // 🔴 ESE-10（2026-11-29 审计）：去抖**不看路径**，只看时间。
         //
-        // AHK `EverythingSession.ahk:393`：
-        // ```ahk
-        // if (A_TickCount - this.lastOpenTick < EverythingSession.DEBOUNCE_MS)
+        // 旧 AHK 实现的判定：
+        // ```text
+        // if (A_TickCount - this.lastOpenTick < DEBOUNCE_MS)
         //   return false
         // ```
         // `DEBOUNCE_MS` = 400。注意它只比时间戳，**不比较路径** ——
@@ -371,10 +371,7 @@ mod tests {
     /// 去抖窗口是 400ms（AHK `DEBOUNCE_MS`），不是 300。
     #[test]
     fn open_debounce_window_is_400ms() {
-        assert_eq!(
-            DEBOUNCE_MS, 400,
-            "与 AHK EverythingSession.DEBOUNCE_MS 一致"
-        );
+        assert_eq!(DEBOUNCE_MS, 400, "与旧 AHK 会话的 DEBOUNCE_MS 一致");
 
         let mut s = armed();
         s.on_char(' ');

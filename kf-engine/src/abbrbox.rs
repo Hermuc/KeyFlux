@@ -333,7 +333,7 @@ impl AbbrBox {
     ///
     /// 🔴 三者必须一起清。只清候选不清 `submit` 的后果：会话结束时刚好有一次
     /// 回车请求没被消费，下次会话一开主循环就把它执行了 —— 用户没按任何键，
-    /// 却跑了一条命令。`clear_candidates_resets_everything` 这条测试抓到了
+    /// 却跑了一条命令。`clear_candidates_resets_state` 这条测试抓到了
     /// 第一版实现的这个漏洞。
     pub fn clear_candidates(&self) {
         if let Ok(mut g) = self.candidates.lock() {
@@ -429,7 +429,7 @@ mod tests {
 
     /// 清空候选同时复位高亮与提交请求。
     #[test]
-    fn clear_candidates_resets_everything() {
+    fn clear_candidates_resets_state() {
         let b = AbbrBox::new();
         b.set_candidates(vec![cand("a"), cand("b")]);
         b.move_selection(1);

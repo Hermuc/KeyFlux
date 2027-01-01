@@ -228,7 +228,7 @@ check-plugins-mirror:
 sync-plugin-mirror:
 	@# 🔴 插件 ID 由 devtools 动态枚举，**Makefile 里不写死任何 ID**。
 	@#
-	@#   历史问题（2026-12-03 实测）：此处曾硬编码 @("everything_search","quick_switch")，
+	@#   历史问题（2026-12-03 实测）：此处曾硬编码两个插件 ID，
 	@#   而 check-plugins-mirror 是 diff 全目录比对 ⇒ 新增第三个插件后 check 报红，
 	@#   但本条修复命令不处理它，反报 "mirror still out of sync" —— 死锁，无路可走。
 	@#

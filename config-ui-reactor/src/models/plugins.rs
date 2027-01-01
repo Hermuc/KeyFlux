@@ -235,16 +235,16 @@ mod tests {
         let raw = r#"{
             "name": "KeyFlux 插件市场",
             "plugins": [
-                { "id": "everything_search", "name": "Everything 搜索", "nameEn": "Everything Search",
+                { "id": "file_search", "name": "文件搜索", "nameEn": "File Search",
                   "version": "1.0.1", "description": "描述", "author": "KeyFlux",
-                  "url": "https://example.com/everything.zip" }
+                  "url": "https://example.com/file-search.zip" }
             ]
         }"#;
         let catalog: MarketCatalog = serde_json::from_str(raw).expect("应能反序列化");
         assert_eq!(catalog.plugins.len(), 1);
         let entry = &catalog.plugins[0];
-        assert_eq!(entry.id, "everything_search");
-        assert_eq!(entry.name_en.as_deref(), Some("Everything Search"));
+        assert_eq!(entry.id, "file_search");
+        assert_eq!(entry.name_en.as_deref(), Some("File Search"));
         assert!(entry.url.ends_with(".zip"));
     }
 
@@ -299,7 +299,7 @@ mod tests {
 
     #[test]
     fn settings_round_trip_covers_declared_fields() {
-        let raw = r#"{"id":"everything_search","settings":[{"key":"sep","type":"char"}],
+        let raw = r#"{"id":"file_search","settings":[{"key":"sep","type":"char"}],
             "values":{"sep":" "}}"#;
         let response: PluginSettingsResponse = serde_json::from_str(raw).expect("应能反序列化");
         assert_eq!(response.settings[0].key, "sep");

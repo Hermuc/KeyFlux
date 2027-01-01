@@ -74,8 +74,8 @@ Go 时代 `proc.ExecCmd` 同口径）；沙箱无引擎时回退 `explorer.exe` 
 | 2 | `GET /config` | — | 200，29184 字节，见下节 |
 | 3 | `GET /shortcuts` | — | 200，**`null`**（4 字节） |
 | 4 | `GET /api/behaviors` | — | 200，`{"builtin":[…],"user":[],"errors":[]}` |
-| 5 | `GET /api/plugins` | — | 200，仅 everything_search |
-| 6 | `GET /api/plugins/everything_search/settings` | — | 200，声明 + 默认值合并 |
+| 5 | `GET /api/plugins` | — | 200，随包插件清单 |
+| 6 | `GET /api/plugins/file_search/settings` | — | 200，声明 + 默认值合并 |
 | 7 | `POST /api/selected-action/test` | url 命中样本 | 200，`matched:true` |
 | 8 | `POST /api/selected-action/test` | 自定义 textType `type:` 命中样本 | 200，`matched:true` |
 | 9 | `POST /api/selected-action/test` | 不命中样本 | 200，`{"matched":false}` |

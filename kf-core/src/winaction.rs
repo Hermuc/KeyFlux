@@ -289,7 +289,7 @@ mod tests {
     }
 
     #[test]
-    fn empty_match_matches_everything() {
+    fn empty_match_matches_all() {
         assert!(WinMatch::default().matches(&win("任何", "Any", "any.exe")));
     }
 

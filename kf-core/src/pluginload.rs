@@ -10,7 +10,7 @@
 //! 现行清单是 `builtin`（编译进主程序的入口）或 `exe`（独立进程插件）：
 //!
 //! ```json
-//! {"kind": "builtin", "file": "builtin", "func": "EverythingSearchMain"}
+//! {"kind": "builtin", "file": "builtin", "func": "FileSearchMain"}
 //! {"kind": "exe", "file": "bin/hello_rust.exe"}
 //! ```
 //!
@@ -181,7 +181,7 @@ pub fn parse_manifest(text: &str, dir: &str) -> Result<ParsedPlugin, ParseError>
     //   原来 `as_array()` 失败就 `unwrap_or_default()` → 空列表 = **全局插件**。
     //   于是 `"actionKeywords": "="`（单值写成字符串，最常见的笔误）
     //   会让插件变成全局 provider：用户每敲一个字符都被调用，
-    //   延迟叠加，还与内置 Everything 查询抢候选框 —— 且**无任何日志**。
+    //   延迟叠加，还与内置文件搜索抢候选框 —— 且**无任何日志**。
     //
     //   `permissions` 的降级方向是 fail-closed（权限变少），这里相反。
     //   改成：字符串按**单个前缀**处理（符合笔误者的本意），
@@ -399,25 +399,22 @@ mod tests {
         }
     }
 
-    /// 用**现行真实清单**的形态测（`data/plugins/everything_search/plugin.json`）。
+    /// 用**现行真实清单**的形态测（`data/plugins/file_search/plugin.json`）。
     #[test]
-    fn parses_the_everything_search_manifest() {
+    fn parses_the_file_search_manifest() {
         let json = r#"
         {
-          "id": "everything_search",
+          "id": "file_search",
           "name": "文件搜索",
           "version": "2.0.0",
           "specVersion": 1,
-          "entry": {"kind": "builtin", "file": "builtin", "func": "EverythingSearchMain"},
+          "entry": {"kind": "builtin", "file": "builtin", "func": "FileSearchMain"},
           "permissions": ["selection", "run", "settings"]
         }
         "#;
-        let p = parse_manifest(json, r"D:\plugins\everything_search").unwrap();
-        assert_eq!(p.manifest.id, "everything_search");
-        assert_eq!(
-            p.manifest.entry.as_ref().unwrap().func,
-            "EverythingSearchMain"
-        );
+        let p = parse_manifest(json, r"D:\plugins\file_search").unwrap();
+        assert_eq!(p.manifest.id, "file_search");
+        assert_eq!(p.manifest.entry.as_ref().unwrap().func, "FileSearchMain");
         assert_eq!(p.entry_kind, "builtin");
         assert_eq!(p.entry_file, "builtin");
         assert_eq!(p.entry_late, "", "该插件没有 late 字段");
@@ -428,11 +425,11 @@ mod tests {
     #[test]
     fn parses_legacy_script_manifest() {
         let json = r#"
-        {"id": "everything_search",
-         "entry": {"kind": "script", "file": "main.ahk", "func": "EverythingSearchMain"},
+        {"id": "file_search",
+         "entry": {"kind": "script", "file": "main.ahk", "func": "FileSearchMain"},
          "permissions": ["selection", "run", "settings"]}
         "#;
-        let p = parse_manifest(json, r"D:\plugins\everything_search").unwrap();
+        let p = parse_manifest(json, r"D:\plugins\file_search").unwrap();
         assert_eq!(p.entry_kind, "script");
         assert_eq!(p.entry_file, "main.ahk");
         assert_eq!(p.manifest.entry.as_ref().unwrap().kind, EntryKind::Builtin);

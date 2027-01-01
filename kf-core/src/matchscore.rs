@@ -160,7 +160,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn exact_beats_everything() {
+    fn exact_beats_partial() {
         assert_eq!(score("显示", "显示"), EXACT);
         assert_eq!(score("chrome", "Chrome"), EXACT);
     }

@@ -376,7 +376,7 @@ mod tests {
     /// 三条判据的正反例 —— 与 `plugins.rs:358` 的 ID 规则对齐。
     #[test]
     fn plugin_id_rule_matches_generator() {
-        for ok in ["a", "abc", "a1", "a_b", "quick_switch", "everything_search"] {
+        for ok in ["a", "abc", "a1", "a_b", "quick_switch", "file_search"] {
             assert!(is_valid_plugin_id(ok), "应合法: {ok}");
         }
         // 反例：大写开头、数字开头、下划线开头、含连字符/点/空格、空、超长。

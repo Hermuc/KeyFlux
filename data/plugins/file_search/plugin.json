@@ -1,16 +1,16 @@
 {
-  "id": "everything_search",
+  "id": "file_search",
   "name": "文件搜索",
   "nameEn": "File Search",
   "version": "2.0.0",
   "specVersion": 1,
-  "description": "在命令框里按下前置键 (默认空格), 在本地索引中搜索文件; 搜索结果在命令框正下方以下拉列表展示, 可用 ↑↓ 选择、回车打开。索引由引擎内置 (NTFS 首扫 + USN 追尾), 不依赖外部程序。",
+  "description": "在命令框里按下前置键 (默认空格), 在本地索引中搜索文件; 搜索结果在命令框正下方以下拉列表展示, 可用 ↑↓ 选择、回车打开。索引由引擎内置 (MFT 枚举首扫 + USN 追尾), 不依赖外部程序。",
   "author": "KeyFlux",
   "icon": "icon.svg",
   "entry": {
     "kind": "builtin",
     "file": "builtin",
-    "func": "EverythingSearchMain"
+    "func": "FileSearchMain"
   },
   "permissions": [
     "selection",

@@ -82,7 +82,7 @@
 
 - 📇 **缩写命令查表化**：运行时注册表查表，CapsLock / 分号两域隔离，并与配置声明的集合自动对账（`kf-core/abbrreconcile`），两侧不一致即时暴露
 - 📡 **事件总线**：模式进出 / 缩写提交 / 选中动作 / 插件生命周期统一广播
-- 📚 **插件开发**：示例与各自 `README.md` 在 `plugins/examples/`（`everything_search` 约 5 KB 文档含完整能力用法），`data/plugins/` 是随包副本；架构说明见 [PLUGIN-ARCHITECTURE](./docs/PLUGIN-ARCHITECTURE.md)
+- 📚 **插件开发**：示例与各自 `README.md` 在 `plugins/examples/`（`file_search` 约 5 KB 文档含完整能力用法），`data/plugins/` 是随包副本；架构说明见 [PLUGIN-ARCHITECTURE](./docs/PLUGIN-ARCHITECTURE.md)
 - 🔌 **插件形态（两种）**：
   - **`kind=builtin`**：编译进主程序的 Rust 入口函数（随包的 11 个插件都是这种）
   - **`kind=exe`**：独立进程 + JSON-RPC（`kf-plugin-host` / `kf-plugin-protocol` / `kf-plugin-sdk`），第三方插件走这条
@@ -97,7 +97,7 @@
 | --- | --- |
 | Rust 引擎 | ✅ 完成：键盘钩子、模式机、命令框桥、插件宿主全在 `kf-engine` |
 | 插件系统 | ✅ 完成：`kind=builtin`（编译进主程序）与 `kind=exe`（JSON-RPC 独立进程） |
-| 文件搜索插件（`everything_search`） | ✅ 已实现（builtin）：引擎内置 `kf-index` 本地索引（MFT 枚举首扫 + USN 追尾 + 回退扫描；name arena + 父记录号，按文件名匹配，忽略噪音目录），不依赖 Everything / `es.exe` |
+| 文件搜索插件（`file_search`） | ✅ 已实现（builtin）：引擎内置 `kf-index` 本地索引（MFT 枚举首扫 + USN 追尾 + 回退扫描；name arena + 父记录号，按文件名匹配，忽略噪音目录），不依赖外部搜索程序 |
 | 快速切换插件 | ✅ 已实现（builtin）：文件夹历史、候选浮层、自动跳转 |
 | 命令模糊输入 | ✅ 逐字符实时后缀校验（误输 `dfc` 时尾部命中 `fc` 立即执行，最长后缀优先）；编辑距离容错仍在规划 |
 | 插件市场 / 第三方插件分发 | 接口就绪，尚无分发渠道 |

@@ -1,4 +1,4 @@
-//! 卷内文件表（Everything / Wox 式紧凑索引）。
+//! 卷内文件表（紧凑索引）。
 //!
 //! 只存名字（UTF-8 连续 arena）与父目录记录号，不存完整路径：
 //! - 条目 24 字节：`file_id u64` + `name_off u32` + `parent u32` + `name_len u16` + `flags u8` + `depth u8`；

@@ -7,7 +7,7 @@
 //! ```text
 //! data/plugin-settings.json
 //! {
-//!   "everything_search:triggerKey": " ",
+//!   "file_search:triggerKey": " ",
 //!   "quick_switch:collect_enabled": "1"
 //! }
 //! ```
@@ -786,16 +786,16 @@ mod tests {
     fn set_then_get_roundtrip() {
         let mut config = empty_config();
         let demo = scope("demo");
-        config.set(&demo, "path", "D:/tools/es.exe").unwrap();
+        config.set(&demo, "path", "D:/tools/tool.exe").unwrap();
         assert_eq!(
             config.get(&demo, "path"),
-            Ok(Some("D:/tools/es.exe".into()))
+            Ok(Some("D:/tools/tool.exe".into()))
         );
         // 覆盖写：后写的胜出，不产生重复键
-        config.set(&demo, "path", "D:/tools/es2.exe").unwrap();
+        config.set(&demo, "path", "D:/tools/tool2.exe").unwrap();
         assert_eq!(
             config.get(&demo, "path"),
-            Ok(Some("D:/tools/es2.exe".into()))
+            Ok(Some("D:/tools/tool2.exe".into()))
         );
         assert_eq!(config.load_all(&demo).unwrap().len(), 1);
     }

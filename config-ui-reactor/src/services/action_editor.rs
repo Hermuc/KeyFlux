@@ -614,7 +614,7 @@ mod tests {
     }
 
     #[test]
-    fn type_change_clears_everything_but_group_and_type() {
+    fn type_change_clears_unrelated_fields() {
         let mut action = action_with(1, 5, 7);
         let change = apply_type_change(&mut action, 6).expect("类型变化");
 

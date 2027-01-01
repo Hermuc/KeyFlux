@@ -94,7 +94,7 @@ bin/lib/
 │                  缩写 switch 换为运行时注册表 (闭包即待执行数据), FuzzyStrategy 留桩
 ├── plugins/     PluginManager.ahk / APIBridge.ahk / ScriptHost.ahk / Plugins.ahk(聚合入口) ——
 │                  **框架已落地(阶段 5)**: 权限词表校验/错误隔离/权限裁剪 API 视图/子进程长任务,
-│                  冒烟 23 项全过; 仅定义不接入, Everything 插件推迟 (见 §3.7 注记)
+│                  冒烟 23 项全过; 仅定义不接入, 文件搜索插件推迟 (见 §3.7 注记)
 └── compat/      LegacyLoader.ahk(消费 Go 编译的遗留代码载荷)—— **占位已建(阶段 3)**:
 │                  仅定义不接入; 接入点见文件头注释 (阶段 5 收口 / 阶段 6 事件广播已具备: EventBus)
 data/
@@ -312,7 +312,7 @@ class ScriptHost {
 冒烟测试覆盖注册/重复拒绝/权限非法拒绝/未知 Get/按权限裁剪/未授权调用不抛出/卸载。
 **范围调整(用户裁定)**:① AHK v2 无运行时动态加载能力, L1 插件 `main.ahk` 须经编译期
 `#Include`——生成端接入(扫描 `data/plugins` 生成 Include 行 + 调用 `Register(api)`)留待后续;
-② 首个官方插件 `everything-search`(含 `everythingPath` 设置项与自动启动逻辑)**推迟到全部阶段完成后**再做;
+② 首个官方文件搜索插件(含外部搜索路径设置项与自动启动逻辑，2027-01-01 已改为本地索引)**推迟到全部阶段完成后**再做;
 ③ `ConfigProvider` 的 JSON 解析(`plugin-settings.json` 读写)随首个真实插件落地。
 本阶段仅定义不接入运行路径, 模板与生成产物不变(零行为变更)。
 
@@ -366,7 +366,7 @@ class ConfigProvider {
 `{"<pluginId>:<key>": "<value>"}`(写入端 JSON 转义, 值仅字符串; 结构化值由插件自行
 编码)。Load/SchemaVersion 及 JSON.ahk 全量解析器仍随首个需要结构化设置的插件落地。
 
-**已落地(2026-09-18, 声明式设置 + 设置界面写入端, 随首个真实插件 everything_search)**:
+**已落地(2026-09-18, 声明式设置 + 设置界面写入端, 随首个真实插件 `file_search`)**:
 
 > 历史·已迁移（2026-10-06 Go 退役 / 2026-12-01 AHK 退场）：现行写入端 = Rust 后端
 > `config-ui-reactor/src/server/handlers_plugins.rs` + `settings_store.rs`；引擎侧只读 =
@@ -382,7 +382,7 @@ class ConfigProvider {
 | 写入 | `PUT /api/plugins/:id/settings`, body `{values:{}}`; 逐键按同一份声明校验(`ValidateSettingValue`: 长度/整数/闭区间/可打印字符/NUL), **整单拒绝**不做部分写入; 空串 = 删除该键(回落默认值) |
 | 存储 | `internal/plugins.SettingsStore` → `../data/plugin-settings.json`, 与 `ConfigProvider.ahk` 的 `A_ScriptDir\..\data\plugin-settings.json` **同一文件**。两个必须守住的细节: ①**关闭 HTML 转义**(`SetEscapeHTML(false)`)—— AHK 的 `_Unescape` 只认 `\\ \" \n \r \t` 五种序列, Go 默认的 `\uXXXX` 会被原样留在值里; ②**原子落盘**(临时文件 + rename)—— AHK 每次触发都全量读该文件, 非原子写会让它读到半截 JSON 而丢掉全部设置。另: 未提及的键(含其它插件与外人不按约定写的非字符串条目)原样保留 |
 | 界面 | `PluginSettingsDialogWindow` 按 `settings[]` 渲染五类编辑器(char/file+浏览/number/text/**bool 开关**), 卡片可点击条件 = `IsBuiltin || settings 非空`  |
-| 生效 | **免重启**: 插件在每次会话/触发开始时重读该文件(`EverythingSettings.Load` 有变化才让通道探测缓存失效), 故面板保存后无需经 `PUT /config` 重启引擎 |
+| 生效 | **免重启**: 插件在每次会话/触发开始时重读该文件(有变化才让通道探测缓存失效), 故面板保存后无需经 `PUT /config` 重启引擎 |
 
 ⚠ 卸载插件**不清** `plugin-settings.json`: 卸载重装(或同名重写)时用户填过的路径通常还想接着用,
 残留键无副作用(读不到 manifest 就没人读它)。
@@ -434,7 +434,7 @@ class ConfigProvider {
 
 命令框本体是上游预编译二进制(只做按键镜像), 真正的键盘捕获在主进程的 InputHook。任何
 「输入期间的新交互」(插件按下前置键唤起下拉列表等)都只能挂在 InputHook 的 OnChar/OnKeyDown 上,
-本类即那一层稳定扩展点(2026-09-18 引入, 随 everything_search 首个消费者落地)。
+本类即那一层稳定扩展点(2026-09-18 引入, 随文件搜索插件首个消费者落地)。
 
 ```ahk
 class CommandInputHooks {
@@ -539,7 +539,7 @@ class CommandDisplay {
    `PostBackspaceToCapsAbbr`(插件侧亦然)。散落直调会让「抑制」出现漏洞: 有的字符被拦、
    有的漏过去, 症状是**部分字母仍带八角框**, 且静态检查查不出。
    当前调用点: `CommandInputHooks.CommandInputOnChar/OnKeyDown`、
-   `type9_keyflux.EnterCapslockAbbr`(Match 分支)、`everything_search` 的 `EverythingSession`;
+   `type9_keyflux.EnterCapslockAbbr`(Match 分支)、文件搜索插件的搜索会话;
    替换为 `AbbrInput` 的底层函数仅限这四处。
 2. `IsKeycapChar` 的白名单语义保留原值 (仅 `0x30-0x39` / `0x41-0x5A` / `0x61-0x7A`)。
    ⚠ exe 内烧录值已由数据 patch 改为 U+0001 (见背景第 6 条) —— **AHK 侧与 exe 脱钩是
@@ -923,14 +923,14 @@ SHA256 `e074b78c4e02cd80…b75963f023`, 17,042,900 B, 族名 `JetBrains Maple Mo
 | 0x408 | 引擎→框 | 收起列表 (窗口回落基准高) |
 | 0x409 (wParam=1 基行, lParam=1 点选/2 悬停) | 框→引擎 | 结果行鼠标交互回推 (目标 = 0x406/0x40C 的 wParam) |
 | 0x40A/0x40B (wParam=字形编号) | 引擎→框 | 搜索徽标显示/隐藏 |
-| **0x40C WM_COPYDATA (dwData='KFC1')** | 引擎→框 | **查询桥 (2026-10-24)**: 框进程内代查 Everything 并自渲染 |
+| **0x40C WM_COPYDATA (dwData='KFC1')** | 引擎→框 | **查询桥 (2026-10-24，已退役)**: 框进程内代查外部搜索程序并自渲染 |
 
 **0x40C 载荷** (全小端): `[magic 'KFC1' u32][max_results u32][sort_property u32]
-[sort_descending u32][query_len u32][query UTF-8]`。排序规格由插件镜像 Everything GUI
-当前排序 (Everything.ini 的 sort= / sort_ascending=), 与 es-cli 通道的 `-sort` 镜像同语义。
+[sort_descending u32][query_len u32][query UTF-8]`。排序规格镜像外部搜索程序 GUI
+的当前排序设定, 与旧 es-cli 通道的 `-sort` 镜像同语义。
 
 **返回值即握手**: 框在查询成功、写好共享内存镜像、完成本体渲染后返回非 0; 任何失败
-(框未运行 / 旧版 exe 不认识 'KFC1' / Everything 未运行 / 超时 / 镜像段失败) 返回 0 ——
+(框未运行 / 旧版 exe 不认识 'KFC1' / 外部搜索未运行 / 超时 / 镜像段失败) 返回 0 ——
 插件据此**自动回落 es-cli 旧通道**, 行为与升级前一致 (新旧 exe 可混布)。
 
 **共享内存镜像** `Local\KeyFlux-CommandInput-Search-v1` (框写引擎读, 单写单读无锁;
@@ -951,8 +951,8 @@ SHA256 `e074b78c4e02cd80…b75963f023`, 17,042,900 B, 族名 `JetBrains Maple Mo
   `[row u32][kind i32]`（row>=1，kind 1=点选/2=高亮变化）。
 /**协议源文件** (逐字节格式由两端单测锁定): 框侧 `command-input/src/results.rs::encode_payload`、
 `command-input/src/win/control.rs`；引擎侧 `kf-engine/src/commandbox.rs` + `kf-core/src/resultpayload.rs`；
-文件搜索索引在 `kf-index/`（查询与排序不再经 Everything）
-(旧 AHK `EverythingHost.ahk` 与探针已随 AHK 退役删除)。
+文件搜索索引在 `kf-index/`（查询与排序不再经外部搜索程序）
+(旧 AHK 宿主脚本与探针已随 AHK 退役删除)。
 
 ### 3.12 ImeInputHost —— 命令框透传模式开关 / 恒可见 hook (2026-09-19 v4.2 冻结, 焦点修复 + 缩写执行恢复)
 
@@ -1016,7 +1016,7 @@ class ImeInputHost {                    ; 注册为 CommandInputHooks provider (
 0. 🔴 **四个 `On*` 回调必须声明为 `static`** —— `CommandInputHooks.Register(ImeInputHost)`
    注册的是**类对象本身**, 而 AHK v2 类对象上**实例方法的 `HasProp` 为 `false`**(实测:
    `Foo.HasProp("Inst")=0`), 非静态会让 `_Call` 的 `HasProp` 守卫**静默跳过** ⇒ provider
-   从不运行且零日志。全静态、全类名引用。(对照: EverythingController 注册的是实例。)
+   从不运行且零日志。全静态、全类名引用。(对照: 旧外置搜索控制器注册的是实例。)
 1. 🔴 **永远不要试图查询 IME 状态来驱动可见性** —— 跨进程 IMM (HIMC 进程本地) 与 TSF
    (AHK 主线程 DllCall 不可行) 均已证伪 (见上方证伪链第 5/6 条)。可见性一律恒 V
    (启用时), 中/英文差异由物理键透传天然完成。**勿重蹈 v3 覆辙。**
@@ -1033,7 +1033,7 @@ class ImeInputHost {                    ; 注册为 CommandInputHooks provider (
    原 check-hooks 第 12 组两条断言, 历史·已退役)。
 4. **providers 派发在透传模式下保留** —— 插件 OnChar/OnKey 消费路径不受透传影响
    (内置插件均经 OnKey 触发, 无 OnChar 消费者)。v3 的「OnChar/OnKeyDown 顶部整体
-   旁路」已废弃: 它会连 everything_search 的空格触发一起杀掉。
+   旁路」已废弃: 它会连 file_search 的空格触发一起杀掉。
 5. **Up/Down/Enter/Backspace 在 V 模式下必须保持透传 (KeyOpt 仅 "N" 无 "S")** —— IME
    组合期它们是选候选/翻页/确认拼音原文/删组合串的原生操作, 吞掉即毁 IME 交互;
    CapsLock 与 Esc 为 EndKey + "S" (抑制透传防切大小写/防触发 exe 原生行为, EndKey
@@ -1047,7 +1047,7 @@ class ImeInputHost {                    ; 注册为 CommandInputHooks provider (
 7. **已知局限 (语义正确, 非缺陷)**: IME 开启且**未按前置键**直接打拼音时, 拼音全串
    (MatchList) 或其任一后缀 (FuzzySuffixFire) 若恰好等于某缩写会触发执行 —— 用户裁决
    接受: 缩写全为英文字母, 中文输入只发生在前置键之后 (那时字符已被插件消费, 不进
-   匹配层), 该场景概率极低; everything_search 的空格前置触发与 IME 选字键共用物理
+   匹配层), 该场景概率极低; file_search 的空格前置触发与 IME 选字键共用物理
    空格 —— 中文组合期按空格既选字也可能触发插件下拉 (接受, 边缘场景, Esc 可收起)。
 8. **check-ime 判据**（历史·已退役）: 原 `tools/ime_input_test.ahk` 断言**无 V 时**收不到中文码点 ——
    该事实仍成立且是本方案的理论基础。「断言变红 ⇒ 模块退役」的
@@ -1303,7 +1303,7 @@ class ImeInputHost {                    ; 注册为 CommandInputHooks provider (
   只增加间接层, 不带来隔离或可测性收益。
 
   `ApiView` 的职责保留且明确: 插件自检权限(`api.has(Namespace::Window)`)、
-  在越界时返回可读错误。实测两个随包插件(`everything_search` / `quick_switch`)
+  在越界时返回可读错误。实测两个随包插件(`file_search` / `quick_switch`)
   只用到 `api.has()` 与 `api.plugin_id()`, 没有任何能力调用 ——
   这也印证了「插件需要的是权限判断, 不是能力转发」。
 - `permissions` 词表: `selection` / `clipboard` / `window` / `run` / `settings` / `events` / `paths`
@@ -1502,7 +1502,7 @@ action-scheme 端点直接在 model 上设置该字段后序列化返回, 未经
 | 功能 | 落点 |
 |---|---|
 | 1. 命令模糊输入 | **已实现(2026-08-22)**: 逐字符实时后缀校验 `FuzzySuffixFire`(接在 `InputHook.OnChar`,最长后缀优先);命中即停钩执行,`abbr_submit.fuzzy=true`。`Strategy` 桩保留给未来的编辑距离≤1/候选提示类策略 |
-| 2. Everything 搜索 | 首个官方插件 `everything-search`(含 `everythingPath` 设置项与自动启动逻辑)——**阶段 5 裁定推迟到全部阶段完成后**;框架已就位(§3.7) |
+| 2. 文件搜索 | 已实现：随包内置插件 `file_search`（本地索引 `kf-index`） |
 | 3. 外接脚本/函数 | L1 插件 = `custom_functions.ahk` 正式化;长任务走 ScriptHost |
 | 4. 开放 API/插件市场 | 双层插件体系 + 权限化 APIBridge;内置同接口倒逼 API 完备 |
 | 5. Rust 重写 | IKeyEventBus 抽象已就位;Rust 守护进程 = 总线实现 + L2 宿主 |
@@ -1518,7 +1518,7 @@ action-scheme 端点直接在 model 上设置该字段后序列化返回, 未经
 | 编号 | AHK 行为 | Rust 行为 | 保留理由 |
 |---|---|---|---|
 | **ESE-01** | 结果条数上限 1000（`main.ahk:37`） | 同样 1000（`MAX_RESULTS`） | 两侧本就一致。审计曾误记「AHK 已改为 50」，实测 AHK 原文写的是 1000，且注释记录了理由：2026-10-04 不设上限时英文短词导出 72,870 条 / 9.4 MB，拖死引擎线程 |
-| **CB-09** | 候选排序函数只用于快速切换浮层 | 同样只用于 `quick_switch`（`rank.rs`） | 审计曾疑「排序未启用」，实测 `rank` 只被快速切换浮层调用，与 Everything 搜索结果无关 |
+| **CB-09** | 候选排序函数只用于快速切换浮层 | 同样只用于 `quick_switch`（`rank.rs`） | 审计曾疑「排序未启用」，实测 `rank` 只被快速切换浮层调用，与文件搜索结果无关 |
 | **HK-17** | 分号域「未接」三层链路 | 分号域走完整三层链路 | Rust 比分号域做得**更完整**。审计标注「需确认用户是否已习惯」——用户已在使用 Rust 的三层行为，改回 AHK 的残缺版会让现有用法失效 |
 | **HK-05** | 延迟窗口用一次 `Send` 发两个键 | 分成两个变体，引导键经异步 `REPLAY` 队列注入 | `PassAndReplay` 存在**已知的顺序歧义**（见 `Decision::replay_order_is_ambiguous`）。不能在钩子回调里同步注入（会与输入队列互等），所以保留异步并显式记录该限制，而非假装没有 |
 | **QS-12** | `HistIsExcluded` 用 `SubStr(...) = pre` | 小写化后 `starts_with` | **两侧行为相同**：AHK v2 的 `=` 对字符串默认**大小写不敏感**（`==` 才敏感），所以 AHK 注释「大小写不敏感」与实现一致。审计曾误判「注释与实现不一致」 |

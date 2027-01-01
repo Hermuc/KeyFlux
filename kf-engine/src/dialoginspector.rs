@@ -212,8 +212,7 @@ fn scan_children(hwnd: HWND) -> ChildStats {
         //    例如保存框会带一个隐藏的 `Edit id=1152`（文件夹选择器的显示框）。
         //    过滤后 1152 就看不到了，`FolderPicker` 判别会失效。
         //
-        //    更根本的问题：我无法在当前环境验证哪种行为正确（见
-        //    `REFACTOR-STATUS.md` 的 2.6 节），所以**必须**跟原实现一致，
+        //    更根本的问题：当前环境无法验证哪种行为正确，所以**必须**跟原实现一致，
         //    而不是凭「收紧更安全」的直觉改。
         let class = read_class(&child);
         let ctrl_id = child.GetDlgCtrlID().map(i32::from).unwrap_or(0);

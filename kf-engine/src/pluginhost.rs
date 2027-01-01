@@ -16,7 +16,7 @@
 //!
 //! # 🔴 内置插件入口已接上实际业务
 //!
-//! 内置入口按名称分派：`EverythingSearchMain`（文件搜索触发键）与
+//! 内置入口按名称分派：`FileSearchMain`（文件搜索触发键）与
 //! `QuickSwitchMain`（对话框历史 / QuickSwitch）均在 `kf-engine` 内实现；
 //! 外部 Rust 插件经下方 `PluginSupervisor` 拉起。
 
@@ -37,7 +37,7 @@ pub struct EnginePluginHost {
     pub plugins_dir: std::path::PathBuf,
     /// 插件设置文件路径（`<config 目录>/plugin-settings.json`）。
     ///
-    /// `everything_search` 要从这里读 `triggerKey`。
+    /// `file_search` 要从这里读 `triggerKey`。
     /// 与 `plugins_dir` 同理：`run_entry` 拿不到，只能放宿主里。
     pub settings_path: std::path::PathBuf,
     /// 外部 Rust 插件监督器（P0 骨架；P1 增加 Job Object/降权）。
@@ -206,7 +206,7 @@ impl PluginHost for EnginePluginHost {
                 entry.file
             )),
             EntryKind::Builtin => match entry.resolved_func() {
-                "EverythingSearchMain" => everything_search_main(api, &self.settings_path.clone()),
+                "FileSearchMain" => file_search_main(api, &self.settings_path.clone()),
                 // 🔴 传目录：动作要读写自己的 `history.tsv`，而 `api` 只有权限信息。
                 "QuickSwitchMain" => quick_switch_main(api, &self.plugins_dir.clone()),
                 // winsettings / syscmd 已迁为内置 Rust 查询 provider（builtinquery.rs）；
@@ -263,7 +263,7 @@ impl PluginHost for EnginePluginHost {
 // 插件入口（最小实现）
 // ═══════════════════════════════════════════════════════════════
 
-/// `everything_search` 的入口。
+/// `file_search` 的入口。
 ///
 /// 在命令框里按前置键（默认空格）搜索本地文件索引（`kf-index`），
 /// 结果以下拉列表展示。需要 `selection` / `run` / `settings` 三个权限。
@@ -284,7 +284,7 @@ impl PluginHost for EnginePluginHost {
 /// Rust 版入口只在启动时跑一次，所以这里读到的值会缓存；设置面板保存后需要
 /// 重启引擎才生效。要让设置即时生效，得在主循环里每次会话开始时重读一次
 /// `plugin-settings.json`。
-fn everything_search_main(
+fn file_search_main(
     api: &ApiView,
     settings_path: &std::path::Path,
 ) -> Result<Vec<PendingAction>, String> {
@@ -325,7 +325,7 @@ fn everything_search_main(
     Ok(Vec::new())
 }
 
-/// 搜索触发键配置（本地索引替代 Everything 后只剩一个字段）。
+/// 搜索触发键配置（本地索引接入后只剩一个字段）。
 #[derive(Debug, Clone)]
 pub struct ChannelInfo {
     /// 触发键（命令框里按它进搜索模式）。
@@ -347,10 +347,7 @@ pub fn ensure_esearch_channel(settings_path: &std::path::Path) {
     let mut trigger = kf_core::esession::DEFAULT_TRIGGER;
     if let Ok(text) = std::fs::read_to_string(settings_path) {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-            if let Some(s) = v
-                .get("everything_search:triggerKey")
-                .and_then(|x| x.as_str())
-            {
+            if let Some(s) = v.get("file_search:triggerKey").and_then(|x| x.as_str()) {
                 if let Some(c) = s.chars().next() {
                     trigger = c;
                 }
@@ -1076,7 +1073,7 @@ mod tests {
     #[test]
     fn missing_permission_is_an_error_not_a_panic() {
         let api = ApiView::new(&[], "test_plugin");
-        let r = everything_search_main(&api, std::path::Path::new("nonexistent.json"));
+        let r = file_search_main(&api, std::path::Path::new("nonexistent.json"));
         assert!(r.is_err(), "无权限时必须返回 Err");
         assert!(r.unwrap_err().contains("selection"));
     }
@@ -1084,9 +1081,9 @@ mod tests {
     #[test]
     fn granted_permission_lets_the_entry_succeed() {
         let api = ApiView::new(&[Permission::Selection, Permission::Run], "test_plugin");
-        let r = everything_search_main(&api, std::path::Path::new("nonexistent.json"))
+        let r = file_search_main(&api, std::path::Path::new("nonexistent.json"))
             .expect("权限齐全应成功");
-        assert!(r.is_empty(), "everything_search 不提供动作");
+        assert!(r.is_empty(), "file_search 不提供动作");
     }
 
     /// 🔴 `quick_switch` 必须真的产出 `plugin.json` 里声明的两个动作。
@@ -1301,9 +1298,9 @@ mod tests {
             "test",
         );
         assert!(
-            host.run_entry(&PluginEntry::named("EverythingSearchMain"), &api)
+            host.run_entry(&PluginEntry::named("FileSearchMain"), &api)
                 .is_ok(),
-            "everything_search 的入口名必须已注册"
+            "file_search 的入口名必须已注册"
         );
         assert!(
             host.run_entry(&PluginEntry::named("QuickSwitchMain"), &api)
@@ -1649,7 +1646,7 @@ mod real_plugin_tests {
         // 前者已由上面的 loaded 检查覆盖，这里只排除「0 动作且无内置 provider」的空插件。
         for id in &ids {
             let has_action = report.actions.iter().any(|(pid, _)| pid == id);
-            let has_builtin = crate::builtinquery::has_provider(id) || id == "everything_search";
+            let has_builtin = crate::builtinquery::has_provider(id) || id == "file_search";
             assert!(
                 has_action || has_builtin,
                 "插件 {id} 既没注册动作、也没有内置 provider，等于加载后什么都不做。actions = {:?}",

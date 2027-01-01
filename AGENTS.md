@@ -47,7 +47,7 @@
 ## 3. 命令框协议（0x4xx）
 
 引擎 ↔ 命令框只剩**两条**安全命名管道：控制管道 `\\.\pipe\KeyFlux-CommandInput-Control-v1`（show/hide/cancel/activate/IME 查询/结果 `OP_RESULTS`/高亮/徽标/读文本/矩形/关闭等，请求 `[len u32][op u8][payload]`、应答 `[len u32][status u8][payload]`）与点选/悬停回推管道 `\\.\pipe\KeyFlux-CommandInput-Notify-v1`（8 字节小端 `[row u32][kind i32]`，row>=1，1=点选/2=高亮）。原查询管道 `\\.\pipe\KeyFlux-CommandInput-Query-v1`（KFC1 → 共享内存 `KFM1` 镜像）已随本地文件索引（`kf-index`，2027-01-01）删除；窗口消息族 `0x401..0x40C`、`WM_COPYDATA(KFR2/KFR3/KFC1)`、`WM_GETTEXT` 于 2027-01-01 删除（命令框只处理系统消息）。
-- 文件搜索后端 = `kf-index`（`usn-journal-rs` MFT 枚举首扫，强制 `USN_RECORD_V2` + USN 追尾 `parent_fid`/`name` 直接 upsert；walkdir/notify 回退）；索引为 `FileTable`（name arena + 父记录号，不存完整路径；忽略 `NOISE_DIRS` 目录；按文件名匹配，top-K 才沿父链拼路径）；引擎退出经托盘 Exit 写 KFI v3 快照到 `<config 目录>\file-index\<盘符>.kfi`；不再依赖 Everything / es.exe。引擎侧不再用 `PostMessage/SendMessage/SendMessageTimeout`。
+- 文件搜索后端 = `kf-index`（`usn-journal-rs` MFT 枚举首扫，强制 `USN_RECORD_V2` + USN 追尾 `parent_fid`/`name` 直接 upsert；walkdir/notify 回退）；索引为 `FileTable`（name arena + 父记录号，不存完整路径；忽略 `NOISE_DIRS` 目录；按文件名匹配，top-K 才沿父链拼路径）；引擎退出经托盘 Exit 写 KFI v3 快照到 `<config 目录>\file-index\<盘符>.kfi`；不依赖外部搜索程序。引擎侧不再用 `PostMessage/SendMessage/SendMessageTimeout`。
 
 - **KFR3**：`['KFR3' u32][selected i32][count u32][style u32]` + N×`[tlen][title utf8][slen][sub utf8]`，头 16 字节；style 0=双行（文件搜索）/1=单行（缩写候选）；仅接收 KFR3（KFR2 已随窗口消息族退役）。
 - 搜索查询在引擎后台线程同步调用 `kf_index::FileIndex::search`，结果经控制管道 `OP_RESULTS`（KFR3）推送；索引首扫未完成/降级且无命中时推一行状态提示（不入 `ESEARCH_HITS`，避免误打开）。

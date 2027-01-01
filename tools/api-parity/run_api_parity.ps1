@@ -74,7 +74,7 @@ $items = @(
   @{ step = 3;  method = 'GET';    path = '/shortcuts';                              corpus = $null; multipart = $false; bodyFrom = $null;         stateful = $false; suffix = $null },
   @{ step = 4;  method = 'GET';    path = '/api/behaviors';                          corpus = $null; multipart = $false; bodyFrom = $null;         stateful = $false; suffix = $null },
   @{ step = 5;  method = 'GET';    path = '/api/plugins';                            corpus = $null; multipart = $false; bodyFrom = $null;         stateful = $false; suffix = $null },
-  @{ step = 6;  method = 'GET';    path = '/api/plugins/everything_search/settings'; corpus = $null; multipart = $false; bodyFrom = $null;         stateful = $false; suffix = $null },
+  @{ step = 6;  method = 'GET';    path = '/api/plugins/file_search/settings';       corpus = $null; multipart = $false; bodyFrom = $null;         stateful = $false; suffix = $null },
   @{ step = 7;  method = 'POST';   path = '/api/selected-action/test';               corpus = 'test_selected-action_url_hit.json';          multipart = $false; bodyFrom = $null; stateful = $false; suffix = $null },
   @{ step = 8;  method = 'POST';   path = '/api/selected-action/test';               corpus = 'test_selected-action_textfeature_hit.json';  multipart = $false; bodyFrom = $null; stateful = $false; suffix = $null },
   @{ step = 9;  method = 'POST';   path = '/api/selected-action/test';               corpus = 'test_selected-action_nomatch.json';          multipart = $false; bodyFrom = $null; stateful = $false; suffix = $null },

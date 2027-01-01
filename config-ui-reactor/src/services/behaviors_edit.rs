@@ -211,9 +211,9 @@ mod tests {
     fn roundtrip_pack_preserves_semantics() {
         let mut draft = BehaviorDraft::new_draft();
         draft.id = "es_search".to_string();
-        draft.name = "Everything 搜索".to_string();
+        draft.name = "示例工具".to_string();
         draft.base_action = "run".to_string();
-        draft.template = "es.exe {selected}".to_string();
+        draft.template = "tool.exe {selected}".to_string();
         draft.applies[0] = AppliesDraft {
             kind: "textType".to_string(),
             value: "plain".to_string(),
@@ -225,13 +225,13 @@ mod tests {
         assert_eq!(pack.entry.kind, "builtin");
         assert_eq!(
             pack.entry.params.as_ref().unwrap().action_value.as_deref(),
-            Some("es.exe {selected}")
+            Some("tool.exe {selected}")
         );
         assert_eq!(pack.applies_to[0].value.as_deref(), Some("plain"));
 
         let reloaded = BehaviorDraft::from_pack(&pack);
         assert_eq!(reloaded.id, "es_search");
-        assert_eq!(reloaded.template, "es.exe {selected}");
+        assert_eq!(reloaded.template, "tool.exe {selected}");
         assert_eq!(reloaded.applies[0].value, "plain");
     }
 

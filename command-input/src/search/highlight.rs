@@ -1,8 +1,8 @@
 //! 匹配片段高亮（**纯函数，零 Win32**）。
 //!
-//! ## 为什么在命令框本地算，而不是让 Everything 返高亮
+//! ## 为什么在命令框本地算高亮
 //!
-//! Everything 的 IPC3 有 `FORMAT|HIGHLIGHT` 标志（`query.rs:52` 的
+//! 早期外置搜索的 IPC3 有 `FORMAT|HIGHLIGHT` 标志（`query.rs:52` 的
 //! `PREQUEST_FORMATTED`），返回的字符串里用控制字符标记命中段。
 //! 但**那套标记的具体格式没有可依据的权威文档**，靠猜实现等于
 //! 「看起来对、边界错」。而命令框**本来就知道检索词**（`FrameState.text`），
@@ -11,7 +11,7 @@
 //!
 //! ## 口径
 //!
-//! - **大小写不敏感**（与 Everything 的默认行为一致）；
+//! - **大小写不敏感**（与文件搜索的查询语义一致）；
 //! - 返回的是**字符索引**区间（不是字节！中文按字符算）；
 //! - 多个不重叠命中全部返回，按出现顺序；
 //! - 检索词为空 / 无命中 → 空 Vec。
@@ -32,15 +32,14 @@ pub struct Span {
 /// spans("config.json", "cfg")   → []            (不连续，不匹配)
 /// spans("测试文件.txt", "文件")   → [Span{2,4}]     (字符下标，不是字节)
 /// ```
-/// 🔴 Everything 按**空格分词 AND**（`ipc/query.rs` 的 `FLAG_IGNORE_*` + 分词），
+/// 🔴 查询语法按**空格分词 AND**，
 ///   所以 `keyflux source` 会命中 `source-keyflux.txt`。
 ///   本函数原本按整串精确匹配，这种情况返回空 —— 用户看到「搜到了却不亮」，
 ///   而高亮的目的正是回答「为什么这条被搜到」（2026-12-05 审查发现）。
 ///
-///   改成逐词匹配后合并区间。**仍未支持** Everything 的
-///   `FLAG_IGNORE_PUNCTUATION` / `FLAG_IGNORE_WHITESPACE`：
+///   改成逐词匹配后合并区间。**仍未支持**忽略标点/空白的模糊匹配：
 ///   `we-sync` 命中 `wesync`、`myconfig` 命中 `my.config.json` 这类
-///   「忽略标点/空白」的模糊匹配需要按字符逐位对齐，实现复杂度与
+///   匹配需要按字符逐位对齐，实现复杂度与
 ///   错位风险都高（错位高亮比不高亮更糟），故留作已知限制。
 pub fn spans(text: &str, query: &str) -> Vec<Span> {
     let q = query.trim();
@@ -180,7 +179,7 @@ mod tests {
         assert_eq!(spans("abc", "  b  "), vec![Span { start: 1, end: 2 }]);
     }
 
-    /// 🔴 空格分词 AND：Everything 命中 `source-keyflux.txt` 的两个词都要亮。
+    /// 🔴 空格分词 AND：`source-keyflux.txt` 命中的两个词都要亮。
     ///
     /// `source` = 0..6，`keyflux` = 7..14 —— 中间隔着连字符（索引 6），
     /// **不相接也不重叠**，所以保持两个区间（连字符不该被高亮）。

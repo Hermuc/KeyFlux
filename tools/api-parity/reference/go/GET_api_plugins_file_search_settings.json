@@ -1,0 +1,9 @@
+{
+  "step": 6,
+  "method": "GET",
+  "path": "/api/plugins/file_search/settings",
+  "corpus": null,
+  "callLine": "KEYFLUX_CALL status=200",
+  "status": 200,
+  "bodyBase64": "eyJpZCI6ImZpbGVfc2VhcmNoIiwic2V0dGluZ3MiOlt7ImtleSI6InRyaWdnZXJLZXkiLCJ0eXBlIjoiY2hhciIsImxhYmVsIjoi5YmN572u6Kem5Y+R6ZSuIiwibGFiZWxFbiI6IlRyaWdnZXIga2V5IiwiZGVmYXVsdCI6IiAiLCJoaW50Ijoi5ZG95Luk5qGG5YaF5oyJ5q2k6ZSu6Kem5Y+R5pCc57SiICjljZXkuKrlj6/miZPljbDlrZfnrKYsIOm7mOiupOepuuagvCnjgIIiLCJoaW50RW4iOiJQcmVzcyB0aGlzIGtleSBpbnNpZGUgdGhlIGNvbW1hbmQgYm94IHRvIHNlYXJjaCAoc2luZ2xlIHByaW50YWJsZSBjaGFyYWN0ZXIsIGRlZmF1bHQ6IHNwYWNlKS4ifV0sInZhbHVlcyI6eyJ0cmlnZ2VyS2V5IjoiICJ9fQ=="
+}
