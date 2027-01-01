@@ -1,10 +1,9 @@
-//! 动作字符串/文本层原语 —— 旧 Go 生成器同名移植，现服务于 `plan` 基线与兼容解析。
+//! 动作字符串/文本层原语，服务于 `plan` 基线与兼容解析。
 //!
-//! 这些函数跨越 Go/Rust 两端后必须**逐字节相同**：转义顺序、浮点格式、trim 语义的任一
-//! 差异都会让 `plan` 产物或动作字符串漂移。故除 `substr` / `contains_only_modifier`
-//! （Go 侧未导出，取不到参考值）外，全部由 `tests/fixtures/text_primitives.json`
-//! 对账 —— 该夹具 = **Go 冻结契约快照**（Go 后端 2026-10-06 退役, 36ccb83；不再有再生成入口,
-//! 溯源: `git show 36ccb83^:config-server/internal/script/`）。
+//! 这些函数必须与冻结参考**逐字节相同**：转义顺序、浮点格式、trim 语义的任一差异
+//! 都会让 `plan` 产物或动作字符串漂移。除 `substr` / `contains_only_modifier`
+//! （无冻结参考值）外，全部由 `tests/fixtures/text_primitives.json` 对账 ——
+//! 该夹具 = **冻结契约快照**（不再有再生成入口）。
 //!
 //! ⚠️ 已知的跨语言陷阱（对账夹具已钉住）：
 //! * `divide` 除零：Go `%.3f` 打印 **`+Inf`**，Rust `{:.3}` 打印 `inf` ⇒ 必须特判。
@@ -124,7 +123,7 @@ mod tests {
     use serde::Deserialize;
     use std::collections::HashMap;
 
-    /// Go 侧导出的对账夹具（见模块头注的再生成命令）。
+    /// 冻结对账夹具。
     #[derive(Deserialize)]
     struct StrCase {
         #[serde(rename = "in")]
@@ -157,7 +156,7 @@ mod tests {
     struct LinesCase {
         #[serde(rename = "in")]
         input: String,
-        /// Go 的 nil slice 会序列化成 `null`（不是 `[]`）。
+        /// 冻结参考的 nil slice 会序列化成 `null`。
         out: Option<Vec<String>>,
     }
 
@@ -168,8 +167,7 @@ mod tests {
         let raw = std::fs::read_to_string(path).unwrap_or_else(|error| {
             panic!(
                 "读取对账夹具 {path} 失败: {error}\n\
-                 夹具 = Go 冻结契约快照 (仓库自带文件, 缺失即仓库不完整); \
-                 历史实现在 git 36ccb83^:config-server/internal/script/"
+                 夹具 = 冻结契约快照 (仓库自带文件, 缺失即仓库不完整)"
             )
         });
         serde_json::from_str(&raw).expect("夹具 JSON 解析失败")
@@ -185,10 +183,9 @@ mod tests {
         .unwrap_or_else(|error| panic!("夹具 {key} 反序列化失败: {error}"))
     }
 
-    /// 与 Go 实现逐值对账（转义顺序 + 浮点格式 + trim 语义）。
-
+    /// 与冻结参考逐值对账（转义顺序 + 浮点格式 + trim 语义）。
     #[test]
-    fn matches_go_reference_fixture() {
+    fn matches_frozen_reference_fixture() {
         let fixture = fixture();
 
         for case in cases::<StrCase>(&fixture, "ahk_string") {

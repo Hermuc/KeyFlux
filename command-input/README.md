@@ -7,8 +7,6 @@ exe 名 + 消息语义 + 标题 `" "`,spec.md:19)。
 - 行为规格：开发期归档 `D:\PortableApps\cmdinput-re\spec.md`（R1-R37, 24 must；不在本仓库）
 - 选定设计：方案 C（模块化优先：`RenderBackend` trait + GDI 首版落地 + DComp 渐进补齐），
   归档 `D:\PortableApps\cmdinput-re\design-C.md`
-- 皮肤数学移植源：`command-input/doc/reference/QueryEditRef.txt`（只读快照，不参与构建；
-  内容为 AutoHotkey 语法，行号与 `skin.rs` 的 `:NN` 引用一一对应，详见该目录 README）
 - 日志(2026-12-15 起):部署态写 exe 上级目录的 `logs/command-input.log`(可用 `KF_LOG_DIR` 覆盖目录;
   级别走 `KF_LOG_LEVEL` 或 `<日志目录>/log-level.txt`; 轮转由 kf-log 管理)
 

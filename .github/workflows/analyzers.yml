@@ -160,7 +160,7 @@ jobs:
       - name: make check-docs
         run: make check-docs
 
-  # 生成端差分对账 (P0, docs/plan-rust-migration.md §4)。
+  # 生成端差分对账 (P0, 见 tools/parity/README.md)。
   #   用当前构建的 settings.exe (Rust —— 2026-10-06 Go 后端退役后唯一实现) 复现
   #   tools/parity/reference 的逐字节基线 (录制自 Go 版, 现为冻结契约):
   #   生成规则改动未重新录制 reference 即红。

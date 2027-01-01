@@ -3210,7 +3210,7 @@ const VK_LMENU: u16 = 0xA4;
 /// 按住 Alt 时先松开 Alt 再发 CapsLock。
 ///
 /// ⚠️ 「不这么做的话系统会把 Alt+CapsLock 当组合键吃掉」这个说法来自
-/// `docs/PARITY-AUDIT-AHK-VS-RUST.md` 的 T9-02 条目，是**文档推断，
+/// `docs/AUDIT-INDEX.md` 的 T9-02 条目，是**文档推断，
 /// 未在本机实测**。这里照抄 AHK 行为是为了对齐，不是因为验证过其必要性。
 fn capslock_plan(alt_down: bool) -> Vec<(u16, bool)> {
     let mut plan = Vec::with_capacity(5);

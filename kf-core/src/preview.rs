@@ -28,8 +28,7 @@ pub enum PreviewKind {
     /// 交给系统 `IPreviewHandler`（PDF 等）。
     ///
     /// 注意：**能否真正预览取决于系统是否注册了处理器**。
-    /// 本机实测只有 `.pdf` / `.3mf` / `.contact` 可用
-    /// （见 `docs/DESIGN-PREVIEW-NATIVE.md` 第二节）。
+    /// 本机实测只有 `.pdf` / `.3mf` / `.contact` 可用。
     External,
     /// 不支持：显示元信息（大小/时间/类型）。
     None,

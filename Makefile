@@ -266,7 +266,7 @@ check: sync-templates check-docs check-freshness check-texttypes check-plugins-m
 	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --offline --manifest-path kf-core/Cargo.toml --bin abbr_reconcile -- "$(CHECK_CONFIG)" "$(DEPLOY_DIR)/data/_abbr_plan.json"'
 	@rm -f "$(DEPLOY_DIR)/data/_abbr_plan.json"
 
-# parity: 生成端差分对账闸门 (P0, 见 docs/plan-rust-migration.md)。
+# parity: 生成端差分对账闸门 (P0, 见 tools/parity/README.md)。
 #   用当前 bin/settings.exe 复现 tools/parity/reference 的逐字节基线 —— 守护「基准不漂移」；
 #   基线录制自已退役的 Go 后端（冻结契约），当前 Rust 实现逐字节复现基线。
 #   -Capture 仅在**有意的**生成规则变更后重新录制 reference。

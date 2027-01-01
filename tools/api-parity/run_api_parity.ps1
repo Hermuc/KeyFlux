@@ -1,12 +1,11 @@
-# API-level parity harness -- captures byte-exact baseline responses of the Go settings
+# API-level parity harness -- captures byte-exact baseline responses of the config
 # backend and replays the same ordered request sequence against a candidate
-# implementation (Rust) to diff them byte-for-byte.
+# implementation to diff them byte-for-byte.
 #
-# WHY: docs/plan-rust-migration.md replaced the Go panel backend with a Rust one (Go backend
-# retired 2026-10-06 / 36ccb83). The route surface (19 routes) is now locked by the frozen
-# baseline below + config-ui-reactor's cargo tests (was: bridge_test.go).
-# This tool froze the Go responses (via the in-process `Call` transport, so no port
-# management) into tools/api-parity/reference/go/*.json and later diffs any exe.
+# The route surface (19 routes) is locked by the frozen baseline below +
+# config-ui-reactor's cargo tests. The baseline lives in
+# tools/api-parity/reference/baseline/*.json (via the in-process `Call` transport,
+# so no port management) and this script diffs any exe against it.
 #
 # USAGE (PowerShell 7 recommended; parses under Windows PowerShell 5.1 too):
 #   pwsh -File tools/api-parity/run_api_parity.ps1 -Capture               # record baseline from repo bin/settings.exe
@@ -49,7 +48,7 @@ $here = $PSScriptRoot
 $repo = Get-KfRepoRoot
 $corpusDir = Join-Path $here 'corpus'
 $refDir = Join-Path $here 'reference'
-$refGoDir = Join-Path $refDir 'go'
+$refBaseDir = Join-Path $refDir 'baseline'
 $manifestPath = Join-Path $refDir 'manifest.json'
 
 if ([string]::IsNullOrEmpty($Exe)) { $Exe = Join-Path $repo 'bin\settings.exe' }
@@ -134,8 +133,8 @@ function ConvertTo-JsonStringLiteral([string]$s) {
 }
 
 # Run `settings.exe Call <METHOD> <PATH> <out-file> [--body f] [--content-type ct]`
-# with cwd = the exe's directory (Go resolves ../data, ./behaviors, ./templates relative
-# to it -- bridge.go). Returns @{ ExitCode; StdOut; StdErr }. No shell involved;
+# with cwd = the exe's directory (backend resolves ../data, ./behaviors, ./templates
+# relative to it). Returns @{ ExitCode; StdOut; StdErr }. No shell involved;
 # %TEMP% spaces are safe.
 function Invoke-SettingsCall([string]$exePath, [string]$cwd, [string]$method, [string]$path,
                              [string]$outFile, [string]$bodyFile, [string]$contentType) {
@@ -158,8 +157,8 @@ function Invoke-SettingsCall([string]$exePath, [string]$cwd, [string]$method, [s
 }
 
 # No-op engine stub: PUT /config and POST /api/behaviors/apply spawn ./KeyFlux.exe
-# (cwd <sandbox> root). With the exe MISSING, Go falls back to an explorer.exe relay
-# (proc.FallbackExecCmd) -- and so does the Rust port -- which opens the user's
+# (cwd <sandbox> root). With the exe MISSING, the runner falls back to an explorer.exe relay
+# which opens the user's
 # "Documents" window for a path that does not exist (desktop window spam). The stub
 # makes the direct spawn succeed; the recorded response bytes are identical either way
 # (restartFailed=false).
@@ -193,7 +192,7 @@ function Copy-EngineStub([string]$root) {
 # Build the deploy-tree sandbox under %TEMP%:
 #   <sandbox>/bin/settings.exe  <sandbox>/bin/behaviors/  <sandbox>/bin/templates/
 #   <sandbox>/data/config.json  <sandbox>/data/plugins/   <sandbox>/KeyFlux.exe (stub)
-# cwd for every Call = <sandbox>/bin (deploy-tree convention; see bridge.go).
+# cwd for every Call = <sandbox>/bin (deploy-tree convention).
 function New-Sandbox([string]$exeSrc) {
   $root = New-KfSandbox 'kfapiparity'
   $bin = Join-Path $root 'bin'
@@ -407,7 +406,7 @@ if ($Capture) {
   Write-Host '[capture] two passes byte-identical: OK'
 
   $failed = @()
-  New-Item -ItemType Directory -Force -Path $refGoDir | Out-Null
+  New-Item -ItemType Directory -Force -Path $refBaseDir | Out-Null
   foreach ($r in $pass1) {
     $it = $items[$r.step - 1]
     $refName = Get-RefName $r.method $r.path $r.corpus $it.suffix
@@ -415,8 +414,8 @@ if ($Capture) {
       $failed += ('step {0}: {1} {2} (exit={3})' -f $r.step, $r.method, $r.path, $r.exit)
       continue
     }
-    Write-Utf8NoBom (Join-Path $refGoDir $refName) (ConvertTo-BaselineJson $r)
-    Write-Host ('  captured step {0,2} {1} {2} -> reference/go/{3} (status={4}, {5} bytes)' -f $r.step, $r.method, $r.path, $refName, $r.status, $r.bytes.Length)
+    Write-Utf8NoBom (Join-Path $refBaseDir $refName) (ConvertTo-BaselineJson $r)
+    Write-Host ('  captured step {0,2} {1} {2} -> reference/baseline/{3} (status={4}, {5} bytes)' -f $r.step, $r.method, $r.path, $refName, $r.status, $r.bytes.Length)
   }
 
   # manifest.json -- ordered index of the frozen baseline (deterministic, no timestamp).
@@ -476,7 +475,7 @@ try {
   $configEchoFile = Join-Path $sandbox 'bin\__config_echo__.json'
   $configEchoReady = $false
   foreach ($item in $manifest.items) {
-    $refFile = Join-Path $refGoDir $item.ref
+    $refFile = Join-Path $refBaseDir $item.ref
     if (!(Test-Path $refFile)) { $mismatch += ('step {0}: {1} {2} [reference file missing]' -f $item.step, $item.method, $item.path); continue }
     $ref = Get-Content -Raw -Encoding UTF8 $refFile | ConvertFrom-Json
 
@@ -485,7 +484,7 @@ try {
     $echoFile = $null
     if ($item.bodyFrom -eq 'config-echo') {
       if (!$configEchoReady) {
-        $cfgRefFile = Join-Path $refGoDir 'GET_config.json'
+        $cfgRefFile = Join-Path $refBaseDir 'GET_config.json'
         $cfgRef = Get-Content -Raw -Encoding UTF8 $cfgRefFile | ConvertFrom-Json
         [IO.File]::WriteAllBytes($configEchoFile, (ConvertTo-ConfigEchoBytes ([Convert]::FromBase64String($cfgRef.bodyBase64))))
         $configEchoReady = $true

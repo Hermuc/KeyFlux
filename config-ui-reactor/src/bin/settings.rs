@@ -3,9 +3,9 @@
 //! 子命令：`DumpPlan` / `GenerateAHK`（仅接受 `CommandInputSkin.tmpl`，产出
 //! `CommandInputSkin.txt`）/ `GenerateScripts` / `ChangeVersion` / `Call` / `--headless`。
 //!
-//! 契约（**逐字不变**，见 `docs/plan-rust-migration.md` §2）：
+//! 契约（**逐字不变**）：
 //! * 二进制名必须叫 `settings.exe`（面板与引擎按名拉起）；
-//! * 子命令与参数序号沿用 Go 的 `os.Args` 口径：`settings.exe <Command> <a> <b> …`
+//! * 子命令与参数序号口径：`settings.exe <Command> <a> <b> …`
 //!   （`args[1]` 是子命令）；
 //! * 相对路径口径：`builtin behaviors` 取**可执行文件目录**下的 `behaviors/`，
 //!   用户包/插件包取 **config.json 所在目录** —— 本地验证时须把 `bin/behaviors`

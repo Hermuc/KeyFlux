@@ -1712,15 +1712,15 @@ fn main() {
         std::process::exit(run_preview_multi(&paths, hold));
     }
 
-    // 🔴 必须在做任何事之前：两个实例会互相踩踏钩子链（见 kf-core/HOOK-CHAIN.md）。
+    // 🔴 必须在做任何事之前：两个实例会互相踩踏钩子链。
     //    句柄绑定到 `_instance_guard` 的生命周期，进程结束才释放。
     let mut instance_guard = match acquire_single_instance() {
         SingleInstance::Acquired(h) => Some(h),
         // 🔴 只有这一种情况该退出：确实已有实例。
         SingleInstance::AlreadyRunning => {
             eprintln!("错误: 已有 kf-engine 实例在运行。");
-            eprintln!("      两个实例会各自安装低级键盘钩子，按 HOOK-CHAIN.md 的实测，");
-            eprintln!("      后装的先进链且吞键会截断链 —— 行为不可预测。");
+            eprintln!("      两个实例会各自安装低级键盘钩子，后装的先进链且吞键会截断链");
+            eprintln!("      —— 行为不可预测。");
             std::process::exit(4);
         }
         // 保护不可用：已经打过警告，继续跑（见 acquire_single_instance 的注释）。
@@ -1936,7 +1936,7 @@ fn main() {
     //     逃生通道：连续按住 Esc 2 秒 → 进程退出 → 系统自动卸载钩子。
     let intercept = args.iter().any(|a| a == "--intercept");
 
-    // 🔴 实测结论（kf-core/HOOK-CHAIN.md）：两个拦截型低级钩子**不能共存**。
+    // 🔴 实测结论：两个拦截型低级钩子**不能共存**。
     //    后装先进链，且吞键会截断链 —— 后装的一旦拦截，先装的完全收不到。
     //
     //    所以拦截模式下若 KeyFlux 还在跑，两者必然互相踩踏：
@@ -1947,7 +1947,6 @@ fn main() {
     if intercept && win_impl::process_running("KeyFlux.exe") {
         eprintln!("错误: --intercept 与正在运行的 KeyFlux 冲突。");
         eprintln!("      两个拦截型键盘钩子不能共存（后装先进链，吞键会截断链）。");
-        eprintln!("      详见 kf-core/HOOK-CHAIN.md。");
         eprintln!("      请先停 KeyFlux：Stop-Process -Name KeyFlux");
         std::process::exit(5);
     }

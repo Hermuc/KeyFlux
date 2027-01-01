@@ -1,7 +1,5 @@
 //! 命令框会话期间的输入法守卫：**非搜索模式锁英文，搜索模式放开中文**。
 //!
-//! 对应 AHK：`bin/lib/core/CommandImeGuard.ahk`（99 行）。
-//!
 //! # 这个模块解决什么问题
 //!
 //! 命令框弹出后，用户有两类互斥的输入意图：
@@ -13,14 +11,9 @@
 //!
 //! 两者冲突，所以需要**第二个 provider 去覆盖第一个**（见下方「与 ImeInputHost 的关系」）。
 //!
-//! # 🔴 「锁英文」的真实机制 —— 与设计文档不一致，以源码为准
+//! # 🔴 「锁英文」的真实机制
 //!
-//! `docs/design-ime-guard.md` 的 §4/§5 描述的是 v2「布局切换」方案：
-//! `LoadKeyboardLayout("00000409")` + `PostMessage(hwnd, 0x0050, 0, HKL)`。
-//!
-//! **但现行实现里没有一行布局切换代码。** 实机全文 grep `CommandImeGuard.ahk`：
-//! `LoadKeyboardLayout` / `PostMessage` / `0x0050` **零命中**。
-//! 落地的是 **v4「恢复历史形态」**（`CommandImeGuard.ahk:8-11`、`:53-59`）：
+//! 现行实现采用「恢复历史形态」：
 //!
 //! ```text
 //! suppress_keycap := false
@@ -31,23 +24,19 @@
 //! ```
 //!
 //! 也就是说：**锁英文不需要「切布局」，只需要让 IME 彻底不参与**。这条链是
-//! `CONTRACTS.md:886-891`（§3.12 根因）的直接推论。
-//!
-//! ⚠ 设计文档未同步（仍写布局切换）。移植按**实际实现**，不按文档。
+//! `CONTRACTS.md` §3.12 根因的直接推论。
 //!
 //! # 证伪记录（为什么不能用 IMM / TSF / 拦 Shift）
 //!
-//! 这张表摘自 `docs/design-ime-guard.md:10-27, 112-117` 与
-//! `CommandImeGuard.ahk:11`。**保留它比保留代码更重要** —— 否则下一个人会把
-//! 同样的路再走一遍。
+//! **保留它比保留代码更重要** —— 否则下一个人会把同样的路再走一遍。
 //!
 //! | # | 曾经的想法 | 为什么不行 |
 //! |---|---|---|
 //! | 1 | 跨进程 `ImmGetContext` 读写命令框的 HIMC | **证伪**：HIMC 是**进程本地句柄**，跨进程/跨线程恒返回 0（探针 `lastErr=203`，前台窗口 `hIMC=0`，`notepad` 同样 0）。命令框是独立进程，引擎主进程**无法**直接读写其 HIMC |
 //! | 2 | `ImmSetConversionStatus` 直接改中英模式 | 同上：HIMC 取不到就没有可操作的对象 |
 //! | 3 | 引擎进程读组合串做浮层回显（v2） | **证伪**：`ImmGetCompositionStringW` 只能取本线程上下文，浮层恒空。且用户**否决**该方案（要求字母直接显示在命令框内） |
-//! | 4 | TSF 全局 compartment 读/写中英模式 | **证伪**：`CLSID_TF_ThreadMgr` → `REGDB_E_CLASSNOTREG`；改 `TF_CreateThreadMgr` 免 COM 路径可过，但 `ITfThreadMgr::Activate` 在 AHK 主线程 DllCall **直接挂死**（须跳过），`GetGlobalCompartment`(vtable idx14) 调用即抛异常（kf_p2b/p2c/p2d 探针） |
-//! | 5 | 查 IME 开关状态做条件锁（v3 思路） | **证伪**：查询恒 `-1` ⇒ 分支从未生效（与 `ImeInputHost.ahk:18-21` 同源，是「中文打不出」的死因链） |
+//! | 4 | TSF 全局 compartment 读/写中英模式 | **证伪**：`CLSID_TF_ThreadMgr` → `REGDB_E_CLASSNOTREG`；改 `TF_CreateThreadMgr` 免 COM 路径可过，但 `ITfThreadMgr::Activate` 在宿主主线程直接调用 **挂死**（须跳过），`GetGlobalCompartment`(vtable idx14) 调用即抛异常（kf_p2b/p2c/p2d 探针） |
+//! | 5 | 查 IME 开关状态做条件锁（v3 思路） | **证伪**：查询恒 `-1` ⇒ 分支从未生效（是「中文打不出」的死因链） |
 //! | 6 | 拦截 Shift 防切换（v1） | **已废弃**：只防会话中途切换，不解决「聚焦命令框即被系统切成中文」的根因 |
 //!
 //! ⇒ **结论：不查任何 IME 状态、不做任何布局切换，只覆盖显示层标志。**

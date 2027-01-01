@@ -337,19 +337,16 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// 跨语言逐字节：同一输入经 Go / Rust 的「ParseConfig → 落盘」后字节必须完全相同。
-    /// 夹具 `tests/fixtures/config_save.json` = **Go 冻结契约快照**（来源
-    /// `config-server/internal/script/config_save_export_test.go`；Go 后端 2026-10-06 退役, 36ccb83
-    /// ⇒ 不再有再生成入口, 溯源用 `git show 36ccb83^:config-server/internal/script/`）。
+    /// 冻结契约逐字节：同一输入经冻结参考 / Rust 的「ParseConfig → 落盘」后字节必须完全相同。
+    /// 夹具 `tests/fixtures/config_save.json` = **冻结契约快照**（不再有再生成入口）。
     /// 覆盖 16 keymap / 55KB 的真实出厂配置 + 覆盖字节序陷阱的合成用例。
     ///
-    /// 已知且**先于本次改动**存在的形态差异（本次不修，已单独上报）：Go 的 nil slice 落盘为
-    /// `null`，Rust 的 `Vec` 无 nil 概念、落盘为 `[]`（亦见 `server/dto.rs` 模块头）。下表把两种
-    /// 形态归一后再比对，且**两侧都归一** —— 一旦出现别的任何差异（键序 / 转义 / 缩进 / 尾换行 /
-    /// 字段集 / 数值）仍会红；nil 语义统一后本表自动退化为无操作，可从表中清空。
+    /// 已知的形态差异：冻结参考的 nil slice 落盘为 `null`，Rust 的 `Vec` 无 nil 概念、
+    /// 落盘为 `[]`（亦见 `server/dto.rs` 模块头）。下表把两种形态归一后再比对，且**两侧都归一**
+    /// —— 一旦出现别的任何差异（键序 / 转义 / 缩进 / 尾换行 / 字段集 / 数值）仍会红。
     #[test]
-    fn save_bytes_match_go_across_languages() {
-        /// (Go 的 nil 形态, Rust 的空集合形态)
+    fn save_bytes_match_frozen_reference() {
+        /// (冻结参考的 nil 形态, Rust 的空集合形态)
         const NIL_SLICE_FORMS: [(&str, &str); 1] = [("\"disabled\": null", "\"disabled\": []")];
 
         let fixture_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -357,8 +354,7 @@ mod tests {
         let raw = std::fs::read_to_string(&fixture_path).unwrap_or_else(|error| {
             panic!(
                 "读取跨语言夹具 {} 失败: {error}\n\
-                 夹具 = Go 冻结契约快照 (仓库自带文件, 缺失即仓库不完整); \
-                 历史实现在 git 36ccb83^:config-server/internal/script/",
+                 夹具 = 冻结契约快照 (仓库自带文件, 缺失即仓库不完整)",
                 fixture_path.display()
             )
         });
@@ -368,8 +364,8 @@ mod tests {
 
         let normalize = |text: &str| -> String {
             let mut out = text.to_string();
-            for (go_form, rust_form) in NIL_SLICE_FORMS {
-                out = out.replace(go_form, rust_form);
+            for (frozen_form, rust_form) in NIL_SLICE_FORMS {
+                out = out.replace(frozen_form, rust_form);
             }
             out
         };
@@ -401,8 +397,8 @@ mod tests {
                     .unwrap_or(gb.len().min(wb.len()));
                 let lo = at.saturating_sub(120);
                 panic!(
-                    "[{name}] Rust 落盘字节与 Go 参考字节不一致（{} vs {} 字节，首处差异 @{at}）\n\
-                     rust: ...{}...\n  go: ...{}...",
+                    "[{name}] Rust 落盘字节与冻结参考字节不一致（{} vs {} 字节，首处差异 @{at}）\n\
+                     rust: ...{}...\n  ref: ...{}...",
                     gb.len(),
                     wb.len(),
                     String::from_utf8_lossy(&gb[lo..(at + 120).min(gb.len())]),

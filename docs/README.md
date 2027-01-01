@@ -24,7 +24,6 @@
 | [quickswitch-pluginization.md](./contracts-proposals/quickswitch-pluginization.md) | QuickSwitch 从内建模块改为可启停插件：P0–P7b 七期裁定与回退路径 |
 | [plugin-action-decoupling.md](./contracts-proposals/plugin-action-decoupling.md) | 插件动作完全解耦（`provides.actions[]` + 动作 ID 字符串化） |
 | [fuzzy-strategy.md](./contracts-proposals/fuzzy-strategy.md) | 缩写命令的编辑距离容错与候选提示 |
-| [plan-rust-migration.md](./plan-rust-migration.md) | Go 后端 → Rust 的终版方案（2026-10-06 完成退役） |
 | [prd-custom-match-types.md](./prd-custom-match-types.md) | 用户自定义匹配类型（文本特征 + 后缀分组），已落地 |
 
 ## 3. 模块与设计说明
@@ -37,21 +36,12 @@
 | [PLUGIN-MIGRATION.md](./PLUGIN-MIGRATION.md) | 现行 | 从 Lua 迁移到 Rust：已迁移插件怎么写回 Rust（Lua 运行时已于 2026-12-12 移除） |
 | [TRANSLATE-WINDOW.md](./TRANSLATE-WINDOW.md) | 现行 | 翻译结果窗口（`translatewin`）模块说明 |
 | [design-text-feature-registry.md](./design-text-feature-registry.md) | 现行 | 内置文本特征注册表，「plain 排除集」为何这样派生 |
-| [TRANSLATE-WINDOW-IMPROVEMENTS.md](./TRANSLATE-WINDOW-IMPROVEMENTS.md) | 历史 | 翻译窗口同类工具调研（Lua 侧实现已随运行时移除） |
-| [RESEARCH-TRANSLATE-UI.md](./RESEARCH-TRANSLATE-UI.md) | 历史 | 划词翻译窗口样式调研（设计基线） |
-| [PREVIEW-UX-COMPARISON.md](./PREVIEW-UX-COMPARISON.md) | 历史 | 预览窗体验优化：竞品对比与改进清单 |
-| [PREVIEW-DEFECT-AND-FIX.md](./PREVIEW-DEFECT-AND-FIX.md) | 历史 | 命令框预览缺陷实测与修复方案（Lua 时代） |
-| [DESIGN-PLUGIN-CAPABILITIES.md](./DESIGN-PLUGIN-CAPABILITIES.md) | 历史 | 插件能力扩展设计方案（Lua 运行时已移除） |
-| [DESIGN-PREVIEW-NATIVE.md](./DESIGN-PREVIEW-NATIVE.md) | 历史 | 自建独立窗口预览方案（Lua 运行时已移除） |
-| [design-ime-guard.md](./design-ime-guard.md) | 历史 | 命令框输入法守卫 v2 设计（现行见 `kf-core/src/imeguard.rs`） |
-| [ACTION-LIBRARY-DESIGN.md](./ACTION-LIBRARY-DESIGN.md) | 历史 | 动作库设计草案（AHK 时代；现行实现位置见文末对照） |
 
 ## 4. `docs/design/` 设计记录（时间序）
 
 | 文档 | 状态 | 一句话 |
 |---|---|---|
 | [2026-12-31-settings-surface-redesign.md](./design/2026-12-31-settings-surface-redesign.md) | 决策 | 设置面板表面与控件体系重设计（中性玻璃底 + 亮度台阶） |
-| [2026-12-31-unsafe-zero.md](./design/2026-12-31-unsafe-zero.md) | 历史 | unsafe 归零第一阶段设计（已由 winsafe 全量迁移取代） |
 | [2027-01-01-winsafe-migration.md](./design/2027-01-01-winsafe-migration.md) | 决策 | winsafe 全量迁移设计与 Phase 0 spike；含「明确功能差异/降级」清单 |
 | [2027-01-01-tech-debt-cleanup.md](./design/2027-01-01-tech-debt-cleanup.md) | 决策 | 过时技术债清理方案（台账/文档索引/命令框协议/亮度/工具链） |
 | [2027-01-01-file-search-backend.md](./design/2027-01-01-file-search-backend.md) | 决策 | 文件搜索改用本地索引：kf-index + usn-journal-rs MFT 枚举/USN，FileTable（name+parent）与协议清理、实施与实测 |
@@ -64,7 +54,6 @@
 | 文档 | 覆盖内容 |
 |---|---|
 | [command-input/README.md](../command-input/README.md) | 命令框：构建、协议接线、渲染分层、部署注意 |
-| [command-input/doc/reference/README.md](../command-input/doc/reference/README.md) | 参考实现收编说明（`QueryEditRef.txt` 只读移植源快照，禁改行号/行数） |
 | [config-ui-reactor/README.md](../config-ui-reactor/README.md) | 设置共享后端/控制器：分层、生成器、构建与闸门 |
 | [tools/parity/README.md](../tools/parity/README.md) | 生成端差分对账闸门：语料、基线、重录方法 |
 | [tools/api-parity/README.md](../tools/api-parity/README.md) | API 逐位对账：23 条路由的基线口径 |
@@ -98,11 +87,9 @@
 | 文档 | 状态 | 一句话 |
 |---|---|---|
 | [TECH-DEBT.md](./TECH-DEBT.md) | **权威** | **技术债台账**：已知未解决的问题、影响、现状证据（含 winsafe 迁移降级 TD-02..TD-07）。改相关模块前先查这里有没有待办 |
-| [GAP-AUDIT.md](./GAP-AUDIT.md) | 历史 | 全项目缺口审计（2026-11-28 AHK 时代快照；现行未解决项见 TECH-DEBT） |
-| [PARITY-AUDIT-AHK-VS-RUST.md](./PARITY-AUDIT-AHK-VS-RUST.md) | 索引 | **审计编号索引**（T\*-\* / HK-\* / SA-\* / ESE-\* 共 118 条）。代码注释引用了其中 57 个编号，查含义看这里。原 221 KB 全量对照已于 2026-12-06 精简（AHK 已移除，长篇对照无实际用途） |
+| [AUDIT-INDEX.md](./AUDIT-INDEX.md) | 索引 | **审计编号索引**（T\*-\* / HK-\* / SA-\* / ESE-\* 共 118 条）。代码注释引用了其中 57 个编号，查含义看这里（历史对照已精简） |
 
-> 历史流水（逐文件对照表、三轮复刻核对全文）已于 2026-12-03 合并进 TECH-DEBT.md 后删除，
-> 只保留仍未解决的项与已闭环项的证据。需要原文时用 `git log --diff-filter=D -- docs/` 找回。
+> 历史流水与旧时代设计/审计快照已清理；需要原文时用 `git log --diff-filter=D -- docs/` 找回。
 
 ---
 

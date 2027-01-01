@@ -2,10 +2,10 @@
 //!
 //! 解析口径: 行式 `key = value`,`#RRGGBB` / 十进制 / 小数; fail-safe —— 未知键忽略、
 //! 单键非法回落该键内建默认、全文件缺失由调用方传 `""` 得 `DEFAULT`
-//! (R27; 对齐参考实现 doc/reference/QueryEditRef.txt:163-192 的 `_Skin` 语义)。
-//! 合成公式逐行移植自参考实现 (已实测净观感与原框 Δ2 以内):
-//!   - 整窗 alpha = round(backgroundOpacity × 255)      (同 :158-159);
-//!   - 网格内容色反解 `_GridContentColor`               (同 :199-215);
+//! (R27; `_Skin` 语义由本模块的 fail-safe 解析实现)。
+//! 合成公式沿用实测标定 (已实测净观感与原框 Δ2 以内):
+//!   - 整窗 alpha = round(backgroundOpacity × 255);
+//!   - 网格内容色反解 `_GridContentColor`;
 //!   - 2026-10-04 起不再用整窗 alpha: 逐像素合成 (`fill_alpha` / `ring_alpha` /
 //!     `shadow_peak` → `crate::compose` → UpdateLayeredWindow), 理由见各函数注释。
 
@@ -192,12 +192,12 @@ impl Skin {
     }
 }
 
-/// R28/参考实现 :199-215 `_GridContentColor` 的口径 (2026-10-04 起按本实现的合成式重写):
+/// R28: `_GridContentColor` 的口径 (2026-10-04 起按本实现的合成式重写):
 /// 「网格色 @gridlineOpacity 叠在**净背景**上」→ 反解回窗口**内容色** (GDI 该画的值)。
 ///
 /// 合成式 (逐像素, 见 `crate::compose`): `out = F·α + (1−α)·desk`, 其中
 /// `F` = 内容色 (GDI 画的), `α` = `fill_alpha`, `desk` = 桌面 (取 13 = #0D0D0D 深色,
-/// 浅色桌面偏差极小, 同参考实现口径)。
+/// 浅色桌面偏差极小, 同实测标定口径)。
 ///   - 面板净实体 `body_ch = backgroundColor_ch × backgroundOpacity` (原版实测 229.5 = 255×0.9);
 ///   - 净背景 `net_bg_ch = body_ch + (1−α)·desk`;
 ///   - 目标网格净色 `net_grid_ch = gridlineOpacity·gridline_ch + (1−gridlineOpacity)·net_bg_ch`;
@@ -231,7 +231,7 @@ pub fn badge_color(s: &Skin) -> Rgb {
     over(s.key_color, s.key_opacity, panel_content_color(s))
 }
 
-/// R28/参考实现 :158-159: 整窗不透明度 = round(backgroundOpacity × 255)。
+/// R28: 整窗不透明度 = round(backgroundOpacity × 255)。
 /// 0.9 → 229.5 → 230 (round half away from zero, 与 AHK Round 同口径)。
 /// 生产路径已不消费 (2026-10-04 起改逐像素合成 `fill_alpha`); 保留作参考口径快照 + 单测锁定。
 pub fn window_alpha(s: &Skin) -> u8 {
@@ -469,7 +469,7 @@ mod tests {
         assert_eq!(s.window_y_pos, 2.0); // 数值照收 (消费侧 clamp 由几何/渲染负责)
     }
 
-    /// #RRGGBB 词法 (含无 # 形式, 对齐参考实现 RegExReplace 口径)。
+    /// #RRGGBB 词法 (含无 # 形式, 对齐标定的 RegExReplace 口径)。
     #[test]
     fn color_lexing() {
         let s = parse("gridlineColor = #2843AD\nborderColor = FFFFFF\n");
@@ -520,7 +520,7 @@ mod tests {
         assert_eq!(over(c, 1.0, panel_content_color(&DEFAULT)), c);
     }
 
-    /// R28: 整窗 alpha = round(0.9×255) = 230 (参考实现 :159 同口径)。
+    /// R28: 整窗 alpha = round(0.9×255) = 230。
     #[test]
     fn window_alpha_matches_reference() {
         assert_eq!(window_alpha(&DEFAULT), 230);

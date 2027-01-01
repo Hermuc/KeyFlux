@@ -1,8 +1,7 @@
 //! 缩写三层链路回归（固定命令集夹具）。
 //!
-//! 用一组 43 条命令的**静态夹具**（旧 AHK 部署版生成的 `CommandResolver.Register`
-//! 快照）覆盖 abbrchain / abbrsuggest / commandresolver 的三层交互：
-//! 精确层 / 建议层 / 容错层。
+//! 用一组 43 条命令的**静态夹具**覆盖 abbrchain / abbrsuggest / commandresolver
+//! 的三层交互：精确层 / 建议层 / 容错层。
 //!
 //! # 这不是「真实配置」测试
 //!
@@ -21,7 +20,7 @@ use kf_core::abbrsuggest::{RegisteredCommand, SuggestOptions};
 use kf_core::commandresolver::{CommandStep, CommandTable, ConditionType, StepAction};
 use kf_core::fuzzy::FuzzyOptions;
 
-/// 旧部署版实际注册的 43 条 capslock 缩写（静态快照夹具）。
+/// 固定的 43 条 capslock 缩写（静态测试夹具）。
 const FIXTURE_COMMANDS: &[&str] = &[
     "cw", "dl", "dm", "edge", "et", "ex", "fc", "fe", "gd", "hm", "jsq", "jy", "ka", "kg", "kp",
     "kzm", "ls", "ly", "mb", "me", "mm", "nv", "os", "pd", "pp", "qd", "qq", "rb", "rd", "re",
@@ -135,7 +134,7 @@ fn misspelled_command_is_offered_not_executed_when_ambiguous() {
         .iter()
         .map(|c| (c.scope.as_str(), c.command.as_str()))
         .collect();
-    // 🔴 显式启用容错层：默认是**关**的（对齐 AHK 部署版未挂接 FuzzyStrategy）。
+    // 🔴 显式启用容错层：默认是**关**的。
     //    本测试验的是「容错层开启时」的行为，所以显式打开。
     let fuzzy_on = FuzzyOptions {
         enabled: true,

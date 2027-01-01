@@ -1,9 +1,8 @@
-# Parity harness (P0) -- differential gate for the Rust migration.
+# Parity harness (P0) -- differential gate for the generator.
 #
 # WHY THIS EXISTS:
-#   docs/plan-rust-migration.md replaces the Go generator with a Rust one. A byte-exact
-#   comparison against a frozen reference is the safety net that keeps the two
-#   implementations from drifting -- i.e. it turns "two unguarded copies" into a
+#   A byte-exact comparison against a frozen reference is the safety net that catches
+#   unintended generator drift -- i.e. it turns "two unguarded copies" into a
 #   *guarded mirror* instead of a second source of truth.
 #
 # USAGE:
@@ -18,12 +17,11 @@
 #   tools/lib/kf-tools.ps1 (shared with run_api_parity.ps1 / cargo-gates.ps1).
 #
 # NOTE 1: -Capture refuses to record when an artifact is not byte-deterministic across two runs
-#   (the historical Go renderer had map-iteration nondeterminism for configs with ties; the corpus
-#   was kept free of those -- cf. golden_test.go, retired with the Go backend 2026-10-06 / 36ccb83).
+#   (the historical renderer had map-iteration nondeterminism for configs with ties; the corpus
+#   is kept free of those).
 #
 # NOTE 2: artifacts per item are declared in manifest.json ("artifacts"): plan (DumpPlan) and
-#   skin (bin/CommandInputSkin.txt via CommandInputSkin.tmpl). The AHK artifact was removed
-#   when the AHK engine was retired (2026-12-01).
+#   skin (bin/CommandInputSkin.txt via CommandInputSkin.tmpl).
 
 param(
   [string]$Exe = '',
