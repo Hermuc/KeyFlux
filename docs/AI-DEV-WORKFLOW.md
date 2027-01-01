@@ -3,7 +3,7 @@
 > 面向 AI 编码代理的 KeyFlux 开发指南。目标：用最短墙钟时间交付，同时一个门禁都不减。
 > 依据：2026-12-19 本机实测 + 仓库现有构建约定（`Makefile`、`tools/cargo-gates.ps1`、`AGENTS.md`）。
 > 适用范围：由 AI 主导的源码修改、修复、新功能、发布。只读调研与纯答疑不强制套用。
-> 最后核对：2027-01-01（unsafe 归零并移除旧独立 FFI 层：全部平台调用经 winsafe / windows-window / win-win 与安全 crate；本仓 12 个自有 crate 全部 `unsafe_code = "forbid"` 且 0 sites，`tools/unsafe-baseline.json` 全 0；**后续开发禁新增 unsafe，基线保持 0**；设计记录 `docs/design/2027-01-01-winsafe-migration.md`）。
+> 最后核对：2027-01-01（unsafe 归零并移除旧独立 FFI 层：全部平台调用经 winsafe / windows-window / win-win 与安全 crate；本仓 13 个自有 crate 全部 `unsafe_code = "forbid"` 且 0 sites，`tools/unsafe-baseline.json` 全 0；**后续开发禁新增 unsafe，基线保持 0**；设计记录 `docs/design/2027-01-01-winsafe-migration.md`）。
 >
 > **文档自优化约定（每次 KeyFlux 任务必做）**：见 §0.1。AI 在每次 KeyFlux 任务收尾时必须按实际改动核对并更新本文件，避免文档与仓库漂移。
 >
@@ -119,41 +119,47 @@ graph LR
 | crate / 工程 | `cargo check` 热 | `cargo clippy` 热 | `#[test]` 计数（cargo test --list） | 备注 |
 |---|---:|---:|---:|---|
 | `kf-log` | 0.9 s | — | 22 | 零第三方依赖 |
-| `kf-win` | 0.7 s | — | 2 | |
-| `kf-core` | 1.5 s | — | 1324 | release：`lto=true`，`codegen-units=1` |
-| `kf-engine` | 10.3 s | 15.3 s | 430 | |
-| `command-input` | 1.3 s | — | 168 | release：`strip=true`，`lto=true` |
-| `config-ui-reactor` | 0.3 s | 0.7 s | 443 | Win32 FFI 迁至 kf-win 后实测（2026-12-19）；lib 434 + bin 9，仅 `settings` / `build-tools` 两个 bin |
-| `config-ui-gpui` | 11.9 s | — | 0 | 独立工具链 `1.100.1` |
+| `kf-win` | 0.7 s | — | 30 | |
+| `kf-core` | 1.5 s | — | 1230 | release：`lto=true`，`codegen-units=1` |
+| `kf-index` | — | — | 33 | 本地文件索引；`make check` / CI 均覆盖 |
+| `kf-engine` | 10.3 s | 15.3 s | 398 | |
+| `kf-plugin-protocol` | — | — | 3 | 插件协议；作为 `kf-engine` / `kf-plugin-host` 依赖编译 |
+| `kf-plugin-host` | — | — | 5 | 第三方插件宿主进程；同上 |
+| `kf-plugin-sdk` | — | — | 1 | Rust 插件 SDK；`plugins` workspace 依赖 |
+| `command-input` | 1.3 s | — | 143 | release：`strip=true`，`lto=true` |
+| `config-ui-reactor` | 0.3 s | 0.7 s | 468 | Win32 FFI 迁至 kf-win 后实测（2026-12-19）；lib 455 + 集成测试 13，仅 `settings` / `build-tools` 两个 bin |
+| `config-ui-gpui` | 11.9 s | — | 0 | 共用根工具链 `1.100.1` |
 | `launcher` | 0.45 s | — | 0 | |
 | `devtools` | 0.7 s | 0.7 s | 23 | 2026-12-19 实测（删除 check-upstream-reactor / check-vendor-hashes 后）；release：`strip=true`，`lto=true`；2027-01-01 新增 `check-docs`（文档索引/链接/历史标记/TECH-DEBT 来源校验） |
 | `plugins` workspace | 4.2 s | — | 0 | 唯一 Rust member 是 `examples/hello_rust` |
 
-> 2026-12-19 重测了 `config-ui-reactor` 与 `devtools` 的热耗时（WinUI 退役涉及的两个工程），其余热耗时沿用上次实测；测试数于当日下午注入 `config-ui-reactor/env.ps1` 后全量用 `cargo test -- --list` 复核（与表一致）。测试数口径：`cargo test -- --list` 的用例总数（含不同 bin/lib target）。
+> 2026-12-19 重测了 `config-ui-reactor` 与 `devtools` 的热耗时（WinUI 退役涉及的两个工程），其余热耗时沿用上次实测；测试数于 2027-01-01 用 `cargo test -- --list` 重新全量复核（与表一致）。测试数口径：`cargo test -- --list` 的用例总数（含不同 bin/lib target）。
 
 其他现场事实：
 
 - **独立 target 不共享缓存**：各 crate 各有一个 `target/`，2026-12-19 下午实测合计约 43 GB（`config-ui-reactor` 15 G、`config-ui-gpui` 12 G、`kf-engine` 7.2 G、`kf-core` 4.1 G、`command-input` 2.1 G、`kf-win` 0.8 G、`launcher` 0.8 G、`kf-plugin-host` 0.6 G、`devtools` 0.3 G、`plugins` 0.1 G）。改依赖或工具链会触发巨大的重编成本。
-- **两套工具链**：仓库根 `rust-toolchain.toml` = `1.98.1`；`config-ui-gpui/rust-toolchain.toml` = `1.100.1`。不要跨目录混用 target，也不要共用一个 `CARGO_TARGET_DIR`。
+- **单一 Rust 工具链**：仓库根 `rust-toolchain.toml` 固定 `1.100.1`（含 `rustfmt`/`clippy`，目标 `x86_64-pc-windows-msvc`）；`config-ui-gpui` 不再带独立 `rust-toolchain.toml`，全仓统一按根文件解析。不要跨目录混用 target，也不要共用一个 `CARGO_TARGET_DIR`。
 - **门禁单一真源** `tools/cargo-gates.ps1`：`fmt --check` → `clippy --all-targets -- -D warnings` → `test` →（`-Release` 时）`build --release`，串行 fail-fast。参数：`-Project <目录>`、`-EnvScript config-ui-reactor/env.ps1`（本机 MSVC/SDK）、`-Version`（**只**注入 release 构建）；**不再有 `-NoDefaultFeatures` 参数**（`config-ui-reactor` 已无任何 feature）。
 - `settings.exe` 必须带 `KEYFLUX_VERSION=1.0-beta1` 构建（`option_env!` 编译期注入），否则 `api-parity` 假红。走 `cargo-gates.ps1 -Release -Version 1.0-beta1`，不要手写裸 `cargo build --release`。
-- **`make check`**：6 个检查目标（`check-kf-log`、`check-kf-win`、`check-command-input`、`check-kf-index`、`check-engine` = kf-core + kf-engine、`check-plugins-rust` 仅 `cargo test`；前五者走 `cargo-gates` 三闸）+ 插件镜像、文本类型、freshness、`check-docs` 等非 Rust 校验；**不含**已删除的 `check-kf-win-ffi` / `check-vendor` / `check-upstream`；**不覆盖** config-ui-reactor / config-ui-gpui / launcher / devtools；会改部署脚本，须先停引擎。
+- **`make check`**：7 个检查目标（`check-kf-log`、`check-kf-win`、`check-command-input`、`check-kf-index`、`check-engine` = kf-core + kf-engine、`check-kfr3cross`、`check-plugins-rust` 仅 `cargo test`；除 `check-plugins-rust` 外均走 `cargo-gates` 三闸）+ 插件镜像、文本类型、freshness、`check-docs` 等非 Rust 校验；**不含**已删除的 `check-kf-win-ffi` / `check-vendor` / `check-upstream`；**不覆盖** config-ui-reactor / config-ui-gpui / launcher / devtools；会改部署脚本，须先停引擎。
 - **`make analyzers`**：仅对 kf-log、kf-win、config-ui-reactor、command-input、devtools 跑 `cargo-gates.ps1 -NoTest`（fmt + clippy）并执行 `tools/unsafe-audit.ps1`；**不含** kf-core / kf-engine / launcher / config-ui-gpui。
-- **门禁覆盖矩阵（2026-12-19 按 `Makefile` / `.github/workflows/analyzers.yml` 核对）**：
+- **门禁覆盖矩阵（2027-01-01 按 `Makefile` / `.github/workflows/analyzers.yml` 核对）**：
 
 | 工程 | `make check` | `make analyzers` | 其它全三闸入口 |
 |---|---|---|---|
-| `kf-log` | `check-kf-log` | fmt+clippy（`-NoTest`） | — |
-| `kf-win` | `check-kf-win` | fmt+clippy（`-NoTest`） | — |
-| `kf-core` | `check-engine` | — | — |
+| `kf-log` | `check-kf-log` | fmt+clippy（`-NoTest`） | CI `analyzers.yml` |
+| `kf-win` | `check-kf-win` | fmt+clippy（`-NoTest`） | —（CI 未覆盖） |
+| `kf-core` | `check-engine` | — | CI `analyzers.yml` |
 | `kf-index` | `check-kf-index` | — | CI `analyzers.yml` |
-| `kf-engine` | `check-engine` | — | — |
-| `command-input` | `check-command-input` | fmt+clippy（`-NoTest`） | — |
+| `kf-engine` | `check-engine` | — | CI `analyzers.yml` |
+| `command-input` | `check-command-input` | fmt+clippy（`-NoTest`） | CI `analyzers.yml` |
 | `config-ui-reactor` | — | fmt+clippy（`-NoTest`） | `make buildClientReactor`、CI `analyzers.yml` |
 | `config-ui-gpui` | — | — | `make buildClientReactor`、CI `analyzers.yml` |
 | `launcher` | — | — | CI `analyzers.yml`（`make launcher` 只 build，不跑门禁） |
 | `devtools` | — | fmt+clippy（`-NoTest`） | CI `analyzers.yml` |
 | `plugins` workspace | `check-plugins-rust`（仅 test） | — | — |
+
+> `kf-plugin-protocol` / `kf-plugin-host` / `kf-plugin-sdk` 未纳入 `make check`、`make analyzers` 或 CI 三道闸门，仅作为 `kf-engine` / `plugins` workspace 依赖被编译（2027-01-01 复核）；`kf-win` 未进入 CI `analyzers.yml`（`make check` / `make analyzers` 覆盖）。
 
 - **`make buildClientReactor`**：构建 GPUI 面板（`config-ui-gpui`，1.100.1）与共享后端（`config-ui-reactor`，无 feature），stage 为 `bin/ui/KeyFlux.Settings.exe` + `bin/settings.exe` + 4 个字体；不再编译 WinUI，也不落 Windows App Runtime。
 - **`make deploy` 顺序已固定**：`buildClientReactor → kf-engine → launcher → command-input → check → sync-out`（先建后检，避免在旧产物上 check 后用新产物上线）。`sync-out` 用 `/XF KeyFlux-CommandInput.exe` 排除命令框，部署树的 `bin\KeyFlux-CommandInput.exe` 仍需**手工复制**。`make` 必须在 Git Bash 里跑。
@@ -170,7 +176,7 @@ graph LR
 |---|---|---|---|---|---|---|---|
 | A 纯文档约定 | 只写本指南 + AGENTS 索引 | 高 | 高 | 中 | 中 | 低：靠执行者遵守 | 零工具改动 |
 | **B 分层验证规范 + 模板 + 度量（推荐）** | 本指南 + 现有 make / cargo-gates 复用 + 任务卡模板 + 基线表 | 高 | 高 | 高 | 高 | 中：命令可复制、门禁仍是硬闸 | 零新增依赖；文档需随流程维护 |
-| C 构建基建重构 | sccache、共享 target、统一 workspace、CI 并行 | 低（改动大） | 低（跨工具链/独立 lock 缠绕） | 中 | 低（约定多、易碎） | 高 | 收益需实测；风险高：两套工具链、独立 `Cargo.lock`、release 非逐字节可复现、部署与门禁脚本全部要重测 |
+| C 构建基建重构 | sccache、共享 target、统一 workspace、CI 并行 | 低（改动大） | 低（独立 lock 缠绕） | 中 | 低（约定多、易碎） | 高 | 收益需实测；风险高：独立 `Cargo.lock`、release 非逐字节可复现、部署与门禁脚本全部要重测 |
 
 **推荐 B**：先把决策规则和分层命令固化下来，所有命令复用已存在的单一真源（`Makefile` / `tools/cargo-gates.ps1`），不新增任何依赖与脚本。方案 C 的单点（如 sccache）留作后续可选项：先按 §8 测出真实编译耗时占比，再决定是否值得引入。
 
@@ -194,7 +200,7 @@ graph LR
 - 交付前的整 crate 门禁统一走 `tools/cargo-gates.ps1`（一次跑 fmt + clippy + test）：
   - 本机：`pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project <crate目录> -EnvScript config-ui-reactor/env.ps1`
   - CI 不传 `-EnvScript`（runner 的 cargo 已在 PATH）。
-  - `config-ui-reactor` 已无任何 feature（`winui` 退役后只剩 `settings` / `build-tools` 两个 bin），**不再传 `-NoDefaultFeatures`**；`config-ui-gpui` 用自带 1.100.1 工具链。
+  - `config-ui-reactor` 已无任何 feature（`winui` 退役后只剩 `settings` / `build-tools` 两个 bin），**不再传 `-NoDefaultFeatures`**；全仓 crate 统一使用根 `rust-toolchain.toml` 的 1.100.1。
 - 公共底座（`kf-log` / `kf-win` / `kf-plugin-protocol` / `kf-core`）改动：先改底座 → 通过底座门禁 → **一次性**适配全部下游，再逐个下游门禁；不要在下游报错里反复猜底座意图。
 - 只改库内部/注释等非行为变更：最小组可缩到 `cargo check` + 定向测试；但交付门禁不豁免。
 
@@ -252,7 +258,7 @@ subagent 与 worktree：
 - 每改一行就跑 `make check` / `make deploy` / `cargo build --release`。
 - 内环做 release 构建（`kf-core` 还是 `lto + codegen-units=1`，链接很慢）。
 - 多个 agent 同时改公共 crate，或在同一 crate 目录并行跑 cargo。
-- 给 `config-ui-gpui` 混用 1.98.1 的 target，或反向混用；共享 `CARGO_TARGET_DIR`。
+- 给 `config-ui-gpui` 混用其它工具链的 target，或反向混用；共享 `CARGO_TARGET_DIR`。
 - 先 `make check` 再 `make buildClientReactor`：check 的是旧产物，上线的是未经校验的新产物。
 - 以为 `make deploy` 会顺带更新部署树命令框（`sync-out` 显式排除了它）。
 - 只跑了门禁没有做活体验收就报「完成」。

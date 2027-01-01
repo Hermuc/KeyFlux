@@ -3,7 +3,7 @@
   "keymaps": [
     {
       "id": 5,
-      "name": "CapsLock",
+      "name": "CapsLock 模式",
       "hotkey": "*CapsLock",
       "parentID": 0,
       "delaySec": "",
@@ -1957,7 +1957,7 @@
         "actions": [
           {
             "hotkey": "",
-            "typeID": 1,
+            "typeID": 8,
             "valueID": 0,
             "windowGroupID": 0,
             "conditionType": 0,
@@ -1971,7 +1971,7 @@
         "actions": [
           {
             "hotkey": "",
-            "typeID": 1,
+            "typeID": 8,
             "valueID": 0,
             "windowGroupID": 0,
             "conditionType": 0,
@@ -2169,12 +2169,6 @@
       "id": 1,
       "name": "🌐 Web Browser",
       "value": "ahk_exe chrome.exe\nahk_exe msedge.exe\nahk_exe firefox.exe",
-      "conditionType": 1
-    },
-    {
-      "id": 2,
-      "name": "📂 文件对话框",
-      "value": "ahk_class #32770",
       "conditionType": 1
     },
     {

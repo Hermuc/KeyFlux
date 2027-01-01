@@ -61,7 +61,7 @@
 
 ## 5. 铁律
 
-- **禁新增 `unsafe`**：后续开发禁止新增任何 `unsafe`（`unsafe {}` / `unsafe fn` / `unsafe impl` / `unsafe extern`，含 `#[cfg(test)]` 测试、`examples/`、`tests/` 代码）。本仓全部自有 crate（`kf-core` / `kf-engine` / `command-input` / `config-ui-reactor` / `config-ui-gpui` / `kf-win` / `kf-log` / `kf-plugin-*` / `launcher` / `devtools`）均 `[lints.rust] unsafe_code = "forbid"` 且 0 sites；旧的独立 FFI 原语层已废弃并从依赖中删除。Win32/COM 调用一律走 `kf-win` 的安全封装、`winsafe` 安全 API 或安全 crate（`windows-window` / `win-win` / `rfd` / `tokio` 命名管道 / `win32job` / `tiny-gdi` / `image` / `cpal` 等，unsafe 仅隔离在依赖内部）。不得放宽 `unsafe_code` lint、不得加 `#[allow(unsafe_code)]` 绕过、不得调高 `tools/unsafe-baseline.json`（当前全 0）；门禁 `make unsafe-audit` 必须为 0，违规即红灯。
+- **禁新增 `unsafe`**：后续开发禁止新增任何 `unsafe`（`unsafe {}` / `unsafe fn` / `unsafe impl` / `unsafe extern`，含 `#[cfg(test)]` 测试、`examples/`、`tests/` 代码）。本仓全部自有 crate（`kf-core` / `kf-engine` / `kf-index` / `command-input` / `config-ui-reactor` / `config-ui-gpui` / `kf-win` / `kf-log` / `kf-plugin-*` / `launcher` / `devtools`）均 `[lints.rust] unsafe_code = "forbid"` 且 0 sites；旧的独立 FFI 原语层已废弃并从依赖中删除。Win32/COM 调用一律走 `kf-win` 的安全封装、`winsafe` 安全 API 或安全 crate（`windows-window` / `win-win` / `rfd` / `tokio` 命名管道 / `win32job` / `tiny-gdi` / `image` / `cpal` 等，unsafe 仅隔离在依赖内部）。不得放宽 `unsafe_code` lint、不得加 `#[allow(unsafe_code)]` 绕过、不得调高 `tools/unsafe-baseline.json`（当前全 0）；门禁 `make unsafe-audit` 必须为 0，违规即红灯。
 - **GDI**：`DT_CALCRECT` 与 `DT_END_ELLIPSIS` 互斥（同用宽度无意义，实测 26px）。
 - **Win32/UI**：非客户区残影 → `WM_NCPAINT` 只 `return 0` 不擦，`BeginPaint` 会用类背景刷擦更新区 ⇒ 整套接管 `WM_CTLCOLOR*`/`WM_NCPAINT`/`WM_PAINT`/焦点框；单行 EDIT 居中靠视觉框与控件分离；`UpdateLayeredWindow` 的 `pptdst/psize` 必须显式传；禁 `WDA_EXCLUDEFROMCAPTURE`（窗口会从截图中消失）。
 - **UIPI**：低完整性→高完整性消息失败 `lastError=5`。

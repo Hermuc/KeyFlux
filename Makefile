@@ -53,7 +53,7 @@ sync-templates:
 buildClientReactor: fetch-fonts
 	rm -f -r bin/ui
 	mkdir -p bin/ui/fonts
-	# GPUI 面板（独立 crate，使用 config-ui-gpui/rust-toolchain.toml 的 1.100.1）。
+	# GPUI 面板（独立 crate，统一使用仓库根 rust-toolchain.toml 的 1.100.1）。
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project config-ui-gpui -Release -Version $(version) -EnvScript config-ui-reactor/env.ps1
 	# settings.exe 后端（共享控制器，无 WinUI 依赖）。
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project config-ui-reactor -Release -Version $(version) -EnvScript config-ui-reactor/env.ps1
@@ -275,7 +275,7 @@ parity:
 
 # api-parity: API 级差分对账闸门 (P0, 见 tools/api-parity/README.md)。
 #   对 bin/settings.exe (Rust) 复现 tools/api-parity/reference 基线 (最初由 Go 版录制；
-#   2026-12-19 清理后 GET /config 与 GET /api/behaviors 两步已由 Rust 重录，其余 21 条仍来自 Go)。
+#   2026-12-19 / 2026-12-22 / 2027-01-01 的有意契约变更条目已由 Rust 重录，其余条目仍来自 Go 冻结基线)。
 #   脚本末行 "API-PARITY: 23/23 PASS [CHECK]" (exit 0); FAIL (exit 1) = 端点行为漂移。
 #   ⚠️ bin/settings.exe 必须带 KEYFLUX_VERSION 构建 (option_env! 注入), 否则 GET /config 的
 #      keyfluxVersion 字段与基线不同字节 ⇒ step 2 报 MISMATCH。构建口径: KEYFLUX_VERSION=$(version)

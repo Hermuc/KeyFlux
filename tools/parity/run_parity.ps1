@@ -46,6 +46,18 @@ if (!(Test-Path $Exe)) { Write-Host "PARITY: 0/0 FAIL [exe not found: $Exe]"; ex
 $manifest = Get-Content -Raw -Encoding UTF8 (Join-Path $here 'manifest.json') | ConvertFrom-Json
 $skinTemplate = Join-Path $repo $manifest.skinTemplate
 $refDir = Join-Path $here 'reference'
+# Guard: the factory corpus is the frozen copy of repo data/config.json. A silent drift means
+# the parity gate keeps testing an obsolete factory config and still reports PASS.
+$dataCfg = Join-Path $repo 'data\config.json'
+$factoryCfg = Join-Path $here 'corpus\factory\config.json'
+if ((Test-Path $dataCfg) -and (Test-Path $factoryCfg)) {
+  $src = ([System.IO.File]::ReadAllText($dataCfg)) -replace "`r`n", "`n"
+  $copy = ([System.IO.File]::ReadAllText($factoryCfg)) -replace "`r`n", "`n"
+  if ($src.TrimEnd() -ne $copy.TrimEnd()) {
+    Write-Host 'PARITY: 0/0 FAIL [corpus/factory/config.json is stale vs data/config.json]'
+    exit 1
+  }
+}
 # Unique work dir per run (New-KfSandbox): two concurrent invocations must not clobber
 # each other's scratch tree (the dir is deleted on start, so a fixed name is a foot-gun).
 $work = New-KfSandbox 'kfparity'

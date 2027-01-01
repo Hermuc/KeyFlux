@@ -17,7 +17,7 @@
 | `-Check` | `pwsh -File tools/api-parity/run_api_parity.ps1 -Check -Exe <path>` | 建**一个**沙箱按同序重放，与基线逐字节比对。候选 exe 未实现的端点 → `MISSING_ENDPOINT`；其后依赖沙箱状态的步骤 → `SKIPPED_STATE`（两者都**不算工具失败**，exit 0）；字节不一致 → `MISMATCH`（exit 1） |
 
 `-Exe` 缺省为仓库 `bin/settings.exe`（现行 Rust 构建产物；Go 后端已于 2026-10-06
-退役；冻结 reference 中除 2026-12-19 与 2026-12-22 两次有意变更后重录的条目外，其余仍与 Go 录制一致——见文末）。
+退役；冻结 reference 中除 2026-12-19、2026-12-22 与 2027-01-01 三次有意变更后重录的条目外，其余仍与 Go 录制一致——见文末）。
 末行输出 ASCII 摘要
 `API-PARITY: <pass>/<total> PASS [MODE]`。
 
@@ -71,7 +71,7 @@ Go 时代 `proc.ExecCmd` 同口径）；沙箱无引擎时回退 `explorer.exe` 
 | step | 请求 | corpus | 基线要点 |
 |---|---|---|---|
 | 1 | `GET /health` | — | 200，`ok` |
-| 2 | `GET /config` | — | 200，29184 字节，见下节 |
+| 2 | `GET /config` | — | 200，夹具模式 28518 字节，见下节 |
 | 3 | `GET /shortcuts` | — | 200，**`null`**（4 字节） |
 | 4 | `GET /api/behaviors` | — | 200，`{"builtin":[…],"user":[],"errors":[]}` |
 | 5 | `GET /api/plugins` | — | 200，随包插件清单 |
@@ -122,6 +122,9 @@ make api-parity
 > 去掉 AHK 文案）用现行 Rust `bin/settings.exe` 重录；2026-12-22 因内置行为包
 > `open_bilibili` 的描述文案更新，再次用现行 Rust `bin/settings.exe` 重录 `GET /api/behaviors`
 > （`manifest.json::sourceExeSha256` 同步更新），其余条目逐字节仍与既有基线一致。
+> 2027-01-01 随旧搜索标识退役，出厂配置移除对应快捷方式、插件 ID 切到 `file_search`，重录
+> `GET /config`、`GET /api/plugins`（含 after-import）与 `GET /api/plugins/file_search/settings`
+> （`manifest.json::sourceExeSha256` 同步更新）；其余条目仍与既有基线一致。
 > `-Capture` 默认同样取 `bin/settings.exe` —— 无意的契约变更不要重录，否则冻结基线就
 > 不再是稳定的契约快照。
 
@@ -142,8 +145,8 @@ make api-parity
 - **夹具模式（`KEYFLUX_API_PARITY=1`）**：harness 全程设置该环境变量（本脚本顶部注入，
   子进程继承），Go `startupFixture` / Rust `query_startup_from_task` 据此跳过
   `schtasks` 真实查询、`options.startup` 恒为 `false`。否则计划任务存在性这一
-  **机器态**会冻进基线 —— 实测本机（有任务）`"startup":true` 29184 字节，CI（无任务）
-  `"startup":false` 29185 字节，恰差 1 字节 ⇒ step 2 在任何其他机器必挂。
+  **机器态**会冻进基线 —— 实测本机（有任务）`"startup":true` 28517 字节，CI（无任务）
+  `"startup":false` 28518 字节，恰差 1 字节 ⇒ step 2 在任何其他机器必挂。
   **重录基线也必须带此模式**（-Capture 同样注入）。
 - 顶层 JSON 键（gin.H / DTO map 键按字典序输出）：
   `fileGroups`、`keymaps`、`matchTypes`、`options`、`selectedAction`。

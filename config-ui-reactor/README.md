@@ -55,7 +55,7 @@ config-ui-reactor/
 └── Cargo.toml
 ```
 
-`src/platform/` 负责会话与流程编排，全部 Win32 FFI 委托 `kf-win` 安全封装层（`winsafe` / `windows-window` / `win-win` 及安全 crate；旧独立 `kf-win-ffi` 已删除）；本 crate 以 `[lints.rust] unsafe_code = "forbid"` 锁死零 unsafe（0 sites；本仓 12 个自有 crate 含 examples 全 0）。
+`src/platform/` 负责会话与流程编排，全部 Win32 FFI 委托 `kf-win` 安全封装层（`winsafe` / `windows-window` / `win-win` 及安全 crate；旧独立 `kf-win-ffi` 已删除）；本 crate 以 `[lints.rust] unsafe_code = "forbid"` 锁死零 unsafe（0 sites；本仓 13 个自有 crate 含 examples 全 0）。
 
 ## 边界（不可动）
 

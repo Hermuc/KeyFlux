@@ -2,7 +2,7 @@
   "keymaps": [
     {
       "id": 5,
-      "name": "CapsLock",
+      "name": "CapsLock 模式",
       "enable": false,
       "hotkey": "*CapsLock",
       "parentID": 0,
@@ -2061,21 +2061,17 @@
         "dq": [
           {
             "windowGroupID": 0,
-            "actionTypeID": 1,
+            "actionTypeID": 8,
             "comment": "对齐代码注释",
-            "target": "bin\\AutoHotkey64.exe",
-            "args": "bin\\AlignComment.ahk",
-            "runInBackground": true
+            "ahkCode": "AlignComment()"
           }
         ],
         "fz": [
           {
             "windowGroupID": 0,
-            "actionTypeID": 1,
+            "actionTypeID": 8,
             "comment": "用剪切板收集文本 (连续复制然后合并粘贴)",
-            "winTitle": "连续复制后 ahk_class AutoHotkeyGUI",
-            "target": "bin\\AutoHotkey64.exe",
-            "args": "bin\\CollectText.ahk"
+            "ahkCode": "CollectText()"
           }
         ],
         "gg": [
@@ -2189,7 +2185,7 @@
   ],
   "options": {
     "hideMatrix": false,
-    "keyfluxVersion": "2.0-beta33",
+    "keyfluxVersion": "1.0-beta1",
     "windowGroups": [
       {
         "id": -1,
@@ -2204,12 +2200,6 @@
         "id": 1,
         "name": "🌐 Web Browser",
         "value": "ahk_exe chrome.exe\nahk_exe msedge.exe\nahk_exe firefox.exe",
-        "conditionType": 1
-      },
-      {
-        "id": 2,
-        "name": "📂 文件对话框",
-        "value": "ahk_class #32770",
         "conditionType": 1
       },
       {
@@ -2259,16 +2249,12 @@
     "language": "",
     "keyMapping": "",
     "keyboardLayout": "1 2 3 4 5 6 7 8 9 0\nq w e r t y u i o p\na s d f g h j k l ;\nz x c v b n m , . /\nspace enter backspace - [ ' singlePress",
-    "quickSwitch": {
-      "collectEnabled": true,
-      "autoShow": true,
-      "autoJumpOpen": true,
-      "autoJumpSave": false,
-      "pollIntervalMs": 800,
-      "maxHistory": 200,
-      "overlayRows": 8,
-      "overlayRowsCompact": 4,
-      "excludedPrefixes": []
+    "plugins": {
+      "disabled": null
+    },
+    "commandFont": {
+      "sourcePath": "",
+      "weight": ""
     }
   },
   "selectedAction": {

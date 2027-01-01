@@ -36,7 +36,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  # 各 Rust crate 三道闸门 (含 kf-win / config-ui-reactor / command-input 等)。
+  # 主要 Rust 工程三道闸门 (config-ui-reactor / config-ui-gpui / command-input 等；kf-win 与 kf-plugin-* 未在本 job，见 docs/AI-DEV-WORKFLOW.md 门禁矩阵)。
   #   cargo-gates.ps1 自己切到 -Project 指定的 crate 目录, 故不需要 defaults.working-directory。
   #   刻意**不传** -EnvScript: config-ui-reactor/env.ps1 钉的是本机的 MSVC/SDK 路径,
   #   在 runner 上找不到会直接 throw (runner 的 cargo/rustc 本来就在 PATH 上)。

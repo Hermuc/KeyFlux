@@ -18,7 +18,7 @@ struct FixedHost(HashMap<&'static str, &'static str>);
 impl FixedHost {
     fn new() -> Self {
         let mut m = HashMap::new();
-        m.insert("A_WorkingDir", r"D:\PortableApps\KeyFlux");
+        m.insert("A_WorkingDir", r"D:\PortableApps\KeyFlux-compiled");
         m.insert("A_Desktop", r"D:\UserData\Desktop");
         m.insert("A_YYYY", "2026");
         m.insert("A_MM", "11");
