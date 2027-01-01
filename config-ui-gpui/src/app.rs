@@ -447,7 +447,7 @@ impl SettingsWindow {
             .px(px(8.0))
             .flex()
             .flex_col()
-            .gap(px(2.0));
+            .gap(px(4.0));
 
         // 渲染层分组归拢：顶层项按原顺序输出；组首次出现时输出标题并紧接着输出该组全部成员，
         // 成员按 nav 原顺序并保留各自原下标（选中判定与 id 仍用原始 index）。
@@ -480,8 +480,8 @@ impl SettingsWindow {
                         .h(px(28.0))
                         .flex_shrink_0()
                         .px(px(8.0))
-                        .mt(px(8.0))
-                        .mb(px(2.0))
+                        .mt(px(6.0))
+                        .mb(px(0.0))
                         .flex()
                         .items_center()
                         .text_size(px(11.0))
