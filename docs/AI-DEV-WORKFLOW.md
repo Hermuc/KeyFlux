@@ -122,7 +122,7 @@ graph LR
 | `kf-win` | 0.7 s | — | 30 | |
 | `kf-core` | 1.5 s | — | 1230 | release：`lto=true`，`codegen-units=1` |
 | `kf-index` | — | — | 33 | 本地文件索引；`make check` / CI 均覆盖 |
-| `kf-engine` | 10.3 s | 15.3 s | 398 | |
+| `kf-engine` | 10.3 s | 15.3 s | 405 | |
 | `kf-plugin-protocol` | — | — | 3 | 插件协议；作为 `kf-engine` / `kf-plugin-host` 依赖编译 |
 | `kf-plugin-host` | — | — | 5 | 第三方插件宿主进程；同上 |
 | `kf-plugin-sdk` | — | — | 1 | Rust 插件 SDK；`plugins` workspace 依赖 |

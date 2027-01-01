@@ -43,7 +43,7 @@ builtin（热路径）+ exe（其余）覆盖了所有场景。Lua 的存在让�
 |---|---|
 | `kf.action("x", fn)` | 清单 `provides.actions` + `Plugin::action()`（exe）或 `PendingAction`（builtin） |
 | `kf.suggest.on_query(fn)` | **改为 builtin provider**（见 §4） |
-| `kf.suggest.show(rows)` | `Context` 无此能力；builtin 用 `suggest::set_builtin` |
+| `kf.suggest.show(rows)` | `Context` 无此能力；builtin 返回 `Vec<ResultRow>`（行内带 `action`） |
 | `kf.ui.panel{...}` | `Context::show_panel(title, nodes)` |
 | `kf.ui.translate(...)` | 用 `translatewin`（内置，见 `translateplugin.rs`） |
 | `kf.config.get(k)` | `Context::config_get(k)` |
@@ -65,18 +65,18 @@ builtin（热路径）+ exe（其余）覆盖了所有场景。Lua 的存在让�
 
 ```rust
 // kf-engine/src/builtinquery.rs
-pub fn try_query(text: &str) -> bool {
+pub fn try_query(text: &str) -> Option<Vec<ResultRow>> {
     let known = vec!["s".into(), "u".into(), /* ... */];
     match query::parse(text, &known).prefix.as_deref() {
-        Some("u") => unitconv_query(parsed.text.trim()),
+        Some("u") => Some(unitconv_query(parsed.text.trim())),
         // ...
+        _ => None,
     }
 }
 
-fn myplugin_query(q: &str) -> bool {
-    // 计算候选
-    crate::suggest::set_builtin(rows, actions);
-    true   // true = 本轮由我认领
+fn myplugin_query(q: &str) -> Vec<ResultRow> {
+    // 计算候选；每一行自带 action，提示行用 ResultRow::hint
+    rows
 }
 ```
 

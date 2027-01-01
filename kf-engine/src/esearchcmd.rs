@@ -13,20 +13,64 @@
 //! 而钩子回调里**不能加锁**（会阻塞键盘，见 `GATE` 的同类约束）。
 //! 所以活跃标志用原子量，会话本体用 Mutex（只在主循环线程访问）。
 
+use crate::resultrow::{ResultRow, RowAction, RowOrigin};
 use windows::Win32::Foundation::HWND;
 
 // 文件搜索：会话驱动
 // ═══════════════════════════════════════════════════════════════
 
-/// 当前文件搜索会话。
+/// 一次搜索会话的唯一状态：会话机、当前结果行、轮次与待推送标志。
 ///
-/// 全局可变是因为钩子回调与主循环共享它 —— 与 `GATE` 同样的约束：
-/// **不能加锁**（钩子回调里加锁会阻塞键盘）。
-///
-/// 这里的访问只在主循环线程（`handle_esearch_char` 从字符通道消费，
-/// 不在钩子回调里），所以用 `Mutex` 是安全的。
-pub(crate) static ESEARCH_SESSION: std::sync::Mutex<Option<kf_core::esession::Session>> =
+/// 文件命中与内置 provider 候选都写进同一个 `rows`，渲染、高亮、回车动作
+/// 共用这一份数据。钩子回调只读 `ESEARCH_ACTIVE` 原子量，不加锁。
+pub(crate) struct SearchState {
+    pub(crate) session: kf_core::esession::Session,
+    rows: Vec<ResultRow>,
+    /// 当前查询轮次；后台文件查询结果必须带同轮次才可安装。
+    round: u64,
+    /// 结果行有更新但尚未成功推送给命令框。
+    dirty: bool,
+}
+
+impl SearchState {
+    fn new(trigger: char) -> Self {
+        let mut session = kf_core::esession::Session::with_trigger(trigger);
+        session.begin();
+        Self {
+            session,
+            rows: Vec::new(),
+            round: next_round(),
+            dirty: false,
+        }
+    }
+
+    fn replace_rows(&mut self, rows: Vec<ResultRow>) {
+        self.session.set_results(rows.len());
+        self.rows = rows;
+        self.dirty = true;
+    }
+
+    /// 只接受当前轮次的后台文件结果；过期轮次直接丢弃。
+    fn accept_file_result(&mut self, result: EsQueryResult) -> bool {
+        if !self.session.is_active() || result.round != self.round {
+            return false;
+        }
+        let rows = rows_from_query_result(result);
+        self.replace_rows(rows);
+        true
+    }
+}
+
+/// 当前搜索会话状态（仅主循环线程与结果排空路径访问，锁内完成）。
+pub(crate) static ESEARCH_STATE: std::sync::Mutex<Option<SearchState>> =
     std::sync::Mutex::new(None);
+
+/// 单调递增的查询轮次。跨会话也不复用，旧会话的结果晚到必然失配。
+fn next_round() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
 
 /// 「待解锁 IME」标志：`EnterSearch` 置位，主循环消费后调 `ime_guard.unlock_for_search`。
 ///
@@ -62,52 +106,17 @@ pub(crate) static ESEARCH_ACTIVE: std::sync::atomic::AtomicBool =
 pub(crate) static ESEARCH_NEEDS_FOCUS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// 当前搜索结果（供 ↑↓ 导航与回车打开）。
-pub(crate) static ESEARCH_HITS: std::sync::Mutex<Vec<kf_index::Hit>> =
-    std::sync::Mutex::new(Vec::new());
-
-/// 本轮结果是否由插件「认领」（exclusive）。
-///
-/// # 为什么需要它（2026-12-05 审查发现）
-///
-/// 认领只让 `esearch_poll` 跳过内置查询，但**在飞的**后台查询结果仍会晚到，
-/// 而 `esearch_drain_results` 原本无条件 `set_results` + `push` ——
-/// 插件刚 show 出来的候选会被上一轮的内置结果整个覆盖掉。
-///
-/// 同理 `Intent::Move` 原本无条件 `esearch_push_results()`，
-/// 认领状态下按 ↓ 会把内置结果推上去盖住插件候选。
-///
-/// 每轮 `esearch_poll` 开头由 `fire_query_callback` 重新判定，
-/// 所以这个标志始终代表「当前这一轮归谁」。
-static SUGGEST_CLAIMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 /// 会话开始时调用：建/复位会话。
 pub(crate) fn esearch_begin() {
     let Some(ch) = crate::pluginhost::esearch_channel() else {
         return;
     };
-    // 🔴 清掉上一会话残留的插件动作与认领标志（2026-12-05 自查发现的安全隐患）：
-    //   `SUGGEST_ACTIONS` 只在查询前被 `clear_suggest_actions()` 清，
-    //   会话结束时不清。触发链：
-    //     会话 A 打 `kill chrome` → killproc 认领并 show 带
-    //     `open = taskkill.exe, openArgs = /IM chrome.exe /F` 的候选
-    //     → Esc 结束会话（动作表未清）
-    //     → 会话 B 打 `config`，在「停止打字后一次成功轮询」之前按回车
-    //     → `take_suggest_action(0)` 取到残留 → **以管理员权限杀掉 Chrome**，
-    //     而屏幕上显示的是文件列表。
-    //
-    //   引擎由计划任务 `RunLevel=Highest` 启动，所以这是提权执行。
-    //   「打完字立刻回车」是常见操作模式，窗口覆盖整个打字过程。
-    crate::suggest::clear_actions();
-    crate::suggest::clear_rows();
-    crate::suggest::clear_claimed();
-    SUGGEST_CLAIMED.store(false, std::sync::atomic::Ordering::SeqCst);
     QUERIED_THIS_TEXT.store(false, std::sync::atomic::Ordering::Relaxed);
-
-    let mut s = kf_core::esession::Session::with_trigger(ch.trigger);
-    s.begin();
-    if let Ok(mut g) = ESEARCH_SESSION.lock() {
-        *g = Some(s);
+    if let Ok(mut t) = LAST_TEXT_CHANGE.lock() {
+        *t = None;
+    }
+    if let Ok(mut g) = ESEARCH_STATE.lock() {
+        *g = Some(SearchState::new(ch.trigger));
     }
 
     // 进入搜索模式不再需要预热外部预览器（2026-12-06 自建窗改版）。
@@ -125,23 +134,18 @@ pub(crate) fn esearch_end() {
     // 一并清掉「待抢前台」—— 否则会话结束时它还是 true，
     // 下次进搜索会白抢一次前台（抢到的是上一次的残留意图）。
     ESEARCH_NEEDS_FOCUS.store(false, std::sync::atomic::Ordering::SeqCst);
-    if let Ok(mut g) = ESEARCH_SESSION.lock() {
-        if let Some(s) = g.as_mut() {
-            s.end();
+    if let Ok(mut g) = ESEARCH_STATE.lock() {
+        if let Some(st) = g.as_mut() {
+            st.session.end();
+            st.rows.clear();
+            st.dirty = false;
         }
         *g = None;
     }
-    if let Ok(mut h) = ESEARCH_HITS.lock() {
-        h.clear();
-    }
-    // 🔴 会话结束就清动作表与认领标志（理由见 esearch_begin 的注释）：
-    //   残留动作会在下一次会话的「打字中途回车」时以管理员权限执行。
-    //   在**结束**时也清是双保险 —— 引擎重启路径不走 esearch_begin。
-    crate::suggest::clear_actions();
-    crate::suggest::clear_rows();
-    crate::suggest::clear_claimed();
-    SUGGEST_CLAIMED.store(false, std::sync::atomic::Ordering::SeqCst);
     QUERIED_THIS_TEXT.store(false, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(mut t) = LAST_TEXT_CHANGE.lock() {
+        *t = None;
+    }
     let _ = crate::commandbox::post(crate::commandbox::OP_CLEAR_RESULTS as u32, 0, 0);
     let _ = crate::commandbox::post(crate::commandbox::OP_BADGE_HIDE as u32, 0, 0);
     // 关闭预览窗。命令框没了，预览窗孤零零留着毫无意义，还会挡住底下的应用。
@@ -154,9 +158,9 @@ pub(crate) fn esearch_end() {
 /// 处理一个输入字符。返回 `Some(())` 表示搜索层消费了它（调用方应跳过缩写逻辑）。
 pub(crate) fn handle_esearch_char(ch: char) -> Option<()> {
     let (intent, consumed) = {
-        let mut g = ESEARCH_SESSION.lock().ok()?;
-        let s = g.as_mut()?;
-        s.on_char(ch)
+        let mut g = ESEARCH_STATE.lock().ok()?;
+        let st = g.as_mut()?;
+        st.session.on_char(ch)
     };
 
     match intent {
@@ -208,15 +212,6 @@ pub(crate) fn handle_esearch_char(ch: char) -> Option<()> {
     }
 }
 
-/// 当前会话的 result_count（诊断用）。
-pub(crate) fn debug_result_count() -> usize {
-    ESEARCH_SESSION
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|s| s.result_count()))
-        .unwrap_or(0)
-}
-
 /// 处理命令框的 Notify 管道回推（ESE-12）。
 ///
 /// # 协议
@@ -249,18 +244,18 @@ pub(crate) fn esearch_handle_notify(row: usize, kind: i32) {
         return;
     }
 
-    let Ok(mut g) = ESEARCH_SESSION.lock() else {
+    let Ok(mut g) = ESEARCH_STATE.lock() else {
         return;
     };
-    let Some(s) = g.as_mut() else {
+    let Some(st) = g.as_mut() else {
         return;
     };
-    if !s.is_active() {
+    if !st.session.is_active() {
         return;
     }
 
     // 越界保护：命令框可能持有旧列表，用户已在引擎侧改过检索词。
-    if idx >= s.result_count() {
+    if idx >= st.session.result_count() {
         return;
     }
 
@@ -268,13 +263,15 @@ pub(crate) fn esearch_handle_notify(row: usize, kind: i32) {
     //
     // 那是刻意的设计：绝对定位要求调用方知道当前值，容易与命令框的高亮
     // 各算各的。用相对位移，两侧只要起点一致就永远一致。
-    let cur = s.selected();
+    let cur = st.session.selected();
     let delta = idx as i32 - cur as i32;
     if delta != 0 {
-        s.move_selection(delta);
+        st.session.move_selection(delta);
     }
     let moved = delta != 0;
-    let now_sel = s.selected();
+    let now_sel = st.session.selected();
+    let row_count = st.rows.len();
+    let result_count = st.session.result_count();
 
     match kind {
         // 点选 → 打开。
@@ -289,14 +286,14 @@ pub(crate) fn esearch_handle_notify(row: usize, kind: i32) {
         }
         // 高亮变化 → 只对齐 index，不打开。
         2 => {
-            // 🔴 必须先 drop(g) 再记日志：日志路径会拿 ESEARCH_HITS 锁。
             drop(g);
-            kf_log::try_log_owned(kf_log::Level::Debug, module_path!(), format!(
-                "  · [preview] 悬浮回推到达 row={row} idx={idx} moved={moved} sel={now_sel} hits={} rc={}",
-                ESEARCH_HITS.lock().map(|h| h.len()).unwrap_or(0),
-                debug_result_count(),
-            ));
-            let _ = (moved, now_sel);
+            kf_log::try_log_owned(
+                kf_log::Level::Debug,
+                module_path!(),
+                format!(
+                    "  · [preview] 悬浮回推到达 row={row} idx={idx} moved={moved} sel={now_sel} rows={row_count} rc={result_count}"
+                ),
+            );
         }
         // 未知类型：忽略（协议未来可能扩展）。
         _ => {}
@@ -415,6 +412,19 @@ static LAST_TEXT_CHANGE: std::sync::Mutex<Option<std::time::Instant>> = std::syn
 /// 每 40ms 轮询都会重查 —— 查询背靠背、命令框持续忙。文本变化时复位。
 static QUERIED_THIS_TEXT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// 一轮查询的归属：内置 provider 直接给行，否则查本地文件索引。
+enum QueryPlan {
+    Provider(Vec<ResultRow>),
+    LocalIndex,
+}
+
+fn classify_query(text: &str) -> QueryPlan {
+    match crate::builtinquery::try_query(text) {
+        Some(rows) => QueryPlan::Provider(rows),
+        None => QueryPlan::LocalIndex,
+    }
+}
+
 /// 轮询命令框文本，检索词变了就重查。
 ///
 /// 对应 AHK 的 `_SyncQuery`（40ms 一次）。不轮询的话用户打字后列表不更新。
@@ -429,11 +439,11 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
     // 🔴 先判会话是否活跃，**再**考虑读文本：非搜索模式下
     //   主循环不再每 5ms 白白跨进程往返一次。
     {
-        let Ok(g) = ESEARCH_SESSION.lock() else {
+        let Ok(g) = ESEARCH_STATE.lock() else {
             return;
         };
         match g.as_ref() {
-            Some(s) if s.is_active() => {}
+            Some(st) if st.session.is_active() => {}
             _ => return,
         }
     }
@@ -449,13 +459,13 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
     };
     poll_backoff::on_success();
 
-    let Ok(mut g) = ESEARCH_SESSION.lock() else {
+    let Ok(mut g) = ESEARCH_STATE.lock() else {
         return;
     };
-    let Some(s) = g.as_mut() else {
+    let Some(st) = g.as_mut() else {
         return;
     };
-    if !s.is_active() {
+    if !st.session.is_active() {
         return;
     }
     // 真正的去抖（debounce），不是节流（throttle）：
@@ -463,17 +473,13 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
     //   文本**变了** ⇒ 只重置计时器并返回（本轮不查）。
     //   文本**没变** ⇒ 才走到去抖检查：距上次变化 ≥250ms 才查。
     //
-    // 与其它保护的关系：
-    //   · `ESEARCH_BUSY`：防「上一个查询没回来就再起一个」（线程堆积）
-    //   · `poll_backoff`：防轮询本身过频（跨进程读文本）
-    //   · `push_backoff`：防推送过频（跨进程控制管道请求）
-    //   · 本条：打字过程中根本不发查询
+    // 文本变化时立刻换轮次：在飞后台查询即使晚到，轮次也对不上。
     let changed = matches!(
-        s.on_query_synced(&text),
+        st.session.on_query_synced(&text),
         Some(kf_core::esession::Intent::Refresh)
     );
     if changed {
-        // 文本刚变：重置计时器与「已查询」标志，本轮不查（等它稳定）。
+        st.round = next_round();
         if let Ok(mut t) = LAST_TEXT_CHANGE.lock() {
             *t = Some(std::time::Instant::now());
         }
@@ -492,6 +498,7 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
             None => 255,
         };
         if tag != 255 && LAST_STATUS.swap(tag, Ordering::SeqCst) != tag {
+            st.round = next_round();
             QUERIED_THIS_TEXT.store(false, Ordering::Relaxed);
             if let Ok(mut t) = LAST_TEXT_CHANGE.lock() {
                 *t = None; // 立即重查
@@ -518,59 +525,28 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
         return;
     }
 
-    // 内置查询。
-    //
-    // 查询型插件已改为内置 provider（builtinquery.rs），在主循环线程上
-    // 直接产出候选（esearch_poll 由主循环调用）。
-    //
-    // 插件可以对本轮结果「认领」（exclusive）：典型是计算器，打 `=1+2` 时
-    // show「3」，而内置文件搜索查字面串 `=1+2` 得到空列表 —— 两条链写同一
-    // 个候选框，后写的赢，用户会看到计算器结果被空列表覆盖。认领后跳过内置查询。
-    // 每轮先清空上一轮的插件候选动作 —— 否则插件这次没 show（例如
-    // 前缀已切走）时，回车会误用上一次残留的 `copy` 文本。
-    //
-    // 候选行同理：不清的话，插件这轮没 show 时 `on_select` 会拿到
-    // 上一轮的路径，预览窗显示**已经不在列表里**的文件。
-    crate::suggest::clear_actions();
-    crate::suggest::clear_rows();
-    crate::suggest::clear_claimed();
-    // 内置 Rust 查询 provider（当前 winsettings）优先；命中即认领本轮。
-    if crate::builtinquery::try_query(&text) {
-        let n = crate::suggest::action_count();
-        if let Some(s) = g.as_mut() {
-            s.set_results(n);
+    match classify_query(&text) {
+        QueryPlan::Provider(rows) => {
+            st.replace_rows(rows);
+            drop(g);
+            // 结果已就绪：立即尝试推送；失败时 `dirty` 保留，下一轮重试。
+            let _ = esearch_flush_results();
         }
-        SUGGEST_CLAIMED.store(true, std::sync::atomic::Ordering::Relaxed);
-        drop(g);
-        return;
-    }
-    if crate::suggest::take_claimed() {
-        // 插件已产出候选：本轮不走内置文件搜索。
-        // 检索词仍已由 on_query_synced 记下，用户继续打字会重新判定。
-        //
-        // 🔴 必须把**插件候选数**写进会话（2026-12-05 审查发现的功能缺陷）：
-        //   认领时内置查询根本没跑，result_count 还是上一轮的（全新会话是 0），
-        //   于是按 ↓ 时 move_selection 不动、鼠标点选被越界保护丢弃 ——
-        //   用户看到候选却既不能移动也不能点。
-        let n = crate::suggest::action_count();
-        if let Some(s) = g.as_mut() {
-            s.set_results(n);
+        QueryPlan::LocalIndex => {
+            let query = st.session.query().to_string();
+            let round = st.round;
+            drop(g);
+            // 查询必须放后台线程 —— 这条主循环就是装钩子的那个线程。
+            //
+            //    Windows 的 WH_KEYBOARD_LL 回调跑在安装钩子的线程上，而本循环靠
+            //    `pump_once()` 泵消息才能收到回调。全表扫描即使为纯内存，百万级条目
+            //    仍会占用主循环；放后台线程，结果回投通道。
+            if !esearch_spawn_query(query, round) {
+                // 上一个查询仍在飞或线程创建失败：放开闸门，下一轮轮询再试。
+                QUERIED_THIS_TEXT.store(false, std::sync::atomic::Ordering::Relaxed);
+            }
         }
-        SUGGEST_CLAIMED.store(true, std::sync::atomic::Ordering::Relaxed);
-        drop(g);
-        return;
     }
-    SUGGEST_CLAIMED.store(false, std::sync::atomic::Ordering::Relaxed);
-
-    let query = s.query().to_string();
-    drop(g);
-
-    // 查询必须放后台线程 —— 这条主循环就是装钩子的那个线程。
-    //
-    //    Windows 的 WH_KEYBOARD_LL 回调跑在安装钩子的线程上，而本循环靠
-    //    `pump_once()` 泵消息才能收到回调。全表扫描即使为纯内存，百万级条目
-    //    仍会占用主循环；放后台线程，结果回投通道。
-    esearch_spawn_query(query);
 }
 
 /// `ESEARCH_BUSY` 的 RAII 守卫。
@@ -591,27 +567,23 @@ impl Drop for BusyGuard {
 
 /// 后台查询一次，结果投回 `ESEARCH_RESULT_TX`。
 ///
-/// 同一时刻只允许一个在飞：用户快速打字时不该排一队查询线程。
-pub(crate) fn esearch_spawn_query(query: String) {
+/// 同一时刻只允许一个在飞；忙时返回 `false`，由调用方放开闸门下一轮重试。
+pub(crate) fn esearch_spawn_query(query: String, round: u64) -> bool {
     use std::sync::atomic::Ordering;
 
-    // 已有查询在飞 → 跳过本次。下一次轮询（5ms 后）会再试，
-    // 且那时检索词已经是最新的 —— 丢弃中间态是对的。
     if ESEARCH_BUSY.swap(true, Ordering::SeqCst) {
-        return;
+        return false;
     }
     let tx = ESEARCH_RESULT_TX.get().cloned();
     // 🔴 用 `Builder::spawn`（返回 Result）而不是 `thread::spawn`（失败直接 panic）：
     //   `ESEARCH_BUSY` 在上面已 `swap(true)`，而 `BusyGuard` 在**闭包内部** ——
     //   若 spawn 本身失败（线程数达上限 / 内存不足），守卫永不创建，
     //   `ESEARCH_BUSY` 永久为 `true` ⇒ 搜索永久失效且无任何日志。
-    //   （`BusyGuard` 对**闭包内** panic 是有效的，缺口只在 spawn 本身。）
-    //
     //   失败时手动复位 + 留痕，让下一轮轮询能重试。
     let spawned = std::thread::Builder::new().spawn(move || {
         // RAII：panic 时也复位 BUSY，否则搜索永久失效（见 BusyGuard 的注释）。
         let _guard = BusyGuard;
-        let result = esearch_run_query(&query);
+        let result = esearch_run_query(&query, round);
         if let Some(tx) = tx {
             let _ = tx.send(result);
         }
@@ -623,82 +595,57 @@ pub(crate) fn esearch_spawn_query(query: String) {
             module_path!(),
             format!("  ✗ 起查询线程失败（BUSY 已复位）: {e}"),
         );
+        return false;
     }
+    true
 }
 
-/// 收后台查询的结果。主循环每轮调一次（非阻塞）。
+/// 收后台查询的结果，并在每轮主循环末尾统一尝试推送待发结果。
 pub(crate) fn esearch_drain_results() {
-    let Some(rx) = ESEARCH_RESULT_RX.get() else {
-        return;
-    };
-    // 先把所有结果取出来，释放通道锁再处理：后续 `esearch_push_results`
-    // 要拿 SESSION + HITS 两把锁并做跨进程 `post_results`。
-    let mut batches = Vec::new();
-    {
-        let Ok(rx) = rx.lock() else {
-            return;
-        };
-        while let Ok(hits) = rx.try_recv() {
-            batches.push(hits);
+    if let Some(rx) = ESEARCH_RESULT_RX.get() {
+        let mut batches = Vec::new();
+        if let Ok(rx) = rx.lock() {
+            while let Ok(result) = rx.try_recv() {
+                batches.push(result);
+            }
+        }
+        if !batches.is_empty() {
+            if let Ok(mut g) = ESEARCH_STATE.lock() {
+                if let Some(st) = g.as_mut() {
+                    let current_round = st.round;
+                    if let Some(result) = batches
+                        .into_iter()
+                        .rev()
+                        .find(|result| result.round == current_round)
+                    {
+                        st.accept_file_result(result);
+                    }
+                }
+            }
         }
     }
-
-    // 插件认领期间，在飞的内置查询结果一律丢弃：旧结果晚到后若照常
-    // set_results + push，会把插件候选整个覆盖掉。
-    if SUGGEST_CLAIMED.load(std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-
-    // 只推最后一批：快速打字时通道里可能积压多批（每批都要编码 KFR3 +
-    // 跨进程推送）。中间态没有意义 —— 检索词早就变了。
-    let Some(result) = batches.into_iter().next_back() else {
-        return;
-    };
-    let n = result.hits.len();
-    if let Ok(mut h) = ESEARCH_HITS.lock() {
-        *h = result.hits;
-    }
-    if let Ok(mut g) = ESEARCH_SESSION.lock() {
-        if let Some(s) = g.as_mut() {
-            s.set_results(n);
-        }
-    }
-
-    // 推送退避：命令框忙时 post_results 会吃满超时，而本函数每轮主循环都调。
-    if !push_backoff::allow() {
-        return;
-    }
-    // 无命中且索引给出状态提示：推一行提示，而不是空列表（空列表会覆盖掉提示）。
-    if n == 0 {
-        if let Some(hint) = result.hint {
-            esearch_push_hint(&hint);
-            push_backoff::on_success();
-            return;
-        }
-    }
-    if esearch_push_results() {
-        push_backoff::on_success();
-    } else {
-        push_backoff::on_timeout();
-    }
+    let _ = esearch_flush_results();
 }
 
-/// 后台查询结果（命中 + 可选状态提示）。
+/// 后台查询结果（轮次 + 命中 + 可选状态提示）。
 pub(crate) struct EsQueryResult {
+    pub round: u64,
     pub hits: Vec<kf_index::Hit>,
     pub hint: Option<String>,
 }
 
 /// 查询本地文件索引（`kf-index`：名称+路径、忽略标点空白、ranking 打分）。
-pub(crate) fn esearch_run_query(query: &str) -> EsQueryResult {
+pub(crate) fn esearch_run_query(query: &str, round: u64) -> EsQueryResult {
     if query.trim().is_empty() {
         return EsQueryResult {
+            round,
             hits: Vec::new(),
             hint: None,
         };
     }
     let Some(idx) = crate::fileindex::get() else {
         return EsQueryResult {
+            round,
             hits: Vec::new(),
             hint: Some("文件索引尚未初始化".to_string()),
         };
@@ -722,31 +669,76 @@ pub(crate) fn esearch_run_query(query: &str) -> EsQueryResult {
         None
     };
     EsQueryResult {
+        round,
         hits: reply.hits,
         hint,
     }
 }
 
+fn rows_from_query_result(result: EsQueryResult) -> Vec<ResultRow> {
+    if result.hits.is_empty() {
+        if let Some(hint) = result.hint {
+            return vec![ResultRow::hint(hint, "")];
+        }
+        return Vec::new();
+    }
+    result
+        .hits
+        .into_iter()
+        .map(|hit| ResultRow::file(hit.name, hit.path, hit.is_dir))
+        .collect()
+}
+
+fn rows_to_kfr3(rows: &[ResultRow], selected: usize) -> Vec<u8> {
+    use kf_core::resultpayload::{encode_payload, Item, RowStyle};
+    let items: Vec<Item> = rows
+        .iter()
+        .map(|row| Item {
+            title: row.title.clone(),
+            subtitle: row.subtitle.clone(),
+        })
+        .collect();
+    let sel = if rows.is_empty() {
+        -1
+    } else {
+        selected.min(rows.len() - 1) as i32
+    };
+    encode_payload(&items, sel, RowStyle::Stacked)
+}
+
 /// 把当前结果推给命令框（KFR3 载荷，走控制管道 `OP_RESULTS`）。
-/// 返回 `false` = 推送超时/失败（调用方据此退避）。
-pub(crate) fn esearch_push_results() -> bool {
-    // 🔴 锁顺序必须是 SESSION → HITS，全局统一。
-    //
-    //    `esearch_open_selected` 先锁 SESSION 再锁 HITS。若这里反过来，
-    //    两个线程同时进入就是经典死锁（各持一把、等对方那把）。
-    //    两次锁各自独立作用域，不嵌套持有。
-    let sel = ESEARCH_SESSION
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|s| s.selected()))
-        .unwrap_or(0);
-    let hits = ESEARCH_HITS
-        .lock()
-        .ok()
-        .map(|h| h.clone())
-        .unwrap_or_default();
-    let payload = hits_to_kfr3(&hits, sel);
+///
+/// 返回 `false` 表示本轮未推送（无待发内容/退避未到）或推送失败；
+/// `dirty` 保留，主循环下一轮自动重试。
+pub(crate) fn esearch_flush_results() -> bool {
+    {
+        let Ok(g) = ESEARCH_STATE.lock() else {
+            return false;
+        };
+        let Some(st) = g.as_ref() else {
+            return true;
+        };
+        if !st.session.is_active() || !st.dirty {
+            return true;
+        }
+    }
+    if !push_backoff::allow() {
+        return false;
+    }
+    let (round, payload) = {
+        let Ok(g) = ESEARCH_STATE.lock() else {
+            return false;
+        };
+        let Some(st) = g.as_ref() else {
+            return true;
+        };
+        if !st.session.is_active() || !st.dirty {
+            return true;
+        }
+        (st.round, rows_to_kfr3(&st.rows, st.session.selected()))
+    };
     if let Err(e) = crate::commandbox::post_results(&payload) {
+        push_backoff::on_timeout();
         kf_log::try_log_owned(
             kf_log::Level::Error,
             module_path!(),
@@ -754,59 +746,27 @@ pub(crate) fn esearch_push_results() -> bool {
         );
         return false;
     }
-    true
-}
-
-/// 把命中编码为 KFR3（`OP_RESULTS` 载荷）。
-fn hits_to_kfr3(hits: &[kf_index::Hit], selected: usize) -> Vec<u8> {
-    use kf_core::resultpayload::{encode_payload, Item, RowStyle};
-    let items: Vec<Item> = hits
-        .iter()
-        .map(|h| Item {
-            title: h.name.clone(),
-            subtitle: h.path.clone(),
-        })
-        .collect();
-    let sel = if hits.is_empty() {
-        -1
-    } else {
-        selected.min(hits.len() - 1) as i32
-    };
-    encode_payload(&items, sel, RowStyle::Stacked)
-}
-
-/// 把一条提示推给命令框（ESE-18）。
-///
-/// 一条普通结果行，标题是文案、副标题空。不是弹窗、不是状态栏 ——
-/// 用户在结果列表里直接看到索引状态/出错说明。
-pub(crate) fn esearch_push_hint(text: &str) {
-    let hit = kf_index::Hit {
-        name: text.to_string(),
-        path: String::new(),
-        is_dir: false,
-        run_count: 0,
-    };
-    let payload = hits_to_kfr3(std::slice::from_ref(&hit), 0);
-    if let Err(e) = crate::commandbox::post_results(&payload) {
-        // 不能用 println!：引擎是 GUI 子系统，没有控制台，输出不落任何文件。
-        kf_log::try_log_owned(
-            kf_log::Level::Error,
-            module_path!(),
-            format!("  ✗ 推送提示失败: {e}"),
-        );
+    push_backoff::on_success();
+    if let Ok(mut g) = ESEARCH_STATE.lock() {
+        if let Some(st) = g.as_mut() {
+            if st.round == round {
+                st.dirty = false;
+            }
+        }
     }
+    true
 }
 
 /// 处理搜索模式下的按键（↑↓ / 回车）。返回 `true` 表示消费。
 pub(crate) fn handle_esearch_key(vk: u16) -> bool {
     let intent = {
-        let Ok(mut g) = ESEARCH_SESSION.lock() else {
+        let Ok(mut g) = ESEARCH_STATE.lock() else {
             return false;
         };
-        let Some(s) = g.as_mut() else {
+        let Some(st) = g.as_mut() else {
             return false;
         };
-        s.on_key(vk)
+        st.session.on_key(vk)
     };
     let Some(intent) = intent else {
         return false;
@@ -814,25 +774,17 @@ pub(crate) fn handle_esearch_key(vk: u16) -> bool {
 
     match intent {
         kf_core::esession::Intent::Move(delta) => {
-            if let Ok(mut g) = ESEARCH_SESSION.lock() {
-                if let Some(s) = g.as_mut() {
-                    s.move_selection(delta);
-                }
-            }
-            // 🔴 认领状态下**不能**推内置结果（2026-12-05 审查发现）：
-            //   ESEARCH_HITS 里是上一轮内置查询的命中，推上去会盖住
-            //   插件本轮的候选 —— 用户按一下 ↓ 候选就整屏换成旧文件。
-            //   move_selection 仍要执行：认领时 result_count 已被设成
-            //   插件候选数（见 esearch_poll），移动边界是对的。
-            if !SUGGEST_CLAIMED.load(std::sync::atomic::Ordering::Relaxed) {
-                let _ = esearch_push_results();
-            }
-            // 高亮同步给命令框（0x407）。
-            let sel = ESEARCH_SESSION
-                .lock()
-                .ok()
-                .and_then(|g| g.as_ref().map(|s| s.selected()))
-                .unwrap_or(0);
+            let sel = {
+                let Ok(mut g) = ESEARCH_STATE.lock() else {
+                    return true;
+                };
+                let Some(st) = g.as_mut() else {
+                    return true;
+                };
+                st.session.move_selection(delta);
+                st.session.selected()
+            };
+            // 行集合未变，只需同步高亮。
             let _ = crate::commandbox::post(crate::commandbox::OP_SELECT as u32, sel, 0);
             true
         }
@@ -895,38 +847,37 @@ pub(crate) fn esearch_open_selected() {
 /// 在这里，两种入口共用；「怎么打开」在 [`crate::esearchopen::OpenMode`]，
 /// 由调用方用具名常量声明 —— 守卫链与执行动作分离，不会各写一份而漂移。
 pub(crate) fn esearch_open_selected_as(mode: crate::esearchopen::OpenMode) {
-    // 先取当前高亮索引（插件动作与文件打开都要用）。
-    let sel = ESEARCH_SESSION
-        .lock()
-        .ok()
-        .and_then(|g| g.as_ref().map(|s| s.selected()))
-        .unwrap_or(0);
+    // 当前高亮行是渲染、动作与路径打开的唯一来源。
+    let row = {
+        let Ok(g) = ESEARCH_STATE.lock() else {
+            return;
+        };
+        let Some(st) = g.as_ref() else {
+            return;
+        };
+        st.rows.get(st.session.selected()).cloned()
+    };
+    let Some(row) = row else {
+        return;
+    };
 
-    // 🔴 插件候选的自定义动作优先。
-    //
-    // 计算器（`=1+2`）投递的候选不是文件路径，走下面「打开文件」会在
-    // 路径校验处被拒（`1+2 = 3` 不是存在的路径）。插件在 `suggest.show`
-    // 的 item 里带 `copy` 字段时，这里把该文本写进剪贴板并收尾。
-    //
-    // 取走即清空（`take_suggest_action` 内部清表）—— 否则下一次打开
-    // 真实文件会误用上一次的残留动作。
-    if let Some(action) = crate::suggest::take_action(sel) {
-        use crate::suggest::SuggestAction;
+    // 🔴 候选自带的动作优先（计算器复制、设置/应用/系统命令打开）。
+    if let Some(action) = row.action.clone() {
         let ok = match action {
-            SuggestAction::Copy(text) => {
+            RowAction::Copy(text) => {
                 let r = crate::winexec::write_clipboard_text(&text);
                 kf_log::try_log_owned(
                     kf_log::Level::Info,
                     module_path!(),
                     if r {
-                        format!("  · 插件动作：已复制 [{text}]")
+                        format!("  · 候选动作：已复制 [{text}]")
                     } else {
-                        format!("  ! 插件动作：复制失败（剪贴板被占用？）[{text}]")
+                        format!("  ! 候选动作：复制失败（剪贴板被占用？）[{text}]")
                     },
                 );
                 r
             }
-            SuggestAction::Open { target, args } => {
+            RowAction::Open { target, args } => {
                 // 🔴 2026-12-13 修：不能无条件 ShellExecute。
                 //    旧实现直接 `shell_execute`，程序已经开着时会**再开一个实例**
                 //    （用户报障「窗口存在却重新打开」）。
@@ -946,14 +897,14 @@ pub(crate) fn esearch_open_selected_as(mode: crate::esearchopen::OpenMode) {
                         kf_log::try_log_owned(
                             kf_log::Level::Info,
                             module_path!(),
-                            format!("  · 插件动作：已激活已有窗口 [{target}]（{d:?}）"),
+                            format!("  · 候选动作：已激活已有窗口 [{target}]（{d:?}）"),
                         );
                     }
                     Ok(d) => {
                         kf_log::try_log_owned(
                             kf_log::Level::Info,
                             module_path!(),
-                            format!("  · 插件动作：已打开 [{target}]（{d:?}）"),
+                            format!("  · 候选动作：已打开 [{target}]（{d:?}）"),
                         );
                     }
                     Err(e) => {
@@ -969,9 +920,11 @@ pub(crate) fn esearch_open_selected_as(mode: crate::esearchopen::OpenMode) {
         };
         // 与「打开文件」一致：执行成功就结束会话（命令框收起）。
         if ok {
-            if let Ok(mut g) = ESEARCH_SESSION.lock() {
-                if let Some(s) = g.as_mut() {
-                    s.end();
+            if let Ok(mut g) = ESEARCH_STATE.lock() {
+                if let Some(st) = g.as_mut() {
+                    st.session.end();
+                    st.rows.clear();
+                    st.dirty = false;
                 }
             }
             let _ = crate::commandbox::hide();
@@ -979,38 +932,23 @@ pub(crate) fn esearch_open_selected_as(mode: crate::esearchopen::OpenMode) {
         return;
     }
 
-    // 🔴 认领状态下走到这里 = 该条候选**没有**自定义动作。
-    //   此时绝不能回落到 ESEARCH_HITS（2026-12-05 审查发现）：
-    //   那里面是**上一轮内置查询**的命中，与用户当前输入无关 ——
-    //   回车会打开一个与输入毫无关系的旧文件。
-    //
-    //   典型触发：先搜过文件（ESEARCH_HITS 有 50 条）→ 再打 =1+2 →
-    //   计算器认领并 show「3」，但该条没带 copy/open →
-    //   旧实现会把第 1 条旧文件当成选中项打开。
-    if SUGGEST_CLAIMED.load(std::sync::atomic::Ordering::Relaxed) {
-        return;
-    }
-
-    // 取当前高亮项的 (路径, 是否文件夹)。
-    let picked = {
-        let h = ESEARCH_HITS.lock().ok();
-        h.as_ref()
-            .and_then(|h| h.get(sel))
-            .map(|x| (x.path.clone(), x.is_dir))
-    };
-    let Some((path, is_folder)) = picked else {
-        return;
+    // provider 提示行没有动作，保持空操作；文件命中的行才走路径回落。
+    let (path, is_folder) = match row.origin {
+        RowOrigin::File { is_dir } => (row.path, is_dir),
+        RowOrigin::Provider => return,
     };
 
     // 守卫链：会话状态 + 去抖 + 路径校验（防「连点 Enter 成批弹资源管理器」）。
     let allowed = {
-        let Ok(mut g) = ESEARCH_SESSION.lock() else {
+        let Ok(mut g) = ESEARCH_STATE.lock() else {
             return;
         };
-        let Some(s) = g.as_mut() else {
+        let Some(st) = g.as_mut() else {
             return;
         };
-        s.try_open(&path, std::time::Instant::now()).is_some()
+        st.session
+            .try_open(&path, std::time::Instant::now())
+            .is_some()
     };
     if !allowed {
         return;
@@ -1102,5 +1040,137 @@ pub(crate) fn esearch_init_channel() {
 pub(crate) fn esearch_debug(msg: &str) {
     if std::env::var("KF_DEBUG_ESEARCH").as_deref() == Ok("1") {
         println!("    [esearch] {msg}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn active_state() -> SearchState {
+        let mut session = kf_core::esession::Session::with_trigger(' ');
+        session.begin();
+        let (intent, consumed) = session.on_char(' ');
+        assert!(matches!(intent, kf_core::esession::Intent::EnterSearch));
+        assert!(consumed);
+        SearchState {
+            session,
+            rows: Vec::new(),
+            round: 7,
+            dirty: false,
+        }
+    }
+
+    fn hit(name: &str, path: &str) -> kf_index::Hit {
+        kf_index::Hit {
+            name: name.to_string(),
+            path: path.to_string(),
+            is_dir: false,
+            run_count: 0,
+        }
+    }
+
+    #[test]
+    fn classify_routes_provider_prefix_and_plain_query() {
+        match classify_query("s") {
+            QueryPlan::Provider(rows) => {
+                assert_eq!(rows.len(), 12, "s 空查询列出 12 条设置候选");
+                assert!(rows.iter().all(|r| r.origin == RowOrigin::Provider));
+                assert!(matches!(
+                    rows.first().and_then(|r| r.action.as_ref()),
+                    Some(RowAction::Open { .. })
+                ));
+            }
+            QueryPlan::LocalIndex => panic!("s 应命中 winsettings provider"),
+        }
+        assert!(
+            matches!(classify_query("=1+2"), QueryPlan::Provider(rows) if rows[0].title == "1+2 = 3")
+        );
+        assert!(matches!(classify_query("steam"), QueryPlan::LocalIndex));
+        assert!(matches!(classify_query("d"), QueryPlan::LocalIndex));
+    }
+
+    #[test]
+    fn file_result_installs_rows_and_marks_dirty() {
+        let mut st = active_state();
+        st.replace_rows(vec![ResultRow::file("a.txt", r"C:\a.txt", false)]);
+        assert_eq!(st.session.result_count(), 1);
+        assert!(st.dirty);
+        assert_eq!(st.rows[0].origin, RowOrigin::File { is_dir: false });
+    }
+
+    #[test]
+    fn provider_rows_install_and_mark_dirty_for_push() {
+        let rows = match classify_query("s") {
+            QueryPlan::Provider(rows) => rows,
+            QueryPlan::LocalIndex => panic!("s 应命中 winsettings provider"),
+        };
+        let mut st = active_state();
+        st.replace_rows(rows);
+        assert_eq!(st.session.result_count(), 12);
+        assert!(st.dirty, "provider 新行必须标记待推送");
+        assert!(st.rows.iter().all(|row| row.origin == RowOrigin::Provider));
+    }
+
+    #[test]
+    fn stale_round_result_is_dropped_and_current_round_installs() {
+        let mut st = active_state();
+        st.round = 2;
+        st.replace_rows(vec![ResultRow::file("old.txt", r"C:\old.txt", false)]);
+        st.dirty = false;
+
+        let stale = EsQueryResult {
+            round: 1,
+            hits: vec![hit("new.txt", r"C:\new.txt")],
+            hint: None,
+        };
+        assert!(!st.accept_file_result(stale), "过期轮次必须被丢弃");
+        assert_eq!(st.rows.len(), 1);
+        assert_eq!(st.rows[0].title, "old.txt");
+        assert!(!st.dirty);
+
+        let fresh = EsQueryResult {
+            round: 2,
+            hits: vec![hit("new.txt", r"C:\new.txt")],
+            hint: None,
+        };
+        assert!(st.accept_file_result(fresh), "当前轮次应当安装");
+        assert_eq!(st.rows.len(), 1);
+        assert_eq!(st.rows[0].title, "new.txt");
+        assert!(st.dirty);
+    }
+
+    #[test]
+    fn empty_hits_with_hint_becomes_non_openable_hint_row() {
+        let rows = rows_from_query_result(EsQueryResult {
+            round: 1,
+            hits: Vec::new(),
+            hint: Some("正在建立文件索引，请稍候…".into()),
+        });
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].title, "正在建立文件索引，请稍候…");
+        assert_eq!(rows[0].origin, RowOrigin::Provider);
+        assert_eq!(rows[0].action, None);
+        assert!(rows[0].path.is_empty());
+    }
+
+    #[test]
+    fn payload_contains_rows_and_selected() {
+        let rows = vec![
+            ResultRow::hint("第一行", "副标题"),
+            ResultRow::file("b.txt", r"C:\b.txt", false),
+        ];
+        let payload = rows_to_kfr3(&rows, 1);
+        let magic = u32::from_le_bytes(payload[0..4].try_into().unwrap());
+        let selected = i32::from_le_bytes(payload[4..8].try_into().unwrap());
+        let count = u32::from_le_bytes(payload[8..12].try_into().unwrap());
+        let style = u32::from_le_bytes(payload[12..16].try_into().unwrap());
+        assert_eq!(magic, kf_core::resultpayload::PAYLOAD_MAGIC);
+        assert_eq!(selected, 1);
+        assert_eq!(count, 2);
+        assert_eq!(style, kf_core::resultpayload::RowStyle::Stacked.as_u32());
+        assert!(payload
+            .windows("第一行".len())
+            .any(|w| w == "第一行".as_bytes()));
     }
 }

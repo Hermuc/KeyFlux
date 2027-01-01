@@ -1,8 +1,7 @@
 //! 内置 Rust 查询 provider：查询型插件不再走每键回调。
 //!
-//! 当前：winsettings（s）、syscmd（>）。后续 unitconv/calculator 等按同一模式加入。
-//! 通过 kf_core::query::parse 做前缀路由，命中后直接把候选写进 suggest 的
-//! suggest 队列（与 kf.suggest.show 的最终数据同构），不走子进程。
+//! 通过 kf_core::query::parse 做前缀路由；命中后直接返回候选行，由
+//! `esearchcmd` 统一安装到结果表并推送给命令框，不走子进程。
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -13,7 +12,7 @@ use std::time::{Duration, Instant};
 use kf_core::matchscore;
 use kf_core::query;
 
-use crate::suggest::{SuggestAction, SuggestRow};
+use crate::resultrow::{ResultRow, RowAction};
 
 static SETTINGS_PATH: OnceLock<PathBuf> = OnceLock::new();
 
@@ -779,57 +778,33 @@ fn convert_one(value: f64, from_raw: &str, to_raw: &str) -> Result<(String, Stri
     Ok((format!("{value} {from_raw} = {result} {to_raw}"), result))
 }
 
-fn unitconv_query(q: &str) -> bool {
+fn unitconv_query(q: &str) -> Vec<ResultRow> {
     let q = q.trim();
     if q.is_empty() {
-        crate::suggest::set_builtin(
-            vec![SuggestRow {
-                title: "单位换算：输入 数值 源单位 [目标单位]".to_string(),
-                subtitle: "如 10 km mi、100 c f；省略目标单位会列出同类全部".to_string(),
-                path: String::new(),
-                is_folder: false,
-            }],
-            vec![None],
-        );
-        return true;
+        return vec![ResultRow::hint(
+            "单位换算：输入 数值 源单位 [目标单位]",
+            "如 10 km mi、100 c f；省略目标单位会列出同类全部",
+        )];
     }
     let Some((value_raw, from_raw, to_raw)) = split_unit_query(q) else {
-        crate::suggest::set_builtin(
-            vec![SuggestRow {
-                title: "格式：u 数值 源单位 [目标单位]".to_string(),
-                subtitle: format!("例：u 10 km mi、u 10 km（你输入了：{q}）"),
-                path: String::new(),
-                is_folder: false,
-            }],
-            vec![None],
-        );
-        return true;
+        return vec![ResultRow::hint(
+            "格式：u 数值 源单位 [目标单位]",
+            format!("例：u 10 km mi、u 10 km（你输入了：{q}）"),
+        )];
     };
     let Ok(value) = value_raw.parse::<f64>() else {
-        crate::suggest::set_builtin(
-            vec![SuggestRow {
-                title: format!("不是一个数字：{value_raw}"),
-                subtitle: "例：u 10 km mi".to_string(),
-                path: String::new(),
-                is_folder: false,
-            }],
-            vec![None],
-        );
-        return true;
+        return vec![ResultRow::hint(
+            format!("不是一个数字：{value_raw}"),
+            "例：u 10 km mi",
+        )];
     };
 
     let from = canon_unit(from_raw);
     if !known_unit(&from) {
-        crate::suggest::set_builtin(
-            vec![SuggestRow {
-                title: format!("不认识的单位：{from_raw}"),
-                subtitle: "试试 km / mi / kg / lb / c / f / mb / gb".to_string(),
-                path: String::new(),
-                is_folder: false,
-            }],
-            vec![None],
-        );
-        return true;
+        return vec![ResultRow::hint(
+            format!("不认识的单位：{from_raw}"),
+            "试试 km / mi / kg / lb / c / f / mb / gb",
+        )];
     }
 
     // 给了目标就只算那一条；没给就展开同类全部。
@@ -839,35 +814,25 @@ fn unitconv_query(q: &str) -> bool {
     };
 
     let mut rows = Vec::with_capacity(targets.len());
-    let mut actions = Vec::with_capacity(targets.len());
     for target in &targets {
         match convert_one(value, from_raw, target) {
-            Ok((title, result)) => {
-                rows.push(SuggestRow {
-                    title,
-                    subtitle: "回车复制结果".to_string(),
-                    path: String::new(),
-                    is_folder: false,
-                });
-                actions.push(Some(SuggestAction::Copy(result)));
-            }
-            Err(message) => {
-                rows.push(SuggestRow {
-                    title: message,
-                    subtitle: "试试 km / mi / kg / lb / c / f / mb / gb".to_string(),
-                    path: String::new(),
-                    is_folder: false,
-                });
-                actions.push(None);
-            }
+            Ok((title, result)) => rows.push(ResultRow::provider(
+                title,
+                "回车复制结果",
+                "",
+                Some(RowAction::Copy(result)),
+            )),
+            Err(message) => rows.push(ResultRow::hint(
+                message,
+                "试试 km / mi / kg / lb / c / f / mb / gb",
+            )),
         }
     }
-    crate::suggest::set_builtin(rows, actions);
-    true
+    rows
 }
 
-/// 若 text 命中已知前缀，产出候选并返回 true（本轮由内置 provider 认领）。
-pub fn try_query(text: &str) -> bool {
+/// 若 text 命中已知前缀，产出候选；`None` 表示交给本地文件搜索。
+pub fn try_query(text: &str) -> Option<Vec<ResultRow>> {
     let known = vec![
         "s".to_string(),
         ">".to_string(),
@@ -880,19 +845,19 @@ pub fn try_query(text: &str) -> bool {
     ];
     let parsed = query::parse(text, &known);
     match parsed.prefix.as_deref() {
-        Some("s") => winsettings_query(parsed.text.trim()),
-        Some(">") => syscmd_query(parsed.text.trim()),
-        Some("u") => unitconv_query(parsed.text.trim()),
-        Some("=") => calculator_query(parsed.text.trim()),
-        Some("g") => websearch_query(parsed.text.trim()),
-        Some("kill") => killproc_query(parsed.text.trim()),
-        Some("b") => bookmarks_query(parsed.text.trim()),
-        Some("a") => appsearch_query(parsed.text.trim()),
-        _ => false,
+        Some("s") => Some(winsettings_query(parsed.text.trim())),
+        Some(">") => Some(syscmd_query(parsed.text.trim())),
+        Some("u") => Some(unitconv_query(parsed.text.trim())),
+        Some("=") => Some(calculator_query(parsed.text.trim())),
+        Some("g") => Some(websearch_query(parsed.text.trim())),
+        Some("kill") => Some(killproc_query(parsed.text.trim())),
+        Some("b") => Some(bookmarks_query(parsed.text.trim())),
+        Some("a") => Some(appsearch_query(parsed.text.trim())),
+        _ => None,
     }
 }
 
-fn winsettings_query(q: &str) -> bool {
+fn winsettings_query(q: &str) -> Vec<ResultRow> {
     let q = q.to_lowercase();
     let mut hits: Vec<(u32, &SettingItem)> = Vec::new();
     for item in SETTINGS {
@@ -920,34 +885,25 @@ fn winsettings_query(q: &str) -> bool {
     }
 
     if hits.is_empty() {
-        crate::suggest::set_builtin(
-            vec![SuggestRow {
-                title: format!("没找到设置项：{q}"),
-                subtitle: "试试 显示 / 电源 / wifi / 更新".to_string(),
-                path: String::new(),
-                is_folder: false,
-            }],
-            vec![None],
-        );
-        return true;
+        return vec![ResultRow::hint(
+            format!("没找到设置项：{q}"),
+            "试试 显示 / 电源 / wifi / 更新",
+        )];
     }
 
-    let mut rows = Vec::with_capacity(hits.len());
-    let mut actions = Vec::with_capacity(hits.len());
-    for (_, item) in hits {
-        rows.push(SuggestRow {
-            title: item.name.to_string(),
-            subtitle: item.uri.to_string(),
-            path: item.uri.to_string(),
-            is_folder: false,
-        });
-        actions.push(Some(SuggestAction::Open {
-            target: item.uri.to_string(),
-            args: None,
-        }));
-    }
-    crate::suggest::set_builtin(rows, actions);
-    true
+    hits.into_iter()
+        .map(|(_, item)| {
+            ResultRow::provider(
+                item.name,
+                item.uri,
+                item.uri,
+                Some(RowAction::Open {
+                    target: item.uri.to_string(),
+                    args: None,
+                }),
+            )
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1095,62 +1051,41 @@ fn search_apps(apps: &[AppEntry], q: &str) -> Vec<AppEntry> {
         .collect()
 }
 
-fn appsearch_query(q: &str) -> bool {
+fn appsearch_query(q: &str) -> Vec<ResultRow> {
     let q = q.trim();
     if q.is_empty() {
-        crate::suggest::set_builtin(
-            vec![SuggestRow {
-                title: "应用搜索：输入应用名".to_string(),
-                subtitle: "如 a 微信、a code、a chrome".to_string(),
-                path: String::new(),
-                is_folder: false,
-            }],
-            vec![None],
-        );
-        return true;
+        return vec![ResultRow::hint(
+            "应用搜索：输入应用名",
+            "如 a 微信、a code、a chrome",
+        )];
     }
     let apps = scan_start_menu();
     if apps.is_empty() {
-        crate::suggest::set_builtin(
-            vec![SuggestRow {
-                title: "没有扫描到开始菜单应用".to_string(),
-                subtitle: "检查开始菜单目录是否存在；裸 exe 不在本 MVP 范围".to_string(),
-                path: String::new(),
-                is_folder: false,
-            }],
-            vec![None],
-        );
-        return true;
+        return vec![ResultRow::hint(
+            "没有扫描到开始菜单应用",
+            "检查开始菜单目录是否存在；裸 exe 不在本 MVP 范围",
+        )];
     }
     let hits = search_apps(&apps, q);
     if hits.is_empty() {
-        crate::suggest::set_builtin(
-            vec![SuggestRow {
-                title: format!("没找到应用：{q}"),
-                subtitle: format!("开始菜单里共 {} 个应用；试试更短的名字", apps.len()),
-                path: String::new(),
-                is_folder: false,
-            }],
-            vec![None],
-        );
-        return true;
+        return vec![ResultRow::hint(
+            format!("没找到应用：{q}"),
+            format!("开始菜单里共 {} 个应用；试试更短的名字", apps.len()),
+        )];
     }
-    let mut rows = Vec::with_capacity(hits.len());
-    let mut actions = Vec::with_capacity(hits.len());
-    for app in hits {
-        rows.push(SuggestRow {
-            title: app.label,
-            subtitle: app.path.clone(),
-            path: app.path.clone(),
-            is_folder: false,
-        });
-        actions.push(Some(SuggestAction::Open {
-            target: app.path,
-            args: None,
-        }));
-    }
-    crate::suggest::set_builtin(rows, actions);
-    true
+    hits.into_iter()
+        .map(|app| {
+            ResultRow::provider(
+                app.label,
+                app.path.clone(),
+                app.path.clone(),
+                Some(RowAction::Open {
+                    target: app.path,
+                    args: None,
+                }),
+            )
+        })
+        .collect()
 }
 
 fn collect_bookmarks(value: &serde_json::Value, out: &mut Vec<(String, String)>) {
@@ -1288,32 +1223,20 @@ fn load_bookmarks() -> Rc<Vec<(String, String)>> {
     })
 }
 
-fn bookmarks_query(q: &str) -> bool {
+fn bookmarks_query(q: &str) -> Vec<ResultRow> {
     let q = q.trim().to_lowercase();
     if q.is_empty() {
-        crate::suggest::set_builtin(
-            vec![SuggestRow {
-                title: "书签搜索：输入关键词".to_string(),
-                subtitle: "如 b github、b 文档。支持 Chrome 与 Edge".to_string(),
-                path: String::new(),
-                is_folder: false,
-            }],
-            vec![None],
-        );
-        return true;
+        return vec![ResultRow::hint(
+            "书签搜索：输入关键词",
+            "如 b github、b 文档。支持 Chrome 与 Edge",
+        )];
     }
     let all = load_bookmarks();
     if all.is_empty() {
-        crate::suggest::set_builtin(
-            vec![SuggestRow {
-                title: "没有读到书签".to_string(),
-                subtitle: "需要 Chrome/Edge 有过书签记录".to_string(),
-                path: String::new(),
-                is_folder: false,
-            }],
-            vec![None],
-        );
-        return true;
+        return vec![ResultRow::hint(
+            "没有读到书签",
+            "需要 Chrome/Edge 有过书签记录",
+        )];
     }
     let mut hits: Vec<(u32, &(String, String))> = Vec::new();
     for item in all.iter() {
@@ -1331,63 +1254,42 @@ fn bookmarks_query(q: &str) -> bool {
         }
     }
     if hits.is_empty() {
-        crate::suggest::set_builtin(
-            vec![SuggestRow {
-                title: format!("没找到书签：{q}"),
-                subtitle: format!("共 {} 条书签", all.len()),
-                path: String::new(),
-                is_folder: false,
-            }],
-            vec![None],
-        );
-        return true;
+        return vec![ResultRow::hint(
+            format!("没找到书签：{q}"),
+            format!("共 {} 条书签", all.len()),
+        )];
     }
     hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1 .0.len().cmp(&b.1 .0.len())));
     hits.truncate(12);
-    let mut rows = Vec::with_capacity(hits.len());
-    let mut actions = Vec::with_capacity(hits.len());
-    for (_, (name, url)) in hits {
-        rows.push(SuggestRow {
-            title: name.clone(),
-            subtitle: url.clone(),
-            path: url.clone(),
-            is_folder: false,
-        });
-        actions.push(Some(SuggestAction::Open {
-            target: url.clone(),
-            args: None,
-        }));
-    }
-    crate::suggest::set_builtin(rows, actions);
-    true
+    hits.into_iter()
+        .map(|(_, (name, url))| {
+            ResultRow::provider(
+                name.clone(),
+                url.clone(),
+                url.clone(),
+                Some(RowAction::Open {
+                    target: url.clone(),
+                    args: None,
+                }),
+            )
+        })
+        .collect()
 }
 
-fn killproc_query(q: &str) -> bool {
+fn killproc_query(q: &str) -> Vec<ResultRow> {
     let q = q.to_lowercase();
     let windows = crate::winexec::list_visible_windows(500);
     if windows.is_empty() {
-        crate::suggest::set_builtin(
-            vec![SuggestRow {
-                title: "枚举窗口失败".to_string(),
-                subtitle: "没有可见窗口；后台进程不在本插件范围".to_string(),
-                path: String::new(),
-                is_folder: false,
-            }],
-            vec![None],
-        );
-        return true;
+        return vec![ResultRow::hint(
+            "枚举窗口失败",
+            "没有可见窗口；后台进程不在本插件范围",
+        )];
     }
     if q.is_empty() {
-        crate::suggest::set_builtin(
-            vec![SuggestRow {
-                title: "结束进程：输入进程名".to_string(),
-                subtitle: "如 kill chrome、kill code。只列出有窗口的进程".to_string(),
-                path: String::new(),
-                is_folder: false,
-            }],
-            vec![None],
-        );
-        return true;
+        return vec![ResultRow::hint(
+            "结束进程：输入进程名",
+            "如 kill chrome、kill code。只列出有窗口的进程",
+        )];
     }
 
     const PROTECTED: &[&str] = &[
@@ -1447,43 +1349,36 @@ fn killproc_query(q: &str) -> bool {
     matched.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(b.1)));
     matched.truncate(10);
 
-    let mut rows = Vec::with_capacity(matched.len());
-    let mut actions = Vec::with_capacity(matched.len());
-    for (_, exe, count, sample) in matched {
-        rows.push(SuggestRow {
-            title: format!("{exe}   （回车结束）"),
-            subtitle: format!("{count} 个窗口 · {sample}"),
-            path: String::new(),
-            is_folder: false,
-        });
-        actions.push(Some(SuggestAction::Open {
-            target: "taskkill.exe".to_string(),
-            args: Some(format!("/IM {exe} /F")),
-        }));
-    }
+    let mut rows: Vec<ResultRow> = matched
+        .into_iter()
+        .map(|(_, exe, count, sample)| {
+            ResultRow::provider(
+                format!("{exe}   （回车结束）"),
+                format!("{count} 个窗口 · {sample}"),
+                "",
+                Some(RowAction::Open {
+                    target: "taskkill.exe".to_string(),
+                    args: Some(format!("/IM {exe} /F")),
+                }),
+            )
+        })
+        .collect();
 
     if rows.is_empty() {
         let (title, subtitle) = if protected_hits.is_empty() {
             (
                 format!("没有匹配的进程：{q}"),
-                "只列出有可见窗口的进程；后台进程不在范围内".to_string(),
+                "只列出有可见窗口的进程；后台进程不在范围内",
             )
         } else {
             (
                 format!("受保护的系统进程：{}", protected_hits.join(", ")),
-                "结束它会破坏系统或 KeyFlux 自身，本插件不提供".to_string(),
+                "结束它会破坏系统或 KeyFlux 自身，本插件不提供",
             )
         };
-        rows.push(SuggestRow {
-            title,
-            subtitle,
-            path: String::new(),
-            is_folder: false,
-        });
-        actions.push(None);
+        rows.push(ResultRow::hint(title, subtitle));
     }
-    crate::suggest::set_builtin(rows, actions);
-    true
+    rows
 }
 
 /// 默认搜索引擎模板（回落用）。
@@ -1511,18 +1406,9 @@ fn custom_search_template(raw: &str) -> Option<String> {
     Some(template.to_string())
 }
 
-fn websearch_query(q: &str) -> bool {
+fn websearch_query(q: &str) -> Vec<ResultRow> {
     if q.is_empty() {
-        crate::suggest::set_builtin(
-            vec![SuggestRow {
-                title: "网页搜索：输入关键词".to_string(),
-                subtitle: "如 g rust 教程".to_string(),
-                path: String::new(),
-                is_folder: false,
-            }],
-            vec![None],
-        );
-        return true;
+        return vec![ResultRow::hint("网页搜索：输入关键词", "如 g rust 教程")];
     }
     let engine = setting("websearch", "engine").unwrap_or_else(|| "bing".to_string());
     let (name, template) = if engine == "custom" {
@@ -1553,60 +1439,39 @@ fn websearch_query(q: &str) -> bool {
     };
     let encoded = kf_core::uriencode::uri_encode(q);
     let url = template.replace("{}", &encoded);
-    crate::suggest::set_builtin(
-        vec![SuggestRow {
-            title: format!("用 {name} 搜索「{q}」"),
-            subtitle: "回车在浏览器打开".to_string(),
-            path: url.clone(),
-            is_folder: false,
-        }],
-        vec![Some(SuggestAction::Open {
+    vec![ResultRow::provider(
+        format!("用 {name} 搜索「{q}」"),
+        "回车在浏览器打开",
+        url.clone(),
+        Some(RowAction::Open {
             target: url,
             args: None,
-        })],
-    );
-    true
+        }),
+    )]
 }
 
-fn calculator_query(q: &str) -> bool {
+fn calculator_query(q: &str) -> Vec<ResultRow> {
     if q.trim().is_empty() {
-        crate::suggest::set_builtin(
-            vec![SuggestRow {
-                title: "计算器：输入算式".to_string(),
-                subtitle: "如 1+2*3、(1+2)*3、2^10".to_string(),
-                path: String::new(),
-                is_folder: false,
-            }],
-            vec![None],
-        );
-        return true;
+        return vec![ResultRow::hint(
+            "计算器：输入算式",
+            "如 1+2*3、(1+2)*3、2^10",
+        )];
     }
     match crate::calculator::evaluate(q) {
         Ok(value) => {
             let out = crate::calculator::fmt_number(value);
-            crate::suggest::set_builtin(
-                vec![SuggestRow {
-                    title: format!("{q} = {out}"),
-                    subtitle: "回车复制结果".to_string(),
-                    path: String::new(),
-                    is_folder: false,
-                }],
-                vec![Some(SuggestAction::Copy(out))],
-            );
+            vec![ResultRow::provider(
+                format!("{q} = {out}"),
+                "回车复制结果",
+                "",
+                Some(RowAction::Copy(out)),
+            )]
         }
-        Err(error) => {
-            crate::suggest::set_builtin(
-                vec![SuggestRow {
-                    title: format!("算不了：{error}"),
-                    subtitle: format!("原始输入：{q}"),
-                    path: String::new(),
-                    is_folder: false,
-                }],
-                vec![None],
-            );
-        }
+        Err(error) => vec![ResultRow::hint(
+            format!("算不了：{error}"),
+            format!("原始输入：{q}"),
+        )],
     }
-    true
 }
 
 /// 一条系统命令：内置表与用户自定义共用同一形状。
@@ -1675,7 +1540,7 @@ fn merged_syscmds(raw: &str) -> Vec<CustomCommand> {
     merged
 }
 
-fn syscmd_query(q: &str) -> bool {
+fn syscmd_query(q: &str) -> Vec<ResultRow> {
     let q = q.to_lowercase();
     let commands = merged_syscmds(&setting("syscmd", "customCommands").unwrap_or_default());
 
@@ -1696,81 +1561,72 @@ fn syscmd_query(q: &str) -> bool {
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.key.cmp(&b.1.key)));
     scored.truncate(10);
 
-    let mut rows = Vec::with_capacity(scored.len());
-    let mut actions = Vec::with_capacity(scored.len());
-    for (_, command) in scored {
-        rows.push(SuggestRow {
-            title: format!("{:<8} {}", command.key, command.name),
-            subtitle: command.target.clone(),
-            path: command.target.clone(),
-            is_folder: false,
-        });
-        actions.push(Some(SuggestAction::Open {
-            target: command.target.clone(),
-            args: None,
-        }));
-    }
+    let mut rows: Vec<ResultRow> = scored
+        .into_iter()
+        .map(|(_, command)| {
+            ResultRow::provider(
+                format!("{:<8} {}", command.key, command.name),
+                command.target.clone(),
+                command.target.clone(),
+                Some(RowAction::Open {
+                    target: command.target.clone(),
+                    args: None,
+                }),
+            )
+        })
+        .collect();
     if rows.is_empty() {
-        rows.push(SuggestRow {
-            title: format!("没有匹配的系统命令：{q}"),
-            subtitle: "试试 >cmd / >task / >ctrl；可在设置里加自定义命令".to_string(),
-            path: String::new(),
-            is_folder: false,
-        });
-        actions.push(None);
+        rows.push(ResultRow::hint(
+            format!("没有匹配的系统命令：{q}"),
+            "试试 >cmd / >task / >ctrl；可在设置里加自定义命令",
+        ));
     }
-    crate::suggest::set_builtin(rows, actions);
-    true
+    rows
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    fn rows(query: &str) -> Vec<ResultRow> {
+        try_query(query).unwrap_or_else(|| panic!("{query} 应命中内置 provider"))
+    }
+
     #[test]
     fn matches_winsettings_prefix() {
-        crate::suggest::clear_rows();
-        crate::suggest::clear_actions();
-        assert!(try_query("s wifi"));
-        let row = crate::suggest::row(0).expect("应有候选");
+        let rows = rows("s wifi");
+        let row = rows.first().expect("应有候选");
         assert_eq!(row.title, "WLAN");
         assert_eq!(row.path, "ms-settings:network-wifi");
+        assert!(matches!(row.action, Some(RowAction::Open { .. })));
     }
 
     #[test]
     fn matches_syscmd_prefix() {
-        crate::suggest::clear_rows();
-        crate::suggest::clear_actions();
-        assert!(try_query("> task"));
-        let row = crate::suggest::row(0).expect("应有候选");
+        let rows = rows("> task");
+        let row = rows.first().expect("应有候选");
         assert!(row.title.contains("task"));
         assert_eq!(row.path, "taskmgr.exe");
     }
 
     #[test]
     fn matches_unitconv_prefix() {
-        crate::suggest::clear_rows();
-        crate::suggest::clear_actions();
-        assert!(try_query("u 10 km mi"));
-        let row = crate::suggest::row(0).expect("应有候选");
+        let rows = rows("u 10 km mi");
+        let row = rows.first().expect("应有候选");
         assert!(row.title.contains("10 km ="));
     }
 
     #[test]
     fn matches_calculator_prefix() {
-        crate::suggest::clear_rows();
-        crate::suggest::clear_actions();
-        assert!(try_query("=1+2*3"));
-        let row = crate::suggest::row(0).expect("应有候选");
+        let rows = rows("=1+2*3");
+        let row = rows.first().expect("应有候选");
         assert_eq!(row.title, "1+2*3 = 7");
     }
 
     #[test]
     fn unitconv_accepts_compact_number() {
-        crate::suggest::clear_rows();
-        crate::suggest::clear_actions();
-        assert!(try_query("u 10km mi"));
-        let row = crate::suggest::row(0).expect("应有候选");
+        let rows = rows("u 10km mi");
+        let row = rows.first().expect("应有候选");
         assert!(row.title.contains("10 km ="));
     }
 
@@ -1952,24 +1808,18 @@ mod tests {
     }
     #[test]
     fn matches_bookmarks_prefix() {
-        crate::suggest::clear_rows();
-        crate::suggest::clear_actions();
-        assert!(try_query("b github"));
+        assert!(try_query("b github").is_some());
     }
 
     #[test]
     fn matches_killproc_prefix() {
-        crate::suggest::clear_rows();
-        crate::suggest::clear_actions();
-        assert!(try_query("kill chrome"));
+        assert!(try_query("kill chrome").is_some());
     }
 
     #[test]
     fn matches_websearch_prefix() {
-        crate::suggest::clear_rows();
-        crate::suggest::clear_actions();
-        assert!(try_query("g rust"));
-        let row = crate::suggest::row(0).expect("应有候选");
+        let rows = rows("g rust");
+        let row = rows.first().expect("应有候选");
         assert!(row.title.contains("rust"));
         assert!(row.path.starts_with("https://"));
     }
@@ -1977,31 +1827,24 @@ mod tests {
     /// 省略目标单位时列出同类全部，而不是报「格式不对」。
     #[test]
     fn unitconv_lists_siblings_when_target_omitted() {
-        crate::suggest::clear_rows();
-        crate::suggest::clear_actions();
-        assert!(try_query("u 10 km"));
-        let count = crate::suggest::action_count();
-        assert!(count >= 5, "长度类应列出多个候选，实际 {count}");
-        let first = crate::suggest::row(0).expect("应有候选");
+        let rows = rows("u 10 km");
+        assert!(rows.len() >= 5, "长度类应列出多个候选，实际 {}", rows.len());
+        let first = rows.first().expect("应有候选");
         assert!(first.title.contains("10 km ="), "实际 {:?}", first.title);
     }
 
     /// 显式给了目标单位时仍然只算一条。
     #[test]
     fn unitconv_keeps_single_result_when_target_given() {
-        crate::suggest::clear_rows();
-        crate::suggest::clear_actions();
-        assert!(try_query("u 10 km mi"));
-        assert_eq!(crate::suggest::action_count(), 1);
+        let rows = rows("u 10 km mi");
+        assert_eq!(rows.len(), 1);
     }
 
     /// 温度只列另外两个单位（摄氏、华氏、开尔文三选二）。
     #[test]
     fn unitconv_temperature_lists_two_targets() {
-        crate::suggest::clear_rows();
-        crate::suggest::clear_actions();
-        assert!(try_query("u 100 c"));
-        assert_eq!(crate::suggest::action_count(), 2);
+        let rows = rows("u 100 c");
+        assert_eq!(rows.len(), 2);
     }
 
     /// 自定义搜索源只接受 http(s) 且必须含 {} 占位符。
@@ -2056,17 +1899,15 @@ mod tests {
     /// 扩表后的新条目能被搜到。
     #[test]
     fn matches_extended_winsettings_entries() {
-        crate::suggest::clear_rows();
-        crate::suggest::clear_actions();
-        assert!(try_query("s 触摸板"));
-        let row = crate::suggest::row(0).expect("应有候选");
+        let rows = rows("s 触摸板");
+        let row = rows.first().expect("应有候选");
         assert_eq!(row.path, "ms-settings:touchpad");
     }
 
     #[test]
     fn ignores_other_prefixes() {
-        assert!(!try_query("x wifi"));
-        assert!(!try_query("wifi"));
+        assert!(try_query("x wifi").is_none());
+        assert!(try_query("wifi").is_none());
     }
 
     // ═══════════════════════════════════════════════════════════
@@ -2081,24 +1922,21 @@ mod tests {
     /// 应用搜索：输入 a 前缀应产出候选（appsearch provider 未被波及）。
     #[test]
     fn regression_appsearch_still_works_after_clipboard_removal() {
-        crate::suggest::clear_rows();
-        crate::suggest::clear_actions();
-        let claimed = try_query("a ");
-        assert!(claimed, "a 前缀应被 appsearch provider 认领");
+        assert!(
+            try_query("a ").is_some(),
+            "a 前缀应被 appsearch provider 认领"
+        );
     }
 
     /// 计算器：=1+2 必须算出 3，且回车动作是「复制到剪贴板」。
     ///
     /// 这条同时证明两件事：
     /// 1. calculator provider 正常（未受删历史影响）
-    /// 2. SuggestAction::Copy 仍在 —— 即 Permission::Clipboard 那条能力链还在
+    /// 2. RowAction::Copy 仍在 —— 即 Permission::Clipboard 那条能力链还在
     #[test]
     fn regression_calculator_copies_result_to_clipboard() {
-        crate::suggest::clear_rows();
-        crate::suggest::clear_actions();
-        assert!(try_query("=1+2"), "= 前缀应被 calculator 认领");
-
-        let row = crate::suggest::row(0).expect("应有计算结果候选");
+        let rows = rows("=1+2");
+        let row = rows.first().expect("应有计算结果候选");
         // 标题是「算式 = 结果」的完整形式，结果本身在 Copy 动作里。
         assert_eq!(
             row.title.trim(),
@@ -2107,9 +1945,8 @@ mod tests {
             row.title
         );
 
-        let action = crate::suggest::take_action(0).expect("应有回车动作");
-        match action {
-            crate::suggest::SuggestAction::Copy(text) => {
+        match row.action.as_ref().expect("应有回车动作") {
+            RowAction::Copy(text) => {
                 assert_eq!(text.trim(), "3", "复制的应是结果本身");
             }
             other => panic!("计算器的回车动作应是 Copy，实际 {other:?}"),
@@ -2119,12 +1956,10 @@ mod tests {
     /// 单位换算同样产出 Copy 动作（与计算器共用同一条能力链）。
     #[test]
     fn regression_unitconv_still_copies_result() {
-        crate::suggest::clear_rows();
-        crate::suggest::clear_actions();
-        assert!(try_query("u 10 km mi"), "u 前缀应被 unitconv 认领");
-        assert!(crate::suggest::row(0).is_some(), "应有换算候选");
+        let rows = rows("u 10 km mi");
+        let row = rows.first().expect("应有换算候选");
         assert!(
-            crate::suggest::take_action(0).is_some(),
+            matches!(row.action, Some(RowAction::Copy(_))),
             "换算候选应带回车动作"
         );
     }

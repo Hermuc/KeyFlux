@@ -49,13 +49,13 @@ kf-engine/src/
 ├── clippolicy.rs      ~~剪贴板策略~~（已随剪贴板历史一并移除）
 ├── calculator.rs      表达式求值（纯函数，可单测）
 ├── translateplugin.rs 划词翻译动作
-├── suggest.rs         候选队列（SuggestRow / SuggestAction）
+├── resultrow.rs        搜索结果行与动作模型（ResultRow / RowAction / RowOrigin）
 ├── pluginpanel.rs     面板窗口（中立节点树）
 ├── pluginai.rs        HostApi 实现（插件 → 宿主能力）
 └── pluginwatch.rs     插件目录变更监听（2 秒节流热重载）
 ```
 
-**关键设计**：`builtinquery` 只做「前缀 → provider」的路由，每个 provider 是一个独立函数，不共享状态。新增 provider 只需在 `try_query` 的 `match` 里加一条。
+**关键设计**：`builtinquery` 只做「前缀 → provider」的路由，每个 provider 是返回 `Vec<ResultRow>` 的纯函数，不共享状态。新增 provider 只需在 `try_query` 的 `match` 里加一条。
 
 ## 5. 内置 provider 一览
 
@@ -73,7 +73,7 @@ try_query(text)
 └── "a"     → appsearch_query      应用搜索（开始菜单 MVP）
 ```
 
-命中后通过 `suggest::set_builtin(rows, actions)` 投递候选并置「已认领」标志，引擎随即跳过内置文件搜索查询——避免两条链写同一个候选框。
+命中后 `try_query` 返回这批 `ResultRow`（行内自带 `action` 与 `RowOrigin::Provider`），`esearchcmd::SearchState` 用它替换当前结果表，随后由统一推送路径编码 KFR3 并经 `OP_RESULTS` 发给命令框；未命中则走本地文件索引查询。结果表、选中项、轮次与待推送标志都由 `SearchState` 独占，provider 不写全局队列。
 
 ## 6. 插件生命周期
 

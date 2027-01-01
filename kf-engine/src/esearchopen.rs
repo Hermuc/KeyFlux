@@ -72,8 +72,8 @@ impl OpenMode {
 
     /// 按策略真正执行「打开」。
     ///
-    /// 目标与参数一律走 `winexec::shell_execute_in` —— 与插件动作
-    /// `SuggestAction::Open` 同一条通道，不另发明一套「打开文件」的做法。
+    /// 目标与参数一律走 `winexec::shell_execute_in` —— 与候选动作
+    /// `RowAction::Open` 同一条通道，不另发明一套「打开文件」的做法。
     pub(crate) fn exec(self, path: &str, is_folder: bool) -> Result<(), String> {
         let (target, args) = self.shell_call(path, is_folder);
         crate::winexec::shell_execute_in(&target, args.as_deref(), "")
