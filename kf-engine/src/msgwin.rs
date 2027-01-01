@@ -8,8 +8,8 @@
 //! row = 1 基行号，kind = 1 点选 / 2 高亮变化
 //! ```
 //!
-//! 命令框侧早先通过 `0x409` 窗口消息回推，但引擎没有常驻消息窗口；
-//! 现在改为**命名管道**接收（不依赖窗口句柄/消息循环，也避开跨线程
+//! 命令框侧早先通过 `0x409` 窗口消息回推（2027-01-01 已随窗口消息族退役删除）；
+//! 引擎改为**命名管道**接收（不依赖窗口句柄/消息循环，也避开跨线程
 //! `PostMessage`）：命令框连接 `\\.\pipe\KeyFlux-CommandInput-Notify-v1`，
 //! 每次写入 8 字节小端 `[row:u32][kind:i32]`。
 //!
@@ -19,10 +19,6 @@
 //! 主循环只通过 [`take_notify`] 取「最新值」，不阻塞 5ms 轮询节奏。
 
 use std::time::{Duration, Instant};
-
-/// 命令框 → 引擎的回推消息号（保留常量以兼容旧调用方/文档；管道协议不再走窗口消息）。
-#[allow(dead_code)]
-pub const APP_RESULTS_NOTIFY: u32 = 0x0409;
 
 /// 命令框 → 引擎的回推命名管道。
 const PIPE_NAME: &str = r"\\.\pipe\KeyFlux-CommandInput-Notify-v1";

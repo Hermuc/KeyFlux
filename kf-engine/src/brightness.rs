@@ -1,41 +1,40 @@
-//! 亮度调节的平台层：DDC/CI 优先，WMI 兜底。
+//! 亮度调节的平台层：**WMI 单后端**（`root\WMI` → `WmiMonitorBrightness` /
+//! `WmiMonitorBrightnessMethods`，经 PowerShell Get-CimInstance 读写）。
 //!
-//! # 实测前提（2026-11-28，本机）
+//! # 能力边界（2027-01-01）
 //!
-//! | 路径 | 结果 |
-//! |---|---|
-//! | DDC/CI（`dxva2!GetMonitorBrightness`） | ❌ 错误 31 `ERROR_GEN_FAILURE` |
-//! | WMI（`root\WMI` → `WmiMonitorBrightnessMethods`） | ✅ 读 100 / 写 70 / 读回 70 |
+//! - 只覆盖 WMI 能看到的显示器（通常为笔记本内置屏）；外接显示器的 DDC/CI 路径
+//!   已于 winsafe 全量迁移（`c4312f3`）移除（winsafe 0.0.29 无安全封装），
+//!   候选恢复 crate `ddc-hi 0.4.1` 自 2021-11 停更、pre-1.0，暂无引入计划。
+//!   见 `docs/TECH-DEBT.md` TD-02。
+//! - 本机实测（2026-11-28）：内置屏 WMI 读 100 / 写 70 / 读回 70；DDC/CI 当时返回
+//!   错误 31 `ERROR_GEN_FAILURE`（该路径现已不存在，仅作历史记录）。
+//! - 每次读写起一次 `pwsh`（实测约 300ms）；调用点须缓存探测结果（见
+//!   `brightnesspanel` 的 `SNAPSHOT`），不要每帧调用。
 //!
-//! 本机是笔记本内置屏 `NE160WUM-NXA`（BOE），**不支持 DDC/CI**。
-//! 这正是 `ChangeBrightness.ahk:27` 那句用户提示警告的情况。
+//! 2027-01-01 重构：原先保留的外接屏 DDC/CI 枚举分支与恒 `Err` 的占位函数
+//! 已整体删除（见 `docs/design/2027-01-01-tech-debt-cleanup.md` DR-TD-02）。
 //!
-//! # 为什么两条路径都要
+//! # 归一化
 //!
-//! - 外接显示器多数只支持 DDC/CI，WMI 看不到它们
-//! - 笔记本内置屏多数只支持 WMI，DDC/CI 返回错误 31
-//!
-//! 顺序与 AHK 一致（`ChangeBrightness.ahk:140-148` 的 `try`/`catch`）：
-//! 先 DDC/CI，失败再 WMI。反过来的话，外接屏会先经历一次无谓的 WMI 失败。
+//! `MonitorBrightness::max` 保留字段（未来后端可能给出非 100 的上限），`percent()`
+//! 恒按 `current / max * 100` 归一化；WMI 的 `max` 填 `MAX_BRIGHTNESS`（100）。
 
 use kf_core::brightness::{MAX_BRIGHTNESS, MIN_BRIGHTNESS};
 
 /// 一块可调亮度的显示器。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MonitorBrightness {
-    /// 显示器标识（DDC/CI 用物理句柄描述，WMI 用 InstanceName）
+    /// 显示器标识（WMI `InstanceName`）
     pub id: String,
-    /// 当前亮度百分比
+    /// 当前亮度（相对 `max`）
     pub current: i32,
-    /// 最大亮度（DDC/CI 可能是 100 以外的值，需归一化）
+    /// 最大亮度（WMI = 100）
     pub max: i32,
 }
 
 impl MonitorBrightness {
-    /// 当前亮度换算成百分比。
-    ///
-    /// DDC/CI 的 max 不一定是 100（实测有的屏是 100，有的是其它值），
-    /// 所以必须按 `current / max * 100` 归一化，不能直接用 current。
+    /// 当前亮度换算成百分比（按 `max` 归一化；`max <= 0` 时原值夹紧）。
     pub fn percent(&self) -> i32 {
         if self.max <= 0 {
             return self.current.clamp(MIN_BRIGHTNESS, MAX_BRIGHTNESS);
@@ -44,52 +43,13 @@ impl MonitorBrightness {
     }
 }
 
-/// 亮度后端。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Backend {
-    /// DDC/CI（`dxva2.dll`），外接显示器
-    DdcCi,
-    /// WMI（`root\WMI`），笔记本内置屏
-    Wmi,
-}
-
-impl Backend {
-    pub fn name(&self) -> &'static str {
-        match self {
-            Backend::DdcCi => "DDC/CI",
-            Backend::Wmi => "WMI",
-        }
+/// 枚举可调亮度的显示器（仅 WMI）。失败时返回错误，**不猜**。
+pub fn detect() -> Result<Vec<MonitorBrightness>, String> {
+    match wmi_probe() {
+        Ok(list) if !list.is_empty() => Ok(list),
+        Ok(_) => Err("WMI 亮度探测：未返回任何显示器".into()),
+        Err(e) => Err(format!("WMI 亮度探测失败: {e}")),
     }
-}
-
-/// 探测可用的后端并枚举显示器。
-///
-/// 返回 `(后端, 显示器列表)`。两个都失败时返回错误，**不猜**。
-pub fn detect() -> Result<(Backend, Vec<MonitorBrightness>), String> {
-    if let Ok(list) = ddc_probe() {
-        if !list.is_empty() {
-            return Ok((Backend::DdcCi, list));
-        }
-    }
-    if let Ok(list) = wmi_probe() {
-        if !list.is_empty() {
-            return Ok((Backend::Wmi, list));
-        }
-    }
-    Err("两条亮度路径都不可用（DDC/CI 与 WMI 均失败）".into())
-}
-
-/// DDC/CI 探测（已移除）。
-///
-/// 原实现通过 `kf_win::dxva2` 动态加载 dxva2.dll；winsafe 无 DDC/CI 安全封装，
-/// 按 0 unsafe 迁移方案移除，`detect()` 直接走 WMI 路径。
-fn ddc_probe() -> Result<Vec<MonitorBrightness>, String> {
-    Err("DDC/CI 已移除（仅保留 WMI 亮度路径）".into())
-}
-
-/// 通过 DDC/CI 设置亮度（已移除）。
-pub fn ddc_set(_index: usize, _percent: i32) -> Result<(), String> {
-    Err("DDC/CI 已移除（仅保留 WMI 亮度路径）".into())
 }
 
 /// WMI 探测：通过 PowerShell 查询 `WmiMonitorBrightness`。
@@ -174,7 +134,7 @@ mod tests {
 
     #[test]
     fn percent_normalizes_by_max() {
-        // DDC/CI 的 max 不一定是 100
+        // max 字段保留：未来后端可能给出非 100 的上限
         let m = MonitorBrightness {
             id: "x".into(),
             current: 50,
@@ -201,17 +161,11 @@ mod tests {
         assert_eq!(m.percent(), 42);
     }
 
+    /// 外接屏 DDC/CI 分支与占位 stub 已从模块删除（编译期即保证）；只暴露 WMI 路径与数据模型。
     #[test]
-    fn backend_names() {
-        assert_eq!(Backend::DdcCi.name(), "DDC/CI");
-        assert_eq!(Backend::Wmi.name(), "WMI");
-    }
-
-    /// DDC/CI 路径按 0 unsafe 迁移方案移除，显式返回错误。
-    #[test]
-    fn ddc_path_is_explicitly_removed() {
-        let err = super::ddc_probe().expect_err("DDC/CI 已移除");
-        assert!(err.contains("已移除"), "应明确说明已移除: {err}");
-        assert!(super::ddc_set(0, 50).is_err());
+    fn wmi_is_the_only_backend() {
+        // 若有人复活动外接屏枚举/占位函数，编译期符号面会变化；此处只锁定 WMI 正路径符号。
+        let _: fn() -> Result<Vec<MonitorBrightness>, String> = detect;
+        let _: fn(usize, i32) -> Result<(), String> = wmi_set;
     }
 }

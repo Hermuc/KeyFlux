@@ -1,9 +1,10 @@
 //! 命令框驱动：引擎侧安全 IPC（命名管道）。
 //!
-//! 旧实现向命令框窗口 `PostMessage`/`SendMessage`（0x401..0x40C、WM_COPYDATA、
-//! `WM_GETTEXT`）。这些 Win32 调用在零 unsafe 约束下不可用，现统一改走命令框的
-//! 安全控制管道 `\\.\pipe\KeyFlux-CommandInput-Control-v1`（协议见
-//! `command-input/src/win/control.rs`）。命令框窗口仍保留旧消息处理以兼容外部 AHK。
+//! 引擎与命令框之间的协议只有命令框的命名管道：安全控制管道
+//! `\\.\pipe\KeyFlux-CommandInput-Control-v1`（协议见 `command-input/src/win/control.rs`，
+//! 请求 `[len u32 LE][op u8][payload]` / 应答 `[len u32 LE][status u8][payload]`）。
+//! 2027-01-01 起 AHK 时代的窗口消息族（0x401..0x40C、`WM_COPYDATA`、`WM_GETTEXT`）
+//! 已在命令框侧删除；本模块的 `OP_*` 常量即管道 op 码，不再存在窗口消息号。
 //!
 //! 公共函数签名保持不变（`main.rs` / `esearchcmd.rs` 无需修改）：
 //! - `find_command_box()` 用 winsafe 安全 `FindWindow`（供调用方传句柄 / 判断存活）；
@@ -23,49 +24,39 @@ use windows::Win32::Foundation::HWND;
 /// 命令框窗口类名（`command-input/src/config.rs` 附近烧录，UTF-16）。
 pub const WINDOW_CLASS: &str = "MyKeymap_Command_Input";
 
-/// 0x401 = 显示 + 清空 + show 音效（`config.rs:20`）。
-pub const APP_SHOW: u32 = 0x0401;
-/// 0x402 = 淡出隐藏，不清空（`config.rs:22`）。
-pub const APP_HIDE: u32 = 0x0402;
-/// 0x403 = cancel 音效 + 立即隐藏，不清空（`config.rs:24`）。
-pub const APP_CANCEL: u32 = 0x0403;
-/// 0x404 = 搜索激活：SetForegroundWindow + SetFocus。
-pub const APP_SEARCH_ACTIVATE: u32 = 0x0404;
-/// 0x405 = 查询 IME 组合态，1 = 组合中。
-pub const APP_SEARCH_STATE: u32 = 0x0405;
-/// 0x406 = 结果列表数据（旧 WM_COPYDATA 号；新通道为 OP_RESULTS）。
-pub const APP_RESULTS_DATA: u32 = 0x004A;
-/// 高亮某一行。
-pub const APP_RESULTS_SELECT: u32 = 0x0407;
-/// 收起结果列表。
-pub const APP_RESULTS_CLEAR: u32 = 0x0408;
-/// 显示搜索徽标（wParam 必须带字形 ID，不能是 0）。
-pub const APP_BADGE_SHOW: u32 = 0x040A;
-/// 放大镜徽标的字形 ID（命令框 `badge::GLYPH_MAGNIFIER`）。
-pub const GLYPH_MAGNIFIER: u32 = 1;
-/// 隐藏搜索徽标。
-pub const APP_BADGE_HIDE: u32 = 0x040B;
-/// `WM_CHAR` 消息号（回显通道）。
-pub const WM_CHAR: u32 = 0x0102;
-
-// ---- 控制管道协议（与 command-input/src/win/control.rs 镜像）----
+// ---- 控制管道协议（`command-input/src/win/control.rs` 镜像：同源 op 码）----
 
 const CONTROL_PIPE_NAME: &str = r"\\.\pipe\KeyFlux-CommandInput-Control-v1";
-const OP_SHOW: u8 = 0x01;
-const OP_HIDE: u8 = 0x02;
-const OP_CANCEL: u8 = 0x03;
-const OP_ACTIVATE: u8 = 0x04;
-const OP_ACTIVATE_SYNC: u8 = 0x05;
-const OP_SEARCH_STATE: u8 = 0x06;
-const OP_CHAR: u8 = 0x07;
-const OP_RESULTS: u8 = 0x08;
-const OP_SELECT: u8 = 0x09;
-const OP_CLEAR_RESULTS: u8 = 0x0A;
-const OP_BADGE_SHOW: u8 = 0x0B;
-const OP_BADGE_HIDE: u8 = 0x0C;
-const OP_READ_TEXT: u8 = 0x0D;
-const OP_RECT: u8 = 0x0E;
-const OP_PING: u8 = 0x10;
+/// 显示 + 清空 + show 音效。
+pub const OP_SHOW: u8 = 0x01;
+/// 淡出隐藏，不清空。
+pub const OP_HIDE: u8 = 0x02;
+/// cancel 音效 + 立即隐藏，不清空。
+pub const OP_CANCEL: u8 = 0x03;
+/// 搜索激活：SetForegroundWindow + SetFocus。
+pub const OP_ACTIVATE: u8 = 0x04;
+/// 查询 IME 组合态，1 = 组合中。
+pub const OP_SEARCH_STATE: u8 = 0x06;
+/// 追加一个 UTF-16 码元。
+pub const OP_CHAR: u8 = 0x07;
+/// 结果列表整表替换（KFR3 载荷）。
+pub const OP_RESULTS: u8 = 0x08;
+/// 高亮某一行（0 基；`-1` = 无高亮）。
+pub const OP_SELECT: u8 = 0x09;
+/// 收起结果列表。
+pub const OP_CLEAR_RESULTS: u8 = 0x0A;
+/// 显示搜索徽标（payload 必须带字形 ID，不能是 0）。
+pub const OP_BADGE_SHOW: u8 = 0x0B;
+/// 隐藏搜索徽标。
+pub const OP_BADGE_HIDE: u8 = 0x0C;
+/// 读回命令框文本。
+pub const OP_READ_TEXT: u8 = 0x0D;
+/// 查询命令框窗口矩形。
+pub const OP_RECT: u8 = 0x0E;
+/// 存活探测。
+pub const OP_PING: u8 = 0x10;
+/// 放大镜徽标的字形 ID（命令框 `badge::GLYPH_MAGNIFIER`）。
+pub const GLYPH_MAGNIFIER: u32 = 1;
 
 const CONTROL_TIMEOUT: Duration = Duration::from_millis(500);
 const TIMEOUT_ERROR: &str = "命令框响应超时";
@@ -75,6 +66,7 @@ struct Response {
     data: Vec<u8>,
 }
 
+// `post(op, a, b)` 的历史名保留：`a`/`b` 按 op 解释（见各调用点），已经一律是管道 op 码。
 fn encode_request(op: u8, payload: &[u8]) -> Vec<u8> {
     let mut frame = Vec::with_capacity(5 + payload.len());
     let len = u32::try_from(1 + payload.len()).unwrap_or(u32::MAX);
@@ -174,31 +166,44 @@ pub fn command_box_rect() -> Option<kf_core::windowgeom::WindowRect> {
     ))
 }
 
-/// 向命令框投递一条消息（不等待 UI 处理；服务端入队即应答）。
-pub fn post(msg: u32, wparam: usize, lparam: isize) -> Result<(), String> {
-    let _ = lparam;
-    match msg {
-        APP_SHOW => control_request(OP_SHOW, &[], CONTROL_TIMEOUT).map(|_| ()),
-        APP_HIDE => control_request(OP_HIDE, &[], CONTROL_TIMEOUT).map(|_| ()),
-        APP_CANCEL => control_request(OP_CANCEL, &[], CONTROL_TIMEOUT).map(|_| ()),
-        APP_SEARCH_ACTIVATE => control_request(OP_ACTIVATE, &[], CONTROL_TIMEOUT).map(|_| ()),
-        APP_SEARCH_STATE => control_request(OP_SEARCH_STATE, &[], CONTROL_TIMEOUT).map(|_| ()),
-        WM_CHAR => {
-            let unit = wparam as u16;
+/// 向命令框投递一条管道命令（不等待 UI 处理；服务端入队即应答）。
+/// `op` 取 `OP_*` 常量或 `kf_core::echo::WM_CHAR`（回显转 `OP_CHAR`）。
+pub fn post(op: u32, a: usize, _b: isize) -> Result<(), String> {
+    match op {
+        x if x == OP_SHOW as u32 => control_request(OP_SHOW, &[], CONTROL_TIMEOUT).map(|_| ()),
+        x if x == OP_HIDE as u32 => control_request(OP_HIDE, &[], CONTROL_TIMEOUT).map(|_| ()),
+        x if x == OP_CANCEL as u32 => control_request(OP_CANCEL, &[], CONTROL_TIMEOUT).map(|_| ()),
+        x if x == OP_ACTIVATE as u32 => {
+            control_request(OP_ACTIVATE, &[], CONTROL_TIMEOUT).map(|_| ())
+        }
+        x if x == OP_SEARCH_STATE as u32 => {
+            control_request(OP_SEARCH_STATE, &[], CONTROL_TIMEOUT).map(|_| ())
+        }
+        // `kf_core::echo::WM_CHAR` (0x0102) 与 `OP_CHAR` (0x07) 不同值：按 WM_CHAR 匹配转成 OP_CHAR。
+        0x0102 => {
+            let unit = a as u16;
             control_request(OP_CHAR, &unit.to_le_bytes(), CONTROL_TIMEOUT).map(|_| ())
         }
-        APP_RESULTS_SELECT => {
-            let index = wparam as i32;
+        x if x == OP_CHAR as u32 => {
+            let unit = a as u16;
+            control_request(OP_CHAR, &unit.to_le_bytes(), CONTROL_TIMEOUT).map(|_| ())
+        }
+        x if x == OP_SELECT as u32 => {
+            let index = a as i32;
             control_request(OP_SELECT, &index.to_le_bytes(), CONTROL_TIMEOUT).map(|_| ())
         }
-        APP_RESULTS_CLEAR => control_request(OP_CLEAR_RESULTS, &[], CONTROL_TIMEOUT).map(|_| ()),
-        APP_BADGE_SHOW => {
-            let glyph = wparam as u32;
+        x if x == OP_CLEAR_RESULTS as u32 => {
+            control_request(OP_CLEAR_RESULTS, &[], CONTROL_TIMEOUT).map(|_| ())
+        }
+        x if x == OP_BADGE_SHOW as u32 => {
+            let glyph = a as u32;
             control_request(OP_BADGE_SHOW, &glyph.to_le_bytes(), CONTROL_TIMEOUT).map(|_| ())
         }
-        APP_BADGE_HIDE => control_request(OP_BADGE_HIDE, &[], CONTROL_TIMEOUT).map(|_| ()),
-        APP_RESULTS_DATA => Err("post_results 必须走专用载荷接口".to_string()),
-        other => Err(format!("不支持的命令框消息 0x{other:04X}")),
+        x if x == OP_BADGE_HIDE as u32 => {
+            control_request(OP_BADGE_HIDE, &[], CONTROL_TIMEOUT).map(|_| ())
+        }
+        x if x == OP_RESULTS as u32 => Err("post_results 必须走专用载荷接口".to_string()),
+        other => Err(format!("不支持的管道命令 op={other:#04X}")),
     }
 }
 
@@ -207,33 +212,33 @@ pub fn echo(e: kf_core::echo::Echo) -> Result<(), String> {
     post(e.message(), e.wparam() as usize, 0)
 }
 
-/// 显示命令框（0x401）。
+/// 显示命令框 (`OP_SHOW`)。
 pub fn show() -> Result<(), String> {
-    post(APP_SHOW, 0, 0)
+    post(OP_SHOW as u32, 0, 0)
 }
 
-/// 隐藏命令框（0x402，不清空）。
+/// 隐藏命令框 (`OP_HIDE`，不清空）。
 pub fn hide() -> Result<(), String> {
-    post(APP_HIDE, 0, 0)
+    post(OP_HIDE as u32, 0, 0)
 }
 
-/// 取消并隐藏命令框（0x403，播 cancel 音效）。
+/// 取消并隐藏命令框 (`OP_CANCEL`，播 cancel 音效）。
 pub fn cancel() -> Result<(), String> {
-    post(APP_CANCEL, 0, 0)
+    post(OP_CANCEL as u32, 0, 0)
 }
 
-/// 搜索模式激活（0x404）：让命令框接受 IME 输入。
+/// 搜索模式激活 (`OP_ACTIVATE`)：让命令框接受 IME 输入。
 pub fn activate_search() -> Result<(), String> {
-    post(APP_SEARCH_ACTIVATE, 0, 0)
+    post(OP_ACTIVATE as u32, 0, 0)
 }
 
-/// 查询 IME 是否正在组合（0x405）。
+/// 查询 IME 是否正在组合 (`OP_SEARCH_STATE`)。
 pub fn is_ime_composing() -> Result<bool, String> {
     let resp = control_request(OP_SEARCH_STATE, &[], CONTROL_TIMEOUT)?;
     Ok(resp.data.first().copied().unwrap_or(0) != 0)
 }
 
-/// 投递结果列表载荷（0x406：KFR3 载荷，改走控制管道 OP_RESULTS）。
+/// 投递结果列表载荷（KFR3 载荷，走控制管道 `OP_RESULTS`）。
 ///
 /// 推送超时上限（毫秒）：主循环是全机键盘钩子的宿主，服务端应尽快应答。
 const POST_RESULTS_TIMEOUT_MS: u32 = 10;
@@ -407,34 +412,42 @@ pub fn read_box_text(_box_hwnd: HWND) -> String {
     text
 }
 
-/// 搜索模式激活（0x404）—— 同步版，供钩子回调使用。
-pub fn activate_search_sync() -> Result<(), String> {
-    let timeout = Duration::from_millis(100);
-    match control_request(OP_ACTIVATE_SYNC, &[], timeout) {
-        Ok(_) => Ok(()),
-        Err(e) if e == "命令框未运行" => Err(e),
-        Err(_) => Err("0x404 同步发送失败或超时".to_string()),
-    }
-}
-
 /// 把命令框带到前台，并确认焦点真的在它身上（winsafe 安全焦点 API）。
+///
+/// 调用方必须处在**收到输入事件的上下文**（引擎的低级键盘钩子回调）—— 前台锁
+/// 豁免「持有最近输入事件的进程」。直接 `SetForegroundWindow` 失败时按 AHK
+/// `SetForegroundWindowEx` 的做法回退：把本线程挂到当前前台线程、把前台线程挂到
+/// 目标线程，再重试 `SetForegroundWindow` + `SetFocus`，最后全部脱钩。
+/// 全程不阻塞等待任何其它进程（低级钩子回调里做同步 IPC 会冻住全机输入）。
 pub fn bring_to_foreground(box_hwnd: HWND) -> bool {
     let Some(ws) = winsafe_from_windows(box_hwnd) else {
         return false;
     };
+    if is_foreground(&ws) {
+        return true;
+    }
     let _ = ws.SetForegroundWindow();
     if is_foreground(&ws) {
         return true;
     }
-    let (target_tid, _pid) = ws.GetWindowThreadProcessId();
     let cur_tid = w::GetCurrentThreadId();
-    if target_tid != 0 && target_tid != cur_tid {
-        if w::AttachThreadInput(cur_tid, target_tid, true).is_ok() {
-            let _ = ws.SetFocus();
-            let _ = w::AttachThreadInput(cur_tid, target_tid, false);
-        }
-    } else {
-        let _ = ws.SetFocus();
+    let (target_tid, _pid) = ws.GetWindowThreadProcessId();
+    let fg_tid = w::HWND::GetForegroundWindow()
+        .map(|fg| fg.GetWindowThreadProcessId().0)
+        .unwrap_or(0);
+    let attach_cur_fg =
+        fg_tid != 0 && fg_tid != cur_tid && w::AttachThreadInput(cur_tid, fg_tid, true).is_ok();
+    let attach_fg_target = fg_tid != 0
+        && target_tid != 0
+        && fg_tid != target_tid
+        && w::AttachThreadInput(fg_tid, target_tid, true).is_ok();
+    let _ = ws.SetForegroundWindow();
+    let _ = ws.SetFocus();
+    if attach_fg_target {
+        let _ = w::AttachThreadInput(fg_tid, target_tid, false);
+    }
+    if attach_cur_fg {
+        let _ = w::AttachThreadInput(cur_tid, fg_tid, false);
     }
     is_foreground(&ws)
 }
@@ -454,12 +467,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn message_constants_match_command_input_crate() {
-        assert_eq!(APP_SHOW, 0x0401);
-        assert_eq!(APP_HIDE, 0x0402);
-        assert_eq!(APP_CANCEL, 0x0403);
-        assert_eq!(APP_SEARCH_ACTIVATE, 0x0404);
-        assert_eq!(APP_SEARCH_STATE, 0x0405);
+    fn control_op_constants_match_command_input_crate() {
+        assert_eq!(OP_SHOW, 0x01);
+        assert_eq!(OP_HIDE, 0x02);
+        assert_eq!(OP_CANCEL, 0x03);
+        assert_eq!(OP_ACTIVATE, 0x04);
+        assert_eq!(OP_SEARCH_STATE, 0x06);
+        assert_eq!(OP_RESULTS, 0x08);
+        assert_eq!(OP_SELECT, 0x09);
+        assert_eq!(OP_CLEAR_RESULTS, 0x0A);
+        assert_eq!(OP_BADGE_SHOW, 0x0B);
+        assert_eq!(OP_BADGE_HIDE, 0x0C);
     }
 
     #[test]

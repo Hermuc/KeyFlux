@@ -213,8 +213,8 @@ pub fn build_nav(keymaps: &[Keymap]) -> Vec<NavEntry> {
             // （会被生成器写入生成产物），改它会影响冻结基线与用户 live config。
             i18n::t("2581")
         } else {
-            // TODO(Phase 3b): 移植 `NavBadge.EffectiveHotkey`（含窗口分组/修饰键推导），
-            // 当前退化用 keymap.hotkey（见 `services::keymap::display_name` 的空名回退）。
+            // 标题 = `services::keymap::display_name`（配置 `name` 或 `hotkey` 回退）。
+            // Go 版 `NavBadge.EffectiveHotkey`（窗口分组/修饰键推导）随 Go 后端退役，不移植。
             // id=2 的默认 `Command` 在中文界面显示「命令」（只改显示、不改配置数据）。
             crate::services::keymap::display_name(keymap)
         };

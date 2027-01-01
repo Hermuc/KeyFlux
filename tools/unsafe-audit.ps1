@@ -56,6 +56,7 @@ if ([string]::IsNullOrEmpty($Baseline)) {
 
 $crates = @(
   'kf-core',
+  'kf-index',
   'kf-engine',
   'command-input',
   'config-ui-reactor',

@@ -16,7 +16,7 @@
 //!
 //! # 🔴 内置插件入口已接上实际业务
 //!
-//! 内置入口按名称分派：`EverythingSearchMain`（Everything 搜索桥）与
+//! 内置入口按名称分派：`EverythingSearchMain`（文件搜索触发键）与
 //! `QuickSwitchMain`（对话框历史 / QuickSwitch）均在 `kf-engine` 内实现；
 //! 外部 Rust 插件经下方 `PluginSupervisor` 拉起。
 
@@ -37,7 +37,7 @@ pub struct EnginePluginHost {
     pub plugins_dir: std::path::PathBuf,
     /// 插件设置文件路径（`<config 目录>/plugin-settings.json`）。
     ///
-    /// `everything_search` 要从这里读 `triggerKey` / `everythingPath` / `esPath`。
+    /// `everything_search` 要从这里读 `triggerKey`。
     /// 与 `plugins_dir` 同理：`run_entry` 拿不到，只能放宿主里。
     pub settings_path: std::path::PathBuf,
     /// 外部 Rust 插件监督器（P0 骨架；P1 增加 Job Object/降权）。
@@ -265,39 +265,32 @@ impl PluginHost for EnginePluginHost {
 
 /// `everything_search` 的入口。
 ///
-/// # 真实行为（`main.ahk` + `src/EverythingSearch.ahk`）
-///
-/// 在命令框里按前置键（默认空格）用 Everything 搜索选中文字，
+/// 在命令框里按前置键（默认空格）搜索本地文件索引（`kf-index`），
 /// 结果以下拉列表展示。需要 `selection` / `run` / `settings` 三个权限。
 ///
-/// # 本入口做的事：**读设置 + 探测通道**，不执行搜索
+/// # 本入口做的事：**读触发键**，不执行搜索
 ///
 /// 搜索是**会话内**的行为（用户按空格那一刻才发生），不是启动时的事。
 /// 入口的职责是：
 ///
 ///   1. 校验权限（缺权限是插件自身的问题，返回 Err 让 PluginManager 记错）
-///   2. 读 `plugin-settings.json` 的 `triggerKey` / `everythingPath` / `esPath`
-///   3. 探测可用通道，把结果存进 `ESEARCH` 静态量供会话用
+///   2. 读 `plugin-settings.json` 的 `triggerKey`
+///   3. 把触发键存进 `ESEARCH` 静态量供会话用
 ///
-/// 实际查询与结果推送在 `esession`（状态机）+ `searchbridge`（0x40C 桥）
-/// + `esearch`（`es.exe` 回落）里，由主循环驱动。
+/// 实际查询由 `esession`（状态机）+ `kf-index`（本地索引）驱动，结果经控制管道 `OP_RESULTS` 推给命令框。
 ///
 /// # 为什么设置在这里读一次
 ///
-/// AHK 版是**每次命令框会话开始时重读**（`main.ahk:39-41`），
-/// 那样改设置不用重启引擎。但 Rust 版入口只在启动时跑一次，
-/// 所以这里读到的值会缓存；设置面板保存后需要重启引擎才生效。
-///
-/// 🔴 这是**已知差异**，不是遗漏：要让设置即时生效，得在主循环里
-///    每次会话开始时重读一次 `plugin-settings.json`。留给下一轮。
+/// Rust 版入口只在启动时跑一次，所以这里读到的值会缓存；设置面板保存后需要
+/// 重启引擎才生效。要让设置即时生效，得在主循环里每次会话开始时重读一次
+/// `plugin-settings.json`。
 fn everything_search_main(
     api: &ApiView,
     settings_path: &std::path::Path,
 ) -> Result<Vec<PendingAction>, String> {
     use kf_core::apibridge::Namespace;
 
-    // 权限校验：缺权限是**插件自身的问题**，返回 Err 让 PluginManager 记错。
-    // 不 panic —— 一个权限写错不该终止引擎。
+    // 权限校验：缺权限是插件自身的问题，返回 Err 让 PluginManager 记错。
     if !api.has(Namespace::Selection) {
         return Err("缺少 selection 权限".to_string());
     }
@@ -305,55 +298,21 @@ fn everything_search_main(
         return Err("缺少 run 权限".to_string());
     }
 
-    // ── 读设置
-    //
-    // 文件不存在是**正常情况**（用户从没打开过设置面板），不是错误：
-    // 用 `plugin.json` 的默认值。
+    // 读设置：只保留触发键（本地索引不需要路径配置）。
     let mut trigger = kf_core::esession::DEFAULT_TRIGGER;
-    let mut everything_path = String::new();
-    let mut es_path = String::new();
-
     if let Ok(text) = std::fs::read_to_string(settings_path) {
-        // 结构是 `{ "<plugin_id>:<key>": "<value>" }`（见 pluginconfig.rs:10 的示例）。
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
-            let get = |k: &str| -> Option<String> {
-                v.get(format!("{}:{k}", api.plugin_id()))
-                    .and_then(|x| x.as_str())
-                    .map(|s| s.to_string())
-            };
-            if let Some(s) = get("triggerKey") {
-                // 只取第一个字符：`plugin.json` 说这是「单个可打印字符」。
+            if let Some(s) = v
+                .get(format!("{}:triggerKey", api.plugin_id()))
+                .and_then(|x| x.as_str())
+            {
                 if let Some(c) = s.chars().next() {
                     trigger = c;
                 }
             }
-            if let Some(s) = get("everythingPath") {
-                everything_path = s;
-            }
-            if let Some(s) = get("esPath") {
-                es_path = s;
-            }
         }
     }
-
-    // ── 探测通道
-    //
-    // 0x40C 桥不需要探测：它在**会话内**用命令框窗口试，失败就回落。
-    // 这里只探测 `es.exe` 在哪，以及 Everything 主程序在哪。
-    let es = kf_core::esearch::resolve_es(&es_path, &everything_path);
-    let everything = if !everything_path.is_empty() {
-        Some(std::path::PathBuf::from(&everything_path))
-    } else {
-        kf_core::esearch::guess_everything_paths()
-            .into_iter()
-            .find(|p| p.is_file())
-    };
-
-    let ch = ChannelInfo {
-        trigger,
-        es_exe: es,
-        everything_exe: everything,
-    };
+    let ch = ChannelInfo { trigger };
     let summary = ch.summary();
     let _ = ESEARCH.set(ch);
     kf_log::try_log_owned(
@@ -362,86 +321,43 @@ fn everything_search_main(
         format!("    · {summary}"),
     );
 
-    // 该插件**不提供动作**：它的功能是命令框内的搜索触发器，
-    // 不是可从动作列表调用的条目（`plugin.json` 里也没有 `provides`）。
+    // 该插件不提供动作：它是命令框内搜索的触发键来源。
     Ok(Vec::new())
 }
 
-/// 探测到的搜索通道信息，供会话层使用。
+/// 搜索触发键配置（本地索引替代 Everything 后只剩一个字段）。
 #[derive(Debug, Clone)]
 pub struct ChannelInfo {
     /// 触发键（命令框里按它进搜索模式）。
     pub trigger: char,
-    /// `es.exe` 路径（回落通道）。`None` = 找不到。
-    pub es_exe: Option<std::path::PathBuf>,
-    /// `Everything.exe` 路径（未运行时用它拉起）。`None` = 找不到。
-    ///
-    /// 🔴 2026-12-05 接线：`esearchcmd::ensure_everything_running` 用它拉起。
-    ///    此前标着 `#[allow(dead_code)]`（注释写「自动拉起还没实现」），
-    ///    而拉起逻辑其实一直在 `kf_core::esearch::launch_everything` 里 ——
-    ///    只差引擎侧调用。Everything 一退出就永久空白 + 每次查询白等 500ms
-    ///    就是这个缺口造成的（实测定位）。
-    pub everything_exe: Option<std::path::PathBuf>,
 }
 
 impl ChannelInfo {
     /// 一行摘要，启动时打印。
     pub fn summary(&self) -> String {
-        let es = self
-            .es_exe
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|| "无".into());
-        format!(
-            "Everything 搜索就绪（触发键 {:?}，es.exe={es}）",
-            self.trigger
-        )
+        format!("本地文件搜索就绪（触发键 {:?}）", self.trigger)
     }
 }
 
-/// 由**引擎自己**初始化 Everything 搜索通道。
-///
-/// # 🔴 为什么必须由引擎做，而不是插件
-///
-/// 原来的唯一设置点是 `everything_search_main`（Rust 版插件入口，见
-/// 本文件 `ESEARCH.set(ch)`）。一旦该插件的入口被换掉（例如旧版切成 Lua），
-/// Rust 入口就不再被调用，**通道永远是 None** ——
-///
-/// 后果：`esearchcmd::esearch_begin()` 第一行就 `return`，
-/// 会话建不起来，用户按空格进不了搜索模式。
-/// 实测症状（2026-11-30）：命令框里按空格毫无反应。
-///
-/// 这是把「插件的初始化副作用」当成「引擎的必备状态」的典型错误。
-/// 通道是**引擎运行搜索会话的前提**，不该由某个可被替换的插件决定。
-///
-/// # 与插件的关系
-///
-/// 插件仍可覆盖（它的设置更细，比如自定义 es.exe 路径）；
-/// 引擎先放一个可用的默认值，插件有配置时再覆盖。
+/// 由引擎自己初始化搜索触发键（插件不可用时用默认触发键）。
 pub fn ensure_esearch_channel(settings_path: &std::path::Path) {
     if ESEARCH.get().is_some() {
-        return; // 插件已经设过了，尊重它
+        return;
     }
-    // 从 everything_search 的设置里读路径；读不到就用空串走自动探测。
-    // es.exe 解析统一走 resolve_plugin_es：
-    // 回落顺序（设置 → <config>/plugins/<id>/bin → 历史探测）只维护一份。
-    let (_, everything_path) = read_everything_paths(settings_path, "everything_search");
-    let es = resolve_plugin_es(settings_path, "everything_search");
-    let everything = if !everything_path.is_empty() {
-        Some(std::path::PathBuf::from(&everything_path))
-    } else {
-        kf_core::esearch::guess_everything_paths()
-            .into_iter()
-            .find(|p| p.is_file())
-    };
-    let ch = ChannelInfo {
-        trigger: kf_core::esession::DEFAULT_TRIGGER,
-        es_exe: es,
-        everything_exe: everything,
-    };
-    // 🔴 走 kf-log 而不是 println!：计划任务没有重定向 stdout，
-    //    println! 的内容在线上彻底丢掉（实测：部署后日志里看不到这行，
-    //    无法判断通道到底设成功没有）。
+    let mut trigger = kf_core::esession::DEFAULT_TRIGGER;
+    if let Ok(text) = std::fs::read_to_string(settings_path) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) {
+            if let Some(s) = v
+                .get("everything_search:triggerKey")
+                .and_then(|x| x.as_str())
+            {
+                if let Some(c) = s.chars().next() {
+                    trigger = c;
+                }
+            }
+        }
+    }
+    let ch = ChannelInfo { trigger };
     kf_log::try_log_owned(
         kf_log::Level::Info,
         module_path!(),
@@ -450,53 +366,10 @@ pub fn ensure_esearch_channel(settings_path: &std::path::Path) {
     let _ = ESEARCH.set(ch);
 }
 
-/// 解析插件应使用的 `es.exe` 路径。
-///
-/// 回落顺序（不可调换）：
-/// 1. 设置里显式写的 `esPath`
-/// 2. `<config>/plugins/<id>/bin/es.exe` —— 从 config 目录推，不从 Everything 推
-/// 3. `resolve_es` 的历史回落（Everything 同目录 → 猜插件路径 → PATH）
-pub fn resolve_plugin_es(
-    settings_path: &std::path::Path,
-    plugin_id: &str,
-) -> Option<std::path::PathBuf> {
-    let (es_path, everything_path) = read_everything_paths(settings_path, plugin_id);
-    if !es_path.is_empty() {
-        return kf_core::esearch::resolve_es(&es_path, &everything_path);
-    }
-    let bundled = settings_path
-        .parent()
-        .map(|cfg| {
-            cfg.join("plugins")
-                .join(plugin_id)
-                .join("bin")
-                .join("es.exe")
-        })
-        .filter(|p| p.is_file());
-    bundled.or_else(|| kf_core::esearch::resolve_es(&es_path, &everything_path))
-}
-
-/// 从插件设置里读 Everything 的两个路径（引擎侧版本）。
-fn read_everything_paths(settings: &std::path::Path, plugin_id: &str) -> (String, String) {
-    let Ok(text) = std::fs::read_to_string(settings) else {
-        return (String::new(), String::new());
-    };
-    let Ok(v) = serde_json::from_str::<serde_json::Value>(&text) else {
-        return (String::new(), String::new());
-    };
-    let get = |k: &str| -> String {
-        v.get(format!("{plugin_id}:{k}"))
-            .and_then(|x| x.as_str())
-            .unwrap_or("")
-            .to_string()
-    };
-    (get("esPath"), get("everythingPath"))
-}
-
-/// 全局通道信息（启动时由入口写入，会话层读取）。
+/// 全局触发键信息（会话层读取）。
 static ESEARCH: std::sync::OnceLock<ChannelInfo> = std::sync::OnceLock::new();
 
-/// 读全局通道信息。
+/// 读全局触发键信息。
 pub fn esearch_channel() -> Option<&'static ChannelInfo> {
     ESEARCH.get()
 }

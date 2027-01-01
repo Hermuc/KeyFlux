@@ -47,8 +47,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Setup Rust toolchain (channel = stable, per rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust toolchain (pinned 1.100.1, per root rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy
 
@@ -66,7 +66,8 @@ jobs:
             kf-core/target
             kf-core/tests/kfr3cross/target
             kf-engine/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('config-ui-reactor/Cargo.lock', 'config-ui-gpui/Cargo.lock', 'command-input/Cargo.lock', 'devtools/Cargo.lock', 'kf-core/Cargo.lock', 'kf-core/tests/kfr3cross/Cargo.lock', 'kf-engine/Cargo.lock', 'launcher/Cargo.lock', 'kf-log/Cargo.lock') }}
+            kf-index/target
+          key: cargo-${{ runner.os }}-${{ hashFiles('config-ui-reactor/Cargo.lock', 'config-ui-gpui/Cargo.lock', 'command-input/Cargo.lock', 'devtools/Cargo.lock', 'kf-core/Cargo.lock', 'kf-core/tests/kfr3cross/Cargo.lock', 'kf-engine/Cargo.lock', 'kf-index/Cargo.lock', 'launcher/Cargo.lock', 'kf-log/Cargo.lock') }}
 
       - uses: ./.github/actions/fetch-fonts
       # kf-log = 零依赖日志底座，是 kf-engine/command-input/launcher/config-ui-reactor 的
@@ -90,6 +91,10 @@ jobs:
       - name: 'Cargo gates (fmt + clippy + test) -- command-input (same single source)'
         shell: pwsh
         run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project command-input
+
+      - name: 'Cargo gates (fmt + clippy + test) -- kf-index (same single source)'
+        shell: pwsh
+        run: pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project kf-index
 
       # devtools = 原 tools/*.py 脚本的 Rust 移植（2026-10-08）；同口径纳入 fmt/clippy/test 闸门。
       - name: 'Cargo gates (fmt + clippy + test) -- devtools (same single source)'
@@ -136,8 +141,8 @@ jobs:
         uses: actions/checkout@v5
 
       # make check-texttypes 走独立轻量 crate devtools/（原 tools/texttype_conformance.py 的 Rust 移植）。
-      - name: Setup Rust toolchain (channel = stable)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust toolchain (pinned 1.100.1)
+        uses: dtolnay/rust-toolchain@1.100.1
 
       - name: Cache cargo registry & devtools target
         uses: actions/cache@v4
@@ -151,6 +156,10 @@ jobs:
       - name: make check-texttypes
         run: make check-texttypes
 
+      # 文档索引/链接/历史标记/TECH-DEBT 来源引用（同一 devtools；离线规则见 devtools/src/check_docs.rs）。
+      - name: make check-docs
+        run: make check-docs
+
   # 生成端差分对账 (P0, docs/plan-rust-migration.md §4)。
   #   用当前构建的 settings.exe (Rust —— 2026-10-06 Go 后端退役后唯一实现) 复现
   #   tools/parity/reference 的逐字节基线 (录制自 Go 版, 现为冻结契约):
@@ -162,8 +171,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Setup Rust toolchain (channel = stable, per rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust toolchain (pinned 1.100.1, per root rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy
 
@@ -212,8 +221,8 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v5
 
-      - name: Setup Rust toolchain (channel = stable, per rust-toolchain.toml)
-        uses: dtolnay/rust-toolchain@stable
+      - name: Setup Rust toolchain (pinned 1.100.1, per root rust-toolchain.toml)
+        uses: dtolnay/rust-toolchain@1.100.1
         with:
           components: rustfmt, clippy
 

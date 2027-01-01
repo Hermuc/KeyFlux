@@ -134,11 +134,7 @@ fn is_path(s: &str) -> bool {
     }
 
     // 分支 2：`C:\`
-    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == ':' && b[2] == '\\' {
-        return true;
-    }
-
-    false
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == ':' && b[2] == '\\'
 }
 
 /// `magnet`：正则 `^magnet:`，忽略大小写。

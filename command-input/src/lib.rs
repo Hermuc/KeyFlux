@@ -11,7 +11,7 @@
 //!     - `easing`    R15 Accelerate-Decelerate 0.5/0.5
 //!     - `inputcase` 搜索模式下的字母大小写归一化（忽略 CapsLock，只看 Shift）
 //!     - `protocol`  R14-R19/R22 事件分派状态机 (AppEvent → Command)
-//!     - `results`   结果列表面板模型 + 0x406 载荷编解码 (命令框向下延伸的列表状态)
+//!     - `results`   结果列表面板模型 + KFR3 载荷编解码 (命令框向下延伸的列表状态)
 //!     - `compose`   逐像素合成数学 (白边/填充/阴影 → 预乘 RGBA)
 //!     - `sound`     R24 触发点枚举 + SoundBackend trait
 //!     - `render`    RenderBackend trait (唯一渲染缝; 零 Win32 类型)

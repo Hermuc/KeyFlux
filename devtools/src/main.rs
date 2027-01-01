@@ -11,6 +11,7 @@
 //! ```
 
 mod check_deps;
+mod check_docs;
 mod check_freshness;
 mod sync_plugins;
 mod texttype;
@@ -19,7 +20,7 @@ mod verify_deploy;
 
 use std::process::ExitCode;
 
-const USAGE: &str = "usage: devtools <texttype-conformance|verify-deploy|check-freshness|check-deps|sync-plugins|list-plugin-dirs|check-plugin-mirror> [args...]";
+const USAGE: &str = "usage: devtools <texttype-conformance|verify-deploy|check-freshness|check-deps|check-docs|sync-plugins|list-plugin-dirs|check-plugin-mirror> [args...]";
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().collect();
@@ -34,6 +35,7 @@ fn main() -> ExitCode {
         "verify-deploy" => verify_deploy::run(rest),
         "check-freshness" => check_freshness::run(rest),
         "check-deps" => check_deps::run(rest),
+        "check-docs" => check_docs::run(rest),
         "sync-plugins" => sync_plugins::run(rest),
         "list-plugin-dirs" => sync_plugins::run_list(rest),
         "check-plugin-mirror" => sync_plugins::run_check(rest),

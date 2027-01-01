@@ -184,6 +184,11 @@ check-deploy-tree:
 check-freshness:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- check-freshness'
 
+# check-docs: 文档索引覆盖 + 链接有效 + 历史标记互证 + TECH-DEBT 来源引用存在。
+#   规则见 devtools/src/check_docs.rs；离线、毫秒级；并入 check 与 analyzers.yml。
+check-docs:
+	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --offline --release --manifest-path devtools/Cargo.toml -- check-docs'
+
 # check-deps: 依赖供应链审计 (多维度优化报告 #8) —— RUSTSEC 漏洞库 + 许可/来源合规。
 #   单一真源 = devtools check-deps (原 tools/check-deps.ps1, 2026-10-08 移植为 Rust; 覆盖三个 cargo 工程); 配置 = 仓库根 deny.toml。
 #   ⚠ 需要网络 + 预装 cargo-audit / cargo-deny (cargo install cargo-audit cargo-deny)
@@ -240,10 +245,10 @@ deploy-panel:
 
 .PHONY: deploy-panel
 
-# check: 一键回归 = 暂存产物新鲜度 + 文本特征一致性 + 插件镜像 + 各 crate fmt/clippy/test +
+# check: 一键回归 = 文档索引/链接/来源校验 + 暂存产物新鲜度 + 文本特征一致性 + 插件镜像 + 各 crate fmt/clippy/test +
 #   缩写注册表对账 (AHK 引擎退场后，原 oracle 的 AHK 运行时注册表校验已由 abbr_reconcile
 #   经与引擎同一代码路径替代)。
-check: sync-templates check-freshness check-texttypes check-plugins-mirror check-kf-log check-kf-win check-command-input check-engine check-kfr3cross check-plugins-rust sync-plugins | check-deploy-tree $(OUT_DIR)
+check: sync-templates check-docs check-freshness check-texttypes check-plugins-mirror check-kf-log check-kf-win check-command-input check-kf-index check-engine check-kfr3cross check-plugins-rust sync-plugins | check-deploy-tree $(OUT_DIR)
 	@mkdir -p "$(DEPLOY_DIR)/bin"
 	# 缩写注册表对账（替代 tools/oracle.ps1 的核心验证）。
 	#
@@ -319,6 +324,10 @@ check-kf-win:
 
 check-command-input:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project command-input -EnvScript config-ui-reactor/env.ps1
+
+# check-kf-index: 本地文件索引 crate 三闸门 (fmt --check / clippy -D warnings / test)。
+check-kf-index:
+	@pwsh -NoProfile -ExecutionPolicy Bypass -File tools/cargo-gates.ps1 -Project kf-index -EnvScript config-ui-reactor/env.ps1
 
 # sync-plugins: 把官方示例插件放到部署树 data/plugins。
 # 由来 (2026-09-18): 生成端只扫 `<config.json 同级>/plugins` (config-ui-reactor/src/generator/plugins.rs),
@@ -512,4 +521,4 @@ deploy: buildClientReactor kf-engine launcher command-input check sync-out
 verify-deploy:
 	@pwsh -NoProfile -ExecutionPolicy Bypass -Command 'if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) { . ./config-ui-reactor/env.ps1 }; cargo run --quiet --release --manifest-path devtools/Cargo.toml -- verify-deploy'
 
-.PHONY: sync-templates buildClientReactor copyFiles upload build check check-texttypes check-plugins-mirror check-kf-log check-kf-win check-command-input check-engine check-kfr3cross sync-plugin-mirror analyzers unsafe-audit sync-out sync-plugins command-input kf-engine launcher out deploy verify-deploy check-freshness check-deps parity api-parity check-deploy-tree
+.PHONY: sync-templates buildClientReactor copyFiles upload build check check-docs check-texttypes check-plugins-mirror check-kf-log check-kf-win check-command-input check-kf-index check-engine check-kfr3cross sync-plugin-mirror analyzers unsafe-audit sync-out sync-plugins command-input kf-engine launcher out deploy verify-deploy check-freshness check-deps parity api-parity check-deploy-tree

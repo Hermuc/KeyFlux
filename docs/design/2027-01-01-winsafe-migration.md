@@ -55,12 +55,12 @@ kf-engine          控制器 + 窗口视图 + 钩子分发
   - `winsafe` 提供全部窗口/消息/GDI 方法（`BeginPaint` guard、`HDC::DrawText`/`FillRect`/`BitBlt`/`StretchBlt`/`SetDIBits`、`UpdateLayeredWindow`、`SetLayeredWindowAttributes`、`SetWindowRgn`、`SetTimer`、`ShowWindow`、`SetWindowPos`、`GetWindowText/GetClassName`、`GetMonitorInfo` 等）。
   - winsafe `HWND` 不可 Clone 且 `from_ptr` 为 unsafe：`kf_win::winhost::{to_winsafe,from_winsafe}` 用 `EnumWindows/EnumChildWindows` 按句柄值安全反查，其余安全方法直接调用。
 - **kf-win 新模块与替换**：
-  - `winhost`：类注册、自定义类窗口创建（回调返回 `Option<isize>`）、消息泵、销毁；安全 `copy_data`（自身进程 `ReadProcessMemory` 读取 `COPYDATASTRUCT`）、`in_send_message`、`write_utf16_raw`（自身进程 `WriteProcessMemory` 写 `WM_GETTEXT` 缓冲）。
+  - `winhost`：类注册、自定义类窗口创建（回调返回 `Option<isize>`）、消息泵、销毁。（`copy_data`/`in_send_message`/`write_utf16_raw` 随 2027-01-01 窗口消息协议退役已删除，见 `2027-01-01-tech-debt-cleanup.md` DR-TD-01。）
   - `paint`：基于 `&winsafe::HDC` 的 `fill_rect`/`round_rect`/`draw_text`/字体/测量/裁剪封装；圆角绘制改用路径 `RoundRect` 避开 winsafe 0.0.29 `HRGN::CreateRoundRectRgn` 参数缺陷。
   - `hook`：`hook_key/hook_mouse` 经自身进程 `ReadProcessMemory` 读取 `KBDLLHOOKSTRUCT/MSLLHOOKSTRUCT`；`Hook` 仍为 winsafe `SetWindowsHookEx` + RAII。
   - 其余：注册表/剪贴板/对话框(rfd)/任务计划/快捷方式(COM winsafe)/Shell 图标/音效(cpal)/系统(Job→win32job、单实例→single-instance、语言→sys-locale、Ctrl+C→ctrlc、DPI→嵌入 manifest、SPI→winsafe Monitor/SetSystemCursor、CoInitialize→winsafe guard)/共享内存(file mapping winsafe)/管道(tokio named pipe)/图片解码(image)。
 - **引擎与面板窗口**：tipwin、menusurface、brightnesspanel、quickswitchoverlay、collecttext、msgwin、tray、pluginpanel、previewwin、translatewin、uilist、command-input 全部改 `winhost` + winsafe；`dwmround` 因 winsafe 无 `DwmSetWindowAttribute` 已删除（圆角降级为直角）；`previewwin` 的 COM 预览处理器占位与 `External` 分支已清理；`translatewin` 去掉子 EDIT，改为窗口内自管输入与 IME 消息；`msgwin` 改命名管道通知接收器。
-- **命令框**：`backend_gdi.rs` 改 `tiny-gdi` 离屏画布 + 纯像素 `compose` + winsafe `SetDIBits`/`UpdateLayeredWindow`；`shell_icon.rs` 改 `image` 解码 `.ico`/PE 内嵌图标（Shell 关联/文件夹图标留空降级）；控制/查询/通知三管道取代引擎侧 `PostMessage/SendMessage/SendMessageTimeout`，窗口 handler 保留旧 0x4xx/WM_COPYDATA/WM_GETTEXT 以兼容 AHK。
+- **命令框**：`backend_gdi.rs` 改 `tiny-gdi` 离屏画布 + 纯像素 `compose` + winsafe `SetDIBits`/`UpdateLayeredWindow`；`shell_icon.rs` 改 `image` 解码 `.ico`/PE 内嵌图标（Shell 关联/文件夹图标留空降级）；控制/查询/通知三管道取代引擎侧 `PostMessage/SendMessage/SendMessageTimeout`，旧 0x4xx/WM_COPYDATA/WM_GETTEXT 窗口 handler 已于 2027-01-01 删除（当时为临时兼容保留，见 `2027-01-01-tech-debt-cleanup.md` DR-TD-01）。
 - **明确功能差异/降级**：
   - 移除逐应用音频会话与音量面板（sound 动作 `is_implemented=false`）；外层音频/音量面板已删。
   - 移除 COM 文件预览处理器（External 预览显示可读降级提示）；移除 Shell 缩略图/系统关联图标（仅 .ico 与 PE 内嵌图标）。

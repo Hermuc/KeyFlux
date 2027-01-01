@@ -114,14 +114,10 @@ mod imp {
     /// 拖动开始时记住的原始亮度（用于判断「值有没有变」）。
     static ORIGINAL: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(-1);
 
-    /// 打开面板时探测一次后端并缓存，绘制/按下都只读缓存（不能每次探测，
-    /// WMI 兜底会同步启动 pwsh 约 300ms，在 WM_PAINT 里会卡死主循环）。
-    static SNAPSHOT: Mutex<
-        Option<(
-            super::super::brightness::Backend,
-            Vec<super::super::brightness::MonitorBrightness>,
-        )>,
-    > = Mutex::new(None);
+    /// 打开面板时探测一次显示器列表并缓存，绘制/按下都只读缓存（不能每次探测，
+    /// WMI 探测会同步启动 pwsh 约 300ms，在 WM_PAINT 里会卡死主循环）。
+    static SNAPSHOT: Mutex<Option<Vec<super::super::brightness::MonitorBrightness>>> =
+        Mutex::new(None);
 
     fn refresh_snapshot() {
         let detected = super::super::brightness::detect().ok();
@@ -139,7 +135,7 @@ mod imp {
         let Ok(g) = SNAPSHOT.lock() else {
             return 50;
         };
-        let Some((_, list)) = g.as_ref() else {
+        let Some(list) = g.as_ref() else {
             return 50;
         };
         let idx = MONITOR_INDEX
@@ -148,17 +144,9 @@ mod imp {
         list.get(idx).map(|m| m.percent()).unwrap_or(50)
     }
 
-    fn cached_backend() -> super::super::brightness::Backend {
-        SNAPSHOT
-            .lock()
-            .ok()
-            .and_then(|g| g.as_ref().map(|(b, _)| *b))
-            .unwrap_or(super::super::brightness::Backend::Wmi)
-    }
-
     fn update_cached_percent(index: usize, percent: i32) {
         if let Ok(mut g) = SNAPSHOT.lock() {
-            if let Some((_, list)) = g.as_mut() {
+            if let Some(list) = g.as_mut() {
                 if let Some(m) = list.get_mut(index) {
                     m.current = ((percent as f64 / 100.0) * m.max as f64).round() as i32;
                 }
@@ -263,16 +251,9 @@ mod imp {
                 let orig = ORIGINAL.load(Ordering::SeqCst);
                 let to_write = DRAG.lock().ok().and_then(|mut d| d.end(orig));
                 if let Some(pct) = to_write {
-                    // 按打开时探测到的后端分派：DDC/CI 屏不能写 WMI。
+                    // 亮度写入只有 WMI 一条路径（DDC/CI 已随 winsafe 迁移移除，见 brightness.rs）。
                     let idx = MONITOR_INDEX.load(Ordering::SeqCst);
-                    let result = match cached_backend() {
-                        super::super::brightness::Backend::DdcCi => {
-                            super::super::brightness::ddc_set(idx, pct)
-                        }
-                        super::super::brightness::Backend::Wmi => {
-                            super::super::brightness::wmi_set(idx, pct)
-                        }
-                    };
+                    let result = super::super::brightness::wmi_set(idx, pct);
                     if result.is_ok() {
                         update_cached_percent(idx, pct);
                     }

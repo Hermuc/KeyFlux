@@ -17,7 +17,7 @@
 //! | [`config`] | 旧配置解析 + 字段迁移 | `data/config.json` |
 //! | [`platform`] | 平台能力抽象（trait，无实现） | 无 |
 //!
-//! 完整模块清单见下方 `pub mod` 列表（41 个）。上表只列最早落地的六个，
+//! 完整模块清单见下方 `pub mod` 列表。上表只列最早落地的六个，
 //! 不再逐个维护 —— 曾经因为漏更新它而误判过「某个模块不存在」。
 //!
 //! ## 与 AHK 的对应关系（按 AHK 模块索引）
@@ -76,10 +76,7 @@ pub mod custommatch;
 pub mod desktopwin;
 pub mod echo;
 pub mod enginehost;
-pub mod esearch;
 pub mod esession;
-pub mod esmessages;
-pub mod essort;
 pub mod eventbus;
 pub mod excludegroup;
 pub mod execctx;
@@ -99,7 +96,6 @@ pub mod matchscore;
 pub mod mouse;
 pub mod mousemove;
 pub mod mouserepeat;
-pub mod noise;
 pub mod openpolicy;
 pub mod planexpand;
 pub mod platform;

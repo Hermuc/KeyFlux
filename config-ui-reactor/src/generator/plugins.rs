@@ -767,13 +767,13 @@ mod tests {
         assert!(plugin.has_permission("settings"));
         // 2026-10-05: limit 设置随「结果条数固定上限 1000」移除 (管线策略, 非用户设置);
         // examples 副本由 data/plugins 镜像同步, 两边清单恒一致。
-        assert_eq!(plugin.settings.len(), 3);
+        assert_eq!(plugin.settings.len(), 1);
         let keys: Vec<&str> = plugin
             .settings
             .iter()
             .map(|setting| setting.key.as_str())
             .collect();
-        assert_eq!(keys, ["triggerKey", "everythingPath", "esPath"]);
+        assert_eq!(keys, ["triggerKey"]);
         // 内置 ID 经目录加载放行（导入路径仍拒绝冒名，见 validate_manifest 拆分）
         //
         // 🔴 按 ID 查找，不用下标 —— 新增插件（多 agent 并行开发）会插进字典序中间，

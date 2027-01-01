@@ -14,7 +14,7 @@ exe 名 + 消息语义 + 标题 `" "`,spec.md:19)。
 
 ## unsafe 禁令
 
-后续开发禁止在本 crate 新增 `unsafe`（`unsafe {}` / `unsafe fn` / `unsafe impl` / `unsafe extern`，含测试代码）。本 crate 以 `[lints.rust] unsafe_code = "forbid"` 锁死，unsafe 基线 = **0 sites**；Win32/COM/DIB/钩子等调用统一委托 `kf-win` 的安全封装（`kf_win::api::*`、RAII 类型），不写裸 FFI。薄 FFI 原语层在独立仓库 `D:\Repos\kf-win-ffi`（唯一 unsafe 载体，20 sites，逐处 `// SAFETY:`），本 crate 不得新增任何 FFI 原语。不得放宽 `unsafe_code` lint 或加 `#[allow(unsafe_code)]`；确需新增 FFI 原语只能经用户批准加到该独立仓库。门禁：`make unsafe-audit`（本仓全 0）。
+后续开发禁止在本 crate 新增 `unsafe`（`unsafe {}` / `unsafe fn` / `unsafe impl` / `unsafe extern`，含测试代码）。本 crate 以 `[lints.rust] unsafe_code = "forbid"` 锁死，unsafe 基线 = **0 sites**；Win32/COM/DIB/钩子等调用统一委托 `kf-win` 的安全封装（`kf_win::api::*`、RAII 类型），不写裸 FFI。平台能力经 `winsafe` / `windows-window` / `win-win` 及安全 crate 完成（旧独立 `kf-win-ffi` 已删除，本仓不再有外部 FFI 通道）；Win32 能力缺失先补 `kf-win` 安全封装。不得放宽 `unsafe_code` lint 或加 `#[allow(unsafe_code)]`。门禁：`make unsafe-audit`（本仓全 0）。
 
 ## 构建(本机必须经 env.ps1)
 
@@ -41,8 +41,8 @@ cargo test --manifest-path command-input\Cargo.toml
 
 纯逻辑模块(config/skin/textbuf/geometry/easing/protocol/sound/results/badge/compose)不建窗口即可全量单测
 (几何闭环 925/200/497/300、网格反解 #F7F8FC、R17 语义矩阵、皮肤 18 键、结果列表窗口/滚动/
-0x406 载荷编解码、逐像素合成 (圆角 AA/白边不透明/填充半透明/阴影只落框外)、徽标 SDF 覆盖率
-与 0x40A/0x40B 会话语义 等 85 项)。
+KFR3 载荷编解码、逐像素合成 (圆角 AA/白边不透明/填充半透明/阴影只落框外)、徽标 SDF 覆盖率
+与会话徽标语义 等单测)。
 
 ## 模块图(bin 薄壳 + lib)
 
@@ -56,8 +56,9 @@ src/
   geometry.rs      R11/R13/R28 几何公式(截断取整;125% 闭环)
   easing.rs        R15 Accelerate-Decelerate 0.5/0.5
   protocol.rs      R14-R19/R22 事件分派状态机(AppEvent -> Command)
-  results.rs       结果列表面板模型(Flow 双行 {title,subtitle}) + 0x406 'KFR2' 载荷编解码(纯逻辑; 现行引擎侧见 kf-core/src/resultpayload.rs，旧 AHK 镜像已退役)
+  results.rs       结果列表面板模型(Flow 双行 {title,subtitle}) + KFR3 载荷编解码(纯逻辑; 引擎侧见 kf-core/src/resultpayload.rs)
   badge.rs         搜索徽标(2026-10-04): 字形注册表 + 放大镜 SDF(解析式 AA; 插件只传编号)
+  search/highlight.rs 渲染期匹配高亮(纯函数; 查询与排序在引擎侧 kf-index)
   compose.rs       逐像素合成(圆角矩形 SDF/覆盖率 AA/高斯阴影/预乘/徽标叠色) —— 白边与填充各自 alpha
   sound.rs         R24 触发点枚举 + SoundBackend trait
   render.rs        RenderBackend trait(唯一渲染缝,零 Win32 类型)
@@ -69,13 +70,14 @@ src/
     error.rs           R29 原版格式错误弹窗 + 终止
     audio.rs           R24 winmm PlaySoundW 后端(SND_NODEFAULT 缺文件静默)
     backend_gdi.rs     v1.1 渲染后端(逐像素 alpha 自合成: UpdateLayeredWindow + compose, 见下)
-    wndproc.rs         唯一 Win32->core 翻译层(R19 阴性面 + 0x404/0x405/0x406-0x408 + 0x40A/0x40B 徽标 + 结果区鼠标)
+    wndproc.rs         唯一 Win32->core 翻译层(WM_CHAR / WM_IME_* / 结果区鼠标 / WM_TIMER 队列排空；自定义消息协议已退役)
+    control.rs         控制管道服务(OP_SHOW..OP_PING；引擎唯一协议入口)
 ```
 
 ## 活体冒烟
 
 `D:\PortableApps\cmdinput-re\smoke.ps1`:自行启动非提权独立实例(真实实例提权,勿直接
-对其发消息 —— UIPI/R31),按 pid 过滤定位窗口,走查 0x401/0x402/0x403/WM_CHAR/WM_CLOSE、
+对其发消息 —— UIPI/R31),按 pid 过滤定位窗口,经控制管道走查 show/hide/cancel/WM_CHAR/WM_CLOSE、
 初始隐藏、925x200@497,300 几何、类名/标题、淡出后再显示。
 
 ## v2 扩展点

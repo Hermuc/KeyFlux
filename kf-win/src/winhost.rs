@@ -10,7 +10,6 @@
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::ffi::c_void;
-use std::mem::size_of;
 use std::sync::Mutex;
 
 use win_win::{WindowBuilder, WindowClass, WindowProc};
@@ -179,78 +178,4 @@ pub fn run_loop(mut on_tick: impl FnMut() -> bool) -> Result<(), String> {
 /// 投递线程退出消息（供后台线程结束本线程的 `run_loop`）。
 pub fn quit_message() {
     windows_window::quit();
-}
-
-/// `WM_COPYDATA` 的 `COPYDATASTRUCT` 字段拷贝。
-#[derive(Debug, Clone)]
-pub struct CopyData {
-    pub dw_data: usize,
-    pub cb_data: usize,
-    pub bytes: Vec<u8>,
-}
-
-/// 安全读取 `WM_COPYDATA` 的 `lparam` 指向的 `COPYDATASTRUCT`（经自身进程内存读取，
-/// 不直接解引用裸指针）。
-pub fn copy_data(lparam: isize, max_bytes: usize) -> Option<CopyData> {
-    if lparam == 0 {
-        return None;
-    }
-    let ptr_size = size_of::<usize>();
-    let proc = w::HPROCESS::GetCurrentProcess();
-    let mut header = vec![0u8; ptr_size * 3];
-    let read = proc
-        .ReadProcessMemory(lparam as *mut c_void, &mut header)
-        .ok()?;
-    if read < header.len() {
-        return None;
-    }
-    let dw_data = usize::from_ne_bytes(header[0..ptr_size].try_into().ok()?);
-    let cb_data = u32::from_ne_bytes(header[ptr_size..ptr_size + 4].try_into().ok()?) as usize;
-    let lp_data = usize::from_ne_bytes(header[ptr_size * 2..ptr_size * 3].try_into().ok()?);
-    let len = cb_data.min(max_bytes);
-    let mut bytes = vec![0u8; len];
-    if len > 0 {
-        if lp_data == 0 {
-            return None;
-        }
-        let got = proc
-            .ReadProcessMemory(lp_data as *mut c_void, &mut bytes)
-            .ok()?;
-        if got < len {
-            return None;
-        }
-    }
-    Some(CopyData {
-        dw_data,
-        cb_data,
-        bytes,
-    })
-}
-
-/// 当前窗口过程是否在处理经 `SendMessage` 发来的消息。
-pub fn in_send_message() -> bool {
-    w::InSendMessage()
-}
-
-/// 按 `WM_GETTEXT` 语义把 `src` 写入调用方缓冲（NUL 结尾），返回写入码元数（不含 NUL）。
-///
-/// 通过自身进程 `WriteProcessMemory` 写入目标缓冲；`dst == NULL` 或 `cap == 0` 返回 0。
-pub fn write_utf16_raw(dst: *mut u16, cap: usize, src: &[u16]) -> usize {
-    if dst.is_null() || cap == 0 {
-        return 0;
-    }
-    let want = src.len().min(cap - 1);
-    let mut buf = Vec::with_capacity((want + 1) * 2);
-    for unit in &src[..want] {
-        buf.extend_from_slice(&unit.to_ne_bytes());
-    }
-    buf.extend_from_slice(&0u16.to_ne_bytes());
-    let Ok(written) = w::HPROCESS::GetCurrentProcess().WriteProcessMemory(dst as *mut c_void, &buf)
-    else {
-        return 0;
-    };
-    if written < buf.len() {
-        return 0;
-    }
-    want
 }

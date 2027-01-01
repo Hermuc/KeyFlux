@@ -4,16 +4,20 @@
 //! `handle_message(hwnd, msg, wp, lp, shell) -> Option<isize>`：返回 `Some(r)`
 //! 表示已处理，返回 `None` 交默认窗口过程（含 `WM_CLOSE` 默认销毁链）。
 //!
-//! 分派表 = 协议速查表 (spec.md:162-172) 的逐行翻译, 仅下列分支:
-//!   0x401 / 0x402 / 0x403 / WM_CHAR / WM_PAINT / WM_DESTROY
-//!   (+ 2026-10-04 结果列表面板: 0x406 WM_COPYDATA / 0x407 / 0x408 / 鼠标三消息)。
+//! 命令框协议只有两条命名管道：`win::control` 控制管道与点选/悬停回推的 Notify 管道。
+//! 引擎发来的控制命令（`UiCommand`）入队，UI 线程由 `WM_TIMER` 唤醒后经
+//! `drain_control` 翻译为 `AppEvent` 进入 `protocol` 状态机。
 //!
-//! 保留旧窗口消息路径以兼容外部 AHK 脚本；新引擎改走 `win::control` 的安全命名
-//! 管道（同一套协议语义在 UI 线程由 `drain_control` 执行）。
+//! 分派表 = 协议速查表 (spec.md:162-172) 中仍属窗口职责的部分:
+//!   WM_CHAR / WM_IME_START/END / WM_PAINT / WM_DESTROY / 鼠标三消息；
+//! 以及队列排空 (WM_TIMER)。
+//!
+//! 2027-01-01：AHK 时代的窗口消息族 0x401..0x40C、COPYDATA(KFR2/KFR3/KFC1)、
+//! GETTEXT 文本读取通道已整体退役删除（引擎与插件只走管道，仓库/部署树均无旧消费者）。
 //!
 //! 窗口高度与结果列表: `Shell.cur_h` = 当前窗口高 = 基准高 + `geometry::list_extra_px`。
 
-use kf_win::winhost::{self, CopyData};
+use kf_win::winhost;
 use kf_win::winsafe::{self as w, co};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -25,7 +29,6 @@ use crate::geometry::{self, FrameGeom};
 use crate::protocol::{on_event, AppEvent, AppState, Command};
 use crate::render::{BackendError, FrameState, RenderBackend};
 use crate::results;
-use crate::search::bridge::note_channel;
 use crate::skin::Skin;
 use crate::sound::SoundBackend;
 use crate::win::control::{ControlShared, UiCommand};
@@ -50,13 +53,10 @@ pub struct Shell {
     pub backend: Box<dyn RenderBackend>,
     /// 音效后端 (R24)
     pub sound: Box<dyn SoundBackend>,
-    /// 渲染设备是否已初始化 (R23 懒创建: 首个 WM_PAINT / 0x401 预绘)
+    /// 渲染设备是否已初始化 (R23 懒创建: 首个 WM_PAINT / 显示预绘)
     pub inited: bool,
-    /// IME 组合态 (2026-10-04 扩展: WM_IME_START/END 维护; 0x404 查询; 回车语义判定)
+    /// IME 组合态 (WM_IME_START/END 维护; 控制管道 `OP_SEARCH_STATE` 查询; 回车语义判定)
     pub composing: bool,
-    /// 0x40C 查询桥旧引擎兼容路径 (WM_COPYDATA 'KFC1'): Everything IPC 客户端缓存
-    /// + 共享内存镜像段。新引擎走命名管道后台服务（`bridge::spawn_query_server`）。
-    pub ipc: crate::search::bridge::Bridge,
     /// 安全控制通道共享状态（管道服务线程 ↔ UI 线程）。
     pub control: ControlShared,
 }
@@ -75,7 +75,6 @@ macro_rules! frame_state {
             results: &$shell.state.results,
             badge: $shell.state.badge,
             search_mode: $shell.state.badge.is_some(),
-            highlight_query: $shell.state.bridge_query.as_deref(),
         }
     };
 }
@@ -214,7 +213,7 @@ fn relayout(shell: &mut Shell, ws: Option<&w::HWND>) -> Result<(), BackendError>
     Ok(())
 }
 
-/// Redraw 指令: pre_show = 0x401 的同步预绘, 否则 InvalidateRect 走下一绘制周期。
+/// Redraw 指令: pre_show = 显示前的同步预绘, 否则 InvalidateRect 走下一绘制周期。
 fn redraw(
     shell: &mut Shell,
     hwnd: HWND,
@@ -258,7 +257,7 @@ fn repaint_rows(shell: &mut Shell, hwnd: HWND, prev: i32) -> Result<(), BackendE
     shell.backend.repaint_rows(&st, &rows)
 }
 
-/// R23: 渲染资源懒创建 (首个 WM_PAINT / 0x401 预绘时); 失败 → R29。
+/// R23: 渲染资源懒创建 (首个 WM_PAINT / 显示预绘时); 失败 → R29。
 fn init_backend(shell: &mut Shell, hwnd: HWND) -> Result<(), BackendError> {
     let st = frame_state!(shell);
     shell.backend.init(hwnd.0 as usize, &st)?;
@@ -301,8 +300,8 @@ fn client_xy(lparam: isize) -> (i32, i32) {
     )
 }
 
-/// 命令框 → 引擎的回推：wParam = 1 基行号, lParam = 1 点选 / 2 高亮变化。
-/// 经安全命名管道发送（`\\.\pipe\KeyFlux-CommandInput-Notify-v1`），失败静默。
+/// 命令框 → 引擎的回推：1 基行号 + 1 点选 / 2 高亮变化。
+/// 经命名管道发送（`\\.\pipe\KeyFlux-CommandInput-Notify-v1`），失败静默。
 fn notify_engine(row_1based: usize, kind: i32) {
     crate::win::control::notify_engine(row_1based, kind);
 }
@@ -352,21 +351,14 @@ fn activate_for_search(hwnd: HWND) -> isize {
     0
 }
 
-/// 读回通道: 文本缓冲按 UTF-16 写入调用方缓冲 (系统跨进程编组), 返回拷贝码元数 (不含 NUL)。
-fn copy_text_out(shell: &Shell, cap: usize, lparam: isize) -> usize {
-    if lparam == 0 || cap == 0 {
-        return 0;
+/// 控制管道结果载荷：校验魔数与长度后落地（唯一结果入口；解码见 `results::decode_payload`）。
+fn apply_results_payload(shell: &mut Shell, hwnd: HWND, magic: u32, bytes: &[u8]) {
+    if magic != results::PAYLOAD_MAGIC || bytes.len() > results::MAX_PAYLOAD_BYTES {
+        return;
     }
-    winhost::write_utf16_raw(lparam as *mut u16, cap, shell.state.text.units())
-}
-
-fn run_set_results(
-    shell: &mut Shell,
-    hwnd: HWND,
-    items: Vec<crate::results::Item>,
-    selected: i32,
-    style: results::RowStyle,
-) {
+    let Some((items, selected, style)) = results::decode_payload(bytes) else {
+        return;
+    };
     let cmds = on_event(
         AppEvent::SetResults {
             items,
@@ -376,88 +368,6 @@ fn run_set_results(
         &mut shell.state,
     );
     execute(shell, hwnd, cmds);
-}
-
-/// 0x406 = WM_COPYDATA: dwData 魔数 + 载荷 → 结果列表。
-fn on_results_data(shell: &mut Shell, hwnd: HWND, cds: &CopyData) -> isize {
-    let size = cds.cb_data;
-    let magic = cds.dw_data as u32;
-    if (magic != results::PAYLOAD_MAGIC && magic != results::PAYLOAD_MAGIC_V2)
-        || size > results::MAX_PAYLOAD_BYTES
-    {
-        return 0;
-    }
-    let Some((items, selected, style)) = results::decode_payload(&cds.bytes) else {
-        return 0;
-    };
-    // 0x406 = 引擎推送路径：查询词就是用户输入，清掉桥记录。
-    shell.state.bridge_query = None;
-    run_set_results(shell, hwnd, items, selected, style);
-    1
-}
-
-/// 结果载荷（复制/控制管道共用）：校验魔数与长度后落地。
-fn apply_results_payload(shell: &mut Shell, hwnd: HWND, magic: u32, bytes: &[u8]) {
-    if (magic != results::PAYLOAD_MAGIC && magic != results::PAYLOAD_MAGIC_V2)
-        || bytes.len() > results::MAX_PAYLOAD_BYTES
-    {
-        return;
-    }
-    let Some((items, selected, style)) = results::decode_payload(bytes) else {
-        return;
-    };
-    shell.state.bridge_query = None;
-    run_set_results(shell, hwnd, items, selected, style);
-}
-
-/// WM_COPYDATA 分流: dwData = 'KFC1' → 旧引擎的 0x40C 查询桥兼容路径; 其余交 0x406。
-fn on_copydata(shell: &mut Shell, hwnd: HWND, lparam: isize) -> isize {
-    // WM_COPYDATA 的 lParam 只有经 SendMessage 才由系统编组。
-    if !winhost::in_send_message() {
-        return 0;
-    }
-    let Some(cds) = winhost::copy_data(lparam, results::MAX_PAYLOAD_BYTES) else {
-        return 0;
-    };
-    if (cds.dw_data as u32) == crate::search::bridge::QUERY_MAGIC {
-        return on_ipc_query(shell, hwnd, &cds);
-    }
-    on_results_data(shell, hwnd, &cds)
-}
-
-/// 0x40C = WM_COPYDATA (dwData='KFC1', T0') 旧引擎兼容路径。
-fn on_ipc_query(shell: &mut Shell, hwnd: HWND, cds: &CopyData) -> isize {
-    let size = cds.cb_data;
-    if (cds.dw_data as u32) != crate::search::bridge::QUERY_MAGIC || size > 64 * 1024 {
-        note_channel(
-            "down",
-            &format!("precheck: dwData={:#x} cbData={size}", cds.dw_data),
-        );
-        return 0;
-    }
-    let Some(req) = crate::search::bridge::decode_query(&cds.bytes) else {
-        note_channel("down", &format!("decode_query 失败: cbData={size}"));
-        return 0;
-    };
-    let mut hits = match shell.ipc.query(&req) {
-        Some(hits) => hits,
-        None => return 0,
-    };
-    crate::search::ranking::rank(&mut hits, &req.text);
-    if !shell.ipc.write_mirror(&hits) {
-        note_channel("down", "write_mirror 失败（共享内存段）");
-        return 0;
-    }
-    note_channel("ok", &format!("query+mirror ok: hits={}", hits.len()));
-    let items = crate::search::bridge::hits_to_items(&hits);
-    let selected = if items.is_empty() {
-        results::NO_SELECTION
-    } else {
-        0
-    };
-    shell.state.bridge_query = Some(req.text.encode_utf16().collect());
-    run_set_results(shell, hwnd, items, selected, results::RowStyle::Stacked);
-    1
 }
 
 /// 滚轮滚动结果列表：内容滚动，同时高亮钉在鼠标下。
@@ -557,10 +467,6 @@ fn drain_control(shell: &mut Shell, hwnd: HWND) {
             UiCommand::Activate => {
                 let _ = activate_for_search(hwnd);
             }
-            UiCommand::ActivateSync(ack) => {
-                let _ = activate_for_search(hwnd);
-                let _ = ack.send(());
-            }
             UiCommand::Char(ch) => handle_char(shell, hwnd, ch),
             UiCommand::Results { magic, payload } => {
                 apply_results_payload(shell, hwnd, magic, &payload);
@@ -600,28 +506,12 @@ pub(crate) fn handle_message(
         drain_control(shell, hwnd);
         return Some(0);
     }
+    // 其余自定义消息一律不拦截（交 DefWindowProc）：窗口消息协议已退役，无消费方。
     match msg {
-        config::APP_SHOW => {
-            let r = dispatch_event(shell, hwnd, AppEvent::ShowClear);
-            publish_text(shell);
-            Some(r)
-        }
-        config::APP_HIDE => Some(dispatch_event(shell, hwnd, AppEvent::HideFade)),
-        config::APP_CANCEL => Some(dispatch_event(shell, hwnd, AppEvent::CancelHide)),
         config::WM_CHAR_VAL => {
             handle_char(shell, hwnd, (wp & 0xFFFF) as u16);
             Some(0)
         }
-        config::APP_SEARCH_ACTIVATE => Some(activate_for_search(hwnd)),
-        config::APP_SEARCH_STATE => Some(shell.composing as isize),
-        config::WM_GETTEXT_VAL => {
-            if winhost::in_send_message() {
-                Some(copy_text_out(shell, wp, lp) as isize)
-            } else {
-                Some(0)
-            }
-        }
-        config::WM_GETTEXTLENGTH_VAL => Some(shell.state.text.len() as isize),
         config::WM_IME_START => {
             shell.composing = true;
             shell.control.set_composing(true);
@@ -632,15 +522,6 @@ pub(crate) fn handle_message(
             shell.control.set_composing(false);
             None
         }
-        config::APP_RESULTS_DATA => Some(on_copydata(shell, hwnd, lp)),
-        config::APP_RESULTS_SELECT => Some(dispatch_event(
-            shell,
-            hwnd,
-            AppEvent::SetSelection(wp as i32),
-        )),
-        config::APP_RESULTS_CLEAR => Some(dispatch_event(shell, hwnd, AppEvent::ClearResults)),
-        config::APP_BADGE_SHOW => Some(dispatch_event(shell, hwnd, AppEvent::ShowBadge(wp as u32))),
-        config::APP_BADGE_HIDE => Some(dispatch_event(shell, hwnd, AppEvent::HideBadge)),
         WM_LBUTTONDOWN => handle_lbutton(shell, hwnd, lp),
         WM_MOUSEMOVE => {
             handle_mousemove(shell, hwnd, lp);

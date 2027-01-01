@@ -9,6 +9,13 @@
       "extern": 0,
       "sites": 0
     },
+    "kf-index": {
+      "blocks": 0,
+      "fn": 0,
+      "impl": 0,
+      "extern": 0,
+      "sites": 0
+    },
     "kf-engine": {
       "blocks": 0,
       "fn": 0,

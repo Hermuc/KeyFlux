@@ -2,8 +2,7 @@
 //!
 //! ## 为什么需要它
 //!
-//! KeyFlux 目前只有 1 个搜索 provider（`everything_search`），所有输入都走它。
-//! 一旦加入第 2、3 个 provider（计算器、网页搜索…），就必须回答一个问题：
+//! KeyFlux 有多个搜索 provider（文件搜索、设置、系统命令、网页搜索等），必须回答一个问题：
 //! **这段输入该交给谁？**
 //!
 //! 对应 Flow Launcher 的做法（`QueryBuilder.cs:27-59`）：取第一个词查前缀字典，

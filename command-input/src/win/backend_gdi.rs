@@ -688,7 +688,7 @@ impl Painter<'_, '_> {
 
     fn paint_title_highlighted(&mut self, item: &Item, rect: (i32, i32, i32, i32)) {
         let style = self.list_title_style();
-        let query = String::from_utf16_lossy(self.state.highlight_query.unwrap_or(self.state.text));
+        let query = String::from_utf16_lossy(self.state.text);
         let spans = crate::search::highlight::spans(&item.title, &query);
         const MAX_SPANS: usize = 4;
         if spans.is_empty() || spans.len() > MAX_SPANS {

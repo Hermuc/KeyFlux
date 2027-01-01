@@ -405,8 +405,8 @@ mod tests {
         let json = r#"
         {
           "id": "everything_search",
-          "name": "Everything 搜索",
-          "version": "1.0.1",
+          "name": "文件搜索",
+          "version": "2.0.0",
           "specVersion": 1,
           "entry": {"kind": "builtin", "file": "builtin", "func": "EverythingSearchMain"},
           "permissions": ["selection", "run", "settings"]

@@ -86,12 +86,13 @@ graph LR
   kf-plugin-host --> kf-engine
   kf-plugin-sdk --> hello_rust["plugins: examples/hello_rust"]
   kf-core --> kf-engine
+  kf-index --> kf-engine
   config-ui-reactor --> config-ui-gpui
 ```
 
 > 2026-12-19 WinUI 退役后：`config-ui-reactor` 只保留共享控制器 / 服务 / 生成器 + `settings.exe` / `build-tools.exe` 两个 bin；设置面板 UI 是 `config-ui-gpui`（gpui-kit）；`windows-reactor`、`vendor/windows-reactor`、`winui` feature 与 `keyflux-settings` bin 均已删除。
 >
-> Win32 安全边界（2027-01-01）：旧的独立 FFI 原语层已删除；全部平台调用经 `winsafe 0.0.29` / `windows-window` / `win-win` / 安全 crate（rfd、tokio 命名管道、win32job、single-instance、sys-locale、ctrlc、cpal、image、tiny-gdi、gdi-capture、clipboard-win 等）。`kf-win` 提供 `winhost`（自定义类窗口/消息过程/消息泵/COPYDATA/WM_GETTEXT 安全辅助）与 `paint`（winsafe HDC 绘制）等安全封装；本仓所有自有 crate 均 `[lints.rust] unsafe_code = "forbid"` 且 0 sites，审计含 `examples/` 与 `tests/`。**后续开发禁止新增 unsafe**。
+> Win32 安全边界（2027-01-01）：旧的独立 FFI 原语层已删除；全部平台调用经 `winsafe 0.0.29` / `windows-window` / `win-win` / 安全 crate（rfd、tokio 命名管道、win32job、single-instance、sys-locale、ctrlc、cpal、image、tiny-gdi、gdi-capture、clipboard-win 等）。`kf-win` 提供 `winhost`（自定义类窗口/消息过程/消息泵安全辅助）与 `paint`（winsafe HDC 绘制）等安全封装；本仓所有自有 crate 均 `[lints.rust] unsafe_code = "forbid"` 且 0 sites，审计含 `examples/` 与 `tests/`。**后续开发禁止新增 unsafe**。
 
 「改哪里 → 至少复验谁」：
 
@@ -108,7 +109,7 @@ graph LR
 | `launcher/`、`devtools/`、单个插件 | 自身 | 低 |
 | 0x4xx 协议 / config 字段 / CONTRACTS | 生产方 + 全部消费方 + `api-parity` / `parity` | 最高（跨域） |
 
-`devtools/` 无 path 依赖；`kf-engine` 的直接依赖是 kf-core、kf-log、kf-win、kf-plugin-protocol、kf-plugin-host。
+`devtools/` 无 path 依赖；`kf-engine` 的直接依赖是 kf-core、kf-index、kf-log、kf-win、kf-plugin-protocol、kf-plugin-host。
 
 ### 2.2 实测耗时基线
 
@@ -125,7 +126,7 @@ graph LR
 | `config-ui-reactor` | 0.3 s | 0.7 s | 443 | Win32 FFI 迁至 kf-win 后实测（2026-12-19）；lib 434 + bin 9，仅 `settings` / `build-tools` 两个 bin |
 | `config-ui-gpui` | 11.9 s | — | 0 | 独立工具链 `1.100.1` |
 | `launcher` | 0.45 s | — | 0 | |
-| `devtools` | 0.7 s | 0.7 s | 23 | 2026-12-19 实测（删除 check-upstream-reactor / check-vendor-hashes 后）；release：`strip=true`，`lto=true` |
+| `devtools` | 0.7 s | 0.7 s | 23 | 2026-12-19 实测（删除 check-upstream-reactor / check-vendor-hashes 后）；release：`strip=true`，`lto=true`；2027-01-01 新增 `check-docs`（文档索引/链接/历史标记/TECH-DEBT 来源校验） |
 | `plugins` workspace | 4.2 s | — | 0 | 唯一 Rust member 是 `examples/hello_rust` |
 
 > 2026-12-19 重测了 `config-ui-reactor` 与 `devtools` 的热耗时（WinUI 退役涉及的两个工程），其余热耗时沿用上次实测；测试数于当日下午注入 `config-ui-reactor/env.ps1` 后全量用 `cargo test -- --list` 复核（与表一致）。测试数口径：`cargo test -- --list` 的用例总数（含不同 bin/lib target）。
@@ -136,7 +137,7 @@ graph LR
 - **两套工具链**：仓库根 `rust-toolchain.toml` = `1.98.1`；`config-ui-gpui/rust-toolchain.toml` = `1.100.1`。不要跨目录混用 target，也不要共用一个 `CARGO_TARGET_DIR`。
 - **门禁单一真源** `tools/cargo-gates.ps1`：`fmt --check` → `clippy --all-targets -- -D warnings` → `test` →（`-Release` 时）`build --release`，串行 fail-fast。参数：`-Project <目录>`、`-EnvScript config-ui-reactor/env.ps1`（本机 MSVC/SDK）、`-Version`（**只**注入 release 构建）；**不再有 `-NoDefaultFeatures` 参数**（`config-ui-reactor` 已无任何 feature）。
 - `settings.exe` 必须带 `KEYFLUX_VERSION=1.0-beta1` 构建（`option_env!` 编译期注入），否则 `api-parity` 假红。走 `cargo-gates.ps1 -Release -Version 1.0-beta1`，不要手写裸 `cargo build --release`。
-- **`make check`**：5 个检查目标（`check-kf-log`、`check-kf-win`、`check-command-input`、`check-engine` = kf-core + kf-engine、`check-plugins-rust` 仅 `cargo test`；前四者走 `cargo-gates` 三闸）+ 插件镜像、文本类型、freshness 等非 Rust 校验；**不含**已删除的 `check-kf-win-ffi` / `check-vendor` / `check-upstream`；**不覆盖** config-ui-reactor / config-ui-gpui / launcher / devtools；会改部署脚本，须先停引擎。
+- **`make check`**：6 个检查目标（`check-kf-log`、`check-kf-win`、`check-command-input`、`check-kf-index`、`check-engine` = kf-core + kf-engine、`check-plugins-rust` 仅 `cargo test`；前五者走 `cargo-gates` 三闸）+ 插件镜像、文本类型、freshness、`check-docs` 等非 Rust 校验；**不含**已删除的 `check-kf-win-ffi` / `check-vendor` / `check-upstream`；**不覆盖** config-ui-reactor / config-ui-gpui / launcher / devtools；会改部署脚本，须先停引擎。
 - **`make analyzers`**：仅对 kf-log、kf-win、config-ui-reactor、command-input、devtools 跑 `cargo-gates.ps1 -NoTest`（fmt + clippy）并执行 `tools/unsafe-audit.ps1`；**不含** kf-core / kf-engine / launcher / config-ui-gpui。
 - **门禁覆盖矩阵（2026-12-19 按 `Makefile` / `.github/workflows/analyzers.yml` 核对）**：
 
@@ -145,6 +146,7 @@ graph LR
 | `kf-log` | `check-kf-log` | fmt+clippy（`-NoTest`） | — |
 | `kf-win` | `check-kf-win` | fmt+clippy（`-NoTest`） | — |
 | `kf-core` | `check-engine` | — | — |
+| `kf-index` | `check-kf-index` | — | CI `analyzers.yml` |
 | `kf-engine` | `check-engine` | — | — |
 | `command-input` | `check-command-input` | fmt+clippy（`-NoTest`） | — |
 | `config-ui-reactor` | — | fmt+clippy（`-NoTest`） | `make buildClientReactor`、CI `analyzers.yml` |
@@ -155,8 +157,8 @@ graph LR
 
 - **`make buildClientReactor`**：构建 GPUI 面板（`config-ui-gpui`，1.100.1）与共享后端（`config-ui-reactor`，无 feature），stage 为 `bin/ui/KeyFlux.Settings.exe` + `bin/settings.exe` + 4 个字体；不再编译 WinUI，也不落 Windows App Runtime。
 - **`make deploy` 顺序已固定**：`buildClientReactor → kf-engine → launcher → command-input → check → sync-out`（先建后检，避免在旧产物上 check 后用新产物上线）。`sync-out` 用 `/XF KeyFlux-CommandInput.exe` 排除命令框，部署树的 `bin\KeyFlux-CommandInput.exe` 仍需**手工复制**。`make` 必须在 Git Bash 里跑。
-- **unsafe 禁令（2027-01-01）**：后续开发**不得新增任何 `unsafe`**（`unsafe {}` / `unsafe fn` / `unsafe impl` / `unsafe extern`，含 `#[cfg(test)]` 测试与 examples 代码）。Win32/COM 调用先查 `kf-win` 是否已有 safe 封装，再选 `winsafe` 安全 API 或安全 crate；本仓 12 个自有 crate 全部 `unsafe_code = "forbid"` 且 0 sites；旧独立 FFI 原语层已移除，不得恢复。不得放宽自有 crate 的 `unsafe_code = "forbid"`、加 `#[allow(unsafe_code)]` 或调高 `tools/unsafe-baseline.json`（当前全 0）。
-  基线 `tools/unsafe-audit.ps1`（扫描本仓 12 个 crate 的 `src/` + `examples/` + `tests/`）= **0** sites；所有自有 crate 均以 `unsafe_code = "forbid"` 锁死。`make analyzers` 含 `unsafe-audit`，单独跑 `make unsafe-audit`。
+- **unsafe 禁令（2027-01-01）**：后续开发**不得新增任何 `unsafe`**（`unsafe {}` / `unsafe fn` / `unsafe impl` / `unsafe extern`，含 `#[cfg(test)]` 测试与 examples 代码）。Win32/COM 调用先查 `kf-win` 是否已有 safe 封装，再选 `winsafe` 安全 API 或安全 crate；本仓 13 个自有 crate 全部 `unsafe_code = "forbid"` 且 0 sites；旧独立 FFI 原语层已移除，不得恢复。不得放宽自有 crate 的 `unsafe_code = "forbid"`、加 `#[allow(unsafe_code)]` 或调高 `tools/unsafe-baseline.json`（当前全 0）。
+  基线 `tools/unsafe-audit.ps1`（扫描本仓 13 个 crate 的 `src/` + `examples/` + `tests/`）= **0** sites；所有自有 crate 均以 `unsafe_code = "forbid"` 锁死。`make analyzers` 含 `unsafe-audit`，单独跑 `make unsafe-audit`。
 - 部署收尾：`Start-ScheduledTask -Name KeyFlux` → 核对 `logs\kf-engine.log` 格式、`logs\engine_error.log` 无新增错误 → `make verify-deploy` 验证 built == staged 且两腿互异。
 - **面板单独部署**：`make deploy-panel` → `tools/deploy_panel.ps1`（默认跑 gpui 门禁 + release；`-SkipGates` 只跳过 fmt/clippy/test，仍做 probe 标记守卫、staging 哈希校验、停旧面板、同步到部署树并比 sha256、重启后检查可见窗口）。
 - **GPUI 面板主题（2026-12-19 实测）**：`config-ui-gpui/src/theme.rs` 支持「浅色 / 深色 / 跟随系统」三态偏好，存于 `<deploy>/data/ui-prefs.json` 的 `themeMode` 字段（默认 `system`，与共享 `config.json` 契约解耦）；`main.rs` 开窗前预读偏好，`Render` 中 `theme::sync(window, cx, pref)` 解析并应用，系统外观变化由 `window.observe_window_appearance` 触发重绘；选项页「其他设置」提供选择下拉，选择即预览、随「保存配置」落盘。动态语义调色板采用 Argus 层级 + VXE Whisper Glass 半透明实体玻璃（无渐变），根层 `theme::veil()` 深色用主题底色 0.80 遮罩钳制 Mica 亮度、浅色透明（由 kit `background` 50% 冷灰内容层提供分层）；窗口深浅色标记经 `kf-win::set_window_dark_mode` 对齐应用主题并用 `Opaque`→`MicaBackdrop` 刷新背板（系统深色时也能得到浅色 Mica）；强调蓝 `#2f80e4`（浅）/`#4f97ee`（深），字体保留 MiSans；**彩色控件**统一用低饱和染色：主/危险按钮走 gpui-kit `Button::outline()` + `ink` 文字（`widgets::soft_primary`/`danger_button`），开关选中轨道用 `theme::switch_on()`（浅 `#2f80e4` / 深 `#478fe6`）；**控件尺寸**统一走 `widgets`：按钮 `Button::large()` 32px 高 / 13px 字 / 8px 圆角（与输入框同圆角），图标按钮 32×32 / 8px；开关由 `config-ui-gpui/src/toggle.rs` 自绘 `Toggle`（44×24 轨道，圆形默认 16px、悬停放大到 20px；开启态光晕/亮边走 `theme::switch_shadow(checked, hovered)` / `theme::switch_border(checked, hovered)`，悬停增强）。侧栏「键盘模式」「鼠标模式」分组标题可折叠（`Shell::nav_group_collapsed` + `Message::NavGroupToggle`；侧栏固定展开（无收起/窄轨），`AddMode` 自动展开键盘组）。面板单独部署/重启走 `make deploy-panel`（`tools/deploy_panel.ps1`，见上）；视觉/像素核对需另用截图工具完成（仓库内没有 `kf_mouse.py`，不要引用不存在的脚本）。

@@ -7,7 +7,7 @@
 //!   参照 Flow Launcher / uTools 的单窗长高形态。
 //!   故: 命令框窗口在结果出现时**自身向下长高**, 同一个圆角白框内
 //!   [查询区 | 分隔线 | 结果行] 一体绘制; 列表状态 (项集/高亮/滚动) 由本模块持有,
-//!   插件只经消息把数据推进来 (协议见 `config::APP_RESULTS_DATA` 等)。
+//!   插件只经控制管道 `OP_RESULTS` 把数据推进来。
 //!
 //! 职责边界: 本模块只做**数据与窗口**的推导 (哪些行可见 / 滚动到哪 / 载荷编解码),
 //!   像素尺寸由 `geometry` 推、绘制由 `win::backend_gdi` 做。
@@ -38,26 +38,17 @@ impl Item {
     }
 }
 
-/// 0x406 载荷魔数: 字节序 = `K` `F` `R` `3` (小端 u32 → 0x3352_464B)。
+/// 结果列表载荷魔数: 字节序 = `K` `F` `R` `3` (小端 u32 → 0x3352_464B)。
 ///
 /// 三版 = 二版 + 头里的 `style` (行版式)。魔数即版本号:
-/// 旧框收到 KFR3 一律拒收 (静默忽略), 新框收到 KFR3/KFR2 都收。
+/// 任何非 KFR3 的魔数一律拒收 (静默忽略)。二版 `KFR2` 随窗口消息族于 2027-01-01 退役
+/// （引擎侧只编码 KFR3, 无发送方）。
 pub const PAYLOAD_MAGIC: u32 = 0x3352_464B;
-
-/// 二版魔数 `KFR2` —— **仍然接收**。
-///
-/// 为什么保留: `everything_search` 插件仍按二版发 (双行 + 路径图标键), 且它是随包
-/// 分发的独立文件, 不该为命令框的一次内部演进同步改。旧版=无 style 字段 ⇒ 按
-/// [`RowStyle::Stacked`] 解释即可, 语义完全等价于加字段之前。
-pub const PAYLOAD_MAGIC_V2: u32 = 0x3252_464B;
 
 /// 载荷头字节数 = 魔数(4) + selected(4) + count(4) + style(4)。
 pub const HEADER_BYTES: usize = 16;
 
-/// 二版载荷头字节数 (无 style 字段; 解码兼容用)。
-pub const HEADER_BYTES_V2: usize = 12;
-
-/// 结果行的版式。同一次 0x406 内所有行共用一种 —— 版式是**这一批结果**的属性,
+/// 结果行的版式。同一次 `OP_RESULTS` 内所有行共用一种 —— 版式是**这一批结果**的属性,
 /// 不是单行属性 (混排会让行高/基线各自为政, 视觉上必然散)。
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
 pub enum RowStyle {
@@ -178,7 +169,7 @@ impl ResultsState {
         (self.scroll, end)
     }
 
-    /// 整表替换 (0x406)。高亮越界时收敛; `-1` 保留为「无高亮」。
+    /// 整表替换 (`OP_RESULTS`)。高亮越界时收敛; `-1` 保留为「无高亮」。
     ///
     /// 版式固定为 [`RowStyle::Stacked`] (双行) —— 仅测试与「未带 style」的旧协议路径用;
     /// 生产入口是 [`ResultsState::set_with`]。
@@ -186,7 +177,7 @@ impl ResultsState {
         self.set_with(items, selected, RowStyle::Stacked);
     }
 
-    /// 整表替换 + 指定版式 (0x406 KFR3)。`style` 与项集同批生效, 不单独存储 ——
+    /// 整表替换 + 指定版式 (`OP_RESULTS` KFR3)。`style` 与项集同批生效, 不单独存储 ——
     /// 避免「版式是上一批的、项是这一批的」这种半新半旧状态。
     pub fn set_with(&mut self, items: Vec<Item>, selected: i32, style: RowStyle) {
         self.items = items;
@@ -196,7 +187,7 @@ impl ResultsState {
         self.select(selected);
     }
 
-    /// 移动高亮 (0x407)。@returns 是否发生了变化 (未变化时调用方无需重绘)。
+    /// 移动高亮 (`OP_SELECT`)。@returns 是否发生了变化 (未变化时调用方无需重绘)。
     pub fn select(&mut self, selected: i32) -> bool {
         let n = self.items.len() as i32;
         let clamped = if n == 0 {
@@ -210,7 +201,7 @@ impl ResultsState {
         changed || scrolled
     }
 
-    /// 收起 (0x408 / 0x401 / 隐藏): 清空项集与状态。@returns 是否原本非空。
+    /// 收起 (`OP_CLEAR_RESULTS` / 显示 / 隐藏): 清空项集与状态。@returns 是否原本非空。
     pub fn clear(&mut self) -> bool {
         let had = !self.items.is_empty() || self.scroll != 0;
         self.items.clear();
@@ -304,7 +295,7 @@ impl ResultsState {
     }
 }
 
-/// 0x406 载荷编码 (现行引擎侧编码见 `kf-core/src/resultpayload.rs`；旧 AHK 的
+/// 结果载荷编码 KFR3 (引擎侧编码见 `kf-core/src/resultpayload.rs`；旧 AHK 的
 /// `ResultList.BuildPayload` 曾是本函数的镜像，已随 AHK 退役。两端**逐字节**必须一致
 /// —— 单测锁定格式)。
 ///
@@ -333,25 +324,19 @@ pub fn encode_payload(items: &[Item], selected: i32, style: RowStyle) -> Vec<u8>
     out
 }
 
-/// 0x406 载荷解码 (KFR3 + KFR2)。任何结构问题 (魔数不符 / 截断 / 超限 / 未知版式)
+/// 结果列表载荷解码 (仅 KFR3)。任何结构问题 (魔数不符 / 截断 / 超限 / 未知版式)
 /// 一律 `None` —— 调用方忽略该消息, 绝不让对端数据把命令框带崩。
 pub fn decode_payload(bytes: &[u8]) -> Option<(Vec<Item>, i32, RowStyle)> {
-    if bytes.len() < HEADER_BYTES_V2 || bytes.len() > MAX_PAYLOAD_BYTES {
+    if bytes.len() < HEADER_BYTES || bytes.len() > MAX_PAYLOAD_BYTES {
         return None;
     }
     let magic = u32::from_le_bytes(bytes[0..4].try_into().ok()?);
-    // 二版没有 style 字段 ⇒ 按双行解释 (与加字段前完全等价)。
-    let (style, header) = match magic {
-        PAYLOAD_MAGIC => {
-            if bytes.len() < HEADER_BYTES {
-                return None;
-            }
-            let raw = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
-            (RowStyle::from_u32(raw)?, HEADER_BYTES)
-        }
-        PAYLOAD_MAGIC_V2 => (RowStyle::Stacked, HEADER_BYTES_V2),
-        _ => return None,
-    };
+    if magic != PAYLOAD_MAGIC {
+        return None;
+    }
+    let raw = u32::from_le_bytes(bytes[12..16].try_into().ok()?);
+    let style = RowStyle::from_u32(raw)?;
+    let header = HEADER_BYTES;
     let selected = i32::from_le_bytes(bytes[4..8].try_into().ok()?);
     let count = u32::from_le_bytes(bytes[8..12].try_into().ok()?) as usize;
     let mut off = header;
@@ -419,10 +404,10 @@ mod tests {
         assert_eq!(style, RowStyle::Inline);
     }
 
-    /// 二版载荷 (`KFR2`, everything_search 插件仍在发) 必须继续被接收,
-    /// 且版式按双行解释 —— 这是"插件零改动"的前提。
+    /// 二版载荷 (`KFR2`, 2027-01-01 随窗口消息族退役) 一律拒收 —— 魔数即版本号,
+    /// 只认 KFR3; 不再为旧发送方保留兼容分支。
     #[test]
-    fn decode_accepts_v2_payload() {
+    fn decode_rejects_retired_v2_payload() {
         let items = vec![Item::new("a.txt", "C:\\a.txt")];
         // 手工拼 KFR2: 头 12 字节 (无 style) + 项
         let mut bytes = Vec::new();
@@ -435,10 +420,7 @@ mod tests {
             bytes.extend_from_slice(&(it.subtitle.len() as u32).to_le_bytes());
             bytes.extend_from_slice(it.subtitle.as_bytes());
         }
-        let (decoded, sel, style) = decode_payload(&bytes).expect("v2 必须可解");
-        assert_eq!(decoded, items);
-        assert_eq!(sel, 0);
-        assert_eq!(style, RowStyle::Stacked);
+        assert!(decode_payload(&bytes).is_none());
     }
 
     /// 未知版式 (协议扩展位) ⇒ 整体拒收, 不猜、不降级成双行。
@@ -449,7 +431,7 @@ mod tests {
         assert!(decode_payload(&bytes).is_none());
     }
 
-    /// 空表 + 无高亮: 合法载荷 (收起指令仍走 0x408, 但空表必须可解)。
+    /// 空表 + 无高亮: 合法载荷 (收起指令走 `OP_CLEAR_RESULTS`, 但空表必须可解)。
     #[test]
     fn payload_empty_and_no_selection() {
         let bytes = encode_payload(&[], NO_SELECTION, RowStyle::Stacked);

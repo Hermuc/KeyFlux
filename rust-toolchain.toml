@@ -1,4 +1,9 @@
 [toolchain]
-channel = "1.98.1"
+# 全仓单一真源（2027-01-01）：所有 crate 统一 Rust 1.100.1（满足 `config-ui-gpui` 的
+# rust-version = "1.100"；其余 crate 为 1.98）。子目录不再放 rust-toolchain.toml ——
+# rustup 按就近优先解析，子文件只会制造分裂。CI `.github/workflows/*.yml` 同步固定
+# `dtolnay/rust-toolchain@1.100.1`。本机 rustup 已装 1.100.1-x86_64-pc-windows-msvc。
+channel = "1.100.1"
 components = ["rustfmt", "clippy"]
+targets = ["x86_64-pc-windows-msvc"]
 profile = "minimal"

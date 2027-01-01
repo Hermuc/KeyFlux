@@ -55,11 +55,11 @@ config-ui-reactor/
 └── Cargo.toml
 ```
 
-`src/platform/` 负责会话与流程编排，全部 Win32 FFI 委托 `kf-win`（安全封装层；薄 FFI 原语在独立仓库 `D:\Repos\kf-win-ffi`）；本 crate 以 `[lints.rust] unsafe_code = "forbid"` 锁死零 unsafe（0 sites；本仓 12 个自有 crate 含 examples 全 0）。
+`src/platform/` 负责会话与流程编排，全部 Win32 FFI 委托 `kf-win` 安全封装层（`winsafe` / `windows-window` / `win-win` 及安全 crate；旧独立 `kf-win-ffi` 已删除）；本 crate 以 `[lints.rust] unsafe_code = "forbid"` 锁死零 unsafe（0 sites；本仓 12 个自有 crate 含 examples 全 0）。
 
 ## 边界（不可动）
 
 - **HTTP 协议**：`KEYFLUX_PORT` / `KEYFLUX_GUI_READY` / `KEYFLUX_BACKEND_EXITED` 语义与全部路由、响应格式不变；`--headless` 另在第 2 行通告 `KEYFLUX_TOKEN=`（本地 HTTP 鉴权），除 `GET /health` 外要求 `Authorization: Bearer <token>`。
 - **DTO**：字段名与既有契约逐字一致，`GET/PUT /config` 等端点行为不变。
 - **`config.json`**：结构与写盘格式不变，后端是唯一写盘方；面板 UI 只经 localhost HTTP 访问后端。
-- **零 `unsafe`**：`Cargo.toml` 的 `unsafe_code = "forbid"` 不得改回 `warn`/`allow`，不得新增 `unsafe`（含测试）；Win32 能力缺失先补 `kf-win` 安全封装，确需新增 FFI 原语只能经用户批准加到独立仓库 `D:\Repos\kf-win-ffi`（本仓基线保持 0）。门禁 `make unsafe-audit`。
+- **零 `unsafe`**：`Cargo.toml` 的 `unsafe_code = "forbid"` 不得改回 `warn`/`allow`，不得新增 `unsafe`（含测试）；Win32 能力缺失先补 `kf-win` 安全封装（`winsafe` / `windows-window` / `win-win` 与安全 crate；旧独立 `kf-win-ffi` 已删除，本仓不再有外部 FFI 通道）。门禁 `make unsafe-audit`。

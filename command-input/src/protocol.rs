@@ -11,38 +11,41 @@
 //!   - `Char(_)` **不产生任何显示指令** (R17/R20: 隐藏态静默累积 = 「不显示地预置文本」);
 //!   - `HideFade` → 阻塞淡出 (时长 = hideAnimationDuration) → SW_HIDE → 收起列表; 不清空无音效 (R15);
 //!   - `CancelHide` → cancel 音效 → 立即 SW_HIDE → 收起列表; 不清空 (R16);
-//!   - `SetResults` → 整表替换结果 + 重排窗口 (0x406; 2026-10-04 扩展);
-//!   - `SetSelection` → 移动高亮 (0x407; 高度不变, 只重绘);
-//!   - `ClearResults` → 收起列表 + 窗口回落 (0x408);
+//!   - `SetResults` → 整表替换结果 + 重排窗口 (控制管道 `OP_RESULTS`);
+//!   - `SetSelection` → 移动高亮 (`OP_SELECT`; 高度不变, 只重绘);
+//!   - `ClearResults` → 收起列表 + 窗口回落 (`OP_CLEAR_RESULTS`);
 //!   - `Destroy` → PostQuitMessage (R18)。WM_CLOSE **不在事件表** —— 壳不拦截,
 //!     交 DefWindowProc 默认销毁路径 (R18)。
 //!
+//! 所有事件只经命名管道到达（`win::control` 的 `UiCommand` 队列 → UI 线程
+//! `drain_control`）；AHK 时代的窗口消息族 0x401..0x40C 已于 2027-01-01 退役。
+//!
 //! 结果列表面板 (2026-10-04, 用户需求「列表是命令框本体的向下延伸」): 列表状态随会话
-//!   存在 (与文本同生命周期): 0x401 显示时清、0x402/0x403 隐藏时清 —— 插件无需额外
-//!   收尾消息, 框自己保证「列表活不过一次会话」。
+//!   存在 (与文本同生命周期): 显示时清、隐藏时清 —— 插件无需额外收尾消息,
+//!   框自己保证「列表活不过一次会话」。
 //!
 //! 搜索徽标 (2026-10-04, 用户需求「查询区右侧固定图标, 由插件提供并渲染」): 同一口径 ——
-//!   `badge` 随会话存在 (0x401/0x402/0x403 一律清除), 插件只在搜索模式激活/收尾时发
-//!   0x40A/0x40B; 命令框只认字形编号 (`crate::badge`), 不知道任何插件。
+//!   `badge` 随会话存在 (显示/隐藏一律清除), 插件只在搜索模式激活/收尾时发
+//!   `OP_BADGE_SHOW`/`OP_BADGE_HIDE`; 命令框只认字形编号 (`crate::badge`), 不知道任何插件。
 
 use crate::results::ResultsState;
 use crate::sound::SoundKey;
 use crate::textbuf::TextBuf;
 
-/// WndProc 收到的外部事件 (壳做 Win32→事件翻译)。
+/// 命令框的外部事件 (壳把管道命令与窗口消息翻译为事件)。
 ///
-/// 非 `Copy` (0x406 载荷携带 `Vec`) —— `Clone` 保留给测试与调试。
+/// 非 `Copy` (`SetResults` 载荷携带 `Vec`) —— `Clone` 保留给测试与调试。
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum AppEvent {
-    /// 0x401 (R14)
+    /// 显示 + 清空 + show 音效 (R14)
     ShowClear,
-    /// 0x402 (R15)
+    /// 淡出隐藏 (不清空, 无音效; R15)
     HideFade,
-    /// 0x403 (R16)
+    /// cancel 音效 + 立即隐藏 (不清空; R16)
     CancelHide,
     /// WM_CHAR, 码元已按 wParam 低 16 位截取 (R17)
     Char(u16),
-    /// 0x406 (WM_COPYDATA): 结果列表整表替换; `selected` 0 基, `-1` = 无高亮。
+    /// 结果列表整表替换; `selected` 0 基, `-1` = 无高亮。
     /// 项 = {title, subtitle}; 版式由 `style` 决定 (KFR3, 2026-10-30):
     /// `Stacked` = 双行 + 图标 (文件搜索), `Inline` = 单行 + 右侧备注 (缩写候选)。
     SetResults {
@@ -50,13 +53,13 @@ pub enum AppEvent {
         selected: i32,
         style: crate::results::RowStyle,
     },
-    /// 0x407: 移动高亮 (0 基; `-1` = 无高亮)
+    /// 移动结果高亮 (0 基; `-1` = 无高亮)
     SetSelection(i32),
-    /// 0x408: 收起结果列表
+    /// 收起结果列表
     ClearResults,
-    /// 0x40A: 显示搜索徽标 (字形编号; 未注册编号被忽略 —— 对端错误不得带崩框)
+    /// 显示搜索徽标 (字形编号; 未注册编号被忽略 —— 对端错误不得带崩框)
     ShowBadge(u32),
-    /// 0x40B: 隐藏搜索徽标
+    /// 隐藏搜索徽标
     HideBadge,
     /// WM_DESTROY (R18)
     Destroy,
@@ -67,7 +70,7 @@ pub enum AppEvent {
 pub enum Command {
     /// R24: 播放对应触发点音效 (失败静默)
     PlaySound(SoundKey),
-    /// R14④/R17: 重绘。`pre_show = true` 时壳做 0x401 的同步预绘 (design C §2.8,
+    /// R14④/R17: 重绘。`pre_show = true` 时壳做显示前的同步预绘 (design C §2.8,
     /// = R14 ③重建布局+④重绘 的等价合并), 否则仅 InvalidateRect 走下一绘制周期。
     Redraw { pre_show: bool },
     /// 选择变化的增量重绘 (2026-10-06): 行集未变, 只重绘旧/新两行并呈现。
@@ -94,23 +97,8 @@ pub struct AppState {
     pub fade_duration_secs: f64,
     /// 结果列表面板状态 (2026-10-04)
     pub results: ResultsState,
-    /// 搜索徽标 (2026-10-04): Some(字形编号) = 显示; 随会话存在 (0x401/0x402/0x403 清除)
+    /// 搜索徽标 (2026-10-04): Some(字形编号) = 显示; 随会话存在 (显示/隐藏一律清除)
     pub badge: Option<u32>,
-    /// 最近一次 0x40C 查询桥的**实际查询词**（UTF-16）。
-    ///
-    /// # 为什么不能直接用 `text` 高亮（2026-12-05 审查发现）
-    ///
-    /// `text` 是**用户输入**，而 0x40C 桥的查询词可能被查询桥改写：
-    /// 插件可以调 `kf.everything.query_ipc("ext:lnk")`，把结果列表整个
-    /// 换成 .lnk 文件 —— 此时真正决定结果的是 `ext:lnk`，不是用户打的 `chrome`。
-    /// 拿 `text` 去高亮会标出一堆与本次查询无关的片段，而真正的查询条件
-    /// 一个都不亮。
-    ///
-    /// 排序侧本来就用 `req.text`（`wndproc.rs` 的 `on_ipc_query`），
-    /// 高亮侧必须用同一个口径，否则「为什么这条排前面」与「高亮了什么」对不上。
-    ///
-    /// `None` = 走 0x406（引擎推送）路径，那条路径的查询词就是用户输入。
-    pub bridge_query: Option<Vec<u16>>,
 }
 
 impl AppState {
@@ -124,12 +112,11 @@ impl AppState {
             fade_duration_secs,
             results: ResultsState::new(crate::config::LIST_MAX_ROWS),
             badge: None,
-            bridge_query: None,
         }
     }
 }
 
-/// 0x406 的落地: 整表替换 (版式随批生效) + 重排窗口。
+/// `OP_RESULTS` 的落地: 整表替换 (版式随批生效) + 重排窗口。
 ///
 /// 抽成独立函数而不是内联在 `on_event` 的 match 臂里 —— `on_event` 已接近
 /// `clippy::too_many_lines` 上限, 再加一条臂就破线; 顺带让「一批结果如何落地」
@@ -240,7 +227,7 @@ pub fn on_event(ev: AppEvent, st: &mut AppState) -> Vec<Command> {
                     duration_secs: st.fade_duration_secs,
                 },
                 Command::HideWindow,
-                Command::Relayout, // 隐藏后回落基准高度 (下次 0x401 不残留展开尺寸)
+                Command::Relayout, // 隐藏后回落基准高度 (下次显示不残留展开尺寸)
             ]
         }
         AppEvent::CancelHide => {
@@ -276,6 +263,26 @@ mod tests {
         }
     }
 
+    /// 窗口消息族退役后：旧 0x401..0x40C 数值不得与现行窗口消息常量碰撞
+    /// （`handle_message` 对非白的自定义消息一律返回 `None` 交默认窗口过程）。
+    #[test]
+    fn retired_custom_messages_do_not_collide_with_live_window_messages() {
+        let retired: [u32; 12] = [
+            0x401, 0x402, 0x403, 0x404, 0x405, 0x406, 0x407, 0x408, 0x409, 0x40A, 0x40B, 0x40C,
+        ];
+        for msg in retired {
+            assert!(
+                !matches!(
+                    msg,
+                    crate::config::WM_CHAR_VAL
+                        | crate::config::WM_IME_START
+                        | crate::config::WM_IME_END
+                ),
+                "retired message {msg:#X} must not collide with live window messages"
+            );
+        }
+    }
+
     /// R14: 音效→清空(不缩容)→重排→重绘→显示 的指令序; 文本确实被清; 幂等可重复。
     #[test]
     fn show_clear_full_semantics() {
@@ -300,13 +307,13 @@ mod tests {
         assert_eq!(cmds, cmds2);
     }
 
-    /// R20: 0x401 是唯一带显示语义的消息且必然清空 —— 不存在「显示但保留旧文本」。
+    /// R20: 显示 (ShowClear) 是唯一带显示语义的事件且必然清空 —— 不存在「显示但保留旧文本」。
     #[test]
     fn show_always_clears() {
         let mut st = state();
         seed(&mut st, "旧文本");
         on_event(AppEvent::ShowClear, &mut st);
-        assert!(st.text.is_empty(), "0x401 必清空");
+        assert!(st.text.is_empty(), "显示必清空");
     }
 
     /// R17: 追加分派 —— 空格→spaceKey, 其余→keydown; 无显示指令; 隐藏态静默累积。
@@ -409,7 +416,7 @@ mod tests {
         assert!(!cmds.iter().any(|c| matches!(c, Command::BeginFade { .. })));
     }
 
-    // ---- 2026-10-04 结果列表面板 (0x406/0x407/0x408) ----
+    // ---- 2026-10-04 结果列表面板 (OP_RESULTS / OP_SELECT / OP_CLEAR_RESULTS) ----
 
     fn results(items: &[&str]) -> Vec<crate::results::Item> {
         items
@@ -418,7 +425,7 @@ mod tests {
             .collect()
     }
 
-    /// 0x406 事件的默认构造 (双行版式) —— 版式不是这些用例的考察点。
+    /// SetResults 事件的默认构造 (双行版式) —— 版式不是这些用例的考察点。
     fn set_results(items: Vec<crate::results::Item>, selected: i32) -> AppEvent {
         AppEvent::SetResults {
             items,
@@ -427,7 +434,7 @@ mod tests {
         }
     }
 
-    /// 0x406 的 `style` 必须真的进状态 —— 渲染层只读 `results.style()`。
+    /// SetResults 的 `style` 必须真的进状态 —— 渲染层只读 `results.style()`。
     #[test]
     fn set_results_keeps_style() {
         let mut st = state();
@@ -446,7 +453,7 @@ mod tests {
         assert_eq!(st.results.style(), crate::results::RowStyle::Stacked);
     }
 
-    /// 0x406: 整表替换 + 重排窗口; 高亮为 0 基。
+    /// SetResults: 整表替换 + 重排窗口; 高亮为 0 基。
     #[test]
     fn set_results_relayouts() {
         let mut st = state();
@@ -456,7 +463,7 @@ mod tests {
         assert_eq!(st.results.selected(), 1);
     }
 
-    /// 0x407: 高亮变化才重绘 (同值零指令 —— 避免无谓重绘); 行集未变时走增量
+    /// OP_SELECT: 高亮变化才重绘 (同值零指令 —— 避免无谓重绘); 行集未变时走增量
     /// 指令 (`RedrawRows`), 触发滚动 (窗口移动) 时回退全量 `Redraw`。
     #[test]
     fn set_selection_only_redraws_on_change() {
@@ -470,7 +477,7 @@ mod tests {
         assert_eq!(st.results.selected(), 1);
     }
 
-    /// 0x407 + 滚动: 高亮移出可视窗口 ⇒ 窗口移动 ⇒ 行集变化 ⇒ 全量 Redraw
+    /// OP_SELECT + 滚动: 高亮移出可视窗口 ⇒ 窗口移动 ⇒ 行集变化 ⇒ 全量 Redraw
     /// (增量路径只保证行集不变时的正确性)。
     #[test]
     fn set_selection_with_scroll_falls_back_to_full_redraw() {
@@ -486,7 +493,7 @@ mod tests {
         assert_eq!(st.results.window(), (1, 3));
     }
 
-    /// 0x408: 有列表才重排; 空表时零指令 (幂等)。
+    /// OP_CLEAR_RESULTS: 有列表才重排; 空表时零指令 (幂等)。
     #[test]
     fn clear_results_is_idempotent() {
         let mut st = state();
@@ -500,7 +507,7 @@ mod tests {
         assert_eq!(on_event(AppEvent::ClearResults, &mut st), vec![]);
     }
 
-    /// 会话生命周期: 0x401 显示与 0x402/0x403 隐藏都必须清列表 (框自己保证列表
+    /// 会话生命周期: 显示与隐藏都必须清列表 (框自己保证列表
     /// 活不过一次会话 —— 插件无需发送收尾消息)。
     #[test]
     fn results_never_survive_a_session() {
@@ -514,20 +521,20 @@ mod tests {
             let mut st2 = state();
             on_event(set_results(results(&["x"]), 0), &mut st2);
             on_event(AppEvent::ShowClear, &mut st2);
-            assert!(st2.results.is_empty(), "0x401 显示必须清列表");
+            assert!(st2.results.is_empty(), "显示必须清列表");
         }
     }
 
-    /// 0x407 在无列表时是 no-op (不崩、不产生指令)。
+    /// OP_SELECT 在无列表时是 no-op (不崩、不产生指令)。
     #[test]
     fn select_without_results_is_noop() {
         let mut st = state();
         assert_eq!(on_event(AppEvent::SetSelection(3), &mut st), vec![]);
     }
 
-    // ---- 2026-10-04 搜索徽标 (0x40A/0x40B) ----
+    // ---- 2026-10-04 搜索徽标 (OP_BADGE_SHOW / OP_BADGE_HIDE) ----
 
-    /// 0x40A: 显示 → 重绘 (无 Relayout —— 锚定查询区, 不改几何); 同值幂等零指令。
+    /// OP_BADGE_SHOW: 显示 → 重绘 (无 Relayout —— 锚定查询区, 不改几何); 同值幂等零指令。
     #[test]
     fn show_badge_semantics() {
         let mut st = state();
@@ -541,7 +548,7 @@ mod tests {
         );
     }
 
-    /// 0x40A 未注册字形 = 对端错误 → 忽略 (零指令、状态不变 —— 不带崩命令框)。
+    /// OP_BADGE_SHOW 未注册字形 = 对端错误 → 忽略 (零指令、状态不变 —— 不带崩命令框)。
     #[test]
     fn show_badge_unknown_glyph_ignored() {
         let mut st = state();
@@ -550,7 +557,7 @@ mod tests {
         assert_eq!(st.badge, None);
     }
 
-    /// 0x40B: 有徽标才重绘; 幂等 (无徽标零指令)。
+    /// OP_BADGE_HIDE: 有徽标才重绘; 幂等 (无徽标零指令)。
     #[test]
     fn hide_badge_is_idempotent() {
         let mut st = state();
@@ -564,8 +571,8 @@ mod tests {
         assert_eq!(on_event(AppEvent::HideBadge, &mut st), vec![]);
     }
 
-    /// 徽标随会话存在 (与结果列表同口径): 0x401 显示 / 0x402·0x403 隐藏一律清除 ——
-    /// 即使插件漏发 0x40B 也不残留 (命令框侧兜底, 框自己保证「活不过一次会话」)。
+    /// 徽标随会话存在 (与结果列表同口径): 显示 / 隐藏一律清除 ——
+    /// 即使插件漏发 OP_BADGE_HIDE 也不残留 (命令框侧兜底, 框自己保证「活不过一次会话」)。
     #[test]
     fn badge_never_survives_a_session() {
         for ev in [
@@ -596,9 +603,9 @@ mod tests {
         let snapshot = st.text.units().to_vec();
 
         on_event(AppEvent::HideFade, &mut st);
-        assert_eq!(st.text.units(), snapshot.as_slice(), "0x402 不触碰文本");
+        assert_eq!(st.text.units(), snapshot.as_slice(), "隐藏不触碰文本");
         on_event(AppEvent::CancelHide, &mut st);
-        assert_eq!(st.text.units(), snapshot.as_slice(), "0x403 不触碰文本");
+        assert_eq!(st.text.units(), snapshot.as_slice(), "取消隐藏不触碰文本");
         on_event(AppEvent::Destroy, &mut st);
         assert_eq!(
             st.text.units(),
@@ -608,7 +615,7 @@ mod tests {
 
         on_event(AppEvent::Char(0x21), &mut st); // Char 是写入点
         assert_eq!(st.text.len(), 5);
-        on_event(AppEvent::ShowClear, &mut st); // 0x401 是写入点
+        on_event(AppEvent::ShowClear, &mut st); // 显示是写入点
         assert_eq!(st.text.len(), 0);
     }
 }

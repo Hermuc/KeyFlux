@@ -1,4 +1,4 @@
-﻿//! settings.exe HTTP 客户端 —— 契约对齐旧 `config-ui-avalonia/Services/SettingsApiClient.cs`（Avalonia 客户端已退役 `1f3dc9f`；settings.exe 现为 Rust 实现，本文件即现行客户端）。
+//! settings.exe HTTP 客户端 —— 契约对齐旧 `config-ui-avalonia/Services/SettingsApiClient.cs`（Avalonia 客户端已退役 `1f3dc9f`；settings.exe 现为 Rust 实现，本文件即现行客户端）。
 //!
 //! **契约铁律**：
 //! * 只作 `http://127.0.0.1:{KEYFLUX_PORT}` 的客户端；**永不因网络异常 panic**，
@@ -563,12 +563,10 @@ mod tests {
     #[test]
     fn plugin_settings_request_serializes_values() {
         // ⚠️ 有序映射：同一份值表多次序列化逐字节可复现（诊断/测试都更稳）
-        let values = BTreeMap::from([(
-            "everything_search:es_path".to_string(),
-            "C:\\es.exe".to_string(),
-        )]);
+        let values =
+            BTreeMap::from([("everything_search:triggerKey".to_string(), " ".to_string())]);
         let body = serde_json::to_value(PluginSettingsRequest { values }).unwrap();
-        assert_eq!(body["values"]["everything_search:es_path"], "C:\\es.exe");
+        assert_eq!(body["values"]["everything_search:triggerKey"], " ");
     }
 
     /// 本地假 HTTP 服务：接受一个请求，读完整头与 Content-Length body，

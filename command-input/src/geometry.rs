@@ -310,7 +310,7 @@ pub fn query_text_right_px(frame_right: i32, has_badge: bool, dpi: f64) -> i32 {
 
 /// 徽标字形盒左上角 (像素)。锚定 = **查询区**右缘内缩 `BADGE_MARGIN_DIP`、查询区垂直居中。
 /// 🔴 「固定位置不受布局变化影响」的机制: 查询区几何只依赖**基准高** (R11 创建期定案)
-/// 与窗口顶 (0x401 存值, 展开时顶边不动) ⇒ 列表展开/收起只向下长高, 本值恒不变。
+/// 与窗口顶 (显示时存值, 展开时顶边不动) ⇒ 列表展开/收起只向下长高, 本值恒不变。
 pub fn badge_origin_px(width_px: i32, base_height_px: i32, dpi: f64) -> (i32, i32) {
     let inset = band_inset_px(dpi);
     let size = badge_size_px(dpi);

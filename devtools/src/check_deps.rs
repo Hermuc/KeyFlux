@@ -167,6 +167,7 @@ mod tests {
             "kf-core",
             "kf-core/tests/kfr3cross",
             "kf-engine",
+            "kf-index",
             "kf-log",
             "kf-plugin-host",
             "kf-plugin-protocol",

@@ -500,7 +500,7 @@ fn handle_message(hwnd: HWND, msg: u32, wp: usize, lp: isize) -> Option<isize> {
 ///
 /// # 🔴 不能吞 Esc
 ///
-/// Esc 是命令框自己的关闭键（`APP_CANCEL`）。这里返回 false 让事件继续，
+/// Esc 是命令框自己的关闭键（控制管道 `OP_CANCEL`）。这里返回 false 让事件继续，
 /// 由命令框处理 —— 它会连带关闭预览窗。
 ///
 /// # 安全性

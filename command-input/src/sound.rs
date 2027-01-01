@@ -6,9 +6,9 @@
 /// R24 四触发点全集 (映射表见 spec.md:270-275)。
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum SoundKey {
-    /// 0x401 (清空前播放) → sound\show.wav
+    /// 显示 (清空前播放) → sound\show.wav
     Show,
-    /// 0x403 (隐藏前播放) → sound\cancel.wav
+    /// 取消隐藏 (隐藏前播放) → sound\cancel.wav
     Cancel,
     /// WM_CHAR 且 ch == 0x20 → sound\spaceKey.wav
     SpaceKey,

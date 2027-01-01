@@ -7,14 +7,14 @@
 use crate::brightness;
 /// `--brightness` 子命令。返回进程退出码。
 pub(crate) fn run_brightness(spec: &str) -> i32 {
-    let (backend, list) = match brightness::detect() {
+    let list = match brightness::detect() {
         Ok(v) => v,
         Err(e) => {
             eprintln!("亮度探测失败: {e}");
             return 3;
         }
     };
-    println!("后端: {}", backend.name());
+    println!("后端: WMI");
     for (i, m) in list.iter().enumerate() {
         println!("  [{i}] {} = {}%", m.id, m.percent());
     }
@@ -55,31 +55,16 @@ pub(crate) fn run_brightness(spec: &str) -> i32 {
         }
     };
 
-    // 只有 WMI 后端实现了写入；DDC/CI 是已知缺口（见 brightness.rs）。
-    match backend {
-        brightness::Backend::Wmi => match brightness::wmi_set(0, target) {
-            Ok(()) => {
-                println!("亮度: {now}% -> {target}%");
-                0
-            }
-            Err(e) => {
-                eprintln!("设置亮度失败: {e}");
-                3
-            }
-        },
-        // DDC/CI 写入（2026-12-02 补，HK-22）已随 winsafe 迁移移除：
-        // 外接显示器 DDC/CI 需要 dxva2 动态加载，无安全封装；当前只保留 WMI
-        // 亮度路径，此分支调用 brightness::ddc_set 返回明确的「已移除」错误。
-        brightness::Backend::DdcCi => match brightness::ddc_set(0, target) {
-            Ok(()) => {
-                println!("亮度（DDC/CI）: {now}% -> {target}%");
-                0
-            }
-            Err(e) => {
-                eprintln!("设置亮度失败（DDC/CI）: {e}");
-                3
-            }
-        },
+    // 亮度写入只有 WMI 一条路径（DDC/CI 已于 winsafe 迁移移除，见 brightness.rs / TECH-DEBT TD-02）。
+    match brightness::wmi_set(0, target) {
+        Ok(()) => {
+            println!("亮度: {now}% -> {target}%");
+            0
+        }
+        Err(e) => {
+            eprintln!("设置亮度失败: {e}");
+            3
+        }
     }
 }
 

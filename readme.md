@@ -97,7 +97,7 @@
 | --- | --- |
 | Rust 引擎 | ✅ 完成：键盘钩子、模式机、命令框桥、插件宿主全在 `kf-engine` |
 | 插件系统 | ✅ 完成：`kind=builtin`（编译进主程序）与 `kind=exe`（JSON-RPC 独立进程） |
-| Everything 本地搜索插件 | ✅ 已实现（builtin）：实时刷新候选、`es.exe` 查询、自动拉起 Everything |
+| 文件搜索插件（`everything_search`） | ✅ 已实现（builtin）：引擎内置 `kf-index` 本地索引（MFT 枚举首扫 + USN 追尾 + 回退扫描；name arena + 父记录号，按文件名匹配，忽略噪音目录），不依赖 Everything / `es.exe` |
 | 快速切换插件 | ✅ 已实现（builtin）：文件夹历史、候选浮层、自动跳转 |
 | 命令模糊输入 | ✅ 逐字符实时后缀校验（误输 `dfc` 时尾部命中 `fc` 立即执行，最长后缀优先）；编辑距离容错仍在规划 |
 | 插件市场 / 第三方插件分发 | 接口就绪，尚无分发渠道 |

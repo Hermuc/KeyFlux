@@ -27,12 +27,8 @@
 //! 字符，双行会把行高的一半留给空白；且备注不是路径，交给图标提取只会
 //! 白留一块图标位。
 
-/// KFR3 魔数（`results.rs:45`）：`0x3352464B` = 小端下的 `"KFR3"`。
+/// KFR3 魔数（`results.rs`）：`0x3352464B` = 小端下的 `"KFR3"`。
 pub const PAYLOAD_MAGIC: u32 = 0x3352_464B;
-
-/// KFR2 魔数（`results.rs:52`）：旧格式，无 style 字段，按双行解释。
-/// 本模块只编码 KFR3，保留常量是为了交叉测试能识别它。
-pub const PAYLOAD_MAGIC_V2: u32 = 0x3252_464B;
 
 /// KFR3 头部字节数。
 pub const HEADER_BYTES: usize = 16;
@@ -185,7 +181,6 @@ mod tests {
     fn magic_is_kfr3_little_endian() {
         // 0x3352464B 在内存里必须是 b"KFR3"
         assert_eq!(&PAYLOAD_MAGIC.to_le_bytes(), b"KFR3");
-        assert_eq!(&PAYLOAD_MAGIC_V2.to_le_bytes(), b"KFR2");
     }
 
     /// 🔴 HK-02（第二条）：候选名以**大写**显示，但原命令保持小写。

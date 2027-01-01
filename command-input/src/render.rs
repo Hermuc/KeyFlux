@@ -16,7 +16,7 @@
 use crate::results::ResultsState;
 use crate::skin::Skin;
 
-/// 一次绘制所需的全部状态 (壳在 WM_PAINT / 0x401 / 0x402 时构造)。
+/// 一次绘制所需的全部状态 (壳在 WM_PAINT / 显示 / 隐藏时构造)。
 pub struct FrameState<'a> {
     /// UTF-16 码元序列 (UTF-8 化/布局由后端自行处理)
     pub text: &'a [u16],
@@ -36,16 +36,11 @@ pub struct FrameState<'a> {
     pub badge: Option<u32>,
     /// 搜索模式视觉降级 (2026-10-30): true = 查询区文字改用更小字号 + 更浅颜色。
     ///
-    /// 来源 = `badge.is_some()`（插件进入搜索模式发 0x40A，收尾发 0x40B）。
-    /// 不新增 AppState 字段/协议：徽标与搜索模式本就同生命周期（0x401/0x402/0x403
+    /// 来源 = `badge.is_some()`（插件进入搜索模式发 OP_BADGE_SHOW，收尾发 OP_BADGE_HIDE）。
+    /// 不新增 AppState 字段/协议：徽标与搜索模式本就同生命周期（显示/隐藏一律清
     /// 一律清除），推导比再维护一个布尔量更难出错。
     /// 后端只读这个 bool，不知道"徽标"为何物 ⇒ 视觉策略与消息语义解耦。
     pub search_mode: bool,
-    /// 匹配高亮用的查询词；`None` = 用 `text`（0x406 引擎推送路径）。
-    ///
-    /// 0x40C 桥路径下查询词可能被查询桥改写，与用户输入不同 ——
-    /// 见 `AppState::bridge_query` 的文档。
-    pub highlight_query: Option<&'a [u16]>,
 }
 
 /// 后端错误 (R29: 壳弹原版格式错误框并立即终止, 不静默带病运行)。
@@ -86,20 +81,20 @@ pub trait RenderBackend {
     /// WS_EX_NOREDIRECTIONBITMAP 0x20_0000)。壳固定持有 TOPMOST|NOACTIVATE|TOOLWINDOW。
     fn ex_style_additions(&self) -> u32;
 
-    /// 渲染设备初始化。壳在**首个 WM_PAINT / 0x401 预绘**时调用
+    /// 渲染设备初始化。壳在**首个 WM_PAINT / 显示预绘**时调用
     /// (对齐原版懒创建 R23: 0xA5B3 判空); 失败 → 壳按 R29 弹错误框并立即终止。
     fn init(&mut self, hwnd: usize, state: &FrameState) -> Result<(), BackendError>;
 
     /// 全窗口重绘 (WM_PAINT)。契约: 返回后窗口须处于已验证 (validated) 状态 (R23)。
     fn paint(&mut self, state: &FrameState) -> Result<(), BackendError>;
 
-    /// 0x401 显示前的同步预绘 (GDI 重定向路径防首帧白闪; DComp 原生零闪)。
+    /// 显示前的同步预绘 (GDI 重定向路径防首帧白闪; DComp 原生零闪)。
     /// 默认转发 paint。
     fn pre_show(&mut self, state: &FrameState) -> Result<(), BackendError> {
         self.paint(state)
     }
 
-    /// 0x402 淡出。契约: **阻塞**当前 (窗口) 线程直到动画结束, 期间不取消息
+    /// 淡出隐藏。契约: **阻塞**当前 (窗口) 线程直到动画结束, 期间不取消息
     /// (复刻原版 Sleep(50) 轮询的线程阻塞语义, R15 —— 期间排队消息顺延);
     /// 返回后壳执行 ShowWindow(SW_HIDE)。
     fn fade_out(&mut self, duration_secs: f64);

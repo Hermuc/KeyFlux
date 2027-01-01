@@ -143,8 +143,7 @@ error: empty line after doc comment
 
 | 项 | 原因 |
 |---|---|
-| kf-engine 判定 vs AHK 实际行为 | KeyFlux 以管理员（`RunLevel: Highest`）运行，测试进程普通权限，注入按键不触发其热键（实测命令框 `visible=False`） |
-| `SendInput` 的真实注入效果 | 同上；且真注入会打到用户当前焦点窗口 |
+| `SendInput` 的真实注入效果 | KeyFlux 以管理员（`RunLevel: Highest`）运行，测试进程普通权限，注入按键不触发其热键（实测命令框 `visible=False`）；且真注入会打到用户当前焦点窗口 |
 | IME 透传端到端 | `CONTRACTS.md:1002` 明写无法自动化 |
 
 **这些必须由人手动验证。代码里已用「dry-run + 门禁」保护。**

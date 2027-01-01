@@ -5,7 +5,7 @@
 //!
 //! ```text
 //! 请求: [len u32 LE][op u8][payload...]      len = 1 + payload.len()
-//! 应答: [len u32 LE][status u8][payload...]  status: 0=ok, 1=错误, 2=超时
+//! 应答: [len u32 LE][status u8][payload...]  status: 0=ok, 1=错误
 //! ```
 //!
 //! 管道服务线程只做协议编解码和状态快照查询；需要改 UI 状态的命令（show/hide/
@@ -14,16 +14,14 @@
 //! 文本读回（`read_box_text`）与 IME 组合态走共享快照，不唤醒 UI 线程；窗口矩形
 //! 直接经 winsafe `GetWindowRect` 查询。
 //!
-//! 结果交互回推（0x409）走独立命名管道 [`NOTIFY_PIPE_NAME`]：每次 8 字节小端帧
-//! `[row: u32][kind: i32]`，尽力而为、不阻塞 UI（原 `PostMessage` 到引擎消息窗
-//! 的路径已由安全管道替代）。
+//! 结果交互回推走独立命名管道 [`NOTIFY_PIPE_NAME`]：每次 8 字节小端帧
+//! `[row: u32][kind: i32]`，尽力而为、不阻塞 UI。
 //!
-//! 窗口消息路径（0x401..0x40C / WM_COPYDATA）仍完整保留在 `wndproc`，供旧 AHK
-//! 脚本与混合部署兼容。
+//! 窗口消息族（0x401..0x40C、COPYDATA、GETTEXT 文本通道）已于 2027-01-01
+//! 随 AHK 退役整体删除；本管道是唯一协议入口（`wndproc` 只处理系统消息）。
 
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::SyncSender;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -43,8 +41,6 @@ const WAKE_TIMER_ID: usize = 0x4B46_0001;
 const REQUEST_TIMEOUT_MS: u64 = 500;
 /// 应答写超时。
 const RESPONSE_TIMEOUT_MS: u64 = 1000;
-/// 同步激活等 UI 线程确认的上限（引擎侧 100ms 超时内）。
-const UI_ACK_TIMEOUT_MS: u64 = 80;
 /// 控制请求载荷上限（结果载荷上限 `results::MAX_PAYLOAD_BYTES` = 4 MiB，留余量）。
 const MAX_REQUEST_BYTES: usize = 5 * 1024 * 1024;
 
@@ -53,7 +49,6 @@ pub(crate) const OP_SHOW: u8 = 0x01;
 pub(crate) const OP_HIDE: u8 = 0x02;
 pub(crate) const OP_CANCEL: u8 = 0x03;
 pub(crate) const OP_ACTIVATE: u8 = 0x04;
-pub(crate) const OP_ACTIVATE_SYNC: u8 = 0x05;
 pub(crate) const OP_SEARCH_STATE: u8 = 0x06;
 pub(crate) const OP_CHAR: u8 = 0x07;
 pub(crate) const OP_RESULTS: u8 = 0x08;
@@ -72,7 +67,6 @@ pub(crate) enum UiCommand {
     Hide,
     Cancel,
     Activate,
-    ActivateSync(SyncSender<()>),
     Char(u16),
     Results { magic: u32, payload: Vec<u8> },
     Select(i32),
@@ -282,13 +276,6 @@ impl Response {
             data: Vec::new(),
         }
     }
-
-    const fn timeout() -> Self {
-        Self {
-            status: 2,
-            data: Vec::new(),
-        }
-    }
 }
 
 fn write_response(
@@ -310,7 +297,6 @@ fn handle_request(shared: &ControlShared, op: u8, payload: &[u8]) -> Response {
         OP_HIDE => enqueue(shared, UiCommand::Hide),
         OP_CANCEL => enqueue(shared, UiCommand::Cancel),
         OP_ACTIVATE => enqueue(shared, UiCommand::Activate),
-        OP_ACTIVATE_SYNC => activate_sync(shared),
         OP_SEARCH_STATE => Response::ok(vec![u8::from(shared.composing())]),
         OP_CHAR => match payload.get(0..2) {
             Some(bytes) => {
@@ -369,15 +355,6 @@ fn handle_request(shared: &ControlShared, op: u8, payload: &[u8]) -> Response {
 fn enqueue(shared: &ControlShared, cmd: UiCommand) -> Response {
     shared.enqueue(cmd);
     Response::ok(Vec::new())
-}
-
-fn activate_sync(shared: &ControlShared) -> Response {
-    let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    shared.enqueue(UiCommand::ActivateSync(tx));
-    match rx.recv_timeout(Duration::from_millis(UI_ACK_TIMEOUT_MS)) {
-        Ok(()) => Response::ok(Vec::new()),
-        Err(_) => Response::timeout(),
-    }
 }
 
 fn results_request(payload: &[u8]) -> Option<(u32, Vec<u8>)> {

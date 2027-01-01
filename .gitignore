@@ -91,4 +91,6 @@ PROJECT-CARDS.md
 # kf-log 是独立 crate（不在根 workspace），构建目录单独忽略。
 /kf-log/target/
 /kf-win/target/
-/vendor/kf-win-ffi/target/
+/kf-index/target/
+# 仓库根运行 settings.exe 等会写出 logs/（部署树日志在 KeyFlux-compiled/logs，不在此）。
+/logs/

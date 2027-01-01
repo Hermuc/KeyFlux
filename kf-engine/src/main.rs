@@ -3,8 +3,8 @@
 //! # 职责
 //!
 //! 加载 `config.json`，安装键盘/鼠标低级钩子，维护热键/缩写/选中动作规则，执行内置动作与
-//! 插件动作，并承载命令框、搜索桥、QuickSwitch、提示面板、亮度面板等运行时 UI 与托盘。
-//! 各子系统职责与约束见对应模块文件头（`actionhost` / `commandbox` / `pluginhost` / `searchbridge` 等）。
+//! 插件动作，并承载命令框、文件索引、QuickSwitch、提示面板、亮度面板等运行时 UI 与托盘。
+//! 各子系统职责与约束见对应模块文件头（`actionhost` / `commandbox` / `pluginhost` / `fileindex` 等）。
 //!
 //! # 用法
 //!
@@ -56,6 +56,7 @@ mod commandbox;
 mod dialoginspector;
 mod esearchcmd;
 mod esearchopen;
+mod fileindex;
 mod folderdirs;
 mod gdi;
 mod hosts;
@@ -77,7 +78,6 @@ mod quickswitchpoll;
 mod quickswitchui;
 mod quickswitchwinevent;
 mod sampleplay;
-mod searchbridge;
 mod selftest;
 mod subcommands;
 mod suggest;
@@ -500,14 +500,10 @@ mod win_impl {
                                 //    必然被拒 —— 这与同步/异步无关，是**调用者用错了进程**。
                                 //    AHK 版的注释记录了这次真机实测（`EverythingHost.ahk:440-445`）。
                                 //
-                                //    顺序：先让命令框进搜索模式（摘 NOACTIVATE），
-                                //    再由引擎抢前台 + 回读确认。
-                                let r1 = crate::commandbox::activate_search_sync();
-                                kf_log::try_log_lazy!(
-                                    kf_log::Level::Info,
-                                    module_path!(),
-                                    "    [focus] 0x404 同步 -> {r1:?}"
-                                );
+                                //    只直接抢前台（`bring_to_foreground` 内做 SetForegroundWindow
+                                //    + 失败时 AttachThreadInput 回退），不走任何同步 IPC：
+                                //    低级钩子回调阻塞会冻住全机输入队列，命令框的 WM_TIMER
+                                //    也要等钩子返回才派发 ⇒ 钩子里等待命令框应答必然超时。
                                 match crate::commandbox::find_command_box() {
                                     Some(box_hwnd) => {
                                         let ok = crate::commandbox::bring_to_foreground(box_hwnd);
@@ -533,9 +529,8 @@ mod win_impl {
                                             // 放行的字符全落到别的前台窗口，用户看到的就是
                                             // 「搜索模式无法输入」。
                                             //
-                                            // 曾被掩盖：旧代码在 seed_from_selection() 结尾
-                                            // 还会调一次 activate_search_sync()，等于给了第二次机会。
-                                            // 2026-12-12 移除自动取词时一并删掉，这个缺口才暴露。
+                                            //    曾被掩盖：旧代码在 seed_from_selection() 结尾
+                                            //    还会再抢一次前台，等于给了第二次机会。
                                             esearchcmd::ESEARCH_NEEDS_FOCUS
                                                 .store(true, std::sync::atomic::Ordering::SeqCst);
                                         }
@@ -2313,6 +2308,12 @@ fn main() {
         .unwrap_or_else(|| std::path::PathBuf::from("plugin-settings.json"));
     crate::builtinquery::init(settings_path.clone());
     crate::translateplugin::init(settings_path.clone());
+    // 本地文件索引（替代 Everything）：数据目录与 plugin-settings.json 同源。
+    let index_dir = std::path::Path::new(&config_path)
+        .parent()
+        .map(|p| p.join("file-index"))
+        .unwrap_or_else(|| std::path::PathBuf::from("file-index"));
+    fileindex::init(&index_dir);
     // ── Everything 搜索通道：**引擎自己**兜底
     //
     // 🔴 必须在插件加载**之前**做（见 `ensure_esearch_channel` 的文档）：
@@ -3142,6 +3143,8 @@ fn main() {
                 }
                 tray::TrayCommand::Exit => {
                     kf_log::log_info!(target: "engine/tray", "  -> 托盘请求退出");
+                    // 退出前保存文件索引快照（后台线程停止后按卷落盘）。
+                    fileindex::save_and_shutdown();
                     // 🔴 直接退出进程而不是 break 主循环：
                     //    钩子 handle 与托盘窗口都靠进程结束时由系统回收，
                     //    手动 unwind 容易漏掉某个 Drop（托盘图标会残留在托盘区
@@ -3529,7 +3532,7 @@ fn main() {
                             0x26 | 0x28 => {
                                 let delta: i32 = if raw.vk == 0x26 { -1 } else { 1 };
                                 let sel = abbrbox::ABBR.move_selection(delta);
-                                let _ = commandbox::post(commandbox::APP_RESULTS_SELECT, sel, 0);
+                                let _ = commandbox::post(commandbox::OP_SELECT as u32, sel, 0);
                                 kf_log::try_log_lazy!(
                                     kf_log::Level::Info,
                                     module_path!(),

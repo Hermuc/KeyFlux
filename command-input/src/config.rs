@@ -3,71 +3,37 @@
 //! ⚠ 以下「契约类」常量属二进制 ABI / 引擎对接面, 修改前必读 spec.md 对应条目:
 //!
 //! - `CLASS_NAME` / `WINDOW_TITLE` / `MUTEX_NAME` —— R3/R4/R30, 逐字符锁定;
-//! - `APP_SHOW` / `APP_HIDE` / `APP_CANCEL` / `WM_CHAR_VAL` —— R7, 绝对值锁定。
+//! - `WM_CHAR_VAL` —— R7 文本输入通道 (系统 `WM_CHAR`), 绝对值锁定。
+//!
+//! 2027-01-01 起命令框与引擎/插件之间**只有两条命名管道**（控制/通知，见 `win::control`）；
+//! 原查询管道（KFC1→KFM1，命令框代查 Everything）已随本地索引接入删除；AHK 时代的窗口消息族 0x401..0x40C、
+//! COPYDATA 载荷通道、GETTEXT 文本读取通道已整体退役删除（无消费者；契约标记见 `docs/CONTRACTS.md`）。
 //!
 //! 「标定类」常数来自反汇编常量与参考实现实测口径 (spec R11/R13/R23/R28), 修改需活体对拍。
 
 /// R3/R5: 窗口类名 (strings.txt:7596, 逐字节一致; 引擎按 `ahk_class` 过滤)。
 pub const CLASS_NAME: &str = "MyKeymap_Command_Input";
 
-/// R4/R19: 窗口标题 = 单个空格 (WM_GETTEXT 默认只返回它; 文本无读取通道)。
+/// R4/R19: 窗口标题 = 单个空格 (原版命令框标题；读文本通道改走控制管道 `OP_READ_TEXT`)。
 pub const WINDOW_TITLE: &str = " ";
 
 /// R30: 命名互斥体 (strings.txt:7638, 含前缀文案逐字符)。
 pub const MUTEX_NAME: &str = "Some unique string for your app: MyKeymap Command Input";
 
-/// R7/R14: 0x401 = 显示 + 清空 + show 音效 (引擎 type9_keyflux.ahk WM_USER+1)。
-pub const APP_SHOW: u32 = 0x0401;
-/// R7/R15: 0x402 = 淡出隐藏 (不清空, 无音效)。
-pub const APP_HIDE: u32 = 0x0402;
-/// R7/R16: 0x403 = cancel 音效 + 立即隐藏 (不清空)。
-pub const APP_CANCEL: u32 = 0x0403;
 /// R7/R17: WM_CHAR = 唯一文本写入通道 (wParam 低 16 位 = 码元)。
 pub const WM_CHAR_VAL: u32 = 0x0102;
 
-// ---- 2026-10-04 协议扩展 (Rust 版自有; 引擎对接面) ----
-/// 0x404 = 搜索激活: SetForegroundWindow + SetFocus（不改 WS_EX_NOACTIVATE ——
-/// 改 GWL_EXSTYLE 会重置 SetWindowRgn 区域; IME 组合窗跟随本窗口, 上屏中文经 WM_CHAR 进入文本缓冲）。
-pub const APP_SEARCH_ACTIVATE: u32 = 0x0404;
-/// 0x405 = 查询 IME 组合态 (LRESULT 1 = 组合中, 0 = 否)。引擎回车语义判定用。
-pub const APP_SEARCH_STATE: u32 = 0x0405;
-/// WM_GETTEXT (0x000D) = 读回通道: 返回文本缓冲 (原版只返回标题空格)。
-pub const WM_GETTEXT_VAL: u32 = 0x000D;
-/// WM_GETTEXTLENGTH (0x000E) = 返回文本码元数。
-pub const WM_GETTEXTLENGTH_VAL: u32 = 0x000E;
 /// IME 组合消息 (焦点窗口原生收到; 只记标志, 其余交 DefWindowProc)。
 pub const WM_IME_START: u32 = 0x010D;
 pub const WM_IME_END: u32 = 0x010E;
 
-// ---- 2026-10-04 结果列表面板协议 (命令框向下延伸; 引擎对接面) ----
+// ---- 结果列表面板 / 搜索徽标的状态语义 (2026-10-04) ----
 //
-// 为什么用窗口消息而不是让插件自建窗口: 用户需求 —— 搜索结果必须是命令框**本体的
-// 向下延伸** (Flow Launcher / uTools 形态), 而不是框下另挂的独立组件。命令框因此
-// 自身具备「长高 + 绘制列表」的能力, 插件只负责把数据推过来。
-// 载荷 = WM_COPYDATA + 自定义 dwData 魔数 (见 `results::PAYLOAD_MAGIC`), 逐字节
-// 定义在 `results::encode_payload`; 现行引擎侧编解码见 `kf-core/src/resultpayload.rs`
-// (旧 AHK 侧镜像已退役)。
-/// 0x406 = 设置结果列表: **WM_COPYDATA**(0x004A), dwData = 载荷魔数,
-/// lpData/cbData = `results::decode_payload` 载荷。wParam = 发送方窗口 (回推目标)。
-pub const APP_RESULTS_DATA: u32 = 0x004A;
-/// 0x407 = 移动结果高亮: wParam = 0 基下标 (`-1` = 无高亮)。
-pub const APP_RESULTS_SELECT: u32 = 0x0407;
-/// 0x408 = 收起结果列表 (窗口回落到基准高度)。
-pub const APP_RESULTS_CLEAR: u32 = 0x0408;
-/// 0x409 = 命令框 → 引擎的**回推**通知 (发往 0x406 的 wParam 窗口):
-/// wParam = 1 基行号 (0 = 无), lParam = 1 点选 (打开) / 2 高亮变化 (悬停/滚轮)。
-pub const APP_RESULTS_NOTIFY: u32 = 0x0409;
-
-// ---- 2026-10-04 搜索徽标协议 (查询区右侧固定图标; 插件提供, 命令框只认字形编号) ----
-//
-// 解耦口径: 命令框不知道任何插件 —— 它只知道「徽标 = 一个编号的矢量字形」。
-// 插件 (everything_search) 在搜索模式激活时发 0x40A, 会话收尾发 0x40B; 命令框侧
-// 另有兜底: 徽标随会话存在 (0x401/0x402/0x403 一律清除, 同结果列表的「活不过一次
-// 会话」), 即使插件漏发隐藏消息也不会残留。
-/// 0x40A = 显示徽标: wParam = 字形编号 (`badge::GLYPH_*`; 未注册编号忽略)。
-pub const APP_BADGE_SHOW: u32 = 0x040A;
-/// 0x40B = 隐藏徽标 (wParam/lParam 忽略)。
-pub const APP_BADGE_HIDE: u32 = 0x040B;
+// 为什么命令框自身具备「长高 + 绘制列表」的能力: 用户需求 —— 搜索结果必须是命令框
+// **本体的向下延伸** (Flow Launcher / uTools 形态), 而不是框下另挂的独立组件。
+// 载荷 (KFR3) 逐字节定义在 `results::encode_payload`; 引擎侧编解码见
+// `kf-core/src/resultpayload.rs`。传输一律走控制管道 `OP_RESULTS` (见 `win::control`),
+// 窗口消息族已于 2027-01-01 退役。
 
 // ---- 搜索徽标几何 (DIP; 与皮肤 18 键解耦, 同 LIST_* 口径) ----
 /// 字形盒边长 (DIP): @125% = 35px (2026-10-04 用户定版「放大一点点」→「再大一点」,
@@ -214,7 +180,7 @@ pub const GRID_STEP_MIN_PX: i32 = 8;
 pub const FONT_HEIGHT_DIP: f64 = 44.0;
 /// 搜索模式下的查询区字号 (2026-10-30)。
 ///
-/// 进入搜索模式 (插件发 0x40A) 后查询区文字改用本字号 —— 目的是降低"常驻大字"
+/// 进入搜索模式 (插件发 OP_BADGE_SHOW) 后查询区文字改用本字号 —— 目的是降低"常驻大字"
 /// 的存在感, 让搜索词退居次要视觉层级。
 /// 绿色开关: 改回与 `FONT_HEIGHT_DIP` 相同的值即等于关闭字号变化, 无需改其它代码。
 pub const SEARCH_FONT_HEIGHT_DIP: f64 = 30.0;
@@ -262,7 +228,7 @@ pub const FONT_FAMILY: &str = "JetBrains Maple Mono";
 /// (NOREDIRECTIONBITMAP 与自合成绑定, 按 spec 附录 C #11 明示许可放弃)。
 pub const WS_EX_BASE: u32 = WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
 
-/// R14: 0x401 的 SetWindowPos flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW = 0x51。
+/// R14: 显示时的 SetWindowPos flags = SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW = 0x51。
 pub const SWP_SHOW_FLAGS: u32 = 0x51;
 /// R11: 创建期 SetWindowPos flags = SWP_NOZORDER | SWP_NOACTIVATE = 0x14。
 pub const SWP_CREATE_FLAGS: u32 = 0x14;
@@ -294,29 +260,21 @@ mod tests {
         );
     }
 
-    /// R7: 消息常量绝对值 (引擎 type9_keyflux.ahk:26-30 / AbbrInput.ahk)。
+    /// R7: 系统消息常量绝对值。
     #[test]
     fn message_values_are_locked() {
-        assert_eq!(APP_SHOW, 0x401);
-        assert_eq!(APP_HIDE, 0x402);
-        assert_eq!(APP_CANCEL, 0x403);
         assert_eq!(WM_CHAR_VAL, 0x102);
+        assert_eq!(WM_IME_START, 0x10D);
+        assert_eq!(WM_IME_END, 0x10E);
         assert_eq!(CHAR_BACKSPACE, 8);
         assert_eq!(CHAR_SPACE, 0x20);
     }
 
-    /// 结果列表面板协议: 消息值与载荷魔数逐字节锁定 (现行引擎侧见 kf-core/src/resultpayload.rs；旧 AHK 镜像已退役)。
+    /// 结果列表载荷: 魔数与头长逐字节锁定 (引擎侧见 kf-core/src/resultpayload.rs；旧版 KFR2 已退役)。
     #[test]
     fn results_protocol_values_are_locked() {
-        assert_eq!(APP_RESULTS_DATA, 0x004A); // WM_COPYDATA
-        assert_eq!(APP_RESULTS_SELECT, 0x0407);
-        assert_eq!(APP_RESULTS_CLEAR, 0x0408);
-        assert_eq!(APP_RESULTS_NOTIFY, 0x0409);
-        // 三版 (带 style) 是当前发送格式; 二版**仍接收** (everything_search 插件未改)
         assert_eq!(crate::results::PAYLOAD_MAGIC.to_le_bytes(), *b"KFR3");
-        assert_eq!(crate::results::PAYLOAD_MAGIC_V2.to_le_bytes(), *b"KFR2");
         assert_eq!(crate::results::HEADER_BYTES, 16);
-        assert_eq!(crate::results::HEADER_BYTES_V2, 12);
     }
 
     /// R4/附录 C #11: GDI 后端实际 ex-style = 0x08080088

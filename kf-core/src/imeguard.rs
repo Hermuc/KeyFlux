@@ -77,7 +77,7 @@
 //! 顺序反了 ⇒ 本模块被覆盖 ⇒ 锁英文静默失效。
 //!
 //! **模块化 / 插件无关**：本模块只依赖 `CommandInputHooks` + `CommandDisplay`（core）。
-//! `everything_search` 触发搜索时调 `UnlockForSearch`；插件缺失时无此调用，
+//! 文件搜索触发时调 `UnlockForSearch`；未触发搜索时无此调用，
 //! 本模块零影响（`InSession` 由 `OnSessionEnd` 复位）。
 //!
 //! 快路径红线不适用：本模块只在命令框输入期被调用。
@@ -343,8 +343,7 @@ impl CommandImeGuard {
 
     /// 进入搜索模式：**放开中文**（AHK `UnlockForSearch`，`CommandImeGuard.ahk:85-98`）。
     ///
-    /// 由 `everything_search` 的触发键（空格）命中时调用
-    /// （`plugins/examples/everything_search/src/EverythingSession.ahk:188`）。
+    /// 由文件搜索的触发键（空格）命中时调用。
     ///
     /// # 行为（与 AHK 逐行对应）
     ///
@@ -595,7 +594,7 @@ mod tests {
     #[test]
     fn on_char_and_on_key_never_consume() {
         // 防的回归: 有人给本模块加上「搜索模式时消费字符」的逻辑。
-        // 那会把 everything_search 的空格触发、以及 IME 上屏路径一起杀掉
+        // 那会把文件搜索的空格触发、以及 IME 上屏路径一起杀掉
         // （CONTRACTS §3.12 硬约束 4 的反面）。
         let mut g = CommandImeGuard::new();
         g.on_session_begin();

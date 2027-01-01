@@ -901,7 +901,16 @@ SHA256 `e074b78c4e02cd80…b75963f023`, 17,042,900 B, 族名 `JetBrains Maple Mo
 覆盖到该路径 —— 此时"三方一致"仅指**仓库与部署树在未被配置覆盖时**相同; 用户配置生效后
 部署树字体为**用户所选文件的字节**, 与仓库副本可能不同 (这是预期行为)。
 
-### 3.11.2 命令框结果面板与查询桥协议 (0x406-0x40C; 2026-10-24 登记)
+### 3.11.2 命令框结果面板与查询桥协议 (0x406-0x40C; 2026-10-24 登记; **2027-01-01 窗口消息族退役**)
+
+> **退役记录（2027-01-01，`docs/design/2027-01-01-tech-debt-cleanup.md` DR-TD-01）**：
+> 命令框与引擎/插件之间的协议**只剩两条命名管道**（控制/通知；原查询管道已随本地索引删除，见下文「安全 IPC 路径」）。
+> AHK 时代的窗口消息族 0x401–0x40C、`WM_COPYDATA(KFR2/KFR3/KFC1)`、`WM_GETTEXT` 已随
+> AHK 退场与 winsafe 迁移整体**删除**：`command-input/src/win/wndproc.rs` 不再处理任何
+> 自定义消息（一律返回 `None` 交默认窗口过程），`command-input/src/config.rs` 的 `APP_*`
+> 常量已删除，`kf-win::winhost` 的 `copy_data`/`in_send_message`/`write_utf16_raw` 原语已删除，
+> KFR2 载荷不再接收。下表与 0x40C 载荷描述保留为**历史契约**（只读）；现行契约以下方
+> 「2027-01-01 安全 IPC 路径」为准。
 
 命令框 (`command-input/`, 窗口类 `MyKeymap_Command_Input`) 与引擎/插件之间的扩展消息族。
 **只加不改**: 0x401-0x405 语义冻结不动; 本族消息全部为追加。魔数即版本号 —— 格式变更
@@ -931,19 +940,18 @@ SHA256 `e074b78c4e02cd80…b75963f023`, 17,042,900 B, 族名 `JetBrains Maple Mo
 (path = 完整路径; NUL 不计入长度 —— 沿用旧 AHK `StrGet` 按 NUL 停的格式口径)。
 容量 256KiB, 超限截断; 引擎侧解析上限 100000 条 (双端同值)。
 
-**2027-01-01 安全 IPC 路径（引擎侧新路径）**: 为满足全仓 `unsafe=0`，引擎与命令框不再用
-`PostMessage/SendMessage/SendMessageTimeout`，改为三条命名管道（旧窗口消息 handler 仍保留在
-命令框窗口过程以兼容 AHK/混合部署）：
+**2027-01-01 安全 IPC 路径（唯一现行契约）**: 为满足全仓 `unsafe=0`，引擎与命令框不再用
+`PostMessage/SendMessage/SendMessageTimeout`，改为三条命名管道；窗口消息仅保留系统消息
+（WM_CHAR / WM_IME_* / WM_PAINT / WM_DESTROY / 鼠标三消息 / WM_TIMER 队列唤醒）：
 - 控制管道 `\\.\pipe\KeyFlux-CommandInput-Control-v1`：请求 `[len u32 LE][op u8][payload]`，
   应答 `[len u32 LE][status u8][payload]`（0=ok/1=error/2=timeout）；承载 show/hide/cancel/
-  activate/IME 查询/结果整表(KFR2/KFR3)/高亮/徽标/读文本/窗口矩形/关闭等。
-- 查询管道 `\\.\pipe\KeyFlux-CommandInput-Query-v1`：`[len u32 LE][KFC1 载荷]` →
-  `[status u32 LE]`（3500ms 整次截止时间）；status=1 后读共享内存镜像，失败回落 `es.exe`。
+  activate/IME 查询/结果整表(KFR3)/高亮/徽标/读文本/窗口矩形/关闭等。
+- 原查询管道（KFC1 → KFM1 共享内存镜像）已随本地索引（`kf-index`，2027-01-01）删除：不在上述两条管道之内，不要按历史描述接入。
 - 通知管道 `\\.\pipe\KeyFlux-CommandInput-Notify-v1`：框→引擎 8 字节小端
   `[row u32][kind i32]`（row>=1，kind 1=点选/2=高亮变化）。
-**协议源文件** (逐字节格式由两端单测锁定): 框侧 `command-input/src/search/bridge.rs` +
-`results.rs::encode_payload`、`command-input/src/win/control.rs`；引擎侧
-`kf-engine/src/searchbridge.rs` + `kf-engine/src/commandbox.rs` + `kf-core/src/resultpayload.rs`
+/**协议源文件** (逐字节格式由两端单测锁定): 框侧 `command-input/src/results.rs::encode_payload`、
+`command-input/src/win/control.rs`；引擎侧 `kf-engine/src/commandbox.rs` + `kf-core/src/resultpayload.rs`；
+文件搜索索引在 `kf-index/`（查询与排序不再经 Everything）
 (旧 AHK `EverythingHost.ahk` 与探针已随 AHK 退役删除)。
 
 ### 3.12 ImeInputHost —— 命令框透传模式开关 / 恒可见 hook (2026-09-19 v4.2 冻结, 焦点修复 + 缩写执行恢复)

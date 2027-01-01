@@ -1,9 +1,9 @@
-//! Everything 搜索的会话驱动（原 `main.rs` 内联）。
+//! 命令框文件搜索的会话驱动（原 `main.rs` 内联）。
 //!
 //! # 职责
 //!
 //! 命令框里的搜索是**跨多次按键**的会话：用户打字 → 引擎读回输入缓冲 →
-//! 后台线程查 Everything → 结果经共享内存回到主循环 → 推给命令框。
+//! 后台线程查本地文件索引（`kf-index`）→ 结果回到主循环 → 经控制管道推给命令框。
 //! 这套状态机原先和引擎主循环的装配写在一起，但它和热键、钩子、动作执行
 //! 没有关系，只是"另一个功能"。
 //!
@@ -15,10 +15,10 @@
 
 use windows::Win32::Foundation::HWND;
 
-// Everything 搜索：会话驱动
+// 文件搜索：会话驱动
 // ═══════════════════════════════════════════════════════════════
 
-/// 当前 Everything 搜索会话。
+/// 当前文件搜索会话。
 ///
 /// 全局可变是因为钩子回调与主循环共享它 —— 与 `GATE` 同样的约束：
 /// **不能加锁**（钩子回调里加锁会阻塞键盘）。
@@ -28,11 +28,6 @@ use windows::Win32::Foundation::HWND;
 pub(crate) static ESEARCH_SESSION: std::sync::Mutex<Option<kf_core::esession::Session>> =
     std::sync::Mutex::new(None);
 
-/// 搜索模式是否活跃 —— **给钩子回调用的原子镜像**。
-///
-/// 🔴 钩子回调不能加锁（`WH_KEYBOARD_LL` 回调里拿锁会阻塞键盘，见 GATE 的约束）。
-///    所以会话状态变了之后必须把 `is_active()` 同步到这个原子量。
-///    漏同步的后果：搜索模式不放行物理键 → 命令框收不到字符 → 检索词永远为空。
 /// 「待解锁 IME」标志：`EnterSearch` 置位，主循环消费后调 `ime_guard.unlock_for_search`。
 ///
 /// 🔴 HK-11（2026-11-29 审计）：没有这条时，命令框永远不能输入中文 ——
@@ -46,35 +41,29 @@ pub(crate) static ESEARCH_SESSION: std::sync::Mutex<Option<kf_core::esession::Se
 pub(crate) static ESEARCH_NEEDS_IME_UNLOCK: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-/// 「待采集搜索种子」标志（ESE-02，2026-11-29 审计）。
-///
-/// # 为什么需要
-///
-/// AHK `EverythingSession.ahk:275-309` 的 `_SeedFromSelectionAsync`：
-/// 进入搜索模式后取**当前选中内容**当初始检索词 —— 用户选中一个文件名按空格，
-/// 立刻用那个文件名搜索。这是 Everything 插件的主打交互
-/// （`main.ahk:5` 明写「取当前选中文字作为检索词」）。
-///
-/// 审计前 Rust 侧完全没有这条路径（`grep seed` 零命中）⇒ 用户选中文件按空格，
-/// 检索词是空的，什么都不出。
 /// 取走「待解锁 IME」请求（主循环调用）。`swap(false)` 保证只消费一次。
 pub(crate) fn take_ime_unlock() -> bool {
     ESEARCH_NEEDS_IME_UNLOCK.swap(false, std::sync::atomic::Ordering::SeqCst)
 }
 
+/// 搜索模式是否活跃 —— 给钩子回调用的原子镜像。
+///
+/// 🔴 钩子回调不能加锁（`WH_KEYBOARD_LL` 回调里拿锁会阻塞键盘，见 GATE 的约束）。
+///    所以会话状态变了之后必须把 `is_active()` 同步到这个原子量。
+///    漏同步的后果：搜索模式不放行物理键 → 命令框收不到字符 → 检索词永远为空。
 pub(crate) static ESEARCH_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// 「下一次按键时要抢前台」—— 给钩子回调用的**一次性**标志。
 ///
 /// 🔴 `SetForegroundWindow` 有前台锁：只有当前前台进程调用才生效。
-///    主循环发 0x404 时锁已失效（实测：命令框可见但没焦点，字符落到别处）。
+///    主循环经控制管道发激活时锁已失效（实测：命令框可见但没焦点，字符落到别处）。
 ///    必须趁钩子回调那一刻（刚收到用户按键）发。
 pub(crate) static ESEARCH_NEEDS_FOCUS: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
 /// 当前搜索结果（供 ↑↓ 导航与回车打开）。
-pub(crate) static ESEARCH_HITS: std::sync::Mutex<Vec<crate::searchbridge::Hit>> =
+pub(crate) static ESEARCH_HITS: std::sync::Mutex<Vec<kf_index::Hit>> =
     std::sync::Mutex::new(Vec::new());
 
 /// 本轮结果是否由插件「认领」（exclusive）。
@@ -153,8 +142,8 @@ pub(crate) fn esearch_end() {
     crate::suggest::clear_claimed();
     SUGGEST_CLAIMED.store(false, std::sync::atomic::Ordering::SeqCst);
     QUERIED_THIS_TEXT.store(false, std::sync::atomic::Ordering::Relaxed);
-    let _ = crate::commandbox::post(crate::commandbox::APP_RESULTS_CLEAR, 0, 0);
-    let _ = crate::commandbox::post(crate::commandbox::APP_BADGE_HIDE, 0, 0);
+    let _ = crate::commandbox::post(crate::commandbox::OP_CLEAR_RESULTS as u32, 0, 0);
+    let _ = crate::commandbox::post(crate::commandbox::OP_BADGE_HIDE as u32, 0, 0);
     // 关闭预览窗。命令框没了，预览窗孤零零留着毫无意义，还会挡住底下的应用。
     //
     // 🔴 换成自建窗时这里必须跟着改 —— 忘了改的后果是预览窗永远不关
@@ -172,26 +161,11 @@ pub(crate) fn handle_esearch_char(ch: char) -> Option<()> {
 
     match intent {
         kf_core::esession::Intent::EnterSearch => {
-            // 🔴 进入搜索模式**瞬间**就拉起 Everything（后台线程）。
-            //
-            //   原先由 `everything_search` 插件的 `on_query` 承担 —— 它在进入
-            //   搜索模式时就会被触发一次（即使检索词为空），所以 Everything
-            //   立刻开始启动，用户打完字它已经就绪。
-            //
-            //   那个 `on_query` 在 2026-12-05 被移除（理由：会拖慢每次按键），
-            //   副作用是 Everything 要等用户**打出第一个字**才被拉起；
-            //   加上 Everything 自身 1-2 秒启动时间，用户感觉「晚了很多」。
-            //
-            //   后台线程拉起：主循环是全机键盘钩子的宿主，绝不能阻塞
-            //   （`is_everything_running` 要起 `tasklist` 子进程，约 50ms）。
-            //   3 秒冷却在函数内部，不会重复拉。
-            std::thread::spawn(ensure_everything_running);
-
-            // 进搜索模式：激活命令框（摘 NOACTIVATE、自取前台焦点）、置徽标。
+            // 进搜索模式：置徽标；前台激活由引擎在钩子回调里直接抢（见 main.rs）。
             // 🔴 wParam 必须是字形 ID（`GLYPH_MAGNIFIER`），不能传 0。
             //    命令框把 0 当作「未注册字形」静默忽略 ⇒ 徽标不显示。
             let _ = crate::commandbox::post(
-                crate::commandbox::APP_BADGE_SHOW,
+                crate::commandbox::OP_BADGE_SHOW as u32,
                 crate::commandbox::GLYPH_MAGNIFIER as usize,
                 0,
             );
@@ -202,9 +176,8 @@ pub(crate) fn handle_esearch_char(ch: char) -> Option<()> {
             ESEARCH_ACTIVE.store(true, std::sync::atomic::Ordering::SeqCst);
             // 🔴 HK-11（2026-11-29 审计）：进入搜索模式要**放开中文输入**。
             //
-            // AHK 的链路是 `EverythingSession` → `CommandImeGuard.UnlockForSearch(ih)`
-            // （`CommandImeGuard.ahk:85-98`）：把文本键 KeyOpt 置 `V`（物理键透传）
-            // 并把 `CommandDisplay.SuppressKeycap := true`（停投递，防二次显示）。
+            // AHK 的链路是搜索会话 → `CommandImeGuard.UnlockForSearch`：把文本键置 V
+            // （物理键透传）并停投递，防二次显示。
             //
             // Rust 侧没有 InputHook 对象（用低级钩子），「物理键透传」由
             // `ESEARCH_ACTIVE` 在钩子里 `return CallNextHookEx` 已完成；
@@ -222,7 +195,7 @@ pub(crate) fn handle_esearch_char(ch: char) -> Option<()> {
             //
             // 命令框里本来就没有「选中内容」可复制，这一击在语义上是空操作，
             // 唯一效果就是骚扰剪贴板监听器 + 白白等 0.4s ClipWait。
-            println!("  · Everything 搜索模式");
+            println!("  · 文件搜索模式");
             Some(())
         }
         _ => {
@@ -244,17 +217,15 @@ pub(crate) fn debug_result_count() -> usize {
         .unwrap_or(0)
 }
 
-/// 处理命令框的 `0x409` 回推（ESE-12）。
+/// 处理命令框的 Notify 管道回推（ESE-12）。
 ///
 /// # 协议
 ///
 /// ```text
-/// wParam = 1 基行号，lParam = 1 点选 / 2 高亮变化
+/// 8 字节小端 [row u32][kind i32]，row 1 基，kind 1 = 点选 / 2 = 高亮变化
 /// ```
 ///
-/// # 对应 AHK
-///
-/// `EverythingSession.ahk:432-442` 的 `OnBoxNotify`：
+/// # 语义
 ///
 /// - `kind == 1`（点选）→ `OpenSelected` 并 `Close`
 /// - `kind == 2`（悬停/滚轮）→ **只对齐 index**，不打开
@@ -331,47 +302,21 @@ pub(crate) fn esearch_handle_notify(row: usize, kind: i32) {
         _ => {}
     }
 }
-/// 查询最小间隔（毫秒）—— 快速连打时丢弃中间态。
+/// 查询去抖间隔（毫秒）—— 文本停止变化这么久才发起一次查询。
 ///
-/// # 为什么是 150（2026-12-05 实测定案）
-///
-/// 分段计时（命令框侧 `on_ipc_query`）实测：
-///
-/// | 环节 | 平均耗时 |
-/// |---|---|
-/// | Everything IPC 查询 | **77ms**（52-107） |
-/// | 排序（ranking） | 1ms |
-/// | 写镜像（write_mirror） | 0ms |
-///
-/// 全部开销在 Everything 查询本身。而打字速度约 30 字符/秒（33ms/字符），
-/// 原来的 60ms 去抖 < 77ms 查询耗时 ⇒ **查询背靠背连续跑**，命令框窗口过程
-/// 一直被占，引擎主循环的跨进程调用（读文本、推送结果）全部被堵 ——
-/// 主循环是全机键盘钩子的宿主，这就是打字卡顿。
-///
-/// 150ms 让两次查询之间留出约 73ms 空闲，主循环有喘息窗口。
-/// 代价是结果列表最多晚 150ms 更新，远低于感知阈值。
-///
-/// `hits=0`（空结果）也要 83ms 是另一个异常：注释记录的活体基线是 ~12ms，
-/// 怀疑与 `MATCH_PATH` 开启后 Everything 要扫描更多索引有关（实测命中量
-/// 涨 385×）。那条线索留待后续，不在本轮改行为。
+/// 打字过程中只重置计时器、不发查询；停止打字 250ms 后出结果。
+/// 该值沿自 Everything 时代（当时跨进程查询约 77ms），对本地索引查询仍是
+/// 合理的手感折中：低于感知阈值，同时避免每个字符都全表扫描。
 const QUERY_DEBOUNCE_MS: u64 = 250;
 
 /// 轮询节流 + 指数退避。
 ///
-/// # 为什么需要（2026-12-05 实测）
-///
-/// 主循环每 5ms 一轮，而读命令框文本是**跨进程同步调用**。命令框忙时
-/// （0x40C 桥同步等 Everything 查询）每次读都吃满超时上限，主循环周期
-/// 从 5ms 变成 25ms —— 实测每秒约 40 轮 × 20ms，**80% 时间在阻塞**。
-/// 主循环是全机键盘钩子的宿主，这就是「打字卡顿」的直接原因。
-///
-/// AHK 原版是 `SetTimer 40ms`，Rust 版跟着主循环跑成 5ms。
-/// 这里补上两层保护：
+/// 主循环每 5ms 一轮，而读命令框文本是跨进程同步调用（控制管道 `OP_READ_TEXT`）。
+/// 命令框忙时每次读都可能吃满超时，因此：
 ///
 /// 1. **最小间隔 40ms**（与 AHK 对齐）：把每秒 200 次跨进程往返降到 25 次；
 /// 2. **指数退避**：命令框连续超时就把间隔翻倍（40 → 80 → 160 → 320ms 上限），
-///    成功一次立刻回到 40ms。命令框持续忙时，主循环的阻塞频率自动降到
-///    每秒 3 次以下。
+///    成功一次立刻回到 40ms。
 mod poll_backoff {
     use std::sync::Mutex;
     use std::time::{Duration, Instant};
@@ -416,10 +361,9 @@ mod poll_backoff {
 /// 推送节流 + 指数退避。
 ///
 /// 与 `poll_backoff` 同机制，但作用在**推送**路径：
-/// `esearch_drain_results` 每轮主循环都调，而 `post_results` 是
-/// 跨进程同步 WM_COPYDATA（50ms 上限）。命令框忙时（0x40C 桥同步等
-/// Everything 查询）每次推送都吃满超时 —— 主循环是全机键盘钩子的宿主，
-/// 连续阻塞就是「打字卡顿」。
+/// `esearch_drain_results` 每轮主循环都调，而 `post_results` 是控制管道
+/// `OP_RESULTS` 请求（10ms 超时）。命令框忙时每次推送都可能吃满超时 ——
+/// 主循环是全机键盘钩子的宿主，连续阻塞就是「打字卡顿」。
 ///
 /// 基础间隔比轮询更短（结果列表要跟手），退避上限相同。
 mod push_backoff {
@@ -473,21 +417,11 @@ static QUERIED_THIS_TEXT: std::sync::atomic::AtomicBool = std::sync::atomic::Ato
 
 /// 轮询命令框文本，检索词变了就重查。
 ///
-/// 对应 AHK 的 `_SyncQuery`（`EverythingSession.ahk:460`，40ms 一次）。
-/// 不轮询的话用户打字后列表不更新。
+/// 对应 AHK 的 `_SyncQuery`（40ms 一次）。不轮询的话用户打字后列表不更新。
 pub(crate) fn esearch_poll(box_hwnd: HWND) {
-    // 🔴 轮询最小间隔 40ms —— 与 AHK 原版对齐（2026-12-05 卡顿实测）。
-    //
-    //   主循环每 5ms 一轮，而本函数要跨进程读命令框文本。
-    //   诊断实测：命令框忙时（0x40C 桥同步等 Everything）每次读都吃满
-    //   超时上限，于是主循环周期从 5ms 变 25ms —— **每秒约 40 轮 × 20ms，
-    //   80% 时间在阻塞**，而主循环是全机键盘钩子的宿主。
-    //
-    //   AHK 原版是 `SetTimer 40ms`（`EverythingSession.ahk:460`），
-    //   Rust 版跟着主循环跑成了 5ms，快了 8 倍却没有对应收益。
-    //
-    //   叠加**指数退避**（见 poll_backoff）：命令框持续忙时自动拉长间隔，
-    //   忙完立刻恢复 40ms。
+    // 轮询最小间隔 40ms（与 AHK 原版对齐）：读命令框文本是跨进程调用，
+    // 主循环每 5ms 跑一次，不加节流会白耗跨进程往返。
+    // 叠加指数退避（见 poll_backoff）：命令框持续忙时自动拉长间隔。
     if !poll_backoff::allow() {
         return;
     }
@@ -504,14 +438,11 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
         }
     }
 
-    // 🔴 读文本用**带超时**版本，且**不持锁**。
+    // 🔴 读文本用带超时版本，且不持锁。
     //
-    //   无超时的 `SendMessageW` 跑在主循环里，命令框忙时（处理 0x40C 桥 /
-    //   绘制合成）主循环被堵住 —— 而主循环是全机键盘钩子的宿主，
-    //   用户表现为「搜索模式打字卡顿」。
-    //
-    //   超时返回 None ⇒ **跳过本轮并退避**。绝不能当成「文本空了」，
-    //   那会触发空查询、候选列表闪烁。
+    //   命令框忙时（绘制合成/处理控制请求）跨进程读会被堵住 —— 而主循环是
+    //   全机键盘钩子的宿主，用户表现为「搜索模式打字卡顿」。
+    //   超时返回 None ⇒ 跳过本轮并退避；绝不能当成「文本空了」。
     let Some(text) = crate::commandbox::read_box_text_timeout(box_hwnd, 5) else {
         poll_backoff::on_timeout();
         return;
@@ -527,35 +458,16 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
     if !s.is_active() {
         return;
     }
-    // 🔴 真正的去抖（debounce），不是节流（throttle）—— 2026-12-05 修正。
-    //
-    //   # 两版都错过
-    //
-    //   第一版是**节流**：「距上次**查询**不足 150ms 就跳过」+ 查询时才更新
-    //   时间戳。打字时每 150ms 仍查一次，而 Everything 查询实测 67.6ms
-    //   ⇒ 查询背靠背连续跑 ⇒ 命令框窗口过程一直被占 ⇒ 主循环被堵。
-    //
-    //   第二版（本段的第一稿）把去抖检查放在 `on_query_synced` **之后**：
-    //   文本没变时 `on_query_synced` 返回 None 直接 return，去抖检查永远
-    //   到不了；文本变了时计时器刚被重置（elapsed≈0）又立刻 return。
-    //   **两个分支都 return ⇒ 查询永远不发起**（实测 KFC1 从 48 次降到 1 次，
-    //   那 1 次是计时器初值 None 时的首次查询）。用户反馈「不卡了」
-    //   其实是因为搜索整个停了 —— 严重 bug。
-    //
-    //   # 现在的正确形态
+    // 真正的去抖（debounce），不是节流（throttle）：
     //
     //   文本**变了** ⇒ 只重置计时器并返回（本轮不查）。
     //   文本**没变** ⇒ 才走到去抖检查：距上次变化 ≥250ms 才查。
     //
-    //   所以打字过程中一次查询都不发（命令框全程空闲、主循环不被堵），
-    //   停止打字 250ms 后出结果。
-    //
-    //   # 与其它保护的关系
-    //
+    // 与其它保护的关系：
     //   · `ESEARCH_BUSY`：防「上一个查询没回来就再起一个」（线程堆积）
     //   · `poll_backoff`：防轮询本身过频（跨进程读文本）
-    //   · `push_backoff`：防推送过频（跨进程 WM_COPYDATA）
-    //   · 本条：打字过程中**根本不发查询**
+    //   · `push_backoff`：防推送过频（跨进程控制管道请求）
+    //   · 本条：打字过程中根本不发查询
     let changed = matches!(
         s.on_query_synced(&text),
         Some(kf_core::esession::Intent::Refresh)
@@ -567,6 +479,24 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
         }
         QUERIED_THIS_TEXT.store(false, std::sync::atomic::Ordering::Relaxed);
         return;
+    }
+    // 索引状态变化（首扫完成 / 降级）时，同一检索词需要立即重查一次：
+    // 否则用户停在「正在建立文件索引…」提示上不会再得到结果。
+    {
+        use std::sync::atomic::{AtomicU8, Ordering};
+        static LAST_STATUS: AtomicU8 = AtomicU8::new(255);
+        let tag = match crate::fileindex::get().map(|i| i.status()) {
+            Some(kf_index::IndexStatus::Starting) => 1u8,
+            Some(kf_index::IndexStatus::Degraded { .. }) => 2,
+            Some(kf_index::IndexStatus::Ready { .. }) => 3,
+            None => 255,
+        };
+        if tag != 255 && LAST_STATUS.swap(tag, Ordering::SeqCst) != tag {
+            QUERIED_THIS_TEXT.store(false, Ordering::Relaxed);
+            if let Ok(mut t) = LAST_TEXT_CHANGE.lock() {
+                *t = None; // 立即重查
+            }
+        }
     }
     // 文本没变：距上次变化够久才查。
     let ready = match LAST_TEXT_CHANGE.lock() {
@@ -580,31 +510,22 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
     if !ready {
         return;
     }
-    // 🔴 同一个文本**只查一次**（2026-12-05 自查发现的 P0 回归）：
-    //   去抖的 ready 判定只看「距上次变化多久」，而停止打字后文本一直不变
-    //   ⇒ ready 永远为 true ⇒ 每 40ms 轮询都会 fire_query_callback + 起查询。
-    //   实测后果：桥通道 77ms/次 > 40ms 轮询 ⇒ 查询背靠背连续跑，
-    //   命令框窗口过程持续被占 —— 正是去抖本该消除的形态；
-    //   回落 es.exe 时还会每 ~130ms 起一个子进程。
-    //
-    //   `swap(true)` 原子地「检查并置位」：首个通过 ready 的轮询拿到 false
-    //   （放行），后续全部拿到 true（跳过），直到文本再变时复位。
+    // 同一个文本只查一次：停止打字后文本不变，ready 恒为 true；
+    // 没有这道闸门，每 40ms 轮询都会重起一次查询。
+    // `swap(true)` 原子地「检查并置位」：首个通过 ready 的轮询放行，
+    // 后续跳过，直到文本再变或索引状态变化时复位。
     if QUERIED_THIS_TEXT.swap(true, std::sync::atomic::Ordering::Relaxed) {
         return;
     }
 
-    // 🔴 内置查询。
+    // 内置查询。
     //
     // 查询型插件已改为内置 provider（builtinquery.rs），在主循环线程上
     // 直接产出候选（esearch_poll 由主循环调用）。
-    // 不是键盘钩子回调里，所以同步执行是安全的。
-    // 但插件若在回调里同步查 es.exe（约 130ms），会拖慢这一轮主循环 ——
-    // 这一点在 suggest 模块的注释里有记录。
     //
-    // 🔴 2026-12-05：插件可以对本轮结果「认领」（exclusive）。
-    //    典型是计算器：打 `=1+2` 时它 show「3」，而内置 Everything 查
-    //    字面串 `=1+2` 得到空列表 —— 两条链写同一个候选框，后写的赢，
-    //    用户会看到计算器结果被**空列表覆盖**。认领后跳过内置查询即可。
+    // 插件可以对本轮结果「认领」（exclusive）：典型是计算器，打 `=1+2` 时
+    // show「3」，而内置文件搜索查字面串 `=1+2` 得到空列表 —— 两条链写同一
+    // 个候选框，后写的赢，用户会看到计算器结果被空列表覆盖。认领后跳过内置查询。
     // 每轮先清空上一轮的插件候选动作 —— 否则插件这次没 show（例如
     // 前缀已切走）时，回车会误用上一次残留的 `copy` 文本。
     //
@@ -624,7 +545,7 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
         return;
     }
     if crate::suggest::take_claimed() {
-        // 插件已产出候选：本轮不走内置 Everything。
+        // 插件已产出候选：本轮不走内置文件搜索。
         // 检索词仍已由 on_query_synced 记下，用户继续打字会重新判定。
         //
         // 🔴 必须把**插件候选数**写进会话（2026-12-05 审查发现的功能缺陷）：
@@ -644,29 +565,21 @@ pub(crate) fn esearch_poll(box_hwnd: HWND) {
     let query = s.query().to_string();
     drop(g);
 
-    // 🔴 查询必须放后台线程 —— 这条主循环就是装钩子的那个线程。
+    // 查询必须放后台线程 —— 这条主循环就是装钩子的那个线程。
     //
-    //    Windows 的 WH_KEYBOARD_LL 回调跑在**安装钩子的线程**上，
-    //    而本循环靠 `pump_once()` 泵消息才能收到回调（见 1529 行的注释）。
-    //    在主循环里同步查 = 钩子停摆：
-    //
-    //      · 0x40C 桥失败要等 3.5s 超时（`crate::searchbridge::SEND_TIMEOUT_MS`）
-    //      · es.exe 子进程启动约 130ms（`EverythingPrewarm.ahk:5` 实测）
-    //
-    //    用户感受是「打字卡住」。所以查询走后台，结果回投通道。
-    esearch_spawn_query(box_hwnd, query);
+    //    Windows 的 WH_KEYBOARD_LL 回调跑在安装钩子的线程上，而本循环靠
+    //    `pump_once()` 泵消息才能收到回调。全表扫描即使为纯内存，百万级条目
+    //    仍会占用主循环；放后台线程，结果回投通道。
+    esearch_spawn_query(query);
 }
 
 /// `ESEARCH_BUSY` 的 RAII 守卫。
 ///
 /// # 为什么必须用守卫而不是在闭包末尾手动 store(false)
 ///
-/// `esearch_run_query` 里有跨进程 `SendMessageW`。若它 panic（或者将来有人加了
-/// `unwrap`/索引越界），线程展开时闭包末尾那行**不会执行** —— `ESEARCH_BUSY`
-/// 永远是 `true`，此后 `esearch_spawn_query` 每次都提前 return，
-/// **搜索永久失效且无任何报错**。
-///
-/// 这类「标志位没复位」的 bug 极难排查：日志干净、代码看着对、就是没结果。
+/// 若查询线程 panic（将来有人加了 `unwrap`/索引越界），线程展开时闭包末尾
+/// 那行不会执行 —— `ESEARCH_BUSY` 永远是 `true`，此后 `esearch_spawn_query`
+/// 每次都提前 return，**搜索永久失效且无任何报错**。
 /// `Drop` 保证展开时也复位。
 pub(crate) struct BusyGuard;
 
@@ -678,8 +591,8 @@ impl Drop for BusyGuard {
 
 /// 后台查询一次，结果投回 `ESEARCH_RESULT_TX`。
 ///
-/// 同一时刻只允许一个在飞：用户快速打字时不该排一队 `es.exe`。
-pub(crate) fn esearch_spawn_query(box_hwnd: HWND, query: String) {
+/// 同一时刻只允许一个在飞：用户快速打字时不该排一队查询线程。
+pub(crate) fn esearch_spawn_query(query: String) {
     use std::sync::atomic::Ordering;
 
     // 已有查询在飞 → 跳过本次。下一次轮询（5ms 后）会再试，
@@ -688,9 +601,6 @@ pub(crate) fn esearch_spawn_query(box_hwnd: HWND, query: String) {
         return;
     }
     let tx = ESEARCH_RESULT_TX.get().cloned();
-    // HWND 内部是 *mut c_void，不实现 Send —— 转成 isize 传过去，
-    // 线程里再转回来。句柄本身跨线程使用是安全的（窗口句柄是进程级的）。
-    let raw = box_hwnd.0 as isize;
     // 🔴 用 `Builder::spawn`（返回 Result）而不是 `thread::spawn`（失败直接 panic）：
     //   `ESEARCH_BUSY` 在上面已 `swap(true)`，而 `BusyGuard` 在**闭包内部** ——
     //   若 spawn 本身失败（线程数达上限 / 内存不足），守卫永不创建，
@@ -701,10 +611,9 @@ pub(crate) fn esearch_spawn_query(box_hwnd: HWND, query: String) {
     let spawned = std::thread::Builder::new().spawn(move || {
         // RAII：panic 时也复位 BUSY，否则搜索永久失效（见 BusyGuard 的注释）。
         let _guard = BusyGuard;
-        let box_hwnd = HWND(raw as *mut std::ffi::c_void);
-        let hits = esearch_run_query(box_hwnd, &query);
+        let result = esearch_run_query(&query);
         if let Some(tx) = tx {
-            let _ = tx.send(hits);
+            let _ = tx.send(result);
         }
     });
     if let Err(e) = spawned {
@@ -722,12 +631,8 @@ pub(crate) fn esearch_drain_results() {
     let Some(rx) = ESEARCH_RESULT_RX.get() else {
         return;
     };
-    // 🔴 先把所有结果取出来，**释放通道锁**再处理。
-    //
-    //    `esearch_push_results` 内部要拿 SESSION + HITS 两把锁，还会做跨进程
-    //    `post_results`（WM_COPYDATA，同步阻塞到命令框返回）。
-    //    持着通道锁做这些事 = 三把锁嵌套 + 一段跨进程等待，
-    //    与其它路径的锁顺序稍有出入就是死锁。
+    // 先把所有结果取出来，释放通道锁再处理：后续 `esearch_push_results`
+    // 要拿 SESSION + HITS 两把锁并做跨进程 `post_results`。
     let mut batches = Vec::new();
     {
         let Ok(rx) = rx.lock() else {
@@ -738,26 +643,20 @@ pub(crate) fn esearch_drain_results() {
         }
     }
 
-    // 🔴 插件认领期间，**在飞的内置查询结果一律丢弃**（2026-12-05 审查发现）：
-    //   场景是「上一轮查询还在跑（桥 12ms / es.exe 130ms / 超时 3.5s）时
-    //   用户打了前缀触发插件认领」。旧结果晚到后如果照常 set_results + push，
-    //   就会把插件候选整个覆盖掉 —— 用户看到刚打出来的候选凭空消失。
-    //
-    //   认领标志在每轮 esearch_poll 开头由 fire_query_callback 重新判定，
-    //   所以这里读到 true 就说明「当前这一轮归插件所有」。
+    // 插件认领期间，在飞的内置查询结果一律丢弃：旧结果晚到后若照常
+    // set_results + push，会把插件候选整个覆盖掉。
     if SUGGEST_CLAIMED.load(std::sync::atomic::Ordering::Relaxed) {
         return;
     }
 
-    // 🔴 只推**最后一批**（2026-12-05 卡顿）：
-    //   快速打字时通道里可能积压多批（每批都要 clone 全部 hits + 编码 KFR3
-    //   + 跨进程 WM_COPYDATA）。中间态没有意义 —— 检索词早就变了。
-    let Some(hits) = batches.into_iter().next_back() else {
+    // 只推最后一批：快速打字时通道里可能积压多批（每批都要编码 KFR3 +
+    // 跨进程推送）。中间态没有意义 —— 检索词早就变了。
+    let Some(result) = batches.into_iter().next_back() else {
         return;
     };
-    let n = hits.len();
+    let n = result.hits.len();
     if let Ok(mut h) = ESEARCH_HITS.lock() {
-        *h = hits;
+        *h = result.hits;
     }
     if let Ok(mut g) = ESEARCH_SESSION.lock() {
         if let Some(s) = g.as_mut() {
@@ -765,12 +664,17 @@ pub(crate) fn esearch_drain_results() {
         }
     }
 
-    // 🔴 推送退避：命令框忙时（0x40C 桥同步等 Everything）post_results
-    //   会吃满 50ms 超时，而本函数**每轮主循环都调**（不门控）——
-    //   主循环是全机键盘钩子的宿主，连续 50ms 阻塞就是打字卡顿。
-    //   超时后拉长下次推送间隔，成功立刻恢复。
+    // 推送退避：命令框忙时 post_results 会吃满超时，而本函数每轮主循环都调。
     if !push_backoff::allow() {
         return;
+    }
+    // 无命中且索引给出状态提示：推一行提示，而不是空列表（空列表会覆盖掉提示）。
+    if n == 0 {
+        if let Some(hint) = result.hint {
+            esearch_push_hint(&hint);
+            push_backoff::on_success();
+            return;
+        }
     }
     if esearch_push_results() {
         push_backoff::on_success();
@@ -779,201 +683,51 @@ pub(crate) fn esearch_drain_results() {
     }
 }
 
-/// 确保 Everything 在运行（未运行就拉起）。
-///
-/// # 为什么引擎必须自己兜住（2026-12-05 实测定位）
-///
-/// 原本由 `everything_search` 插件的 `on_query` 调 `kf.everything.ensure_running`
-/// 拉起，但那个 `on_query` 在 2026-12-05 被移除（理由：注册它会拖慢每次按键）。
-/// **副作用是搜索模式不再拉起 Everything** —— Everything 一退出就永久空白，
-/// 而且每次查询都要白等 `connect()` 的 5 轮重试（500ms），表现为打字卡顿。
-///
-/// `ChannelInfo::everything_exe` 与 `kf_core::esearch::launch_everything`
-/// 一直都在，只是标着 `#[allow(dead_code)]` 没接线。这里接上。
-///
-/// 冷却 3 秒：Everything 启动需要时间，期间不重复拉。
-fn ensure_everything_running() {
-    static LAST_TRY: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
-
-    // 🔴 不能用 `let Ok(..) else { return }`：本函数跑在**后台线程**
-    //   （EnterSearch 的 spawn + 查询线程），后台线程 panic 不杀进程，
-    //   但会让锁 poison ⇒ 此后每次都 return ⇒ Everything 一退出就永久空白，
-    //   且无任何日志。poison 时拿回内部值继续跑（冷却逻辑本身无副作用）。
-    let mut last = LAST_TRY.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(t) = *last {
-        if t.elapsed() < std::time::Duration::from_secs(3) {
-            return;
-        }
-    }
-    *last = Some(std::time::Instant::now());
-
-    if kf_core::esearch::is_everything_running() {
-        return;
-    }
-    let Some(ch) = crate::pluginhost::esearch_channel() else {
-        return;
-    };
-    let Some(exe) = ch.everything_exe.as_ref() else {
-        return;
-    };
-    let started = kf_core::esearch::launch_everything(&exe.to_string_lossy());
-    kf_log::try_log_owned(
-        kf_log::Level::Info,
-        module_path!(),
-        format!(
-            "  · Everything 未运行，{}（{}）",
-            if started { "已拉起" } else { "拉起失败" },
-            exe.display()
-        ),
-    );
+/// 后台查询结果（命中 + 可选状态提示）。
+pub(crate) struct EsQueryResult {
+    pub hits: Vec<kf_index::Hit>,
+    pub hint: Option<String>,
 }
 
-/// 执行一次查询：先试 0x40C 桥，失败回落 `es.exe`。
-pub(crate) fn esearch_run_query(box_hwnd: HWND, query: &str) -> Vec<crate::searchbridge::Hit> {
-    // 空检索词不查（Everything 会返回全盘，没意义）。
+/// 查询本地文件索引（`kf-index`：名称+路径、忽略标点空白、ranking 打分）。
+pub(crate) fn esearch_run_query(query: &str) -> EsQueryResult {
     if query.trim().is_empty() {
-        return Vec::new();
+        return EsQueryResult {
+            hits: Vec::new(),
+            hint: None,
+        };
     }
-
-    // 🔴 查询前确保 Everything 在跑（后台线程里，不阻塞主循环）。
-    ensure_everything_running();
-
-    // 🔴 ESE-05 / ESE-06（2026-11-29 审计）：两条通道都要带上 GUI 的排序设置。
-    //
-    // 不带时两条通道都按「名称升序」返回，而 Everything GUI 默认
-    // 「最近修改降序」。配合条数截断，两组前 N 条完全不同 ——
-    // 这正是 2026-09-25 的报障：「命令框结果与 Everything GUI 不一致」。
-    //
-    // 排序只在**进程启动时**读一次 ini（108KB，实测 1.44ms/次）。
-    // 用户中途在 GUI 里改排序不会立即生效，重启引擎后生效 ——
-    // 这比「每击键读一次 108KB」划算得多，也与 AHK 的缓存口径一致
-    // （AHK 按 `路径|mtime|size` 失效，等价于「文件变了才重读」）。
-    let sort_cfg = crate::pluginhost::esearch_channel().map(|ch| {
-        // `everything_exe` 是 `Option<PathBuf>`；转成字符串是因为
-        // `find_everything_ini` 要的是「exe 路径」这个语义，而不是 Path。
-        let exe_str = ch
-            .everything_exe
-            .as_ref()
-            .map(|p| p.display().to_string())
-            .unwrap_or_default();
-        let ini = kf_core::essort::find_everything_ini(&exe_str);
-        let text = ini
-            .as_ref()
-            .and_then(|p| std::fs::read_to_string(p).ok())
-            .unwrap_or_default();
-        (
-            kf_core::essort::es_sort_from_ini(&text),
-            kf_core::essort::ipc_sort_from_ini(&text).unwrap_or_default(),
-        )
+    let Some(idx) = crate::fileindex::get() else {
+        return EsQueryResult {
+            hits: Vec::new(),
+            hint: Some("文件索引尚未初始化".to_string()),
+        };
+    };
+    let reply = idx.search(&kf_index::SearchRequest {
+        text: query.to_string(),
+        max_results: kf_core::esession::MAX_RESULTS,
     });
-    let (es_sort, ipc_sort) = sort_cfg.unwrap_or((None, Default::default()));
-
-    // 通道 1：0x40C 桥（~12ms，命令框内嵌 Everything 客户端）
-    let payload = crate::searchbridge::encode_query(
-        query,
-        kf_core::esession::MAX_RESULTS,
-        ipc_sort.property,
-        ipc_sort.descending,
-        // 路径匹配：Everything 的 MATCH_PATH 标志。开启后检索词也命中**目录名**，
-        // 实测 `hexora` 36 → 13853 条（385×）。代价是结果量暴涨，靠 ranking 排序收拢。
-        true,
-    );
-    // 🔴 桥失败要**记下原因**再回落 —— 它是首选通道，静默吞掉会让
-    //    「搜索没结果」完全无从排查（SND_NODEFAULT 那类静默失败我们已经踩过）。
-    let bridge_err = match crate::searchbridge::query(box_hwnd, 0, &payload) {
-        Ok(hits) => {
-            esearch_debug(&format!("桥 {} 条", hits.len()));
-            return hits;
+    esearch_debug(&format!(
+        "本地索引 {} 条（共 {} 条命中）",
+        reply.hits.len(),
+        reply.total_matches
+    ));
+    let hint = if reply.hits.is_empty() {
+        match &reply.status {
+            kf_index::IndexStatus::Starting => Some("正在建立文件索引，请稍候…".to_string()),
+            kf_index::IndexStatus::Degraded { reason } => Some(format!("文件索引降级：{reason}")),
+            kf_index::IndexStatus::Ready { .. } => None,
         }
-        Err(e) => e,
+    } else {
+        None
     };
-    esearch_debug(&format!("桥失败（{bridge_err}），回落 es.exe"));
-
-    // 通道 2：es.exe 子进程（~130ms）
-    let Some(ch) = crate::pluginhost::esearch_channel() else {
-        esearch_debug("通道信息未初始化");
-        return Vec::new();
-    };
-    let Some(es) = ch.es_exe.as_ref() else {
-        esearch_debug(&format!(
-            "Everything 搜索不可用：桥失败（{bridge_err}）且找不到 es.exe"
-        ));
-        return Vec::new();
-    };
-    match kf_core::esearch::query_es_sorted(es, query, kf_core::esession::MAX_RESULTS, es_sort) {
-        Ok(rows) => {
-            esearch_debug(&format!("es.exe {} 条", rows.len()));
-            let mut hits: Vec<crate::searchbridge::Hit> = rows
-                .into_iter()
-                .map(|(name, path, is_folder)| crate::searchbridge::Hit {
-                    name,
-                    path,
-                    is_folder,
-                })
-                .collect();
-            // 🔴 回落通道必须自己沉底噪声（2026-12-05 审查发现）：
-            //   排序是显示层职责，命令框只对 0x40C 桥的结果做完整打分；
-            //   es.exe 的结果由引擎转成 Hit 后直接推给命令框，
-            //   命令框拿到的是**已定序**的 Item，不会再排 ——
-            //   于是这条通道里噪声惩罚完全失效，前排全是构建产物。
-            //
-            //   这里只做「噪声整体沉底」（稳定排序，噪声之间保持 es.exe 的原序），
-            //   不复刻 command-input 的完整打分（exact/prefix/substr/深度）——
-            //   那是显示层的口径，两端各自带测试，改动时同步。
-            hits.sort_by_key(|h| kf_core::noise::is_noise_hit(&h.path, &h.name));
-            hits
-        }
-        // 🔴 ESE-08 + ESE-18（2026-11-29 审计）：失败要**让用户看见**。
-        //
-        // 旧实现只 `esearch_debug`，而那是 `println!` —— 引擎是 GUI 子系统，
-        // 没有控制台，输出不落任何文件。用户看到的是「搜索框里什么都没有」，
-        // 无从判断是没匹配到、还是 Everything 没装、还是根本没跑。
-        //
-        // 现在按 `EsError` 取对应文案，作为一条结果行推给命令框
-        // （AHK `EverythingResults.ahk:70-72` 的 `ShowHint`：单行、副标题空）。
-        Err(e) => {
-            esearch_debug(&format!("es.exe 查询失败: {e:?} (code={})", e.code()));
-            esearch_push_hint(kf_core::esmessages::text(
-                e.message_key(),
-                ui_language_is_chinese(),
-            ));
-
-            /// 界面语言是否为中文（简体/繁体都算）。
-            ///
-            /// # 为什么不用 `kf_core::translation::Translation`
-            ///
-            /// 那个类型需要调用方传入 lang_id 字符串，而**引擎目前没有任何地方
-            /// 取过系统语言**（`grep Translation` 在 `kf-engine/src` 零命中）。
-            /// 为一个提示文案去建整套 Translation 单例不划算。
-            ///
-            /// # 判定规则
-            ///
-            /// 经 `kf_win::api::ui_language_is_chinese`（`sys-locale` 读取用户首选
-            /// UI 语言，BCP 47 主标签为 `zh` 即中文，简繁都算）。
-            ///
-            /// 与 AHK 插件侧的 `EverythingHost.IsChinese()` 语义一致（它最终也走
-            /// 系统 UI 语言），所以两个版本在同一台机器上会选同一种语言。
-            ///
-            /// # 失败时返回 `false`
-            ///
-            /// 取不到语言就按英文处理。AHK `EverythingMessages._Init` 在判定失败时
-            /// 也是 `this.En := false`（回落中文），但那是插件侧的取舍；引擎侧
-            /// 的提示是给开发者看的错误信息，英文更通用。
-            #[cfg(windows)]
-            fn ui_language_is_chinese() -> bool {
-                kf_win::api::ui_language_is_chinese()
-            }
-
-            #[cfg(not(windows))]
-            fn ui_language_is_chinese() -> bool {
-                false
-            }
-            Vec::new()
-        }
+    EsQueryResult {
+        hits: reply.hits,
+        hint,
     }
 }
 
-/// 把当前结果推给命令框（0x004A WM_COPYDATA，KFR3 载荷）。
+/// 把当前结果推给命令框（KFR3 载荷，走控制管道 `OP_RESULTS`）。
 /// 返回 `false` = 推送超时/失败（调用方据此退避）。
 pub(crate) fn esearch_push_results() -> bool {
     // 🔴 锁顺序必须是 SESSION → HITS，全局统一。
@@ -991,7 +745,7 @@ pub(crate) fn esearch_push_results() -> bool {
         .ok()
         .map(|h| h.clone())
         .unwrap_or_default();
-    let payload = crate::searchbridge::hits_to_payload(&hits, sel);
+    let payload = hits_to_kfr3(&hits, sel);
     if let Err(e) = crate::commandbox::post_results(&payload) {
         kf_log::try_log_owned(
             kf_log::Level::Error,
@@ -1003,33 +757,38 @@ pub(crate) fn esearch_push_results() -> bool {
     true
 }
 
+/// 把命中编码为 KFR3（`OP_RESULTS` 载荷）。
+fn hits_to_kfr3(hits: &[kf_index::Hit], selected: usize) -> Vec<u8> {
+    use kf_core::resultpayload::{encode_payload, Item, RowStyle};
+    let items: Vec<Item> = hits
+        .iter()
+        .map(|h| Item {
+            title: h.name.clone(),
+            subtitle: h.path.clone(),
+        })
+        .collect();
+    let sel = if hits.is_empty() {
+        -1
+    } else {
+        selected.min(hits.len() - 1) as i32
+    };
+    encode_payload(&items, sel, RowStyle::Stacked)
+}
+
 /// 把一条提示推给命令框（ESE-18）。
 ///
-/// 对应 AHK `EverythingResults.ahk:70-72` 的 `ShowHint`：
-///
-/// ```ahk
-/// ShowHint(text) {
-///   this.Update([Map("title", text, "subtitle", "")])
-/// }
-/// ```
-///
-/// 也就是**一条普通结果行**，标题是文案、副标题空。不是弹窗、不是状态栏 ——
-/// 用户在结果列表里直接看到「Everything 未运行」这类说明。
-///
-/// # 为什么不复用 `esearch_push_results`
-///
-/// 那个函数从 `ESEARCH_HITS` 读命中列表。提示不是命中，塞进那个全局
-/// 会让后续的「打开选中项」误以为有一条真结果可选。
+/// 一条普通结果行，标题是文案、副标题空。不是弹窗、不是状态栏 ——
+/// 用户在结果列表里直接看到索引状态/出错说明。
 pub(crate) fn esearch_push_hint(text: &str) {
-    let hit = crate::searchbridge::Hit {
+    let hit = kf_index::Hit {
         name: text.to_string(),
         path: String::new(),
-        is_folder: false,
+        is_dir: false,
+        run_count: 0,
     };
-    let payload = crate::searchbridge::hits_to_payload(std::slice::from_ref(&hit), 0);
+    let payload = hits_to_kfr3(std::slice::from_ref(&hit), 0);
     if let Err(e) = crate::commandbox::post_results(&payload) {
-        // 🔴 不能用 println!：引擎是 GUI 子系统，没有控制台，输出不落任何文件。
-        //   Everything 未运行时每次查询都走这条路径 —— 静默等于没日志。
+        // 不能用 println!：引擎是 GUI 子系统，没有控制台，输出不落任何文件。
         kf_log::try_log_owned(
             kf_log::Level::Error,
             module_path!(),
@@ -1074,7 +833,7 @@ pub(crate) fn handle_esearch_key(vk: u16) -> bool {
                 .ok()
                 .and_then(|g| g.as_ref().map(|s| s.selected()))
                 .unwrap_or(0);
-            let _ = crate::commandbox::post(crate::commandbox::APP_RESULTS_SELECT, sel, 0);
+            let _ = crate::commandbox::post(crate::commandbox::OP_SELECT as u32, sel, 0);
             true
         }
         kf_core::esession::Intent::OpenSelected => {
@@ -1110,7 +869,7 @@ pub(crate) fn handle_esearch_key(vk: u16) -> bool {
             // 🔴 必须在这里做，不能「交给引擎」—— 引擎没有 EndKey 机制，
             //    生产配置的 CapsLock 模式也没有 Escape 子热键（实测 31 条里没有），
             //    交出去就是死键。详见 `kf_core::esession::Intent::Cancel`。
-            println!("  · Everything 搜索取消（Esc）");
+            println!("  · 文件搜索取消（Esc）");
             esearch_end();
             let _ = crate::commandbox::cancel();
             crate::abbrbox::ABBR.request_close();
@@ -1237,7 +996,7 @@ pub(crate) fn esearch_open_selected_as(mode: crate::esearchopen::OpenMode) {
         let h = ESEARCH_HITS.lock().ok();
         h.as_ref()
             .and_then(|h| h.get(sel))
-            .map(|x| (x.path.clone(), x.is_folder))
+            .map(|x| (x.path.clone(), x.is_dir))
     };
     let Some((path, is_folder)) = picked else {
         return;
@@ -1257,14 +1016,7 @@ pub(crate) fn esearch_open_selected_as(mode: crate::esearchopen::OpenMode) {
         return;
     }
 
-    // 🔴 ESE-10 第四道闸：路径校验（AHK `EverythingSession.ahk:401-404`）。
-    //
-    // ```ahk
-    // if (path = "" || (!FileExist(path) && !DirExist(path))) {
-    //   EverythingResults.ShowHint(EverythingMessages.T("err_item_missing"))
-    //   return false
-    // }
-    // ```
+    // 🔴 ESE-10 第四道闸：路径校验（空路径或不存在即拒绝）。
     //
     // 这是四道闸里最要紧的一道：**空路径绝不能传给 explorer**。
     // `explorer.exe ""` 会打开默认「文档」目录 —— 那正是「成批弹出同标题窗口」
@@ -1323,17 +1075,16 @@ pub(crate) fn esearch_is_active() -> bool {
 }
 
 /// 后台查询的结果通道。
-pub(crate) static ESEARCH_RESULT_TX: std::sync::OnceLock<
-    std::sync::mpsc::Sender<Vec<crate::searchbridge::Hit>>,
-> = std::sync::OnceLock::new();
+pub(crate) static ESEARCH_RESULT_TX: std::sync::OnceLock<std::sync::mpsc::Sender<EsQueryResult>> =
+    std::sync::OnceLock::new();
 /// `Receiver` 不是 `Sync`，不能直接放 static —— 包一层 `Mutex`。
 ///
 /// 主循环是唯一消费者，锁竞争为零。
 pub(crate) static ESEARCH_RESULT_RX: std::sync::OnceLock<
-    std::sync::Mutex<std::sync::mpsc::Receiver<Vec<crate::searchbridge::Hit>>>,
+    std::sync::Mutex<std::sync::mpsc::Receiver<EsQueryResult>>,
 > = std::sync::OnceLock::new();
 
-/// 是否有查询在飞。防止快速打字时排一队 `es.exe` 子进程。
+/// 是否有查询在飞。防止快速打字时排一队查询线程。
 pub(crate) static ESEARCH_BUSY: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 

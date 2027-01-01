@@ -52,7 +52,7 @@ windows-window = "=0.101.0"
 # 自定义窗口类 + 安全 WindowProc trait（内部 unsafe 隔离在依赖内）。
 win-win = "=0.1.1"
 winapi = { version = "=0.3.9", features = ["windef", "minwindef"] }
-# 命名管道（Everything IPC / 0x40C 查询服务）：tokio 的 Windows named pipe
+# 命名管道（引擎 ↔ 命令框控制/通知管道）：tokio 的 Windows named pipe
 # 安全 API（内部 overlapped IO，对外全安全）。仅需 rt/net/time/io-util。
 tokio = { version = "=1.55.1", features = ["rt", "net", "time", "io-util"] }
 windows = { version = "=0.62.2", features = [

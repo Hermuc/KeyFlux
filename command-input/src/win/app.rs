@@ -77,9 +77,6 @@ pub fn run() -> i32 {
     // ④ R30: 命名互斥体 + 旧实例经控制管道退出 → 照常接管
     single_instance::acquire_and_notify();
 
-    // ④b 0x40C 查询服务：后台线程监听命名管道（`\\.\pipe\KeyFlux-CommandInput-Query-v1`）。
-    crate::search::bridge::spawn_query_server();
-
     // ⑤ R24: 音效后端 (cpal/WASAPI; 文件缺失静默)
     let sound = WinmmSound::new(&exe_dir);
 
@@ -87,7 +84,7 @@ pub fn run() -> i32 {
     let backend = select_backend();
     let ex_style = config::WS_EX_BASE | backend.ex_style_additions();
 
-    // ⑦ 安全控制通道：引擎经命名管道驱动命令框（窗口消息路径仍保留给 AHK）
+    // ⑦ 安全控制通道：引擎经命名管道驱动命令框（唯一协议通道）
     let control = ControlShared::new();
     if let Err(e) = crate::win::control::spawn_server(control.clone()) {
         kf_log::log_error!(target: "command-input/control", "控制管道启动失败: {e}");
@@ -103,11 +100,10 @@ pub fn run() -> i32 {
         sound: Box::new(sound),
         inited: false,
         composing: false,
-        ipc: crate::search::bridge::Bridge::new(),
         control: control.clone(),
     }));
 
-    // ⑧ R3: 注册窗口类（类名 MyKeymap_Command_Input，AHK 兼容；类风格 3）
+    // ⑧ R3: 注册窗口类（类名 MyKeymap_Command_Input；类风格 3）
     if let Err(e) = winhost::register_class(config::CLASS_NAME, CLASS_STYLE) {
         error::fatal(file!(), line!(), &format!("RegisterClass failed: {e}"), 0);
     }

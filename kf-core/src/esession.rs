@@ -1,4 +1,4 @@
-//! Everything 搜索会话的状态机（纯逻辑，不碰 Win32）。
+//! 文件搜索会话的状态机（纯逻辑，不碰 Win32；后端为 kf-index 本地索引）。
 //!
 //! # 对应 AHK
 //!
@@ -22,16 +22,14 @@
 //!   --Esc----> 取消
 //! ```
 //!
-//! # 三条实测硬约束（`EverythingSession.ahk:35-48`）
+//! # 两条实测硬约束（`EverythingSession.ahk:35-48`）
 //!
-//! 1. **活动 InputHook 会看到脚本自身 Send 的按键** —— 取选中文字要发 Ctrl+C，
-//!    必须加捕获锁，否则注入的 `c` 会进命令框污染检索词。
-//! 2. **回车在 OnChar 里以换行字符出现（Ord=10）** —— 必须过滤控制字符，
+//! 1. **回车在 OnChar 里以换行字符出现（Ord=10）** —— 必须过滤控制字符，
 //!    否则检索词被塞进换行。
-//! 3. **方向键用「仅通知不吞键」** —— 长按/连击回车会产生多次 OnKeyDown，
+//! 2. **方向键用「仅通知不吞键」** —— 长按/连击回车会产生多次 OnKeyDown，
 //!    必须靠守卫链（会话状态 + 去抖 + 路径校验）防重复打开。
 //!
-//! 第 3 条的代价是真实事故：用户报障「连点/按住 Enter 后成批弹出『文档 - 文件资源管理器』
+//! 第 2 条的代价是真实事故：用户报障「连点/按住 Enter 后成批弹出『文档 - 文件资源管理器』
 //! 窗口」。`OpenSelected` 的守卫链就是那次修的。
 
 use std::time::{Duration, Instant};
@@ -39,14 +37,10 @@ use std::time::{Duration, Instant};
 /// 触发键默认值（`plugin.json` 的 `triggerKey` 默认 `" "`）。
 pub const DEFAULT_TRIGGER: char = ' ';
 
-/// 检索词同步间隔（AHK `QUERY_SYNC_MS`，轮询命令框 WM_GETTEXT）。
-pub const QUERY_SYNC_MS: u64 = 40;
-
 /// 结果条数上限（AHK `MAX_RESULTS`）。
 ///
-/// 🔴 1000 不是随手定的（`main.ahk:44-47`）：2026-10-04 曾不设上限，
-/// 英文短词会导出数万条（实测 `"ge"` = 72,870 条 / 9.4 MB），
-/// 逐行 FileExist 拖死引擎线程，且 0x406 载荷超 4 MiB 被静默拒绝（不出列表）。
+/// 🔴 1000 不是随手定的：曾不设上限时英文短词会返回数万条，
+/// 逐行处理拖死引擎线程，且结果载荷超 4 MiB 被静默拒绝（不出列表）。
 pub const MAX_RESULTS: u32 = 1000;
 
 /// 「打开选中项」的去抖窗口（毫秒）。
@@ -88,7 +82,7 @@ pub enum Intent {
     Swallow,
     /// 放行，交给引擎原有语义（缩写模糊匹配 / 字符投递）。
     PassThrough,
-    /// 进入搜索模式：激活命令框（0x404）、置前台、显示徽标（0x40A）、清残留列表。
+    /// 进入搜索模式：激活命令框、置前台、显示徽标、清残留列表。
     EnterSearch,
     /// 检索词变了，重查。
     Refresh,
@@ -112,7 +106,7 @@ pub enum Intent {
     Cancel,
 }
 
-/// Everything 搜索会话。
+/// 文件搜索会话。
 #[derive(Debug)]
 pub struct Session {
     state: State,
@@ -125,8 +119,6 @@ pub struct Session {
     /// 结果条数与当前高亮下标。
     result_count: usize,
     selected: usize,
-    /// 捕获锁：取选中文字期间吞掉所有按键。
-    capturing: bool,
     /// 上次打开的时间与路径 —— 防重复打开的守卫。
     last_open: Option<(Instant, String)>,
     /// 搜索模式开始时刻（用于诊断）。
@@ -146,7 +138,6 @@ impl Session {
             query: String::new(),
             result_count: 0,
             selected: 0,
-            capturing: false,
             last_open: None,
             started_at: None,
         }
@@ -179,20 +170,13 @@ impl Session {
         self.query.clear();
         self.result_count = 0;
         self.selected = 0;
-        self.capturing = false;
         self.started_at = None;
     }
 
     /// 会话结束。对应 `OnSessionEnd`（`:95`）。
     pub fn end(&mut self) {
         self.state = State::Closed;
-        self.capturing = false;
         self.started_at = None;
-    }
-
-    /// 置/清捕获锁。取选中文字期间必须为 true。
-    pub fn set_capturing(&mut self, on: bool) {
-        self.capturing = on;
     }
 
     /// 处理一个输入字符。
@@ -202,11 +186,7 @@ impl Session {
         if self.state == State::Closed {
             return (Intent::PassThrough, false);
         }
-        // 捕获锁：取选中文字时的 Ctrl+C 会被钩子看到，一律吞掉。
-        if self.capturing {
-            return (Intent::Swallow, true);
-        }
-        // 🔴 控制字符不是检索词的一部分（硬约束 2：回车在 OnChar 里是换行）。
+        // 🔴 控制字符不是检索词的一部分（硬约束 1：回车在 OnChar 里是换行）。
         if (c as u32) < 32 && c != ' ' {
             return (Intent::PassThrough, false);
         }
@@ -237,9 +217,6 @@ impl Session {
     pub fn on_key(&mut self, vk: u16) -> Option<Intent> {
         if self.state != State::Active {
             return None;
-        }
-        if self.capturing {
-            return Some(Intent::Swallow);
         }
         match vk {
             // Enter：打开选中项
@@ -437,21 +414,11 @@ mod tests {
 
     #[test]
     fn control_chars_are_not_part_of_query() {
-        // 硬约束 2：回车在 OnChar 里以换行出现，不能进检索词。
+        // 硬约束 1：回车在 OnChar 里以换行出现，不能进检索词。
         let mut s = armed();
         let (i, consumed) = s.on_char('\n');
         assert_eq!(i, Intent::PassThrough);
         assert!(!consumed, "控制字符不该被消费");
-    }
-
-    #[test]
-    fn capturing_swallows_everything() {
-        // 硬约束 1：取选中文字期间发 Ctrl+C，注入的 'c' 不能进命令框。
-        let mut s = armed();
-        s.set_capturing(true);
-        let (i, consumed) = s.on_char('c');
-        assert_eq!(i, Intent::Swallow);
-        assert!(consumed);
     }
 
     #[test]

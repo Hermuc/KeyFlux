@@ -36,4 +36,4 @@ $env:PATH    = "$msvc\bin\HostX64\x64;$sdk\bin\$sdkv\x64;$env:CARGO_HOME\bin;$en
 $env:LIB     = "$msvc\lib\x64;$sdk\Lib\$sdkv\ucrt\x64;$sdk\Lib\$sdkv\um\x64"
 $env:INCLUDE = "$msvc\include;$sdk\Include\$sdkv\ucrt;$sdk\Include\$sdkv\shared;$sdk\Include\$sdkv\um;$sdk\Include\$sdkv\winrt"
 
-Write-Host "[env] MSVC + Windows SDK toolchain ready (rustc 1.98.1, MSVC 14.44.35207, SDK $sdkv, Build Tools 2022)"
+Write-Host "[env] MSVC + Windows SDK toolchain ready (root rust-toolchain.toml (1.100.1), MSVC 14.44.35207, SDK $sdkv, Build Tools 2022)"
