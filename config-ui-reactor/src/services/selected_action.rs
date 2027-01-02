@@ -379,23 +379,54 @@ pub fn build_toggles(config: &Config, match_type: &str) -> Vec<TypeToggle> {
     }
 
     // 孤儿：已配置但不被上述规则覆盖的 mapping
-    let mut orphan = 0;
-    for mapping in config
-        .selected_action
-        .mappings
+    for (orphan, &index) in orphan_mapping_indices(config, match_type)
         .iter()
-        .filter(|mapping| mapping.match_type == match_type)
+        .enumerate()
     {
-        if is_covered(config, match_type, mapping) {
-            continue;
-        }
+        let mapping = &config.selected_action.mappings[index];
         toggles.push(TypeToggle {
             id: format!("orphan:{orphan}"),
             label: mapping.match_value.clone(),
         });
-        orphan += 1;
     }
     toggles
+}
+
+/// 按 `build_toggles` 的顺序返回孤儿 mapping 在 `selected_action.mappings` 中的下标。
+fn orphan_mapping_indices(config: &Config, match_type: &str) -> Vec<usize> {
+    config
+        .selected_action
+        .mappings
+        .iter()
+        .enumerate()
+        .filter(|(_, mapping)| {
+            mapping.match_type == match_type && !is_covered(config, match_type, mapping)
+        })
+        .map(|(index, _)| index)
+        .collect()
+}
+
+/// 卡内当前有效选中的类型 id：显式选中仍在 toggle 列表中优先，否则按视图回退规则
+/// （第一个已配置 mapping 的 toggle，再退到第一个 toggle）。
+///
+/// 视图 `sa_card` 与条目编辑/增删 handler 共用此函数，保证「界面点亮的类型」
+/// 就是 handler 实际修改的类型。
+pub fn effective_selected_id(
+    config: &Config,
+    match_type: &str,
+    stored: Option<&str>,
+) -> Option<String> {
+    let toggles = build_toggles(config, match_type);
+    if let Some(stored) = stored
+        && toggles.iter().any(|toggle| toggle.id == stored)
+    {
+        return Some(stored.to_string());
+    }
+    toggles
+        .iter()
+        .find(|toggle| find_mapping_for_type(config, match_type, &toggle.id).is_some())
+        .or_else(|| toggles.first())
+        .map(|toggle| toggle.id.clone())
 }
 
 /// mapping 是否被 toggle 规则覆盖（文本卡：内置特征或自定义引用；文件卡：自定义引用或分组等价后缀）。
@@ -439,6 +470,14 @@ pub fn find_mapping_for_type<'a>(
 /// `find_mapping_for_type` 的索引版（调用方随后要 `remove` 时避免借用纠缠）。
 pub fn find_mapping_index_for_type(config: &Config, match_type: &str, id: &str) -> Option<usize> {
     let mappings = &config.selected_action.mappings;
+    if let Some(orphan) = id
+        .strip_prefix("orphan:")
+        .and_then(|n| n.parse::<usize>().ok())
+    {
+        return orphan_mapping_indices(config, match_type)
+            .get(orphan)
+            .copied();
+    }
     if match_type == MATCH_TEXT_TYPE {
         return mappings.iter().position(|mapping| {
             mapping.match_type == MATCH_TEXT_TYPE && mapping.match_value == id
@@ -469,6 +508,11 @@ pub fn find_mapping_for_type_mut<'a>(
 
 /// 未配置类型的 transient matchValue：文本特征 = 特征值本身；group = 分组后缀逗号串；其余原样。
 pub fn transient_match_value(config: &Config, match_type: &str, id: &str) -> String {
+    if id.starts_with("orphan:") {
+        return find_mapping_for_type(config, match_type, id)
+            .map(|mapping| mapping.match_value.clone())
+            .unwrap_or_default();
+    }
     if match_type == MATCH_TEXT_TYPE {
         return id.to_string();
     }
@@ -1028,7 +1072,58 @@ mod tests {
         );
         assert_eq!(
             transient_match_value(&config2, MATCH_FILE_EXT, "orphan:0"),
-            "orphan:0"
+            "",
+            "不存在孤儿 mapping 时不得把 orphan:N 当条件值"
+        );
+    }
+
+    #[test]
+    fn orphan_ids_and_effective_selected_id_resolve_real_mappings() {
+        let config = Config {
+            selected_action: SelectedAction {
+                mappings: vec![
+                    SelectedMapping {
+                        match_type: MATCH_TEXT_TYPE.to_string(),
+                        match_value: "path".to_string(),
+                        entries: vec![SelectedEntry::default()],
+                    },
+                    SelectedMapping {
+                        match_type: MATCH_FILE_EXT.to_string(),
+                        match_value: "zip".to_string(),
+                        entries: vec![SelectedEntry::default()],
+                    },
+                ],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+
+        let orphan = find_mapping_for_type(&config, MATCH_FILE_EXT, "orphan:0");
+        assert_eq!(
+            orphan.map(|m| m.match_value.as_str()),
+            Some("zip"),
+            "orphan:0 应定位第 0 个孤儿 mapping"
+        );
+        assert_eq!(
+            transient_match_value(&config, MATCH_FILE_EXT, "orphan:0"),
+            "zip"
+        );
+        assert!(find_mapping_for_type(&config, MATCH_FILE_EXT, "orphan:1").is_none());
+
+        // 未显式点选（None）→ 第一个已配置 mapping 的 toggle（path）
+        assert_eq!(
+            effective_selected_id(&config, MATCH_TEXT_TYPE, None).as_deref(),
+            Some("path")
+        );
+        // 显式选中的 toggle 存在但尚未配置 mapping → 尊重显式选中（未配置界面仍可新建）
+        assert_eq!(
+            effective_selected_id(&config, MATCH_TEXT_TYPE, Some("url")).as_deref(),
+            Some("url")
+        );
+        // 显式选中已不在 toggle 列表中 → 回退到 path
+        assert_eq!(
+            effective_selected_id(&config, MATCH_TEXT_TYPE, Some("gone")).as_deref(),
+            Some("path")
         );
     }
 

@@ -434,6 +434,5 @@ mod tests {
         assert_eq!(options.mouse.fast_single, "");
         assert_eq!(options.scroll.once_line_count, "");
         assert_eq!(options.language, "");
-        assert!(!options.hide_matrix);
     }
 }

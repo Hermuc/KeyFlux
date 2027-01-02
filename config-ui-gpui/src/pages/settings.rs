@@ -168,15 +168,15 @@ impl SettingsWindow {
         Input::new(&state).large().w(px(width)).into_any_element()
     }
 
-    /// 505 其他设置：开机自启 / 隐藏矩阵 / 界面主题 / B 站链接关联 / 引擎日志。
+    /// 505 其他设置：开机自启 / 界面主题 / 引擎日志。
     fn settings_section_other(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (startup, hide_matrix) = match self.shell.config.as_ref() {
-            Some(config) => (config.options.startup, config.options.hide_matrix),
-            None => (false, false),
+        let startup = match self.shell.config.as_ref() {
+            Some(config) => config.options.startup,
+            None => false,
         };
 
         let startup_control = widgets::toggle("settings-startup", startup).on_change(cx.listener(
@@ -185,12 +185,6 @@ impl SettingsWindow {
             },
         ));
         let startup_row = widgets::setting_row(i18n::t("506"), None, startup_control);
-
-        let hide_matrix_control = widgets::checkbox("settings-hide-matrix", hide_matrix, "")
-            .on_change(cx.listener(|this, checked: &bool, _, cx| {
-                this.dispatch(Message::Opt(OptEdit::HideMatrix(*checked)), cx);
-            }));
-        let hide_matrix_row = widgets::setting_row(i18n::t("902"), None, hide_matrix_control);
 
         let theme_row = self.theme_preference_row(window, cx);
 
@@ -205,7 +199,7 @@ impl SettingsWindow {
                 })),
         );
 
-        settings_rows(vec![startup_row, hide_matrix_row, theme_row, log_row])
+        settings_rows(vec![startup_row, theme_row, log_row])
     }
 
     /// 选项页「界面主题」行：浅色 / 深色 / 跟随系统（选中即预览，保存配置后落盘）。
@@ -478,7 +472,7 @@ impl SettingsWindow {
             .into_any_element()
     }
 
-    /// 701 修改鼠标参数（9 字段：7 个字符串型数值 + 2 个勾选）。
+    /// 701 修改鼠标参数（8 项：6 个字符串型数值 + 提示符与提示开关）。
     #[allow(clippy::too_many_lines)]
     fn settings_section_mouse(
         &mut self,
@@ -590,15 +584,6 @@ impl SettingsWindow {
             widgets::checkbox("settings-mouse-show-tip", mouse.show_tip, "").on_change(
                 cx.listener(|this, checked: &bool, _, cx| {
                     this.dispatch(Message::Opt(OptEdit::MouseShowTip(*checked)), cx);
-                }),
-            ),
-        ));
-        rows.push(widgets::setting_row(
-            i18n::t("711"),
-            None,
-            widgets::checkbox("settings-mouse-keep-mode", mouse.keep_mouse_mode, "").on_change(
-                cx.listener(|this, checked: &bool, _, cx| {
-                    this.dispatch(Message::Opt(OptEdit::MouseKeepMode(*checked)), cx);
                 }),
             ),
         ));

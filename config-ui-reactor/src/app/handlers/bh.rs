@@ -23,7 +23,6 @@ impl Shell {
             Message::BhDescription(value) => self.bh_edit_draft(|draft| draft.description = value),
             Message::BhAppliesKind(row, index) => self.bh_applies_set_kind(row, index),
             Message::BhAppliesValue(row, value) => self.bh_applies_set_value(row, value),
-            Message::BhAppliesDefault(row, value) => self.bh_applies_set_default(row, value),
             Message::BhAppliesAdd => self.bh_applies_add(),
             Message::BhAppliesRemove(row) => self.bh_applies_remove(row),
             Message::BhBaseAction(index) => self.bh_set_base_action(index),
@@ -84,14 +83,6 @@ impl Shell {
         self.bh_edit_draft(|draft| {
             if let Some(slot) = draft.applies.get_mut(row) {
                 slot.value = value;
-            }
-        });
-    }
-
-    fn bh_applies_set_default(&mut self, row: usize, value: bool) {
-        self.bh_edit_draft(|draft| {
-            if let Some(slot) = draft.applies.get_mut(row) {
-                slot.is_default = value;
             }
         });
     }
@@ -162,6 +153,13 @@ impl Shell {
         let Some(draft) = self.bh_draft.clone() else {
             return;
         };
+        if draft.index != behaviors_edit::NEW_INDEX
+            && self.catalog.builtin.iter().any(|pack| pack.id == draft.id)
+        {
+            // 内置包不可删：不写 pending，避免保存阶段被后端拒绝并卡住后续保存。
+            self.bh_status = Some((i18n::t("1103_only"), true));
+            return;
+        }
         let id = draft.id.clone();
         self.catalog.user.retain(|pack| pack.id != id);
         self.pending
@@ -374,5 +372,57 @@ mod tests {
 
         shell.bh_catalog_loaded(Err("网络失败".to_string()));
         assert_eq!(shell.catalog.user.len(), 1, "Err 分支不得清空现有目录");
+    }
+
+    #[test]
+    fn bh_delete_rejects_builtin_without_pending_side_effects() {
+        let builtin = crate::models::BehaviorPack {
+            id: "open_url".to_string(),
+            ..Default::default()
+        };
+        let mut shell = Shell {
+            catalog: sa::SaCatalog {
+                builtin: vec![builtin],
+                user: Vec::new(),
+            },
+            bh_draft: Some(behaviors_edit::BehaviorDraft {
+                index: 0,
+                id: "open_url".to_string(),
+                ..Default::default()
+            }),
+            ..Shell::default()
+        };
+
+        shell.bh_delete();
+
+        assert!(shell.pending.is_empty(), "内置包删除不得写入 pending 队列");
+        assert!(shell.bh_status.as_ref().is_some_and(|(_, is_err)| *is_err));
+    }
+
+    #[test]
+    fn bh_save_preserves_bound_type_id_on_existing_user_pack() {
+        let mut pack = fresh_draft("bound_pack").to_pack();
+        pack.bound_type_id = Some("type:netdisk".to_string());
+        let draft = {
+            let mut d = behaviors_edit::BehaviorDraft::from_pack(&pack);
+            d.index = 0;
+            d
+        };
+        let mut shell = Shell {
+            catalog: sa::SaCatalog {
+                builtin: Vec::new(),
+                user: vec![pack],
+            },
+            bh_draft: Some(draft),
+            ..Shell::default()
+        };
+
+        shell.bh_save();
+
+        assert_eq!(
+            shell.catalog.user[0].bound_type_id.as_deref(),
+            Some("type:netdisk"),
+            "编辑专属行为包不得丢失 boundTypeId"
+        );
     }
 }

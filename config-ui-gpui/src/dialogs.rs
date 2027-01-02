@@ -392,31 +392,14 @@ impl SettingsWindow {
             cx,
             Message::MtLabel,
         );
-        let label_en_state = self.ui.input(
-            "mt.label_en",
-            draft.label_en.clone(),
-            i18n::t("2567").as_str(),
-            window,
-            cx,
-            Message::MtLabelEn,
+        body = body.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .child(widgets::caption(i18n::t("2523")))
+                .child(Input::new(&label_state).w_full()),
         );
-        body = body
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(widgets::caption(i18n::t("2523")))
-                    .child(Input::new(&label_state).w_full()),
-            )
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.0))
-                    .child(widgets::caption(i18n::t("2567")))
-                    .child(Input::new(&label_en_state).w_full()),
-            );
 
         if draft.index == match_types_edit::NEW_INDEX {
             let kind_labels = vec![i18n::t("2556"), i18n::t("2551")];
@@ -676,7 +659,7 @@ impl SettingsWindow {
                 Message::BhDescription,
             );
             body = body
-                .child(Input::new(&id_state).w_full())
+                .child(Input::new(&id_state).w_full().disabled(!is_new))
                 .child(Input::new(&name_state).w_full())
                 .child(Input::new(&desc_state).w_full());
 
@@ -715,18 +698,6 @@ impl SettingsWindow {
                                 .child(Select::new(&kind_state).w_full().placeholder("前提类型")),
                         )
                         .child(div().flex_1().child(Input::new(&value_state).w_full()))
-                        .child(
-                            widgets::checkbox(
-                                ("bh-applies-default", row),
-                                applies.is_default,
-                                "默认",
-                            )
-                            .on_change(cx.listener(
-                                move |this, value: &bool, _, cx| {
-                                    this.dispatch(Message::BhAppliesDefault(row, *value), cx);
-                                },
-                            )),
-                        )
                         .child(
                             widgets::icon_button(("bh-applies-del", row), IconName::X, "删除前提")
                                 .disabled(draft.applies.len() <= 1)
@@ -804,9 +775,11 @@ impl SettingsWindow {
                 );
             if !is_new {
                 body = body.child(
-                    widgets::danger_button(cx, "bh-delete", i18n::t("967")).on_click(
-                        cx.listener(|this, _, _, cx| this.dispatch(Message::BhDelete, cx)),
-                    ),
+                    widgets::danger_button(cx, "bh-delete", i18n::t("967"))
+                        .disabled(is_builtin)
+                        .on_click(
+                            cx.listener(|this, _, _, cx| this.dispatch(Message::BhDelete, cx)),
+                        ),
                 );
             }
         }

@@ -79,10 +79,6 @@
     "zh": "重启",
     "en": "Reboot"
   },
-  "21": {
-    "zh": "音量调节",
-    "en": "Volume control"
-  },
   "22": {
     "zh": "显示器亮度调节",
     "en": "Monitor brightness control"
@@ -95,10 +91,6 @@
     "zh": "复制文件路径或纯文本",
     "en": "Copy full path of a file"
   },
-  "2401": {
-    "zh": "静音当前应用",
-    "en": "Mute active app"
-  },
   "2402": {
     "zh": "打开当前程序所在目录",
     "en": "Show active process in folder"
@@ -108,16 +100,16 @@
     "en": "Restore Default"
   },
   "2405": {
-    "zh": "支持 Markdown 语法: # 标题、- 列表、[文字](链接)、![图片](地址)、`代码`; 保存后立即生效, 清空内容并保存可恢复默认文档",
-    "en": "Markdown supported: # heading, - list, [text](link), ![image](url), `code`; takes effect after save; clear and save to restore the default document"
+    "zh": "支持 Markdown 语法: # 标题、- 列表、[文字](链接)、![图片](地址)、`代码`; 点「保存」应用到当前配置，落盘需再点底部「保存配置」；清空并保存可恢复默认文档",
+    "en": "Markdown supported: # heading, - list, [text](link), ![image](url), `code`; \"Save\" applies to the current session, and \"Save Config\" at the bottom writes to disk; clear and save to restore the default document"
   },
   "2406": {
     "zh": "编辑使用指南",
     "en": "Edit Guide"
   },
   "2407": {
-    "zh": "点击此区域编辑使用指南",
-    "en": "Click here to edit the guide"
+    "zh": "编辑后需点底部「保存配置」落盘",
+    "en": "Click \"Save Config\" at the bottom to persist edits"
   },
   "25": {
     "zh": "鼠标上移",
@@ -535,10 +527,6 @@
     "zh": "提示进入了鼠标模式",
     "en": "Show prompt"
   },
-  "711": {
-    "zh": "点击鼠标后不退出鼠标模式",
-    "en": "Use only the space key to exit"
-  },
   "712": {
     "zh": "滚轮相关参数",
     "en": "Scroll Wheel Options"
@@ -647,10 +635,6 @@
     "zh": "一般推荐设为 0，让模式立刻生效。",
     "en": "If delay > 0, you need long press to use the keymap."
   },
-  "902": {
-    "zh": "隐藏悬浮按键矩阵窗口 (headless 场景/低打扰需求)",
-    "en": "Hide the floating key-matrix window"
-  },
   "913": {
     "zh": "使用指南",
     "en": "Guide"
@@ -692,8 +676,8 @@
     "en": "Save"
   },
   "931": {
-    "zh": "使用指南内容来自 config_doc.md (后端静态站点); 点击下方编辑区可自定义",
-    "en": "Guide content comes from config_doc.md (backend static site); click the edit zone below to customize"
+    "zh": "指南默认来自 config_doc.md，自定义文档优先显示；点击「编辑使用指南」按钮可修改",
+    "en": "The guide defaults to config_doc.md; custom content takes precedence. Click the \"Edit Guide\" button below to customize."
   },
   "932": {
     "zh": "帮助文档暂不可用 (后端未提供 config_doc.md)",
@@ -708,8 +692,8 @@
     "en": "Quick start"
   },
   "936": {
-    "zh": "左侧导航列出已启用的快捷键方案, 点击进入对应方案; 使用指南内容可在页面底部编辑区自定义。",
-    "en": "The left navigation lists enabled keymaps. Click one to open it; the guide can be customized via the edit zone at the bottom of the page."
+    "zh": "左侧导航列出快捷键方案，点击进入对应方案；使用指南可通过下方「编辑使用指南」按钮自定义。",
+    "en": "The left navigation lists keymaps. Click one to open it; the guide can be customized via the \"Edit Guide\" button below."
   },
   "937": {
     "zh": "在「选项」页可调整鼠标参数、命令框皮肤、触发延时、键盘布局、开机自启等。",
@@ -746,10 +730,6 @@
   "957": {
     "zh": "此处修改",
     "en": "Edit here"
-  },
-  "960": {
-    "zh": "在任意窗口选中文本或文件后按下方案的快捷键, 即可触发预设行为。变量 %selected% 表示当前选中的内容。",
-    "en": "Select text or files in any window, then press the scheme's hotkey to trigger its action. %selected% stands for the selection."
   },
   "964": {
     "zh": "启用",
@@ -1076,12 +1056,12 @@
     "en": "OFF"
   },
   "2425": {
-    "zh": "第三方插件由插件作者提供：导入后在引擎启动时加载，可随时停用或删除。有配置项的插件，点击卡片即可调整。",
-    "en": "Third-party plugins come from their authors: imported plugins load when the engine starts, and can be disabled or removed at any time. Plugins with settings can be configured by clicking the card."
+    "zh": "第三方插件由插件作者提供：导入后在引擎启动时加载，可随时停用或删除。有配置项的插件，点卡片底部「展开配置」调整。",
+    "en": "Third-party plugins come from their authors: imported plugins load when the engine starts and can be disabled or removed at any time. Plugins with settings can be adjusted via \"Expand Settings\" at the bottom of the card."
   },
   "2426": {
-    "zh": "点击卡片即可调整该插件的配置。",
-    "en": "Click the card to adjust this plugin's settings."
+    "zh": "点卡片底部「展开配置」即可调整该插件的配置。",
+    "en": "Use \"Expand Settings\" at the bottom of the card to adjust this plugin's settings."
   },
   "2427": {
     "zh": "导入插件",
@@ -1334,10 +1314,6 @@
   "2566": {
     "zh": "高级设置",
     "en": "Advanced"
-  },
-  "2567": {
-    "zh": "英文名称（可选）",
-    "en": "English name (optional)"
   },
   "2568": {
     "zh": "行为名称",

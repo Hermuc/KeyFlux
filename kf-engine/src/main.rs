@@ -79,6 +79,7 @@ mod quickswitchui;
 mod quickswitchwinevent;
 mod resultrow;
 mod sampleplay;
+mod selected_packs;
 mod selftest;
 mod subcommands;
 mod theme;
@@ -1843,6 +1844,8 @@ fn main() {
 
     // 1. 加载配置（读盘与解析的错误分开报，否则用户分不清是路径错还是语法错）
     let cfg = load_config_or_exit(&config_path);
+    // 选中动作规则展开依赖的行为包默认表（内置/用户/插件目录），启动时缓存一次。
+    selected_packs::init(std::path::Path::new(&config_path));
 
     // 2. 建热键表（走 BindingPlan：会检查 enable、区分伪热键/鼠标键、注册子热键）
     hosts::register_suspend_immune(&cfg);
@@ -2194,9 +2197,7 @@ fn main() {
     //
     // 与 `run_selected_action_with` 里的展开是**同一份配置**、同一套函数，
     // 结果必然一致。这里多展开一次是为了让轮询不必每次重新解析配置。
-    let rules_for_sample = kf_core::selectedaction::expand_rules(
-        &kf_core::selectedaction::parse_mappings(&cfg.selected_action),
-    );
+    let rules_for_sample = selected_packs::rules_from_config(&cfg.selected_action);
     // 选中动作 `openBilibili` 策略：示例播放宿主与运行期宿主共用同一份配置解析。
     let bilibili_policy = kf_core::selectedaction::parse_open_bilibili_policy(&cfg.selected_action);
     // 🔴 HK-07：窗口信息走 `hosts::CURRENT_WINDOW` 静态量，不用局部变量 ——
@@ -3954,8 +3955,7 @@ fn run_selected_action(cfg: &LegacyConfig) -> Result<(), String> {
 /// 拆开后：无总线路径用临时总线（发布即丢弃，等价于零订阅者），
 /// 主循环路径用真实总线。
 fn run_selected_action_with(cfg: &LegacyConfig, events: &mut EventBus) -> Result<(), String> {
-    let mappings = kf_core::selectedaction::parse_mappings(&cfg.selected_action);
-    let rules = kf_core::selectedaction::expand_rules(&mappings);
+    let rules = selected_packs::rules_from_config(&cfg.selected_action);
     if rules.is_empty() {
         return Err("选中动作未配置".to_string());
     }

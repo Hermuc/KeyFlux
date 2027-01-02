@@ -33,7 +33,20 @@ const SIDEBAR_WIDTH: f32 = 208.0;
 /// 侧栏菜单项行高；重命名输入框复用同一数值，保证编辑态与普通项同高。
 const SIDEBAR_NAV_ROW_HEIGHT: f32 = 32.0;
 
-/// 模式重命名输入框宽度：按草稿实测文本宽度 + 8px 余量，钳在 `[min_width, max_width]`。
+/// 重命名输入框空草稿时的占位文案（页头与侧栏共用同一 `rename` 实体）。
+pub(crate) const RENAME_PLACEHOLDER: &str = "请输入";
+
+/// 重命名输入框宽度的测量文案：草稿为空时改测占位文案，
+/// 保证占位字完整显示，不被按空草稿算出的最小宽度裁切。
+fn rename_width_text(text: &str) -> &str {
+    if text.is_empty() {
+        RENAME_PLACEHOLDER
+    } else {
+        text
+    }
+}
+
+/// 模式重命名输入框宽度：按测量文案实测宽度 + 8px 余量，钳在 `[min_width, max_width]`。
 ///
 /// 页头（20px SEMIBOLD）与侧栏（13px）共用；输入框紧贴固定后缀「 模式」，不留大段空隙。
 pub(crate) fn rename_input_width(
@@ -43,23 +56,20 @@ pub(crate) fn rename_input_width(
     min_width: f32,
     max_width: f32,
 ) -> f32 {
-    let measured = if text.is_empty() {
-        0.0
-    } else {
-        let runs = [TextRun {
-            len: text.len(),
-            font: Font {
-                weight: FontWeight::SEMIBOLD,
-                ..font("MiSans")
-            },
-            ..Default::default()
-        }];
-        window
-            .text_system()
-            .layout_line(text, px(font_size), &runs, None)
-            .width
-            .as_f32()
-    };
+    let text = rename_width_text(text);
+    let runs = [TextRun {
+        len: text.len(),
+        font: Font {
+            weight: FontWeight::SEMIBOLD,
+            ..font("MiSans")
+        },
+        ..Default::default()
+    }];
+    let measured = window
+        .text_system()
+        .layout_line(text, px(font_size), &runs, None)
+        .width
+        .as_f32();
     (measured + 8.0).clamp(min_width, max_width)
 }
 
@@ -397,7 +407,7 @@ impl SettingsWindow {
         self.ui.input_ex(
             "rename",
             value,
-            "模式名称",
+            RENAME_PLACEHOLDER,
             window,
             cx,
             Message::RenameText,
@@ -983,4 +993,15 @@ fn title_bar_button(
         .active(move |style| style.bg(active_bg).text_color(hover_fg))
         .window_control_area(area)
         .child(Icon::new(icon).small())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{RENAME_PLACEHOLDER, rename_width_text};
+
+    #[test]
+    fn rename_width_measures_placeholder_when_draft_is_empty() {
+        assert_eq!(rename_width_text(""), RENAME_PLACEHOLDER);
+        assert_eq!(rename_width_text("分号"), "分号");
+    }
 }

@@ -263,8 +263,6 @@ pub struct ActionDto {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OptionsDto {
-    #[serde(rename = "hideMatrix")]
-    pub hide_matrix: bool,
     #[serde(rename = "keyfluxVersion")]
     pub keyflux_version: String,
     #[serde(rename = "windowGroups")]
@@ -666,7 +664,6 @@ fn match_type_to_dto(mt: &m::MatchType) -> MatchTypeDto {
 /// Go `optionsToDTO`（dto.go:342-429）。
 fn options_to_dto(o: &m::Options) -> OptionsDto {
     OptionsDto {
-        hide_matrix: o.hide_matrix,
         keyflux_version: o.keyflux_version.clone(),
         window_groups: o
             .window_groups
@@ -850,7 +847,6 @@ fn dto_to_selected_entry(e: &SelectedEntryDto) -> m::SelectedEntry {
 /// Go `dtoToOptions`（dto.go:567-652）。
 fn dto_to_options(o: &OptionsDto) -> m::Options {
     m::Options {
-        hide_matrix: o.hide_matrix,
         keyflux_version: o.keyflux_version.clone(),
         window_groups: o
             .window_groups
@@ -944,7 +940,7 @@ mod tests {
         let json = marshal_go_json(&config_to_dto(&Config::default()));
         assert_eq!(
             json,
-            "{\"keymaps\":[],\"options\":{\"hideMatrix\":false,\"keyfluxVersion\":\"\",\
+            "{\"keymaps\":[],\"options\":{\"keyfluxVersion\":\"\",\
              \"windowGroups\":[],\"mouse\":{\"keepMouseMode\":false,\"showTip\":false,\
              \"tipSymbol\":\"\",\"delay1\":\"\",\"delay2\":\"\",\"fastSingle\":\"\",\
              \"fastRepeat\":\"\",\"slowSingle\":\"\",\"slowRepeat\":\"\"},\
@@ -1161,7 +1157,7 @@ mod tests {
                 "delay":5,"disableAt":"x.exe","hotkeys":{"b":[{"windowGroupID":2,
                 "actionTypeID":6,"remapToKey":"c","actionValueID":9}]}},
                 {"id":2,"name":"空热键表","hotkeys":{}}],
-            "options":{"hideMatrix":true,"keyfluxVersion":"9.9","windowGroups":[
+            "options":{"keyfluxVersion":"9.9","windowGroups":[
                 {"id":1,"name":"g","value":"a.exe","conditionType":1}],
                 "plugins":{"disabled":["p1"]},
                 "commandFont":{"sourcePath":"C:/f.ttf","weight":"bold"}},

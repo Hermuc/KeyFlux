@@ -113,8 +113,6 @@ pub struct Action {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Options {
-    #[serde(rename = "hideMatrix")]
-    pub hide_matrix: bool,
     #[serde(rename = "keyfluxVersion")]
     pub keyflux_version: String,
     #[serde(rename = "windowGroups")]

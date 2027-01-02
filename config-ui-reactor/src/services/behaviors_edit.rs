@@ -39,6 +39,8 @@ pub struct BehaviorDraft {
     pub template: String,
     /// 默认工作目录。
     pub working_dir: String,
+    /// 专属行为绑定的自定义类型（编辑保存时透传，供删除类型时级联清理）。
+    pub bound_type_id: Option<String>,
 }
 
 impl BehaviorDraft {
@@ -81,6 +83,7 @@ impl BehaviorDraft {
                 .as_ref()
                 .and_then(|params| params.working_dir.clone())
                 .unwrap_or_default(),
+            bound_type_id: pack.bound_type_id.clone(),
         }
         .with_index(NEW_INDEX)
     }
@@ -146,7 +149,7 @@ impl BehaviorDraft {
                 ..Default::default()
             },
             permissions: None,
-            bound_type_id: None,
+            bound_type_id: self.bound_type_id.clone(),
             source: None,
             ..Default::default()
         }

@@ -297,7 +297,9 @@ impl Shell {
     }
 
     fn sa_remove_entry(&mut self, match_type: &'static str, index: usize) {
-        let id = self.sa_selected_id(match_type).unwrap_or_default();
+        let id = self
+            .sa_effective_selected_id(match_type)
+            .unwrap_or_default();
         if let Some(config) = self.config.as_mut()
             && let Some(mapping) = sa::find_mapping_for_type_mut(config, match_type, &id)
             && mapping.entries.len() > 1
@@ -308,7 +310,9 @@ impl Shell {
     }
 
     fn sa_entry_switch(&mut self, match_type: &'static str, index: usize, selected: usize) {
-        let id = self.sa_selected_id(match_type).unwrap_or_default();
+        let id = self
+            .sa_effective_selected_id(match_type)
+            .unwrap_or_default();
         // 覆盖推导（catalog 不可变借用）→ 写回（可变借用）
         let replacement = {
             let match_value = self.config.as_ref().and_then(|config| {
@@ -324,13 +328,15 @@ impl Shell {
                     let covering = sa::covering(&self.catalog, match_type, &match_value);
                     covering.get(selected).map(|pack| {
                         let behavior = pack.id.clone();
+                        let action_value = if self.catalog.is_no_value(&behavior) {
+                            String::new()
+                        } else {
+                            // 切换行为 ⇒ 重置为该行为默认模板（复刻 OnBehaviorChanged）
+                            self.catalog.default_template_for(&behavior)
+                        };
                         SelectedEntry {
-                            action_value: if self.catalog.is_no_value(&behavior) {
-                                String::new()
-                            } else {
-                                // 切换行为 ⇒ 重置为该行为默认模板（复刻 OnBehaviorChanged）
-                                self.catalog.default_template_for(&behavior)
-                            },
+                            behavior,
+                            action_value,
                             ..current
                         }
                     })
@@ -347,7 +353,9 @@ impl Shell {
     }
 
     fn sa_entry_move(&mut self, match_type: &'static str, index: usize, delta: i32) {
-        let id = self.sa_selected_id(match_type).unwrap_or_default();
+        let id = self
+            .sa_effective_selected_id(match_type)
+            .unwrap_or_default();
         if let Some(config) = self.config.as_mut()
             && let Some(mapping) = sa::find_mapping_for_type_mut(config, match_type, &id)
         {
@@ -359,7 +367,9 @@ impl Shell {
     }
 
     fn sa_entry_value(&mut self, match_type: &'static str, index: usize, value: String) {
-        let id = self.sa_selected_id(match_type).unwrap_or_default();
+        let id = self
+            .sa_effective_selected_id(match_type)
+            .unwrap_or_default();
         if let Some(config) = self.config.as_mut()
             && let Some(mapping) = sa::find_mapping_for_type_mut(config, match_type, &id)
             && let Some(entry) = mapping.entries.get_mut(index)
@@ -369,7 +379,9 @@ impl Shell {
     }
 
     fn sa_entry_working_dir(&mut self, match_type: &'static str, index: usize, value: String) {
-        let id = self.sa_selected_id(match_type).unwrap_or_default();
+        let id = self
+            .sa_effective_selected_id(match_type)
+            .unwrap_or_default();
         if let Some(config) = self.config.as_mut()
             && let Some(mapping) = sa::find_mapping_for_type_mut(config, match_type, &id)
             && let Some(entry) = mapping.entries.get_mut(index)
@@ -687,5 +699,89 @@ mod tests {
         let policy = policy_of(&shell);
         assert_eq!(policy.prefer_app, "piliplus", "空串补默认");
         assert_eq!(policy.applies_to, "all");
+    }
+
+    fn text_pack(id: &str, value: &str, template: &str) -> crate::models::BehaviorPack {
+        crate::models::BehaviorPack {
+            id: id.to_string(),
+            name: id.to_string(),
+            spec_version: 1,
+            applies_to: vec![crate::models::BehaviorAppliesTo {
+                kind: "textType".to_string(),
+                value: Some(value.to_string()),
+                ..Default::default()
+            }],
+            entry: crate::models::BehaviorEntry {
+                kind: "builtin".to_string(),
+                action: Some(id.to_string()),
+                params: Some(crate::models::BehaviorEntryParams {
+                    action_value: Some(template.to_string()),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn entry_handlers_use_effective_selection_and_switch_updates_behavior() {
+        let config = Config {
+            selected_action: crate::models::SelectedAction {
+                mappings: vec![crate::models::SelectedMapping {
+                    match_type: MATCH_TEXT_TYPE.to_string(),
+                    match_value: "path".to_string(),
+                    entries: vec![SelectedEntry {
+                        behavior: "action_a".to_string(),
+                        action_value: "old".to_string(),
+                        ..Default::default()
+                    }],
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut shell = shell_with_config(config);
+        shell.catalog = sa::SaCatalog {
+            builtin: vec![
+                text_pack("action_a", "path", "A:{selected}"),
+                text_pack("action_b", "path", "B:{selected}"),
+            ],
+            user: Vec::new(),
+        };
+
+        // 用户尚未点分段标签：显式选中仍为 None，界面回退点亮第一个有 mapping 的 path
+        assert_eq!(shell.sa_selected_id(MATCH_TEXT_TYPE), None);
+        shell.handle_sa(
+            Message::SaEntryValue {
+                match_type: MATCH_TEXT_TYPE,
+                index: 0,
+                value: "edited".to_string(),
+            },
+            &ComponentContext::default(),
+        );
+        assert_eq!(
+            shell.config.as_ref().unwrap().selected_action.mappings[0].entries[0].action_value,
+            "edited"
+        );
+
+        shell.handle_sa(
+            Message::SaEntrySwitch {
+                match_type: MATCH_TEXT_TYPE,
+                index: 0,
+                selected: 1,
+            },
+            &ComponentContext::default(),
+        );
+        let switched = &shell.config.as_ref().unwrap().selected_action.mappings[0].entries[0];
+        assert_eq!(switched.behavior, "action_b", "切换下拉必须写回 behavior");
+        assert_eq!(switched.action_value, "B:{selected}");
+
+        // add_behavior 使用有效选中类型；越界下拉索引收敛后回退首个未用行为（action_a）
+        shell.sa_text_selected = Some(999);
+        shell.add_behavior(MATCH_TEXT_TYPE);
+        let entries = &shell.config.as_ref().unwrap().selected_action.mappings[0].entries;
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[1].behavior, "action_a");
     }
 }

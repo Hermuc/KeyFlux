@@ -57,10 +57,12 @@ impl SettingsWindow {
             .justify_between()
             .w_full()
             .gap(px(16.0))
-            .child(div().flex_1().min_w(px(220.0)).child(widgets::page_title(
-                i18n::t("914"),
-                Some("选中的文本或文件按热键弹出动作菜单".to_string()),
-            )))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(220.0))
+                    .child(widgets::page_title(i18n::t("914"), None)),
+            )
             .child(
                 div()
                     .flex()
@@ -112,7 +114,7 @@ impl SettingsWindow {
             .w_full()
             .max_w(px(920.0));
 
-        body = body.child(header).child(widgets::hint_bar(i18n::t("960")));
+        body = body.child(header);
         if !hint.is_empty() {
             body = body.child(widgets::hint_bar(hint));
         }
@@ -206,17 +208,10 @@ impl SettingsWindow {
             return card.into_any_element();
         }
 
-        let stored = self.shell.sa_selected_id(match_type).unwrap_or_default();
-        let sel_id = if toggles.iter().any(|toggle| toggle.id == stored) {
-            stored
-        } else {
-            toggles
-                .iter()
-                .find(|toggle| sa::find_mapping_for_type(config, match_type, &toggle.id).is_some())
-                .map(|toggle| toggle.id.clone())
-                .or_else(|| toggles.first().map(|toggle| toggle.id.clone()))
-                .unwrap_or_default()
-        };
+        let sel_id = self
+            .shell
+            .sa_effective_selected_id(match_type)
+            .unwrap_or_default();
 
         let items: Vec<SegmentedItem> = toggles
             .iter()
@@ -563,6 +558,7 @@ impl SettingsWindow {
                                     IconName::X,
                                     "删除行为",
                                 )
+                                .disabled(mapping.entries.len() <= 1)
                                 .on_click(cx.listener(
                                     move |this, _, _, cx| {
                                         this.dispatch(

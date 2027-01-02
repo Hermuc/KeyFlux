@@ -396,9 +396,6 @@ pub struct Action {
 #[serde(rename_all = "camelCase")]
 pub struct Options {
     #[serde(default)]
-    pub hide_matrix: bool,
-
-    #[serde(default)]
     pub keyflux_version: String,
 
     #[serde(default)]

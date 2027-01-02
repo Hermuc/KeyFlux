@@ -88,7 +88,6 @@ mod tests {
             vec![
                 "commandFont",
                 "commandInputSkin",
-                "hideMatrix",
                 "keyMapping",
                 "keyboardLayout",
                 "keyfluxVersion",

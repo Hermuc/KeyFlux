@@ -467,8 +467,6 @@ pub enum Message {
     MtNew,
     /// 名称（2523）。
     MtLabel(String),
-    /// 英文名称（2567）。
-    MtLabelEn(String),
     /// 类型（0 = text 2556 / 1 = fileExt 2551；仅草稿态可改）。
     MtKind(usize),
     /// 规则算子（2512 equals / 2513 prefix / 2514 suffix / 2515 contains）。
@@ -521,8 +519,6 @@ pub enum Message {
     BhAppliesKind(usize, usize),
     /// 前提值（后缀串 / 特征值）。
     BhAppliesValue(usize, String),
-    /// 前提默认推荐开关。
-    BhAppliesDefault(usize, bool),
     /// 追加前提行。
     BhAppliesAdd,
     /// 删除前提行。
@@ -631,7 +627,6 @@ pub enum OptEdit {
     /// 键位页页头按 keymap id 删除方案（仅未启用时可用）。
     SchemeDeleteById(i32),
     SchemeDelay(usize, String),
-    HideMatrix(bool),
     CustomHotkey(usize, String),
     CustomHotkeyAdd,
     CustomHotkeyRemove(usize),
@@ -642,7 +637,6 @@ pub enum OptEdit {
     MouseSlowSingle(String),
     MouseSlowRepeat(String),
     MouseTipSymbol(String),
-    MouseKeepMode(bool),
     MouseShowTip(bool),
     ScrollDelay1(String),
     ScrollDelay2(String),

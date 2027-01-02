@@ -472,7 +472,7 @@ impl SettingsWindow {
             page = page.child(widgets::empty_state("没有匹配的插件"));
         }
 
-        // 页尾说明（保留旧页两行文案）。
+        // 页尾说明（两行普通灰字，避免看起来像可点链接）。
         page = page.child(
             div()
                 .flex()
@@ -481,12 +481,7 @@ impl SettingsWindow {
                 .pt(px(2.0))
                 .w_full()
                 .child(widgets::caption(i18n::t("2425")))
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(theme::accent_text())
-                        .child(i18n::t("2426")),
-                ),
+                .child(widgets::caption(i18n::t("2426"))),
         );
 
         widgets::page_root().child(page).into_any_element()

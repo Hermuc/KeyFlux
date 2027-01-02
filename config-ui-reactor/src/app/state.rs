@@ -32,6 +32,13 @@ impl Shell {
         }
     }
 
+    /// 当前界面有效点亮的类型 id（与 `sa_card` 的回退规则一致）。
+    pub fn sa_effective_selected_id(&self, match_type: &str) -> Option<String> {
+        let config = self.config.as_ref()?;
+        let stored = self.sa_selected_id(match_type);
+        sa::effective_selected_id(config, match_type, stored.as_deref())
+    }
+
     /// 删除后清空该卡选中与下拉选择（视图层下次渲染按恢复规则重选）。
     pub(super) fn reset_sa_selection(&mut self, match_type: &str) {
         match match_type {
@@ -141,16 +148,12 @@ impl Shell {
 
     /// 「添加行为」：把下拉选中的行为追加到当前类型的映射（未配置类型同时创建映射）。
     pub(super) fn add_behavior(&mut self, match_type: &'static str) {
-        let Some(id) = self.sa_selected_id(match_type) else {
+        let Some(id) = self.sa_effective_selected_id(match_type) else {
             return;
         };
         if id.is_empty() {
             return;
         }
-        let selected = match match_type {
-            MATCH_TEXT_TYPE => self.sa_text_selected,
-            _ => self.sa_file_selected,
-        };
         // 1) matchValue（不可变借用阶段）
         let match_value = match self.config.as_ref() {
             Some(config) => sa::find_mapping_for_type(config, match_type, &id)
@@ -162,6 +165,7 @@ impl Shell {
         // 2) 目录推导（catalog 不可变借用）；未显式选择时自动取**首个未用**覆盖行为
         //    （复刻 `AddEntry` 的 CanAddEntry 自动挑选）
         let covering = sa::covering(&self.catalog, match_type, &match_value);
+        let selected = self.sa_selected(match_type, covering.len());
         let selected = match selected {
             Some(selected) => Some(selected),
             None => self
@@ -342,7 +346,6 @@ impl Shell {
             | OptEdit::MouseSlowSingle(..)
             | OptEdit::MouseSlowRepeat(..)
             | OptEdit::MouseTipSymbol(..)
-            | OptEdit::MouseKeepMode(..)
             | OptEdit::MouseShowTip(..)
             | OptEdit::ScrollDelay1(..)
             | OptEdit::ScrollDelay2(..)
@@ -355,7 +358,6 @@ impl Shell {
             | OptEdit::GroupCondition(..)
             | OptEdit::GroupAdd
             | OptEdit::GroupRemove(..) => self.apply_opt_groups(edit),
-            OptEdit::HideMatrix(..) => self.apply_opt_global(edit),
         }
     }
 
@@ -494,7 +496,6 @@ impl Shell {
             OptEdit::MouseSlowSingle(value) => config.options.mouse.slow_single = value,
             OptEdit::MouseSlowRepeat(value) => config.options.mouse.slow_repeat = value,
             OptEdit::MouseTipSymbol(value) => config.options.mouse.tip_symbol = value,
-            OptEdit::MouseKeepMode(value) => config.options.mouse.keep_mouse_mode = value,
             OptEdit::MouseShowTip(value) => config.options.mouse.show_tip = value,
             OptEdit::ScrollDelay1(value) => config.options.scroll.delay1 = value,
             OptEdit::ScrollDelay2(value) => config.options.scroll.delay2 = value,
@@ -594,16 +595,6 @@ impl Shell {
                 }
             }
             _ => {}
-        }
-    }
-
-    /// 选项编辑：全局项（隐藏矩阵）。
-    fn apply_opt_global(&mut self, edit: OptEdit) {
-        let Some(config) = self.config.as_mut() else {
-            return;
-        };
-        if let OptEdit::HideMatrix(value) = edit {
-            config.options.hide_matrix = value;
         }
     }
 

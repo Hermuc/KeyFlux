@@ -1,7 +1,7 @@
 {
   "schema": "api-parity-manifest/2",
   "transport": "Call",
-  "sourceExeSha256": "cf9a5d9feefee3f67f8377a4af8b60d3728c02f9b84fbb668218ea4627f30d08",
+  "sourceExeSha256": "2187aa814893c26188ec0f33979fdec69d307aa1593ef56e0e17d6ee7b24d970",
   "items": [
     { "step": 1, "method": "GET", "path": "/health", "corpus": null, "multipart": false, "bodyFrom": null, "stateful": false, "ref": "GET_health.json" },
     { "step": 2, "method": "GET", "path": "/config", "corpus": null, "multipart": false, "bodyFrom": null, "stateful": false, "ref": "GET_config.json" },

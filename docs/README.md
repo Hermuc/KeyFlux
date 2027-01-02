@@ -50,6 +50,10 @@
 | [2027-01-02-remove-bilibili-protocol-association.md](./design/2027-01-02-remove-bilibili-protocol-association.md) | 决策 | 移除选项页「B 站链接关联（bilibili://）」功能链路；保留用 PiliPlus 打开 BV/AV 号 |
 | [2027-01-02-selected-action-segmented.md](./design/2027-01-02-selected-action-segmented.md) | 决策 | 选中动作页类型切换改单轨道 + 滑动药丸分段控件 |
 | [2027-01-02-mode-name-inline-edit.md](./design/2027-01-02-mode-name-inline-edit.md) | 决策 | 模式名称行内编辑：页头前缀可改、固定「模式」后缀、重名弹窗、侧栏联动，移除新增模式侧栏命名 |
+| [2027-01-02-rename-placeholder.md](./design/2027-01-02-rename-placeholder.md) | 决策 | 模式名行内编辑空草稿占位改「请输入」，宽度按占位文案实测避免三字被裁切 |
+| [2027-01-02-remove-hide-matrix.md](./design/2027-01-02-remove-hide-matrix.md) | 决策 | 彻底移除 hideMatrix 设置项：UI/三套模型/DTO/文案键/出厂配置与语料，重录 API 基线 |
+| [2027-01-02-inert-controls-fixes.md](./design/2027-01-02-inert-controls-fixes.md) | 决策 | 无效组件审计第一批修复：选中动作选中态/行为切换/孤儿映射、行为库保护与文案纠偏；附待过目移除清单 |
+| [2027-01-02-effective-controls-cleanup.md](./design/2027-01-02-effective-controls-cleanup.md) | 决策 | 零消费控件清理（keepMouseMode/英文名称/音量5与9/前提默认勾）；实测保留 6 项鼠标参数/窗口分组下拉/targetLang；引擎选中动作条目与包默认工作目录接通 |
 
 ## 5. 各模块就地面文档
 

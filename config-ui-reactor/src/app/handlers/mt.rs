@@ -19,7 +19,6 @@ impl Shell {
             Message::MatchTypesSelect(selected) => self.mt_select(selected),
             Message::MtNew => self.mt_new(),
             Message::MtLabel(value) => self.mt_edit_draft(|draft| draft.label = value),
-            Message::MtLabelEn(value) => self.mt_edit_draft(|draft| draft.label_en = value),
             Message::MtKind(index) => self.mt_set_kind(index),
             Message::MtRuleOp(rule, op_index) => self.mt_rule_op(rule, op_index),
             Message::MtRuleValue(rule, value) => self.mt_rule_value(rule, value),

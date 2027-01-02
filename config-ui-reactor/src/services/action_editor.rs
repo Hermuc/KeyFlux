@@ -282,8 +282,6 @@ static SYSTEM_GROUPS: [&[RadioItem]; 2] = [
         ri(2, "18", false),
         ri(3, "19", false),
         ri(4, "20", false),
-        ri(5, "21", false),
-        ri(9, "2401", false),
         ri(6, "22", false),
     ],
     &[

@@ -464,16 +464,15 @@ impl Shell {
             | SaExtsAddFocus => self.handle_sa(message, context),
             // 匹配类型域
             MatchTypesOpen | MatchTypesClose | MatchTypesSelect(..) | MtNew | MtLabel(..)
-            | MtLabelEn(..) | MtKind(..) | MtRuleOp(..) | MtRuleValue(..) | MtRuleAdd
-            | MtRuleRemove(..) | MtExts(..) | MtSave(..) | MtDelete | MtTest(..) | MtTestRun
-            | MtTestDone(..) => self.handle_mt(message, context),
+            | MtKind(..) | MtRuleOp(..) | MtRuleValue(..) | MtRuleAdd | MtRuleRemove(..)
+            | MtExts(..) | MtSave(..) | MtDelete | MtTest(..) | MtTestRun | MtTestDone(..) => {
+                self.handle_mt(message, context)
+            }
             // 行为库域
             BehaviorsOpen | BehaviorsClose | BhSelect(..) | BhNew | BhName(..) | BhId(..)
-            | BhDescription(..) | BhAppliesKind(..) | BhAppliesValue(..) | BhAppliesDefault(..)
-            | BhAppliesAdd | BhAppliesRemove(..) | BhBaseAction(..) | BhTemplate(..)
-            | BhWorkingDir(..) | BhSave | BhDelete | BehaviorsLoaded(..) => {
-                self.handle_bh(message, context)
-            }
+            | BhDescription(..) | BhAppliesKind(..) | BhAppliesValue(..) | BhAppliesAdd
+            | BhAppliesRemove(..) | BhBaseAction(..) | BhTemplate(..) | BhWorkingDir(..)
+            | BhSave | BhDelete | BehaviorsLoaded(..) => self.handle_bh(message, context),
             // 使用指南域
             GuideEditOpen | GuideEditValue(..) | GuideEditReset | GuideEditClose
             | GuideEditSave => self.handle_guide(message, context),

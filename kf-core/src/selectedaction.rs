@@ -40,6 +40,7 @@ use crate::sadispatch::Dispatch;
 //    这不是测试的问题，是公开 API 缺了一块。
 pub use crate::sadispatch::{Entry, MatchType};
 use crate::selection::SelectionKind;
+use std::collections::BTreeMap;
 
 /// 一条可执行的规则（`Entry` + 执行所需的字段）。
 ///
@@ -93,18 +94,20 @@ pub struct Mapping {
 /// - 用户行为包 `kind == "builtin"` → 展开为包里的基础动作 + 包默认模板
 /// - 找不到包 / 非 builtin → 直通
 ///
-/// 本 crate 不做行为包解析（那是 `config-ui-reactor` 的职责，且需要文件系统），
-/// 所以 [`expand_rules`] 采用**直通**语义，与「无行为包」时的生成端一致。
+/// 目录扫描与 `behavior.json` 文件读取在调用方（引擎见 `kf-engine` 的 `selected_packs`，
+/// 生成端见 `config-ui-reactor`），本 crate 不碰文件系统：
+/// - [`expand_rules`] 无包表，采用**直通**语义，与「无行为包」时的生成端一致；
+/// - [`expand_rules_with_packs`] 接收调用方注入的纯数据包默认表，对可执行基础动作闭集做展开。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MappingEntry {
     /// 行为库 ID（配置里的 `behavior` 字段）。
     ///
-    /// 内置动作时它就是最终的基础动作名；用户行为包时需要经
-    /// `resolve_rule_action` 展开（本 crate 不做）。
+    /// 内置动作时它就是最终的基础动作名；用户行为包经 [`expand_rules_with_packs`]
+    /// 或外部展开后转为基础动作名。
     pub behavior: String,
     /// 展开后的基础动作。缺省 = 直通（`action = behavior`）。
     ///
-    /// 调用方若已用 `resolve_rule_action` 展开过，填这里；否则留 `None`。
+    /// 调用方若已在外部展开过，填这里（非 `None` 时优先于包表展开）；否则留 `None`。
     pub action: Option<String>,
     /// 动作模板，可缺省。
     pub action_value: Option<String>,
@@ -132,6 +135,48 @@ pub struct MappingEntry {
 /// 与 `sadispatch::MatchType::parse` 返回 `None` 一致：一个写错的 matchType
 /// 只让该 mapping 失效，不该让整个 SelectedAction 系统崩掉。
 pub fn expand_rules(mappings: &[Mapping]) -> Vec<Rule> {
+    expand_rules_with_packs(mappings, &BTreeMap::new())
+}
+
+/// 引擎当前已能执行、且允许由行为包展开产出的基础动作闭集。
+///
+/// 为什么展开前必须查这张表：
+/// - `bin/behaviors/open_bilibili/behavior.json` 的 `entry.action` 是 `"open"`，而 Rust 引擎把
+///   `open_bilibili` 当作一等直通动作（带 PiliPlus 优先策略与 BV/AV 判定）执行；若把它展开成
+///   `"open"` 既丢掉该策略，又会撞上尚未实现的 `"open"` 分支。
+/// - 同理，包的基础动作若是 `send_keys` 等尚未接入的基础动作，提前展开只会把「包 ID 未知动作」
+///   变成另一个未知动作；维持原直通行为可与旧配置逐字节兼容。
+///
+/// 后续补齐其余内置基础动作时，只需同步扩充这张表。
+pub const EXPANDABLE_BASE_ACTIONS: [&str; 6] = [
+    "open_url",
+    "open_path",
+    "open_bilibili",
+    "magnet_download",
+    "translate",
+    "run",
+];
+
+/// 一个 `entry.kind == "builtin"` 行为包的可展开默认项（纯数据，不含路径与文件 IO）。
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RulePackDefaults {
+    pub action: String,
+    pub action_value: String,
+    pub working_dir: String,
+    pub name: String,
+}
+
+/// 带行为包默认表展开规则（供已装载包目录的运行时调用，如引擎）。
+///
+/// 展开优先级：
+/// - 内置可执行动作、`plugin:` 动作、调用方已填 `e.action` 的条目 → 直通（不查包）；
+/// - `behavior` 命中 `packs` 且包基础动作在 [`EXPANDABLE_BASE_ACTIONS`] 内 →
+///   `action` 取包基础动作，`action_value` / `working_dir` 按「条目非空覆盖，空则用包默认」回落；
+/// - 其余 → 直通（与无行为包表时完全一致）。
+pub fn expand_rules_with_packs(
+    mappings: &[Mapping],
+    packs: &BTreeMap<String, RulePackDefaults>,
+) -> Vec<Rule> {
     let mut out = Vec::new();
     for m in mappings {
         let Some(mt) = MatchType::parse(&m.match_type) else {
@@ -141,21 +186,61 @@ pub fn expand_rules(mappings: &[Mapping]) -> Vec<Rule> {
             // key 从 1 起；超过 9 的项菜单按不出来，但仍然保留（与 AHK 一致：
             // AHK 的 key 列是生成端算好的，这里按顺序推）。
             let key = (i + 1).min(255) as u8;
-            out.push(Rule {
-                entry: Entry {
-                    match_type: mt,
-                    match_value: m.match_value.clone(),
-                    key,
+            let entry = Entry {
+                match_type: mt,
+                match_value: m.match_value.clone(),
+                key,
+            };
+            let expanded = if e.action.is_none()
+                && !EXPANDABLE_BASE_ACTIONS.contains(&e.behavior.as_str())
+                && !crate::pluginaction::is_plugin_action(&e.behavior)
+            {
+                packs
+                    .get(&e.behavior)
+                    .filter(|pack| EXPANDABLE_BASE_ACTIONS.contains(&pack.action.as_str()))
+            } else {
+                None
+            };
+            let rule = match expanded {
+                Some(pack) => Rule {
+                    entry,
+                    action: pack.action.clone(),
+                    action_value: e
+                        .action_value
+                        .as_deref()
+                        .and_then(non_blank)
+                        .unwrap_or(&pack.action_value)
+                        .to_string(),
+                    working_dir: e
+                        .working_dir
+                        .as_deref()
+                        .and_then(non_blank)
+                        .unwrap_or(&pack.working_dir)
+                        .to_string(),
+                    name: e
+                        .name
+                        .as_deref()
+                        .and_then(non_blank)
+                        .or_else(|| non_blank(&pack.name))
+                        .unwrap_or(&e.behavior)
+                        .to_string(),
                 },
-                // 未提供展开结果时直通 —— 与「无行为包」的生成端一致。
-                action: e.action.clone().unwrap_or_else(|| e.behavior.clone()),
-                action_value: e.action_value.clone().unwrap_or_default(),
-                working_dir: e.working_dir.clone().unwrap_or_default(),
-                name: e.name.clone().unwrap_or_else(|| e.behavior.clone()),
-            });
+                None => Rule {
+                    entry,
+                    action: e.action.clone().unwrap_or_else(|| e.behavior.clone()),
+                    action_value: e.action_value.clone().unwrap_or_default(),
+                    working_dir: e.working_dir.clone().unwrap_or_default(),
+                    name: e.name.clone().unwrap_or_else(|| e.behavior.clone()),
+                },
+            };
+            out.push(rule);
         }
     }
     out
+}
+
+fn non_blank(value: &str) -> Option<&str> {
+    (!value.trim().is_empty()).then_some(value)
 }
 
 /// 分发结果（执行层视角）。
@@ -558,10 +643,12 @@ pub fn is_registry_path(content: &str) -> bool {
 /// | `open_path` | `path` | 注册表路径 → `open_registry_key`，否则 `run` |
 /// | `magnet_download` | `magnet` | [`crate::sahandlers::download_magnet`] |
 /// | `open_bilibili` | `bilibili` | 先展开模板 URL；按 `openBilibili` 策略决定 BV（`appliesTo=all` 时含 AV）是否优先交给本机优先应用（`open_preferred_app`），未装/失败则同一 URL 走 `open_url` |
+/// | `run` | `behavior = run` 或展开到 `run` 的行为包 | `actionValue`（空则 `%selected%`）逐行替换后启动进程，`workingDir` 非空时作为工作目录 |
 ///
-/// 其余动作（`open_folder`/`open`/`run`/`search`/`send_keys`/`script`/`copy`）
-/// 返回 [`Executed::UnknownAction`] —— **不是遗漏，是刻意**：生产配置不用它们，
-/// 写了也没有验证途径。需要时再补，那时会有对应的配置可以对着测。
+/// `workingDir` 只对启动进程的分支（`open_path` / `run`）生效；`open_url` 等不启动本地进程的动作忽略它。
+///
+/// 其余动作（`open_folder`/`open`/`search`/`send_keys`/`script`/`copy`）
+/// 返回 [`Executed::UnknownAction`] —— 尚未接入执行器的基础动作。
 ///
 /// # 🔴 `open_path` 的注册表分支
 ///
@@ -594,9 +681,10 @@ pub fn execute<H: ActionHost>(rule: &Rule, content: &str, host: &mut H) -> Execu
                 // `execctx::quote_if_space` 早已存在且逐字节等价（`sahandlers.rs:429`
                 // 的 run 分支就在用），只是 open_path 这一支漏了接线。
                 let mut last_err = None;
+                let wd = non_blank(&rule.working_dir);
                 for line in crate::sahandlers::split_selection_lines(content) {
                     let quoted = crate::execctx::quote_if_space(line);
-                    if let Err(e) = host.run(&quoted, None) {
+                    if let Err(e) = host.run(&quoted, wd) {
                         last_err = Some(e);
                     }
                 }
@@ -604,6 +692,18 @@ pub fn execute<H: ActionHost>(rule: &Rule, content: &str, host: &mut H) -> Execu
                     None => Executed::Done,
                     Some(e) => Executed::Failed(e),
                 }
+            }
+        }
+        "run" => {
+            let template = if rule.action_value.trim().is_empty() {
+                "%selected%"
+            } else {
+                rule.action_value.as_str()
+            };
+            let wd = non_blank(&rule.working_dir);
+            match crate::sahandlers::run_replaced(host, template, content, wd) {
+                Ok(_) => Executed::Done,
+                Err(e) => Executed::Failed(e.to_string()),
             }
         }
         "magnet_download" => match crate::sahandlers::download_magnet(host, content) {
@@ -815,6 +915,159 @@ mod tests {
             self.0.open_url(url)
         }
         // 刻意不实现 run_plugin_action —— 用默认的错误实现
+    }
+
+    #[test]
+    fn expand_with_packs_keeps_builtin_actions_passthrough() {
+        // open_bilibili 在包目录里声明 entry.action="open"，但必须保持直通以保留 PiliPlus 策略。
+        let mappings = vec![Mapping {
+            match_type: "textType".to_string(),
+            match_value: "bilibili".to_string(),
+            entries: vec![MappingEntry {
+                behavior: "open_bilibili".to_string(),
+                action: None,
+                action_value: Some("https://custom/%selected%".to_string()),
+                working_dir: None,
+                name: None,
+            }],
+        }];
+        let mut packs = BTreeMap::new();
+        packs.insert(
+            "open_bilibili".to_string(),
+            RulePackDefaults {
+                action: "open".to_string(),
+                action_value: "https://www.bilibili.com/video/%selected%".to_string(),
+                working_dir: String::new(),
+                name: "B站".to_string(),
+            },
+        );
+        let rules = expand_rules_with_packs(&mappings, &packs);
+        assert_eq!(rules[0].action, "open_bilibili");
+        assert_eq!(rules[0].action_value, "https://custom/%selected%");
+        // 空表委托与直接 expand_rules 结果一致
+        assert_eq!(
+            expand_rules(&mappings),
+            expand_rules_with_packs(&mappings, &BTreeMap::new())
+        );
+    }
+
+    #[test]
+    fn expand_with_packs_resolves_defaults_and_entry_overrides() {
+        let mappings = vec![Mapping {
+            match_type: "textType".to_string(),
+            match_value: "plain".to_string(),
+            entries: vec![
+                MappingEntry {
+                    behavior: "my_runner".to_string(),
+                    action: None,
+                    action_value: None,
+                    working_dir: None,
+                    name: None,
+                },
+                MappingEntry {
+                    behavior: "my_runner".to_string(),
+                    action: None,
+                    action_value: Some("custom %selected%".to_string()),
+                    working_dir: Some("D:\\item_wd".to_string()),
+                    name: Some("自定义".to_string()),
+                },
+            ],
+        }];
+        let mut packs = BTreeMap::new();
+        packs.insert(
+            "my_runner".to_string(),
+            RulePackDefaults {
+                action: "run".to_string(),
+                action_value: "default %selected%".to_string(),
+                working_dir: "D:\\pack_wd".to_string(),
+                name: "包默认名".to_string(),
+            },
+        );
+        let rules = expand_rules_with_packs(&mappings, &packs);
+        assert_eq!(rules[0].action, "run");
+        assert_eq!(rules[0].action_value, "default %selected%");
+        assert_eq!(rules[0].working_dir, "D:\\pack_wd");
+        assert_eq!(rules[0].name, "包默认名");
+        assert_eq!(rules[1].action, "run");
+        assert_eq!(rules[1].action_value, "custom %selected%");
+        assert_eq!(rules[1].working_dir, "D:\\item_wd");
+        assert_eq!(rules[1].name, "自定义");
+    }
+
+    #[test]
+    fn expand_with_packs_leaves_unsupported_or_missing_packs_passthrough() {
+        let mappings = vec![Mapping {
+            match_type: "textType".to_string(),
+            match_value: "plain".to_string(),
+            entries: vec![
+                MappingEntry {
+                    behavior: "keys_pack".to_string(),
+                    action: None,
+                    action_value: None,
+                    working_dir: None,
+                    name: None,
+                },
+                MappingEntry {
+                    behavior: "missing_pack".to_string(),
+                    action: None,
+                    action_value: None,
+                    working_dir: Some("D:\\wd".to_string()),
+                    name: None,
+                },
+            ],
+        }];
+        let mut packs = BTreeMap::new();
+        packs.insert(
+            "keys_pack".to_string(),
+            RulePackDefaults {
+                action: "send_keys".to_string(),
+                action_value: String::new(),
+                working_dir: "D:\\pack_wd".to_string(),
+                name: "按键包".to_string(),
+            },
+        );
+        let rules = expand_rules_with_packs(&mappings, &packs);
+        assert_eq!(rules[0].action, "keys_pack");
+        assert_eq!(rules[1].action, "missing_pack");
+        assert_eq!(rules[1].working_dir, "D:\\wd");
+    }
+
+    #[test]
+    fn execute_open_path_and_run_forward_working_dir() {
+        let mut r = rule("open_path", "");
+        r.working_dir = "D:\\wd".to_string();
+        let mut host = FakeHost::default();
+        assert_eq!(execute(&r, "C:\\dir\\file.txt", &mut host), Executed::Done);
+        assert_eq!(host.runs.len(), 1);
+        assert_eq!(host.runs[0].1.as_deref(), Some("D:\\wd"));
+
+        // 空工作目录传 None（继承引擎 cwd）
+        let r_empty = rule("open_path", "");
+        let mut host2 = FakeHost::default();
+        assert_eq!(
+            execute(&r_empty, "C:\\dir\\file.txt", &mut host2),
+            Executed::Done
+        );
+        assert_eq!(host2.runs[0].1, None);
+
+        let mut rr = rule("run", "tool.exe %selected%");
+        rr.working_dir = "D:\\run_wd".to_string();
+        let mut host3 = FakeHost::default();
+        assert_eq!(execute(&rr, "hello", &mut host3), Executed::Done);
+        assert_eq!(host3.runs.len(), 1);
+        assert!(host3.runs[0].0.contains("hello"));
+        assert_eq!(host3.runs[0].1.as_deref(), Some("D:\\run_wd"));
+
+        // action_value 为空时回退默认模板 %selected%
+        let mut rr_default = rule("run", "");
+        rr_default.working_dir = "D:\\run_wd".to_string();
+        let mut host4 = FakeHost::default();
+        assert_eq!(
+            execute(&rr_default, "plain-text", &mut host4),
+            Executed::Done
+        );
+        assert_eq!(host4.runs[0].0, "plain-text");
+        assert_eq!(host4.runs[0].1.as_deref(), Some("D:\\run_wd"));
     }
 
     fn rule(action: &str, action_value: &str) -> Rule {
