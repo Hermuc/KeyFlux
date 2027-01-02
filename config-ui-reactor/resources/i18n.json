@@ -1522,5 +1522,13 @@
   "2645": {
     "zh": "AV 号也优先使用 PiliPlus",
     "en": "Also prefer PiliPlus for AV numbers"
+  },
+  "2652": {
+    "zh": "名称重复",
+    "en": "Duplicate name"
+  },
+  "2653": {
+    "zh": "已有同名模式「{0}」，请换一个名称。",
+    "en": "A mode named \"{0}\" already exists. Please choose another name."
   }
 }

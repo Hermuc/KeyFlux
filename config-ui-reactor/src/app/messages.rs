@@ -131,6 +131,9 @@ pub fn parse_delete_label(label: &str) -> Option<String> {
 ///
 /// 「补后缀」不是装饰：键盘模式的分组判定只认名字（[`nav_group_of`]），少了这一步，
 /// 用户把新模式改名成 `foo` 保存后，它下一帧就会掉出「键盘模式」分组。
+///
+/// 仅用于 `AddMode` 的默认名；手动改名走 `mode_rename_split` / `mode_rename_target`
+/// 的重前缀规则，重名由「名称重复」弹窗拦截，不再自动加序号。
 pub fn unique_mode_name(keymaps: &[Keymap], raw: &str, exclude: Option<i32>) -> String {
     let mut base = raw.trim().to_string();
     if base.is_empty() {
@@ -155,6 +158,34 @@ pub fn unique_mode_name(keymaps: &[Keymap], raw: &str, exclude: Option<i32>) -> 
         }
         index += 1;
     }
+}
+
+/// 模式名称的规范后缀：一个 ASCII 空格 + 「模式」。提交后的名称统一以它结尾，
+/// 「模式」两字后不再有其它字符。
+pub const MODE_NAME_SUFFIX: &str = " 模式";
+
+/// 把显示名拆成（可编辑前缀, 固定后缀）：后缀从**最后一次**「模式」起保留原文
+/// （如 `" 模式"` / `"模式( ; )"`）；不含「模式」⇒ 整段为前缀、后缀为空。
+pub fn mode_rename_split(display: &str) -> (&str, &str) {
+    let display = display.trim_end();
+    match display.rfind("模式") {
+        Some(index) => {
+            let end = display[..index].trim_end().len();
+            (&display[..end], &display[end..])
+        }
+        None => (display, ""),
+    }
+}
+
+/// 进入编辑态时的前缀草稿：`mode_rename_split` 的可编辑部分去掉首尾空白。
+pub fn mode_rename_draft(display: &str) -> String {
+    mode_rename_split(display).0.trim().to_string()
+}
+
+/// 用前缀拼出提交后的规范模式名：`<去空白前缀> 模式`（空前缀由调用方拦截）。
+/// 前缀自身含「模式」时按普通前缀拼接（`X 模式` → `X 模式 模式`）。
+pub fn mode_rename_target(prefix: &str) -> String {
+    format!("{}{MODE_NAME_SUFFIX}", prefix.trim())
 }
 
 /// 导航条目。
@@ -245,7 +276,7 @@ pub enum Message {
     Nav(Option<String>),
     /// 侧栏「模式」分组的右键菜单被点选（`Menu` 回调只回传被选项的 label）。
     NavMenu(String),
-    /// 新增模式：往内存配置里 push 一个临时方案并进入重命名态。
+    /// 新增模式：往内存配置里 push 一个临时方案（默认名由 `unique_mode_name` 生成，不进重命名态）。
     AddMode,
     /// 删除模式（仅内存；保存后才从配置里去掉）。
     DeleteMode(i32),
@@ -255,16 +286,20 @@ pub enum Message {
     ModeDeleteConfirmed,
     /// 取消删除待删模式：清空待删状态，不删除。
     ModeDeleteCancelled,
+    /// 进入模式重命名编辑态（页头标题前缀被点击）：草稿按显示名取前缀并请求聚焦。
+    RenameStart(i32),
     /// 重命名输入变化。
     RenameText(String),
-    /// 重命名提交（Enter；值为**已去掉换行**的文本）。
+    /// 重命名提交（Enter；值为**已去掉换行**的前缀草稿）。
     RenameSubmit(String),
-    /// 重命名取消（Esc）：整体撤销这次新增。
+    /// 重命名取消（Esc / 失焦）：只退出编辑态并丢弃草稿，不改名称。
     RenameCancel,
     /// 重命名提交（Enter 加速器路径：提交 `rename_text` 的当前值）。
     RenameCommit,
-    /// 重命名输入框程序化聚焦（延后一拍发出，见 `add_mode`）。
-    RenameFocus,
+    /// 重命名输入框失焦（重名弹窗打开时的失焦由 reactor 忽略）。
+    RenameBlur,
+    /// 关闭「名称重复」提示弹窗并回到编辑输入框（草稿与编辑态保留）。
+    RenameDuplicateDismiss,
     /// 点选键格 / 缩写条目（禁用键已在状态层拦住）。
     SelectKey(String),
     /// 侧栏导航分组折叠 ⇄ 展开（`KeyboardModes` / `MouseModes`，下标见 [`NavGroup::index`]）。

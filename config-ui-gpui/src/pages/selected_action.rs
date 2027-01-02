@@ -13,6 +13,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::*;
 
 use crate::app::SettingsWindow;
+use crate::segmented::{Segmented, SegmentedItem};
 use crate::theme;
 use crate::widgets;
 
@@ -217,68 +218,43 @@ impl SettingsWindow {
                 .unwrap_or_default()
         };
 
-        let mut toggle_row = div()
-            .flex()
-            .flex_row()
-            .flex_wrap()
-            .items_center()
-            .gap(px(6.0));
-        for toggle in &toggles {
-            let selected = toggle.id == sel_id;
-            let id = toggle.id.clone();
-            let name = toggle.id.clone();
-            let label = toggle.label.clone();
-            let toggle_item = div()
-                .id(gpui_kit::SharedString::from(format!(
-                    "sa-toggle-{}-{}",
-                    match_type, id
-                )))
-                .px(px(11.0))
-                .py(px(5.0))
-                .rounded(px(7.0))
-                .border_1()
-                .border_color(if selected {
-                    theme::accent()
-                } else {
-                    theme::line()
-                })
-                .bg(if selected {
-                    theme::accent_soft()
-                } else {
-                    theme::control()
-                })
-                .text_size(px(12.5))
-                .text_color(if selected {
-                    theme::accent_text()
-                } else {
-                    theme::ink_soft()
-                })
-                .cursor_pointer()
-                .hover(|style| style.bg(theme::palette().nav_hover))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.dispatch(
-                        Message::SaSelectToggle {
-                            match_type,
-                            id: id.clone(),
-                        },
-                        cx,
-                    );
-                }))
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, _, _, cx| {
-                        this.dispatch(
-                            Message::SaGroupDeleteAsk {
-                                match_type,
-                                name: name.clone(),
-                            },
-                            cx,
-                        );
-                    }),
-                )
-                .child(label);
-            toggle_row = toggle_row.child(toggle_item);
-        }
+        let items: Vec<SegmentedItem> = toggles
+            .iter()
+            .map(|toggle| SegmentedItem {
+                id: SharedString::from(toggle.id.clone()),
+                label: SharedString::from(toggle.label.clone()),
+            })
+            .collect();
+        let selected_index = toggles.iter().position(|toggle| toggle.id == sel_id);
+        let select_messages: Vec<Message> = toggles
+            .iter()
+            .map(|toggle| Message::SaSelectToggle {
+                match_type,
+                id: toggle.id.clone(),
+            })
+            .collect();
+        let delete_messages: Vec<Message> = toggles
+            .iter()
+            .map(|toggle| Message::SaGroupDeleteAsk {
+                match_type,
+                name: toggle.id.clone(),
+            })
+            .collect();
+        let segmented = Segmented::new(
+            SharedString::from(format!("sa-type-seg-{match_type}")),
+            items,
+            selected_index,
+        )
+        .on_select(cx.listener(move |this, index: &usize, _, cx| {
+            if let Some(message) = select_messages.get(*index) {
+                this.dispatch(message.clone(), cx);
+            }
+        }))
+        .on_secondary(cx.listener(move |this, index: &usize, _, cx| {
+            if let Some(message) = delete_messages.get(*index) {
+                this.dispatch(message.clone(), cx);
+            }
+        }));
         let kind = if match_type == MATCH_TEXT_TYPE {
             "text"
         } else {
@@ -299,8 +275,19 @@ impl SettingsWindow {
         .on_click(cx.listener(move |this, _, _, cx| {
             this.dispatch(Message::SaNewType { kind }, cx);
         }));
-        toggle_row = toggle_row.child(add_toggle);
-        card = card.child(toggle_row);
+        card = card.child(
+            div()
+                .id(SharedString::from(format!("sa-type-row-{match_type}")))
+                .w_full()
+                .min_w(px(0.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .overflow_x_scroll()
+                .child(segmented)
+                .child(div().flex_shrink_0().child(add_toggle)),
+        );
 
         if match_type == MATCH_FILE_EXT {
             if let Some(exts_ui) = self.sa_exts_editor(config, &sel_id, window, cx) {
@@ -408,6 +395,7 @@ impl SettingsWindow {
                 Some(Box::new(move |text: String| {
                     Message::SaExtsAddSubmit(group_index, text)
                 })),
+                None,
             );
             token_row = token_row.child(div().w(px(150.0)).child(Input::new(&state).w_full()));
             token_row = token_row.child(

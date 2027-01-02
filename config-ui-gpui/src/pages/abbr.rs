@@ -165,6 +165,7 @@ impl SettingsWindow {
             Some(Box::new(|text: String| {
                 Message::CmdText(format!("{text}\n"))
             })),
+            None,
         );
         let command_card = widgets::card_padded()
             .w_full()

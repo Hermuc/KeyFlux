@@ -1,13 +1,14 @@
 //! 键位矩阵页：页头 + 键盘网格 + 动作编辑面板 + 右侧备注列。
 
-use config_ui_reactor::app::{Message, OptEdit};
+use config_ui_reactor::app::{MODE_NAME_SUFFIX, Message, OptEdit, mode_rename_split};
 use config_ui_reactor::services::{i18n, keymap};
 use gpui_kit::assets::IconName;
+use gpui_kit::component::input::Input;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
-use crate::app::SettingsWindow;
+use crate::app::{SettingsWindow, rename_input_width};
 use crate::theme;
 use crate::widgets;
 
@@ -238,6 +239,7 @@ impl SettingsWindow {
                     this.dispatch(Message::Opt(OptEdit::SchemeDeleteById(id)), cx);
                 }))
         };
+        let title = self.mode_title(id, display_name, parent_info, window, cx);
         let header = div()
             .flex()
             .flex_row()
@@ -246,12 +248,7 @@ impl SettingsWindow {
             .justify_between()
             .gap(px(12.0))
             .w_full()
-            .child(
-                div()
-                    .flex_1()
-                    .min_w(px(160.0))
-                    .child(widgets::page_title(display_name, parent_info)),
-            )
+            .child(div().flex_1().min_w(px(160.0)).child(title))
             .child(
                 div()
                     .flex()
@@ -370,5 +367,86 @@ impl SettingsWindow {
         widgets::page_root()
             .child(widgets::with_aside(main, Some(comments_column(&entries))))
             .into_any_element()
+    }
+}
+
+impl SettingsWindow {
+    /// 页头标题：普通态 = 可点前缀 + 不可点固定后缀；编辑态 = 输入框 + 固定后缀「 模式」。
+    ///
+    /// 普通态后缀保留原文（如 `" 模式"` / `"模式( ; )"`），点前缀才进入编辑；
+    /// 编辑态后缀统一显示为规范后缀 [`MODE_NAME_SUFFIX`]，永远是静态文本（不可选不可改）。
+    /// 输入框与侧栏共用同一个 `rename` 实体（见 [`Self::rename_input`]）。
+    fn mode_title(
+        &mut self,
+        id: i32,
+        display_name: String,
+        subtitle: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let title_row = if self.shell.renaming == Some(id) {
+            let input = self.rename_input(window, cx);
+            let width = rename_input_width(window, &self.shell.rename_text, 20.0, 24.0, 360.0);
+            let editor = Styled::h(
+                Input::new(&input).context_menu(|menu, _window, _cx| menu),
+                px(28.0),
+            )
+            .appearance(false)
+            .bordered(false)
+            .focus_bordered(false)
+            .w(px(width))
+            .min_w(px(0.0))
+            .px(px(0.0))
+            .py(px(0.0))
+            .text_size(px(20.0))
+            .font_weight(FontWeight::SEMIBOLD)
+            .text_color(theme::ink());
+            div().flex().flex_row().items_center().child(editor).child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(20.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::ink())
+                    .child(MODE_NAME_SUFFIX),
+            )
+        } else {
+            let (prefix, suffix) = mode_rename_split(&display_name);
+            let prefix = prefix.to_string();
+            let suffix = suffix.to_string();
+            div()
+                .flex()
+                .flex_row()
+                .items_center()
+                .child(
+                    div()
+                        .id(("mode-title-prefix", id as usize))
+                        .cursor_pointer()
+                        .text_size(px(20.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::ink())
+                        .child(prefix)
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.dispatch(Message::RenameStart(id), cx);
+                        })),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(20.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(theme::ink())
+                        .child(suffix),
+                )
+        };
+        let mut root = div().flex().flex_col().gap(px(3.0)).child(title_row);
+        if let Some(subtitle) = subtitle.filter(|text| !text.is_empty()) {
+            root = root.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(theme::muted())
+                    .child(subtitle),
+            );
+        }
+        root
     }
 }

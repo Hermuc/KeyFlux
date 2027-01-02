@@ -73,6 +73,8 @@ pub struct Palette {
     pub switch_track: Hsla,
     pub switch_thumb: Hsla,
     pub switch_on: Hsla,
+    pub segment_track: Hsla,
+    pub segment_thumb: Hsla,
     pub dialog_shadow: Hsla,
     pub keycap_empty_bg: Hsla,
     pub keycap_empty_border: Hsla,
@@ -159,6 +161,8 @@ impl Palette {
             switch_track: black_alpha(0.22),
             switch_thumb: rgb_hex(0xffffff),
             switch_on: accent,
+            segment_track: rgb_hex(0xedeff2),
+            segment_thumb: rgb_hex(0xffffff),
             dialog_shadow: black_alpha(0.12),
             // 浅色 2D 毛玻璃键帽：冷白底 + 淡边，保证白卡上仍可见。
             keycap_empty_bg: rgb_hex(0xfdfeff),
@@ -234,6 +238,8 @@ impl Palette {
             switch_track: white_alpha(0.18),
             switch_thumb: rgb_hex(0xffffff),
             switch_on: rgb_hex(0x478fe6),
+            segment_track: rgb_hex(0x17181c),
+            segment_thumb: rgb_hex(0x2b2c32),
             dialog_shadow: black_alpha(0.35),
             keycap_empty_bg: white_alpha(0.14),
             keycap_empty_border: white_alpha(0.12),
@@ -462,6 +468,14 @@ pub fn accent_line() -> Hsla {
 }
 pub fn switch_on() -> Hsla {
     palette().switch_on
+}
+/// 分段滑轨轨道底色：比卡片沉一档。
+pub fn segment_track() -> Hsla {
+    palette().segment_track
+}
+/// 分段滑轨选中药丸底色：比卡片亮一档（浅色为白）。
+pub fn segment_thumb() -> Hsla {
+    palette().segment_thumb
 }
 pub fn control() -> Hsla {
     palette().control

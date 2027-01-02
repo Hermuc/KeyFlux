@@ -2,7 +2,9 @@
 
 use std::collections::HashMap;
 
-use config_ui_reactor::app::{ComponentContext, FocusTarget, Message, NavGroup, PageKind, Shell};
+use config_ui_reactor::app::{
+    ComponentContext, FocusTarget, MODE_NAME_SUFFIX, Message, NavGroup, PageKind, Shell,
+};
 use config_ui_reactor::services::i18n;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
@@ -31,11 +33,43 @@ const SIDEBAR_WIDTH: f32 = 208.0;
 /// 侧栏菜单项行高；重命名输入框复用同一数值，保证编辑态与普通项同高。
 const SIDEBAR_NAV_ROW_HEIGHT: f32 = 32.0;
 
+/// 模式重命名输入框宽度：按草稿实测文本宽度 + 8px 余量，钳在 `[min_width, max_width]`。
+///
+/// 页头（20px SEMIBOLD）与侧栏（13px）共用；输入框紧贴固定后缀「 模式」，不留大段空隙。
+pub(crate) fn rename_input_width(
+    window: &Window,
+    text: &str,
+    font_size: f32,
+    min_width: f32,
+    max_width: f32,
+) -> f32 {
+    let measured = if text.is_empty() {
+        0.0
+    } else {
+        let runs = [TextRun {
+            len: text.len(),
+            font: Font {
+                weight: FontWeight::SEMIBOLD,
+                ..font("MiSans")
+            },
+            ..Default::default()
+        }];
+        window
+            .text_system()
+            .layout_line(text, px(font_size), &runs, None)
+            .width
+            .as_f32()
+    };
+    (measured + 8.0).clamp(min_width, max_width)
+}
+
 pub struct SettingsWindow {
     pub shell: Shell,
     pub ui: UiState,
     /// 模式删除确认对话框的交互状态（见 `delete_confirm.rs`）。
     pub mode_delete_ui: crate::delete_confirm::ModeDeleteUi,
+    /// 模式重名提示对话框的交互状态（见 `rename_confirm.rs`）。
+    pub rename_confirm_ui: crate::rename_confirm::RenameConfirmUi,
     pub focus_handle: FocusHandle,
     last_page: usize,
     _appearance_subscription: Subscription,
@@ -78,7 +112,7 @@ impl UiState {
         cx: &mut Context<SettingsWindow>,
         on_change: impl Fn(String) -> Message + 'static,
     ) -> Entity<InputState> {
-        self.input_ex(key, value, placeholder, window, cx, on_change, None)
+        self.input_ex(key, value, placeholder, window, cx, on_change, None, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -91,6 +125,7 @@ impl UiState {
         cx: &mut Context<SettingsWindow>,
         on_change: impl Fn(String) -> Message + 'static,
         on_enter: Option<Box<dyn Fn(String) -> Message>>,
+        on_blur: Option<Message>,
     ) -> Entity<InputState> {
         let value = value.into();
         if let Some(field) = self.inputs.get_mut(key) {
@@ -126,6 +161,11 @@ impl UiState {
                     if let Some(on_enter) = &on_enter {
                         let text = state.read(cx).value().to_string();
                         this.dispatch(on_enter(text), cx);
+                    }
+                }
+                InputEvent::Blur => {
+                    if let Some(on_blur) = &on_blur {
+                        this.dispatch(on_blur.clone(), cx);
                     }
                 }
                 _ => {}
@@ -303,6 +343,7 @@ impl SettingsWindow {
             shell,
             ui: UiState::default(),
             mode_delete_ui: crate::delete_confirm::ModeDeleteUi::default(),
+            rename_confirm_ui: crate::rename_confirm::RenameConfirmUi::default(),
             focus_handle: cx.focus_handle(),
             last_page: 0,
             _appearance_subscription: appearance_subscription,
@@ -344,6 +385,29 @@ impl SettingsWindow {
         cx.notify();
     }
 
+    /// 模式重命名输入框：页头与侧栏共用同一个 `rename` 实体（文本/光标天然同步）。
+    ///
+    /// `on_enter` 提交前缀草稿；失焦走 `RenameBlur`（重名弹窗打开导致的失焦由 reactor 忽略）。
+    pub(crate) fn rename_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<InputState> {
+        let value = self.shell.rename_text.clone();
+        self.ui.input_ex(
+            "rename",
+            value,
+            "模式名称",
+            window,
+            cx,
+            Message::RenameText,
+            Some(Box::new(|text: String| {
+                Message::RenameSubmit(text.trim_end_matches(['\r', '\n']).to_string())
+            })),
+            Some(Message::RenameBlur),
+        )
+    }
+
     fn on_save(&mut self, _: &SaveConfig, _: &mut Window, cx: &mut Context<Self>) {
         self.dispatch(Message::Save, cx);
     }
@@ -356,6 +420,11 @@ impl SettingsWindow {
         // 模式删除确认框：Esc 取消（由对话框 UI 负责派发 Cancelled）。
         if self.shell.mode_delete.is_some() {
             self.request_mode_delete_cancel(cx);
+            return;
+        }
+        // 重名提示弹窗：Esc 只关弹窗并回焦输入框，不取消编辑（草稿保留）。
+        if self.shell.rename_conflict.is_some() {
+            self.request_rename_duplicate_dismiss(cx);
             return;
         }
         let message = if self.shell.sa_delete_confirm {
@@ -558,21 +627,9 @@ impl SettingsWindow {
                     };
                     // 重命名输入框共用同一套行外壳（行高 / 缩进 / 圆角 / 图标 / 文字起点），
                     // 只把标签区换成无自身边框的 Input，编辑态与普通菜单项同高同形。
+                    // 输入实体与页头共用同一个 `rename` 实体 ⇒ 两边文本/光标实时同步。
                     let rename_input = if renaming {
-                        let value = self.shell.rename_text.clone();
-                        Some(self.ui.input_ex(
-                            "rename",
-                            value,
-                            "模式名称",
-                            window,
-                            cx,
-                            Message::RenameText,
-                            Some(Box::new(|text: String| {
-                                Message::RenameSubmit(
-                                    text.trim_end_matches(['\r', '\n']).to_string(),
-                                )
-                            })),
-                        ))
+                        Some(self.rename_input(window, cx))
                     } else {
                         None
                     };
@@ -632,6 +689,9 @@ impl SettingsWindow {
                         // Input 的 inherent `h()` 只作用于多行模式；这里用 Styled 的高度
                         // 覆盖，padding 清零让文字起点与普通项的标签同列。
                         // context_menu 返回空菜单，禁用输入框自带的剪切/复制/粘贴菜单。
+                        // 宽度随草稿实测自适应（同页头），固定后缀紧贴在输入框右侧。
+                        let width =
+                            rename_input_width(window, &self.shell.rename_text, 13.0, 20.0, 100.0);
                         let editor = Styled::h(
                             Input::new(&input).context_menu(|menu, _window, _cx| menu),
                             px(SIDEBAR_NAV_ROW_HEIGHT),
@@ -639,7 +699,7 @@ impl SettingsWindow {
                         .appearance(false)
                         .bordered(false)
                         .focus_bordered(false)
-                        .w_full()
+                        .w(px(width))
                         .min_w(px(0.0))
                         .px(px(0.0))
                         .py(px(0.0))
@@ -652,7 +712,14 @@ impl SettingsWindow {
                                 .h_full()
                                 .flex()
                                 .items_center()
-                                .child(editor),
+                                .child(editor)
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(13.0))
+                                        .text_color(text_color)
+                                        .child(MODE_NAME_SUFFIX),
+                                ),
                         );
                     } else {
                         row = row.child(div().flex_1().min_w(px(0.0)).truncate().child(label));

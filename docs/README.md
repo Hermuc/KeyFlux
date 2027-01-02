@@ -48,6 +48,8 @@
 | [2027-01-01-retire-everything.md](./design/2027-01-01-retire-everything.md) | 决策 | 退役旧搜索标识：插件切到 file_search、清理配置/快捷方式/部署遗留 |
 | [2027-01-02-settings-two-column.md](./design/2027-01-02-settings-two-column.md) | 决策 | 设置面板选项页两列独立列流并排显示、控件宽度适配 |
 | [2027-01-02-remove-bilibili-protocol-association.md](./design/2027-01-02-remove-bilibili-protocol-association.md) | 决策 | 移除选项页「B 站链接关联（bilibili://）」功能链路；保留用 PiliPlus 打开 BV/AV 号 |
+| [2027-01-02-selected-action-segmented.md](./design/2027-01-02-selected-action-segmented.md) | 决策 | 选中动作页类型切换改单轨道 + 滑动药丸分段控件 |
+| [2027-01-02-mode-name-inline-edit.md](./design/2027-01-02-mode-name-inline-edit.md) | 决策 | 模式名称行内编辑：页头前缀可改、固定「模式」后缀、重名弹窗、侧栏联动，移除新增模式侧栏命名 |
 
 ## 5. 各模块就地面文档
 

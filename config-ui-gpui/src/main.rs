@@ -18,6 +18,8 @@ mod delete_confirm;
 mod dialogs;
 mod markdown;
 mod pages;
+mod rename_confirm;
+mod segmented;
 mod theme;
 mod toggle;
 mod widgets;

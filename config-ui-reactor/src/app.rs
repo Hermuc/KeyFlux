@@ -198,6 +198,11 @@ pub struct Shell {
     pub renaming: Option<i32>,
     /// 重命名输入框当前内容（Enter 定稿时以它为准）。
     pub rename_text: String,
+    /// 重名提示弹窗内容（冲突目标名；`None` = 弹窗未打开）。
+    ///
+    /// 弹窗期间 `renaming` / `rename_text` 保留（点确定后继续编辑）；
+    /// 打开弹窗导致的输入框失焦不算取消。
+    pub rename_conflict: Option<String>,
     /// GPUI 前端的程序化聚焦请求。
     pub focus_request: Option<FocusTarget>,
     /// 本次会话删过模式（仅内存；保存成功后复位）。
@@ -313,6 +318,7 @@ impl Shell {
             focus_request: None,
             renaming: None,
             rename_text: String::new(),
+            rename_conflict: None,
             modes_removed: false,
             saved_enable: Vec::new(),
             exts_save_gen: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -385,11 +391,13 @@ impl Shell {
             | ModeDeleteAsk(..)
             | ModeDeleteConfirmed
             | ModeDeleteCancelled
+            | RenameStart(..)
             | RenameText(..)
             | RenameSubmit(..)
             | RenameCommit
             | RenameCancel
-            | RenameFocus
+            | RenameBlur
+            | RenameDuplicateDismiss
             | SchemeHotkeyCaptureStart(..)
             | SchemeHotkeyCaptured(..)
             | NavGroupToggle(..)
@@ -781,10 +789,10 @@ mod tests {
         );
     }
 
-    /// 重命名中的新模式可被点击选中；此时按 Esc 撤销该临时项，当前页必须回首页，
-    /// 不能保留指向已消失条目的 `page_index`（否则会指向错位项或越界）。
+    /// `RenameCancel` 只退出编辑态：不改名称、不删除任何模式（含 `is_new` 的新增模式），
+    /// 当前页保持在该模式上。
     #[test]
-    fn rename_cancel_returns_home_when_selected_new_mode_is_removed() {
+    fn rename_cancel_keeps_mode_and_current_page() {
         let ctx: ComponentContext<Shell> = ComponentContext::default();
         let mut shell = Shell {
             config: Some(Config {
@@ -808,23 +816,28 @@ mod tests {
         assert_eq!(
             shell.nav.get(shell.page_index).map(|entry| &entry.kind),
             Some(&PageKind::Keymap(new_id)),
-            "点击重命名行应能选中新追加的模式"
+            "新增模式应可导航选中"
         );
-
+        shell.apply(Message::RenameStart(new_id), &ctx);
+        shell.apply(Message::RenameText("草稿".to_string()), &ctx);
         shell.apply(Message::RenameCancel, &ctx);
 
-        assert_eq!(shell.page_index, 0, "撤销当前页模式后应切回首页");
         assert!(
             shell
-                .nav
+                .config
+                .as_ref()
+                .unwrap()
+                .keymaps
                 .iter()
-                .all(|entry| entry.kind != PageKind::Keymap(new_id)),
-            "Esc 应移除临时模式条目"
+                .any(|km| km.id == new_id),
+            "取消重命名不得删除新增模式"
         );
+        assert_eq!(shell.renaming, None, "取消后退出编辑态");
+        assert!(shell.rename_text.is_empty(), "取消后丢弃草稿");
         assert_eq!(
             shell.nav.get(shell.page_index).map(|entry| &entry.kind),
-            Some(&PageKind::Guide),
-            "当前页应为首页而非错位条目"
+            Some(&PageKind::Keymap(new_id)),
+            "取消重命名不应切走当前页"
         );
     }
 
@@ -920,7 +933,7 @@ mod tests {
         };
 
         // 先产生一条真实的文本编辑撤销点（重命名提交会改 config）。
-        shell.apply(Message::RenameSubmit("F 模式".to_string()), &ctx);
+        shell.apply(Message::RenameSubmit("F".to_string()), &ctx);
         assert_eq!(shell.undo_stack.len(), 1, "文本编辑应入栈一条撤销点");
         let (kind_before, at_before) = shell.undo_last.expect("文本编辑后应有撤销合并状态");
         let stack_before = shell.undo_stack.clone();
@@ -1098,5 +1111,322 @@ mod tests {
             Shell::undo_mode(&Message::ModeDeleteConfirmed),
             UndoMode::NoCoalesce
         );
+    }
+
+    /// 「模式」后缀规则：草稿取最后一次「模式」之前的前缀，提交统一拼 `" 模式"`。
+    #[test]
+    fn mode_rename_prefix_and_target_rules() {
+        assert_eq!(mode_rename_split("J 模式"), ("J", " 模式"));
+        assert_eq!(mode_rename_split("空格模式"), ("空格", "模式"));
+        assert_eq!(mode_rename_split("分号模式( ; )"), ("分号", "模式( ; )"));
+        assert_eq!(mode_rename_split("鼠标右键"), ("鼠标右键", ""));
+        assert_eq!(mode_rename_split("X 模式 模式"), ("X 模式", " 模式"));
+
+        assert_eq!(mode_rename_draft("J 模式"), "J");
+        assert_eq!(mode_rename_draft("空格模式"), "空格");
+        assert_eq!(mode_rename_draft("分号模式( ; )"), "分号");
+        assert_eq!(mode_rename_draft("鼠标右键"), "鼠标右键");
+        assert_eq!(mode_rename_draft("X 模式 模式"), "X 模式");
+        assert_eq!(mode_rename_draft("   "), "");
+
+        assert_eq!(mode_rename_target("J"), "J 模式");
+        assert_eq!(mode_rename_target("  空格  "), "空格 模式");
+        assert_eq!(mode_rename_target("X 模式"), "X 模式 模式");
+    }
+
+    /// `RenameStart` 进入编辑态：草稿来自显示名（含 id=2 的「命令」本地化），不改配置。
+    #[test]
+    fn rename_start_uses_display_name_draft() {
+        let ctx: ComponentContext<Shell> = ComponentContext::default();
+        let mut shell = Shell {
+            config: Some(Config {
+                keymaps: vec![
+                    keymap(2, "Command", "caps", true),
+                    keymap(8, "J 模式", "j", true),
+                    keymap(13, "分号模式( ; )", ";", true),
+                ],
+                ..Default::default()
+            }),
+            ..Shell::default()
+        };
+        let before = shell.config.clone();
+
+        shell.apply(Message::RenameStart(8), &ctx);
+        assert_eq!(shell.renaming, Some(8));
+        assert_eq!(shell.rename_text, "J");
+        assert_eq!(shell.take_focus_request(), Some(FocusTarget::Rename));
+
+        shell.apply(Message::RenameStart(13), &ctx);
+        assert_eq!(shell.rename_text, "分号");
+        shell.apply(Message::RenameStart(2), &ctx);
+        assert_eq!(
+            shell.rename_text, "命令",
+            "Command 的显示名是本地化的「命令」"
+        );
+        assert_eq!(shell.config, before, "进入编辑态不得改动配置");
+    }
+
+    /// 提交非空前缀：名称 = 前缀 + `" 模式"`，退出编辑并重建导航；入撤销栈（临时保存不落盘）。
+    #[test]
+    fn rename_submit_normalizes_suffix_and_is_undoable() {
+        let ctx: ComponentContext<Shell> = ComponentContext::default();
+        let mut shell = Shell {
+            config: Some(Config {
+                keymaps: vec![
+                    keymap(8, "J 模式", "j", true),
+                    keymap(13, "分号模式( ; )", ";", true),
+                    keymap(16, "鼠标右键", "RButton", true),
+                ],
+                ..Default::default()
+            }),
+            ..Shell::default()
+        };
+
+        shell.apply(Message::RenameStart(8), &ctx);
+        shell.apply(Message::RenameText("  新名字  ".to_string()), &ctx);
+        shell.apply(Message::RenameSubmit("  新名字  ".to_string()), &ctx);
+        assert_eq!(shell.renaming, None, "提交后退出编辑态");
+        assert!(shell.rename_text.is_empty());
+        assert_eq!(
+            shell
+                .config
+                .as_ref()
+                .unwrap()
+                .keymaps
+                .iter()
+                .find(|km| km.id == 8)
+                .unwrap()
+                .name,
+            "新名字 模式"
+        );
+        assert!(
+            shell.nav.iter().any(|entry| entry.label == "新名字 模式"),
+            "提交后侧栏标签应同步更新"
+        );
+        assert_eq!(shell.undo_stack.len(), 1, "重命名提交入一步撤销");
+
+        // 「模式」后带尾巴的名字：编辑草稿只留前缀，提交丢弃尾巴并统一补空格。
+        shell.apply(Message::RenameStart(13), &ctx);
+        assert_eq!(shell.rename_text, "分号");
+        shell.apply(Message::RenameSubmit("分号".to_string()), &ctx);
+        assert_eq!(
+            shell
+                .config
+                .as_ref()
+                .unwrap()
+                .keymaps
+                .iter()
+                .find(|km| km.id == 13)
+                .unwrap()
+                .name,
+            "分号 模式"
+        );
+
+        // 不含「模式」的名字：整段为草稿，提交追加规范后缀。
+        shell.apply(Message::RenameStart(16), &ctx);
+        assert_eq!(shell.rename_text, "鼠标右键");
+        shell.apply(Message::RenameSubmit("鼠标右键".to_string()), &ctx);
+        assert_eq!(
+            shell
+                .config
+                .as_ref()
+                .unwrap()
+                .keymaps
+                .iter()
+                .find(|km| km.id == 16)
+                .unwrap()
+                .name,
+            "鼠标右键 模式"
+        );
+    }
+
+    /// 空前缀（含纯空白）提交：不保存、退出编辑，名称保持编辑前原值。
+    #[test]
+    fn rename_submit_empty_restores_previous_name() {
+        let ctx: ComponentContext<Shell> = ComponentContext::default();
+        let mut shell = Shell {
+            config: Some(Config {
+                keymaps: vec![keymap(8, "J 模式", "j", true)],
+                ..Default::default()
+            }),
+            ..Shell::default()
+        };
+        let before = shell.config.clone();
+
+        shell.apply(Message::RenameStart(8), &ctx);
+        shell.apply(Message::RenameText(String::new()), &ctx);
+        shell.apply(Message::RenameSubmit(String::new()), &ctx);
+
+        assert_eq!(shell.renaming, None, "空提交应退出编辑态");
+        assert_eq!(shell.config, before, "空提交不得改名");
+        assert!(shell.undo_stack.is_empty(), "空提交不产生撤销点");
+
+        shell.apply(Message::RenameStart(8), &ctx);
+        shell.apply(Message::RenameSubmit("   ".to_string()), &ctx);
+        assert_eq!(shell.renaming, None);
+        assert_eq!(shell.config, before, "纯空白同样视为空");
+    }
+
+    /// 重名：弹窗内容置位且保留编辑态/草稿/原配置；dismiss 清冲突回焦；改名后再提交成功。
+    #[test]
+    fn rename_duplicate_opens_conflict_and_keeps_editing() {
+        let ctx: ComponentContext<Shell> = ComponentContext::default();
+        let mut shell = Shell {
+            config: Some(Config {
+                keymaps: vec![
+                    keymap(8, "J 模式", "j", true),
+                    keymap(9, "F 模式", "f", true),
+                ],
+                ..Default::default()
+            }),
+            ..Shell::default()
+        };
+        let before = shell.config.clone();
+
+        shell.apply(Message::RenameStart(8), &ctx);
+        shell.apply(Message::RenameText("F".to_string()), &ctx);
+        shell.apply(Message::RenameSubmit("F".to_string()), &ctx);
+
+        assert_eq!(
+            shell.rename_conflict.as_deref(),
+            Some("F 模式"),
+            "重名应打开提示弹窗"
+        );
+        assert_eq!(shell.renaming, Some(8), "重名不退出编辑态");
+        assert_eq!(shell.rename_text, "F", "草稿保留");
+        assert_eq!(shell.config, before, "重名不得改动配置");
+        assert!(shell.undo_stack.is_empty(), "重名不得入撤销栈");
+
+        shell.apply(Message::RenameDuplicateDismiss, &ctx);
+        assert_eq!(shell.rename_conflict, None);
+        assert_eq!(shell.renaming, Some(8));
+        assert_eq!(
+            shell.take_focus_request(),
+            Some(FocusTarget::Rename),
+            "关弹窗后回焦输入框"
+        );
+
+        shell.apply(Message::RenameSubmit("F2".to_string()), &ctx);
+        assert_eq!(shell.renaming, None);
+        assert_eq!(
+            shell
+                .config
+                .as_ref()
+                .unwrap()
+                .keymaps
+                .iter()
+                .find(|km| km.id == 8)
+                .unwrap()
+                .name,
+            "F2 模式"
+        );
+    }
+
+    /// 原名原样提交：排除自身不算重名，配置无变化、不产生撤销点。
+    #[test]
+    fn rename_submit_same_name_is_noop() {
+        let ctx: ComponentContext<Shell> = ComponentContext::default();
+        let mut shell = Shell {
+            config: Some(Config {
+                keymaps: vec![keymap(8, "J 模式", "j", true)],
+                ..Default::default()
+            }),
+            ..Shell::default()
+        };
+        let before = shell.config.clone();
+
+        shell.apply(Message::RenameStart(8), &ctx);
+        shell.apply(Message::RenameSubmit("J".to_string()), &ctx);
+
+        assert_eq!(shell.renaming, None);
+        assert_eq!(shell.rename_conflict, None);
+        assert_eq!(shell.config, before);
+        assert!(shell.undo_stack.is_empty(), "无变化不得入撤销栈");
+    }
+
+    /// 失焦：无重名弹窗时等价取消；弹窗打开期间的失焦忽略。
+    #[test]
+    fn rename_blur_cancels_only_without_conflict() {
+        let ctx: ComponentContext<Shell> = ComponentContext::default();
+        let mut shell = Shell {
+            config: Some(Config {
+                keymaps: vec![
+                    keymap(8, "J 模式", "j", true),
+                    keymap(9, "F 模式", "f", true),
+                ],
+                ..Default::default()
+            }),
+            ..Shell::default()
+        };
+        let before = shell.config.clone();
+
+        shell.apply(Message::RenameStart(8), &ctx);
+        shell.apply(Message::RenameSubmit("F".to_string()), &ctx);
+        assert!(shell.rename_conflict.is_some());
+        shell.apply(Message::RenameBlur, &ctx);
+        assert_eq!(shell.renaming, Some(8), "弹窗打开导致的失焦不得取消编辑");
+        assert_eq!(shell.rename_conflict.as_deref(), Some("F 模式"));
+
+        shell.apply(Message::RenameDuplicateDismiss, &ctx);
+        shell.apply(Message::RenameBlur, &ctx);
+        assert_eq!(shell.renaming, None, "普通失焦应取消编辑");
+        assert_eq!(shell.config, before, "失焦取消不改配置");
+    }
+
+    /// AddMode 不进入重命名态：默认名「新模式」/重名「新模式 2」，沿用 unique_mode_name。
+    #[test]
+    fn add_mode_stays_named_and_does_not_start_renaming() {
+        let ctx: ComponentContext<Shell> = ComponentContext::default();
+        let mut shell = Shell {
+            config: Some(Config {
+                keymaps: vec![
+                    keymap(5, "CapsLock 模式", "*CapsLock", true),
+                    keymap(8, "新模式", "j", true),
+                ],
+                ..Default::default()
+            }),
+            ..Shell::default()
+        };
+
+        shell.apply(Message::AddMode, &ctx);
+        assert_eq!(shell.renaming, None, "AddMode 不得进入重命名态");
+        assert!(shell.rename_text.is_empty());
+        let added = shell
+            .config
+            .as_ref()
+            .unwrap()
+            .keymaps
+            .iter()
+            .find(|km| km.is_new)
+            .unwrap();
+        assert_eq!(added.name, "新模式 2", "默认名去重沿用 unique_mode_name");
+        assert!(
+            shell.nav.iter().any(|entry| entry.label == "新模式 2"),
+            "新条目应立即出现在侧栏"
+        );
+    }
+
+    /// Undo 清空重命名编辑态与重名弹窗，避免界面停在失效草稿上。
+    #[test]
+    fn undo_clears_rename_editing_state() {
+        let ctx: ComponentContext<Shell> = ComponentContext::default();
+        let mut shell = Shell {
+            config: Some(Config {
+                keymaps: vec![keymap(8, "J 模式", "j", true)],
+                ..Default::default()
+            }),
+            ..Shell::default()
+        };
+        shell.apply(Message::RenameStart(8), &ctx);
+        shell.apply(Message::RenameSubmit("F".to_string()), &ctx);
+        assert_eq!(shell.undo_stack.len(), 1);
+
+        shell.apply(Message::RenameStart(8), &ctx);
+        shell.apply(Message::RenameSubmit("G".to_string()), &ctx);
+        shell.apply(Message::Undo, &ctx);
+
+        assert_eq!(shell.renaming, None);
+        assert!(shell.rename_text.is_empty());
+        assert_eq!(shell.rename_conflict, None);
     }
 }

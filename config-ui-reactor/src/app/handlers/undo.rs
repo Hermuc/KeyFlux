@@ -144,6 +144,8 @@ impl Shell {
         self.bh_draft = None;
         self.bh_status = None;
         self.sa_status = None;
+        // 编辑态（前缀草稿 / 重名弹窗）引用的是 config 里的名称与页面：撤销后一并清掉。
+        self.rename_clear();
         self.notice = Some("已撤销上一步改动".to_string());
         self.notice_error = false;
     }

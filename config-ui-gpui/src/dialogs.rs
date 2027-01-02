@@ -1,5 +1,5 @@
-//! 设置面板弹窗层：统一遮罩、卡片壳体与 8 个业务对话框；模式删除确认在 `delete_confirm.rs`
-//! （走同壳体的 `modal_shell_trapped`）。
+//! 设置面板弹窗层：统一遮罩、卡片壳体与 8 个业务对话框；模式删除确认在 `delete_confirm.rs`、
+//! 模式名称重复提示在 `rename_confirm.rs`（都走同壳体的 `modal_shell_trapped`）。
 
 use config_ui_reactor::app::Message;
 use config_ui_reactor::services::selected_action::{self as sa, MATCH_FILE_EXT, MATCH_TEXT_TYPE};
@@ -24,6 +24,9 @@ impl SettingsWindow {
     ) -> Option<AnyElement> {
         if let Some(id) = self.shell.mode_delete {
             return Some(self.dialog_mode_delete(id, window, cx));
+        }
+        if let Some(conflict) = self.shell.rename_conflict.clone() {
+            return Some(self.dialog_rename_confirm(conflict, window, cx));
         }
         if self.shell.market_open {
             return Some(self.dialog_market(cx));
