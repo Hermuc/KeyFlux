@@ -134,7 +134,7 @@ fn main() {
                 KeyBinding::new("escape", app::EscapeAction, Some("SettingsWindow")),
             ]);
 
-            let bounds = Bounds::centered(None, size(px(1180.0), px(760.0)), cx);
+            let bounds = Bounds::centered(None, size(px(1110.0), px(760.0)), cx);
             let mut options = TitleBar::window_options();
             options.window_bounds = Some(WindowBounds::Windowed(bounds));
             options.window_min_size = Some(size(px(920.0), px(620.0)));

@@ -8,7 +8,10 @@ use gpui_kit::assets::IconName;
 use gpui_kit::component::input::{Input, InputEvent, InputState, TextareaState};
 use gpui_kit::component::searchable_list::SearchableVec;
 use gpui_kit::component::select::{SelectEvent, SelectState};
-use gpui_kit::component::{Icon, IndexPath, Sizable as _, TitleBar};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IndexPath, Sizable as _, TITLE_BAR_HEIGHT, TitleBar,
+    window_corner_radii,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -599,10 +602,9 @@ impl SettingsWindow {
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.dispatch(Message::Nav(Some(tag.clone())), cx);
                         }));
-                    if rename_input.is_none()
-                        && is_group_child
-                        && matches!(entry.kind, PageKind::Keymap(_))
-                    {
+                    // 重命名输入框也属于模式行：右键统一走模式删除确认，
+                    // 不能让输入框弹出系统文本菜单。
+                    if is_group_child && matches!(entry.kind, PageKind::Keymap(_)) {
                         let label_for_delete = label.clone();
                         row = row.on_mouse_down(
                             MouseButton::Right,
@@ -629,16 +631,20 @@ impl SettingsWindow {
                     if let Some(input) = rename_input {
                         // Input 的 inherent `h()` 只作用于多行模式；这里用 Styled 的高度
                         // 覆盖，padding 清零让文字起点与普通项的标签同列。
-                        let editor = Styled::h(Input::new(&input), px(SIDEBAR_NAV_ROW_HEIGHT))
-                            .appearance(false)
-                            .bordered(false)
-                            .focus_bordered(false)
-                            .w_full()
-                            .min_w(px(0.0))
-                            .px(px(0.0))
-                            .py(px(0.0))
-                            .text_size(px(13.0))
-                            .text_color(text_color);
+                        // context_menu 返回空菜单，禁用输入框自带的剪切/复制/粘贴菜单。
+                        let editor = Styled::h(
+                            Input::new(&input).context_menu(|menu, _window, _cx| menu),
+                            px(SIDEBAR_NAV_ROW_HEIGHT),
+                        )
+                        .appearance(false)
+                        .bordered(false)
+                        .focus_bordered(false)
+                        .w_full()
+                        .min_w(px(0.0))
+                        .px(px(0.0))
+                        .py(px(0.0))
+                        .text_size(px(13.0))
+                        .text_color(text_color);
                         row = row.child(
                             div()
                                 .flex_1()
@@ -794,9 +800,38 @@ impl Render for SettingsWindow {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         theme::sync(window, cx, self.shell.theme_preference);
 
-        // 标题栏只保留系统窗口控制（最小化/最大化/关闭）与拖拽区，不再绘制
-        // 左侧齿轮 +「KeyFlux 设置面板」标识。
-        let title_bar = TitleBar::new();
+        // 标题栏保留拖拽区，系统控制只绘制最小化与关闭；最大化按钮不再提供。
+        let corner_radius = window_corner_radii(window, cx).top_right;
+        // 预留右侧两个 34px 按钮的宽度，避免拖拽区命中框盖住窗口控制按钮。
+        let title_bar = TitleBar::new()
+            .window_controls(false)
+            .pr(TITLE_BAR_HEIGHT * 2.0);
+        let window_controls = div()
+            .absolute()
+            .top_0()
+            .right_0()
+            .flex()
+            .flex_row()
+            .items_center()
+            .h(TITLE_BAR_HEIGHT)
+            .child(title_bar_button(
+                "settings-minimize",
+                IconName::WindowMinimize,
+                i18n::t("10"),
+                WindowControlArea::Min,
+                false,
+                corner_radius,
+                cx,
+            ))
+            .child(title_bar_button(
+                "settings-close",
+                IconName::WindowClose,
+                i18n::t("1"),
+                WindowControlArea::Close,
+                true,
+                corner_radius,
+                cx,
+            ));
 
         let content = div()
             .flex()
@@ -822,6 +857,7 @@ impl Render for SettingsWindow {
             .on_action(cx.listener(Self::on_undo))
             .on_action(cx.listener(Self::on_escape))
             .child(title_bar)
+            .child(window_controls)
             .child(content);
 
         if let Some(dialog) = self.render_dialogs(window, cx) {
@@ -837,4 +873,47 @@ impl Render for SettingsWindow {
         }
         root
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn title_bar_button(
+    id: &'static str,
+    icon: IconName,
+    label: String,
+    area: WindowControlArea,
+    is_close: bool,
+    corner_radius: Pixels,
+    cx: &App,
+) -> impl IntoElement {
+    let theme = cx.theme();
+    let hover_fg = if is_close {
+        theme.danger_foreground
+    } else {
+        theme.secondary_foreground
+    };
+    let hover_bg = if is_close {
+        theme.danger
+    } else {
+        theme.secondary_hover
+    };
+    let active_bg = if is_close {
+        theme.danger_active
+    } else {
+        theme.secondary_active
+    };
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label)
+        .flex()
+        .w(TITLE_BAR_HEIGHT)
+        .h_full()
+        .flex_shrink_0()
+        .items_center()
+        .justify_center()
+        .rounded_tr(if is_close { corner_radius } else { px(0.0) })
+        .hover(move |style| style.bg(hover_bg).text_color(hover_fg))
+        .active(move |style| style.bg(active_bg).text_color(hover_fg))
+        .window_control_area(area)
+        .child(Icon::new(icon).small())
 }

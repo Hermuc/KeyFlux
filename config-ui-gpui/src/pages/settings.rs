@@ -393,7 +393,6 @@ impl SettingsWindow {
             .w_full()
             .when(!groups.is_empty(), |this| this.child(rows))
             .child(add_button)
-            .child(widgets::hint_bar(i18n::t("612")))
             .into_any_element()
     }
 
@@ -635,7 +634,6 @@ impl SettingsWindow {
             .flex_col()
             .gap(px(8.0))
             .w_full()
-            .child(widgets::hint_bar(i18n::t("702")))
             .child(settings_rows(rows))
             .into_any_element()
     }
@@ -756,7 +754,6 @@ impl SettingsWindow {
             .flex_col()
             .gap(px(10.0))
             .w_full()
-            .child(widgets::hint_bar(i18n::t("722")))
             // 布局图文本比默认 Small 档（11.375 DIP）大一档：14 DIP 字 + 18 DIP 行高。
             .child(
                 Textarea::new(&state)
@@ -840,7 +837,6 @@ impl SettingsWindow {
             .gap(px(8.0))
             .w_full()
             .child(settings_rows(rows))
-            .child(widgets::hint_bar(i18n::t("763")))
             .into_any_element()
     }
 

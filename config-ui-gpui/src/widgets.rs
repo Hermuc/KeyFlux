@@ -345,17 +345,28 @@ pub fn setting_row(
         .child(div().flex_shrink_0().child(control.into_any_element()))
 }
 
+const ASIDE_WIDTH: f32 = 300.0;
+const ASIDE_GAP: f32 = 24.0;
+/// 默认 10 列键帽（10×44+9×6=494）加 `board_frame` 左右内边距 28。
+const ASIDE_MAIN_MAX_WIDTH: f32 = 522.0;
+
 /// 页面通用两栏布局：主内容 + 可选侧栏。
 pub fn with_aside(main: impl IntoElement, aside: Option<AnyElement>) -> Div {
     let mut row = div()
         .flex()
         .flex_row()
-        .gap(px(16.0))
+        .gap(px(ASIDE_GAP))
         .w_full()
         .items_start()
-        .child(div().flex_1().min_w(px(0.0)).child(main.into_any_element()));
+        .child(
+            div()
+                .flex_1()
+                .min_w(px(0.0))
+                .max_w(px(ASIDE_MAIN_MAX_WIDTH))
+                .child(main.into_any_element()),
+        );
     if let Some(aside) = aside {
-        row = row.child(div().w(px(300.0)).flex_shrink_0().child(aside));
+        row = row.child(div().w(px(ASIDE_WIDTH)).flex_shrink_0().child(aside));
     }
     row
 }
