@@ -70,7 +70,7 @@
 | step | 请求 | corpus | 基线要点 |
 |---|---|---|---|
 | 1 | `GET /health` | — | 200，`ok` |
-| 2 | `GET /config` | — | 200，夹具模式 28510 字节，见下节 |
+| 2 | `GET /config` | — | 200，夹具模式 28500 字节，见下节 |
 | 3 | `GET /shortcuts` | — | 200，**`null`**（4 字节） |
 | 4 | `GET /api/behaviors` | — | 200，`{"builtin":[…],"user":[],"errors":[]}` |
 | 5 | `GET /api/plugins` | — | 200，随包插件清单 |
@@ -123,8 +123,9 @@ make api-parity
 > 同步更新）；2027-01-01 随旧搜索标识退役重录 `GET /config`、`GET /api/plugins`
 > （含 after-import）与 `GET /api/plugins/file_search/settings`（`sourceExeSha256` 同步更新）；
 > 2027-01-02 因出厂配置两个鼠标模式改名（`鼠标右键` → `右键模式`、`鼠标侧键( Back )` → `侧键模式`）
-> 重录 `GET /config`（28518 → 28510 字节；`PUT /config` 请求体由 GET 基线派生、响应不变；
-> `sourceExeSha256` 同步更新）。
+> 重录 `GET /config`（28518 → 28510 字节；`PUT /config` 请求体由 GET 基线派生、响应不变）；
+> 同日又因「模式」后缀后不得再有其它字符（`分号模式( ; )` → `分号模式`、`句号模式( . )` → `句号模式`）
+> 再录 `GET /config`（28510 → 28500 字节）；两次 `sourceExeSha256` 均同步更新。
 > 其余条目逐字节保持一致。`-Capture` 默认同样取 `bin/settings.exe` —— 无意的契约变更
 > 不要重录，否则冻结基线就不再是稳定的契约快照。
 
@@ -145,8 +146,8 @@ make api-parity
 - **夹具模式（`KEYFLUX_API_PARITY=1`）**：harness 全程设置该环境变量（本脚本顶部注入，
   子进程继承），`query_startup_from_task` 据此跳过
   `schtasks` 真实查询、`options.startup` 恒为 `false`。否则计划任务存在性这一
-  **机器态**会冻进基线 —— 实测本机（有任务）`"startup":true` 28509 字节，CI（无任务）
-  `"startup":false` 28510 字节，恰差 1 字节 ⇒ step 2 在任何其他机器必挂。
+  **机器态**会冻进基线 —— 实测本机（有任务）`"startup":true` 28499 字节，CI（无任务）
+  `"startup":false` 28500 字节，恰差 1 字节 ⇒ step 2 在任何其他机器必挂。
   **重录基线也必须带此模式**（-Capture 同样注入）。
 - 顶层 JSON 键（DTO / map 键按字典序输出）：
   `fileGroups`、`keymaps`、`matchTypes`、`options`、`selectedAction`。

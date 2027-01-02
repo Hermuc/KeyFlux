@@ -908,7 +908,7 @@
     },
     {
       "id": 13,
-      "name": "分号模式( ; )",
+      "name": "分号模式",
       "hotkey": "*;",
       "parentID": 0,
       "delaySec": "",
@@ -1125,7 +1125,7 @@
     },
     {
       "id": 14,
-      "name": "句号模式( . )",
+      "name": "句号模式",
       "hotkey": "*.",
       "parentID": 0,
       "delaySec": "",

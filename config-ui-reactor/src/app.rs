@@ -733,11 +733,33 @@ mod tests {
             unique_mode_name(&keymaps, "模式测试", None),
             "模式测试 模式"
         );
-        // 重名 ⇒ 追加序号
+        // 重名 ⇒ 序号插在「模式」之前，名称仍以「模式」结尾
         keymaps.push(keymap(18, "新模式", "", true));
-        assert_eq!(unique_mode_name(&keymaps, "", None), "新模式 2");
+        assert_eq!(unique_mode_name(&keymaps, "", None), "新 2 模式");
+        assert!(
+            unique_mode_name(&keymaps, "", None).ends_with("模式"),
+            "重名去重后「模式」后不得再出现其它字符"
+        );
         // 排除自身 ⇒ 改名不会和自己撞
         assert_eq!(unique_mode_name(&keymaps, "新模式", Some(18)), "新模式");
+    }
+
+    /// 出厂配置中任何含「模式」的模式名都必须以「模式」结尾：不允许出现
+    /// `分号模式( ; )` 这类「模式」后还带其它字符的名称。
+    #[test]
+    fn factory_mode_names_end_with_suffix() {
+        let config: serde_json::Value =
+            serde_json::from_str(include_str!("../../data/config.json"))
+                .expect("出厂配置应为合法 JSON");
+        let keymaps = config["keymaps"]
+            .as_array()
+            .expect("出厂配置缺少 keymaps[]");
+        for km in keymaps {
+            let name = km["name"].as_str().unwrap_or_default();
+            if name.contains("模式") {
+                assert!(name.ends_with("模式"), "模式名不符合「以模式结尾」：{name}");
+            }
+        }
     }
 
     /// 删除菜单项的 label 解析必须与 `nav_menu` 的构造严格成对。
@@ -1381,7 +1403,7 @@ mod tests {
         assert_eq!(shell.config, before, "失焦取消不改配置");
     }
 
-    /// AddMode 不进入重命名态：默认名「新模式」/重名「新模式 2」，沿用 unique_mode_name。
+    /// AddMode 不进入重命名态：默认名「新模式」/重名「新 2 模式」，沿用 unique_mode_name。
     #[test]
     fn add_mode_stays_named_and_does_not_start_renaming() {
         let ctx: ComponentContext<Shell> = ComponentContext::default();
@@ -1407,9 +1429,9 @@ mod tests {
             .iter()
             .find(|km| km.is_new)
             .unwrap();
-        assert_eq!(added.name, "新模式 2", "默认名去重沿用 unique_mode_name");
+        assert_eq!(added.name, "新 2 模式", "默认名去重沿用 unique_mode_name");
         assert!(
-            shell.nav.iter().any(|entry| entry.label == "新模式 2"),
+            shell.nav.iter().any(|entry| entry.label == "新 2 模式"),
             "新条目应立即出现在侧栏"
         );
     }

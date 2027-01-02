@@ -13,7 +13,7 @@
 - 弹窗壳：`dialogs::modal_shell_trapped`（420 宽 / 圆角 16 / 标题 / 头脚分隔线 / `AlertDialog` + Tab 焦点陷阱），`delete_confirm.rs` 是最近样板；挂载点 `dialogs.rs::render_dialogs`。
 - i18n：`resources/i18n.json` 为 `{"zh","en"}` 表，`services/i18n.rs:110` 断言 `key_count() == 381`（历史删过 `2646-2651`，本次用新键号 `2652`/`2653`）。
 - 分组判定：`nav_group_of`（`messages.rs:108`）鼠标热键优先 → 鼠标模式；否则 `name.contains("模式")` → 键盘模式；其余顶层。
-- 生产配置现状（`data/config.json`）：含「模式」但带尾巴 `分号模式( ; )` / `句号模式( . )`、无空格 `空格模式`；不含「模式」的 `CapsLock + F` / `CapsLock + Space` / `Custom Hotkeys` / `Command` / `Abbreviation` / `Settings` / `鼠标右键` / `鼠标侧键( Back )`。
+- 生产配置现状（设计时点的 `data/config.json`）：含「模式」但带尾巴 `分号模式( ; )` / `句号模式( . )`、无空格 `空格模式`；不含「模式」的 `CapsLock + F` / `CapsLock + Space` / `Custom Hotkeys` / `Command` / `Abbreviation` / `Settings` / `鼠标右键` / `鼠标侧键( Back )`。（同日后续变更：鼠标模式改名为 `右键模式`/`侧键模式`；`分号模式( ; )`/`句号模式( . )` 去尾为 `分号模式`/`句号模式`且「模式」后不允许再有其它字符，见 `docs/CHANGELOG.md` 2027-01-02 末两行。）
 - 撤销：`undo_mode` 默认 `Coalesce`，`record_undo` 只在 `config` 真变时入栈；`undo_last_change` 清各类草稿态。
 
 ## 决策（ADR-lite）
@@ -23,7 +23,7 @@
    - 已知后果（按需求接受）：不含「模式」的方案提交后名称含「模式」，被 `nav_group_of` 归入「键盘模式」分组（鼠标热键仍归鼠标模式）；`id=2` 的「命令」本地化特例随改名消失。正常态显示不改写未编辑的旧名（带尾巴的照原样显示），仅提交时归一。
 2. **状态机（reactor）**：复用 `Shell.renaming` / `rename_text`，新增 `Shell.rename_conflict: Option<String>`（重名弹窗内容，冲突目标存储名）。
    - 消息：新增 `RenameStart(i32)`（取显示名前缀草稿并请求 `FocusTarget::Rename`）、`RenameBlur`（失焦；`rename_conflict` 打开时忽略）、`RenameDuplicateDismiss`（清冲突并回焦输入框，保留草稿与编辑态）；`RenameSubmit` 改为「前缀 trim 为空 ⇒ 退出不保存；目标名与其它 keymap **存储名**重名（排除自身）⇒ 只开弹窗不改配置不入撤销；否则写 `km.name`、退出编辑、`rebuild_nav`」；`RenameCancel` 只退出编辑态（不再删除 `is_new` 新模式）；删除 `AddMode` 自动进入重命名与延迟 `RenameFocus`，相应删除已无生产者的 `Message::RenameFocus` 变体。
-   - `AddMode` 保留 `unique_mode_name` 生成默认名（`新模式` / `新模式 2`）并展开键盘模式组；`unique_mode_name` 仅服务默认名。
+   - `AddMode` 保留 `unique_mode_name` 生成默认名（`新模式`；重名去重后序号插在「模式」之前，如 `新 2 模式`）并展开键盘模式组；`unique_mode_name` 仅服务默认名。
    - `undo_last_change`、`save_finished`、`delete_mode`（删的正是编辑中的模式）统一走 `rename_clear()` 清 `renaming` / `rename_text` / `rename_conflict`。
 3. **页头 UI**：`pages/keymap.rs` 用 `mode_title` 替换 `widgets::page_title` 的标题行——普通态拆成可点前缀（`id("mode-title-prefix", id)` + `on_click → RenameStart(id)`）与不可点固定后缀（保留原文）；编辑态为无外观/无边框的 20px SEMIBOLD `Input`（宽度由 `crate::app::rename_input_width` 按草稿 `layout_line` 实测 + 8px 余量，钳在 [24, 360]）+ 静态后缀 `MODE_NAME_SUFFIX`；子标题（`parent_info`）保持原样。`widgets::page_title` 保留给其它页面。初版最小宽 96px 实机下后缀离文本过远，已收紧为紧贴文本。
 4. **侧栏联动**：页头与侧栏共用同一个 `rename` 输入实体（`SettingsWindow::rename_input`，`UiState::input_ex` 返回同一 `Entity<InputState>`）；`renaming == Some(id)` 时侧栏条目与页头各渲染一次 `Input::new(&state)`，文本/光标天然同步；侧栏输入框宽度同法实测（13px，钳在 [20, 100]），右侧静态显示 `MODE_NAME_SUFFIX`。`UiState::input_ex` 增 `on_blur: Option<Message>`，`InputEvent::Blur` 派发 `RenameBlur`；其余调用点传 `None`（`input` 包装、缩写命令框、后缀新增框）。旧「仅新增模式用」的侧栏输入路径删除。
