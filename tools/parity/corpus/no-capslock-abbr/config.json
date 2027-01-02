@@ -1559,7 +1559,7 @@
     },
     {
       "id": 16,
-      "name": "鼠标右键",
+      "name": "右键模式",
       "enable": true,
       "hotkey": "RButton",
       "parentID": 0,
@@ -1658,7 +1658,7 @@
     },
     {
       "id": 17,
-      "name": "鼠标侧键( Back )",
+      "name": "侧键模式",
       "enable": false,
       "hotkey": "XButton1",
       "parentID": 0,

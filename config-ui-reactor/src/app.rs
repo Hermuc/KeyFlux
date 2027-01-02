@@ -675,14 +675,16 @@ mod tests {
         ));
     }
 
-    /// 鼠标触发的方案（含禁用的）都进「鼠标模式」组；名字含「模式」的键盘方案留在「键盘模式」组。
+    /// 鼠标触发的方案（含禁用的、名字不含「模式」的旧方案）都进「鼠标模式」组；
+    /// 名字含「模式」的键盘方案留在「键盘模式」组。
     #[test]
     fn nav_marks_mouse_keymaps_for_mouse_group() {
         let config = Config {
             keymaps: vec![
                 keymap(5, "CapsLock 模式", "*CapsLock", true),
-                keymap(16, "鼠标右键", "RButton", false),
-                keymap(17, "鼠标侧键( Back )", "XButton1", true),
+                keymap(16, "右键模式", "RButton", false),
+                keymap(17, "侧键模式", "XButton1", true),
+                keymap(18, "鼠标中键", "MButton", true),
                 keymap(2, "Command", "capslockAbbr", true),
             ],
             ..Default::default()
@@ -699,10 +701,10 @@ mod tests {
             .filter(|entry| entry.group == Some(NavGroup::MouseModes))
             .map(|entry| entry.label.as_str())
             .collect();
-        assert_eq!(mouse, vec!["鼠标右键", "鼠标侧键( Back )"]);
+        assert_eq!(mouse, vec!["右键模式", "侧键模式", "鼠标中键"]);
         assert!(
             nav.iter()
-                .any(|entry| entry.label == "鼠标右键" && !entry.enabled),
+                .any(|entry| entry.label == "右键模式" && !entry.enabled),
             "禁用的鼠标模式仍留在鼠标模式组并灰显"
         );
         assert!(nav.iter().any(
@@ -725,6 +727,12 @@ mod tests {
         assert_eq!(unique_mode_name(&keymaps, "  foo  ", None), "foo 模式");
         // 已经带「模式」不重复加
         assert_eq!(unique_mode_name(&keymaps, "F 模式", None), "F 模式");
+        // 鼠标模式同样以「模式」结尾：缺后缀或「模式」不在结尾时统一补上
+        assert_eq!(unique_mode_name(&keymaps, "右键", None), "右键 模式");
+        assert_eq!(
+            unique_mode_name(&keymaps, "模式测试", None),
+            "模式测试 模式"
+        );
         // 重名 ⇒ 追加序号
         keymaps.push(keymap(18, "新模式", "", true));
         assert_eq!(unique_mode_name(&keymaps, "", None), "新模式 2");

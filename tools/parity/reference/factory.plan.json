@@ -1306,7 +1306,7 @@
     },
     {
       "id": 16,
-      "name": "鼠标右键",
+      "name": "右键模式",
       "hotkey": "RButton",
       "parentID": 0,
       "delaySec": "",

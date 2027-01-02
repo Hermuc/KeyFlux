@@ -127,10 +127,11 @@ pub fn parse_delete_label(label: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// 归一化「模式」名称：空 → 默认名；不含「模式」→ 补后缀；与其它方案重名 → 追加序号。
+/// 归一化「模式」名称：空 → 默认名；不以「模式」结尾 → 补后缀 `" 模式"`；与其它方案重名 → 追加序号。
 ///
 /// 「补后缀」不是装饰：键盘模式的分组判定只认名字（[`nav_group_of`]），少了这一步，
 /// 用户把新模式改名成 `foo` 保存后，它下一帧就会掉出「键盘模式」分组。
+/// 新建的鼠标模式与键盘模式同一规则：名字一律以「模式」收尾。
 ///
 /// 仅用于 `AddMode` 的默认名；手动改名走 `mode_rename_split` / `mode_rename_target`
 /// 的重前缀规则，重名由「名称重复」弹窗拦截，不再自动加序号。
@@ -139,7 +140,7 @@ pub fn unique_mode_name(keymaps: &[Keymap], raw: &str, exclude: Option<i32>) -> 
     if base.is_empty() {
         base = i18n::t("2631");
     }
-    if !base.contains("模式") {
+    if !base.ends_with("模式") {
         base.push_str(" 模式");
     }
     let taken = |name: &str| {
