@@ -119,12 +119,26 @@ pub fn message_box_error(text: &str, caption: &str) {
     );
 }
 
-/// 设置窗口深浅色标记（`DWMWA_USE_IMMERSIVE_DARK_MODE`，属性 20）。
+/// 一次性设置窗口 DWM 深浅色标记（属性 20）与系统背板类型（属性 38）。
 ///
-/// winsafe 0.0.29 未提供 `DwmSetWindowAttribute` 安全封装，旧 FFI 层
-/// 移除后本函数安全降级为 `false`（只影响标题栏/背板深浅色）。
-pub fn set_window_dark_mode(_hwnd: isize, _dark: bool) -> bool {
-    false
+/// `mica=true` 写 `DWMSBT_MAINWINDOW`，`false` 写 `DWMSBT_NONE`（显式关闭系统背板）。
+/// 经 winsafe 安全接口写入；无效句柄或任一属性写入失败返回 `false`。
+pub fn apply_window_chrome(hwnd: isize, dark: bool, mica: bool) -> bool {
+    let Some(h) = winhost::to_winsafe_raw(hwnd) else {
+        return false;
+    };
+    let dark_ok = h
+        .DwmSetWindowAttribute(w::DwmAttr::UseImmersiveDarkMode(dark))
+        .is_ok();
+    let backdrop_type = if mica {
+        co::DWMSBT::MAINWINDOW
+    } else {
+        co::DWMSBT::NONE
+    };
+    let backdrop_ok = h
+        .DwmSetWindowAttribute(w::DwmAttr::SystemBackdropType(backdrop_type))
+        .is_ok();
+    dark_ok && backdrop_ok
 }
 
 #[cfg(test)]
@@ -139,6 +153,7 @@ mod tests {
         assert!(!window_visible(h));
         assert!(!is_window(h));
         destroy_window(h);
-        assert!(!set_window_dark_mode(0, false));
+        assert!(!apply_window_chrome(0, false, false));
+        assert!(!apply_window_chrome(1, true, true));
     }
 }

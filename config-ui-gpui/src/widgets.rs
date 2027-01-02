@@ -10,9 +10,13 @@ use gpui_kit::*;
 use crate::theme;
 use crate::toggle::Toggle;
 
-/// 分组/卡片表面：不再默认描边，靠亮度台阶与圆角区分（需要边界时调用方补 hairline）。
+/// 分组/卡片表面：底色与可选描边统一由色板令牌决定（深色 `None` 不加边框）。
 pub fn card() -> Div {
-    div().bg(theme::card_bg()).rounded(px(10.0))
+    let card = div().bg(theme::card_bg()).rounded(px(10.0));
+    match theme::card_border_color() {
+        Some(border) => card.border_1().border_color(border),
+        None => card,
+    }
 }
 
 pub fn card_padded() -> Div {
@@ -148,7 +152,7 @@ fn control_button(button: Button) -> Button {
     button.large().rounded(px(8.0))
 }
 
-/// 有填充按钮基座：统一 32px/圆角 8；描边宽度由 `raised_border`（当前透明）控制，
+/// 有填充按钮基座：统一 32px/圆角 8；描边由 `raised_border`（浅色细边/深色透明）控制，
 /// 强调/危险按钮会各自覆盖描边色；ghost/icon 保持透明，不套描边。
 fn raised_control_button(button: Button) -> Button {
     control_button(button)
@@ -190,12 +194,13 @@ pub fn soft_primary(cx: &App, button: Button) -> Button {
     })
 }
 
+/// 主操作按钮：实色强调蓝填充 + 白字（hover/active 走 `button_primary_*` 令牌）。
 pub fn primary_button(
-    cx: &App,
+    _cx: &App,
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,
 ) -> Button {
-    soft_primary(cx, Button::new(id).label(label))
+    control_button(Button::new(id).label(label).primary())
 }
 
 pub fn secondary_button(id: impl Into<ElementId>, label: impl Into<SharedString>) -> Button {

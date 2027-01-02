@@ -54,6 +54,7 @@
 | [2027-01-02-remove-hide-matrix.md](./design/2027-01-02-remove-hide-matrix.md) | 决策 | 彻底移除 hideMatrix 设置项：UI/三套模型/DTO/文案键/出厂配置与语料，重录 API 基线 |
 | [2027-01-02-inert-controls-fixes.md](./design/2027-01-02-inert-controls-fixes.md) | 决策 | 无效组件审计第一批修复：选中动作选中态/行为切换/孤儿映射、行为库保护与文案纠偏；附待过目移除清单 |
 | [2027-01-02-effective-controls-cleanup.md](./design/2027-01-02-effective-controls-cleanup.md) | 决策 | 零消费控件清理（keepMouseMode/英文名称/音量5与9/前提默认勾）；实测保留 6 项鼠标参数/窗口分组下拉/targetLang；引擎选中动作条目与包默认工作目录接通 |
+| [2027-01-02-light-backdrop-opaque-palette.md](./design/2027-01-02-light-backdrop-opaque-palette.md) | 决策 | 浅色背板声明与绘制统一 Opaque（显式写 DWMSBT_NONE）、背板外观单一真源、浅/深分支收拢进 Palette 数据表与卡片描边统一 |
 
 ## 5. 各模块就地面文档
 

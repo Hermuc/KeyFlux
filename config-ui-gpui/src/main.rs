@@ -141,9 +141,9 @@ fn main() {
             let mut options = TitleBar::window_options();
             options.window_bounds = Some(WindowBounds::Windowed(bounds));
             options.window_min_size = Some(size(px(1024.0), px(620.0)));
-            // 浅色同样启用 Mica：DWM 按窗口深浅色标记着色，开窗后由
-            // `theme::prepare_window` 把标记对齐应用主题（系统深色时也能得到浅色 Mica）。
-            options.window_background = WindowBackgroundAppearance::MicaBackdrop;
+            // 首帧背板与应用主题一致（浅色 Opaque 实色 / 深色 Mica），开窗后由
+            // `theme::prepare_window` 同步 DWM 深浅色标记与系统背板类型。
+            options.window_background = theme::backdrop_appearance();
             if let Some(titlebar) = options.titlebar.as_mut() {
                 titlebar.title = Some("KeyFlux Settings".into());
             }

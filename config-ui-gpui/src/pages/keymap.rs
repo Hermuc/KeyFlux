@@ -72,16 +72,13 @@ fn keycap_palette(state: keymap::CellState) -> KeycapPalette {
     }
 }
 
-/// 键盘板/缩写板共用的玻璃底板。
+/// 键盘板/缩写板共用的底板：复用卡片底色与描边令牌，保留 14px 外框圆角与内边距。
 pub(crate) fn board_frame() -> Div {
-    div()
+    widgets::card()
         .w_full()
         .min_w(px(0.0))
         .p(px(14.0))
         .rounded(px(14.0))
-        .bg(theme::card_bg())
-        .border_1()
-        .border_color(theme::line())
 }
 
 /// 键位页与缩写页共用的右侧备注汇总列。

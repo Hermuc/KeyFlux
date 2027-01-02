@@ -51,7 +51,7 @@ pub use paint::FONT_FACE;
 pub use strings::wide;
 #[cfg(windows)]
 pub use window::{
-    destroy_window, foreground_window, invalidate_rect, is_window, message_box_error,
-    set_foreground_window, set_window_dark_mode, show, show_restore, show_window, window_class,
+    apply_window_chrome, destroy_window, foreground_window, invalidate_rect, is_window,
+    message_box_error, set_foreground_window, show, show_restore, show_window, window_class,
     window_rect, window_text, window_thread_process_id, window_visible,
 };

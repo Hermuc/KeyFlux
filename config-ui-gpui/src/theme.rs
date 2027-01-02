@@ -4,11 +4,11 @@
 //! 强调色固定为 VXE 蓝（浅 `#2f80e4` / 深 `#4f97ee`）；浅色下蓝只做填充/图形，
 //! 文字类用压暗一档的 `accent_text`（`#1f5fb0`）保证小字对比度；强调色只用于焦点环、
 //! 主操作与开启态，导航选中与分组容器走中性亮度台阶。
-//! 深/浅色：窗口级 Mica 只做氛围；深色根遮罩为中性近实色 `#111214@0.88`，浅色窗口底
-//! `#f3f4f6@0.72`；内容层用不透明中性亮度台阶（canvas → sidebar → card → control），
-//! 不再叠多层白 alpha。线条分为 `line_soft`(4.5%) / `line`(7.5%) / `line_strong`(12%)。
-//! 通过 `kf-win::set_window_dark_mode` 把窗口深浅色标记对齐应用主题，再经 `Opaque`
-//! 刷新 `DWMWA_SYSTEMBACKDROP_TYPE`；组件层 GPUI Kit 语义令牌和自绘元素共用 [`Palette`]。
+//! 深/浅色：深色根遮罩为中性近实色 `#111214@0.88`；浅色内容层与标题栏统一实色冷灰
+//! `#eef0f4`（不叠透明层，避免 Mica/壁纸色透上来混成脏灰），侧栏、白卡、控件走亮度
+//! 台阶 + 细描边。线条分为 `line_soft`(4.5%) / `line`(8%) / `line_strong`(12%)。
+//! 通过 `kf_win::apply_window_chrome` 把窗口深浅色标记与系统背板类型对齐应用主题
+//! （浅色 Opaque / 深色 Mica）；组件层 GPUI Kit 语义令牌和自绘元素共用 [`Palette`]。
 
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
@@ -29,6 +29,12 @@ static APPLIED_APPEARANCE: AtomicU8 = AtomicU8::new(0);
 #[derive(Clone, Copy)]
 pub struct Palette {
     pub window: Hsla,
+    pub window_veil: Hsla,
+    pub root_bg: Hsla,
+    pub title_bar_bg: Hsla,
+    pub card_border: Option<Hsla>,
+    pub control_border: Hsla,
+    pub input_border: Hsla,
     pub ink: Hsla,
     pub ink_soft: Hsla,
     pub muted: Hsla,
@@ -116,19 +122,28 @@ impl Palette {
         let ink_soft = rgb_hex(0x444a55);
         let muted = rgb_hex(0x666c77);
         let faint = rgb_hex(0x8a8f9a);
+        let window = rgb_hex(0xeef0f4);
+        let line = black_alpha(0.08);
+        let line_strong = black_alpha(0.12);
         Self {
-            // 浅色中性表面：根窗口保留 Mica 氛围（apply_kit_theme），内容与分组走
-            // 不透明/近实色亮度台阶；线条拆成 divider(4.5%) / border(8%) / hover(12%)。
-            window: rgb_hex(0xf3f4f6),
+            // 浅色中性表面：实色冷灰窗底 `#eef0f4`，侧栏 `#f6f7f9`，卡片纯白 `#ffffff`；
+            // 线条拆成 divider(4.5%) / border(8%) / hover(12%)。
+            window,
+            window_veil: window,
+            root_bg: window,
+            title_bar_bg: window,
+            card_border: Some(line),
+            control_border: line_strong,
+            input_border: line_strong,
             ink,
             ink_soft,
             muted,
             faint,
-            line: black_alpha(0.08),
+            line,
             line_soft: black_alpha(0.045),
-            line_strong: black_alpha(0.12),
-            card: rgb_hex(0xfbfbfd),
-            sidebar: rgb_hex(0xf1f2f4),
+            line_strong,
+            card: rgb_hex(0xffffff),
+            sidebar: rgb_hex(0xf6f7f9),
             control: rgb_hex(0xffffff),
             control_hover: rgb_hex(0xf4f5f7),
             control_active: rgb_hex(0xeceef1),
@@ -161,7 +176,7 @@ impl Palette {
             switch_track: black_alpha(0.22),
             switch_thumb: rgb_hex(0xffffff),
             switch_on: accent,
-            segment_track: rgb_hex(0xedeff2),
+            segment_track: rgb_hex(0xe6e8ee),
             segment_thumb: rgb_hex(0xffffff),
             dialog_shadow: black_alpha(0.12),
             // 浅色 2D 毛玻璃键帽：冷白底 + 淡边，保证白卡上仍可见。
@@ -192,19 +207,28 @@ impl Palette {
         let ink_soft = rgb_hex(0xb9bcc4);
         let muted = rgb_hex(0x8e919a);
         let faint = rgb_hex(0x6a6d76);
+        let window = rgb_hex(0x111214);
+        let line = white_alpha(0.075);
+        let control = rgb_hex(0x222329);
         Self {
             // 中性灰表面：不再用白 alpha 叠在蓝黑底上；页面/侧栏/分组/控件走亮度台阶。
-            window: rgb_hex(0x111214),
+            window,
+            window_veil: window.opacity(0.88),
+            root_bg: window.opacity(0.0),
+            title_bar_bg: window.opacity(0.0),
+            card_border: None,
+            control_border: line.opacity(0.0),
+            input_border: control,
             ink,
             ink_soft,
             muted,
             faint,
-            line: white_alpha(0.075),
+            line,
             line_soft: white_alpha(0.045),
             line_strong: white_alpha(0.12),
             card: rgb_hex(0x1b1c20),
             sidebar: rgb_hex(0x16171b),
-            control: rgb_hex(0x222329),
+            control,
             control_hover: rgb_hex(0x2a2b31),
             control_active: rgb_hex(0x1d1e23),
             accent,
@@ -287,6 +311,11 @@ pub fn card_bg() -> Hsla {
     palette().card
 }
 
+/// 卡片描边色：浅色 8% 细边，深色为 None（不加边框，几何尺寸不变）。
+pub fn card_border_color() -> Option<Hsla> {
+    palette().card_border
+}
+
 /// 弹窗卡片底色：不透明实色，与页面卡片同调但能完全遮住身后内容。
 pub fn float_bg() -> Hsla {
     palette().float
@@ -310,9 +339,9 @@ pub fn raised_active() -> Hsla {
     palette().control_active
 }
 
-/// 浮起玻璃控件：边缘描边色（透明：按钮靠表面亮度区分，不再描硬边）。
+/// 浮起玻璃控件：边缘描边色（色板直读：浅色 12% 细边，深色透明）。
 pub fn raised_border() -> Hsla {
-    palette().line.opacity(0.0)
+    palette().control_border
 }
 
 /// 强调/开启态浮起控件：柔和强调底色。
@@ -411,15 +440,9 @@ pub fn dialog_shadow() -> Vec<BoxShadow> {
     shadows
 }
 
-/// 窗口根遮罩：深色用半透明窗底色压住 Mica 让玻璃卡片叠上去；浅色根内容层由
-/// GPUI Kit `theme.colors.background`（50% 冷灰）提供，这里保持透明避免叠两层盖住 Mica。
+/// 窗口根遮罩：色板直读（深色近实色半透明压 Mica，浅色实色防壁纸透色）。
 pub fn veil() -> Hsla {
-    if is_dark() {
-        // 单层中性玻璃：Mica 只做氛围，正文落在近实色遮罩上。
-        palette().window.opacity(0.88)
-    } else {
-        palette().window.opacity(0.0)
-    }
+    palette().window_veil
 }
 
 pub fn ink() -> Hsla {
@@ -523,19 +546,11 @@ fn apply_kit_theme(cx: &mut App) {
         theme.shadow = false;
         theme.focus_ring = true;
 
-        // 深色窗口根背景保持透明让 Mica 透出；浅色用 50% 冷灰内容层（WinUI
-        // LayerFillColorDefault 等价）——既让 Mica 透出，又给 `input_background()`
-        // 留出淡底色，不会让输入框变透明。
-        theme.colors.background = if is_dark() {
-            p.window.opacity(0.0)
-        } else {
-            p.window.opacity(0.72)
-        };
+        // 根背景、输入边框与标题栏令牌均直读色板，浅深差异集中在 `Palette` 字段维护。
+        theme.colors.background = p.root_bg;
         theme.colors.foreground = p.ink;
         theme.colors.border = p.line;
-        // `input` 在 GPUI Kit 里主要当输入框/按钮边框色，也被 InputGroup/NumberInput
-        // 当禁用或步进按钮的淡填充底色；浅色需要实边框，用 `line_strong`。
-        theme.colors.input = p.control;
+        theme.colors.input = p.input_border;
         theme.colors.caret = p.accent;
 
         theme.colors.primary = p.accent;
@@ -580,7 +595,7 @@ fn apply_kit_theme(cx: &mut App) {
         theme.colors.sidebar_primary = p.accent;
         theme.colors.sidebar_primary_foreground = p.on_accent;
 
-        theme.colors.title_bar = p.window.opacity(0.0);
+        theme.colors.title_bar = p.title_bar_bg;
         theme.colors.title_bar_border = p.line_soft;
 
         theme.colors.danger = p.danger;
@@ -643,12 +658,20 @@ fn mark_chrome(dark: bool, appearance: ThemeMode) {
     APPLIED_APPEARANCE.store(u8::from(appearance.is_dark()), Ordering::Relaxed);
 }
 
-/// 把应用主题同步到窗口级 DWM 属性：
-/// 1) `DWMWA_USE_IMMERSIVE_DARK_MODE` 对齐应用主题（决定 Mica/Acrylic 着色）；
-/// 2) 经 `Opaque` → `MicaBackdrop` 刷新 `DWMWA_SYSTEMBACKDROP_TYPE`，让 DWM 按新
-///    标记重新着色（直接重设同一值不会生效）。
+/// 窗口背板材质：浅色用实色不透明（Opaque），深色用 Mica；首帧创建与运行时切换共用。
+pub fn backdrop_appearance() -> WindowBackgroundAppearance {
+    if is_dark() {
+        WindowBackgroundAppearance::MicaBackdrop
+    } else {
+        WindowBackgroundAppearance::Opaque
+    }
+}
+
+/// 把应用主题同步到窗口级 DWM 属性与 GPUI 背板外观：
+/// `kf_win::apply_window_chrome` 一次写入深浅色标记与系统背板类型
+/// （浅色 `DWMSBT_NONE` / 深色 `DWMSBT_MAINWINDOW`），再单次设置 GPUI 背板外观。
 ///
-/// 返回 DWM 标记是否写入成功；失败时不记为已应用，下次 `sync` 会重试。
+/// 返回是否同步成功；失败时不记为已应用，下次 `sync` 会重试。
 #[cfg(windows)]
 fn apply_window_chrome(window: &mut Window, dark: bool) -> bool {
     let hwnd = window
@@ -660,16 +683,15 @@ fn apply_window_chrome(window: &mut Window, dark: bool) -> bool {
         });
     let mut applied = false;
     if let Some(hwnd) = hwnd {
-        applied = kf_win::set_window_dark_mode(hwnd, dark);
+        applied = kf_win::apply_window_chrome(hwnd, dark, dark);
         if !applied {
             kf_log::log_warn!(
                 target: "panel/theme",
-                "设置窗口深浅色标记失败（hwnd={hwnd:#x}, dark={dark}），将保留旧色调并在下次同步重试"
+                "设置窗口 DWM 主题或背板失败（hwnd={hwnd:#x}, dark={dark}），将在下次同步重试"
             );
         }
     }
-    window.set_background_appearance(WindowBackgroundAppearance::Opaque);
-    window.set_background_appearance(WindowBackgroundAppearance::MicaBackdrop);
+    window.set_background_appearance(backdrop_appearance());
     applied
 }
 
@@ -677,12 +699,11 @@ fn apply_window_chrome(window: &mut Window, dark: bool) -> bool {
 #[cfg(not(windows))]
 fn apply_window_chrome(window: &mut Window, dark: bool) -> bool {
     let _ = dark;
-    window.set_background_appearance(WindowBackgroundAppearance::Opaque);
-    window.set_background_appearance(WindowBackgroundAppearance::MicaBackdrop);
+    window.set_background_appearance(backdrop_appearance());
     true
 }
 
-/// 开窗后首帧前调用：按应用主题设置窗口标记并启用 Mica，避免首帧闪错色。
+/// 开窗后首帧前调用：按应用主题设置窗口深浅色与背板，避免首帧闪错色。
 pub(crate) fn prepare_window(window: &mut Window) {
     let dark = is_dark();
     let appearance = ThemeMode::from(window.appearance());

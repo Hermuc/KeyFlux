@@ -125,14 +125,10 @@ impl SettingsWindow {
                     .child(title),
             )
             .child(
-                div()
+                widgets::card()
                     .w_full()
                     .flex()
                     .flex_col()
-                    .bg(theme::card_bg())
-                    .border_1()
-                    .border_color(theme::line_soft())
-                    .rounded(px(10.0))
                     .overflow_hidden()
                     .child(
                         div()

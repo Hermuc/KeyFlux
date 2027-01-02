@@ -486,7 +486,9 @@ impl SettingsWindow {
             .flex()
             .flex_col()
             .flex_shrink_0()
-            .bg(theme::sidebar_bg());
+            .bg(theme::sidebar_bg())
+            .border_r_1()
+            .border_color(theme::line_soft());
 
         let brand = div()
             .h(px(48.0))
