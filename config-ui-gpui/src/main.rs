@@ -13,6 +13,7 @@ use config_ui_reactor::services;
 use config_ui_reactor::services::backend::BackendSessionOptions;
 
 mod app;
+mod check;
 mod delete_confirm;
 mod dialogs;
 mod markdown;
@@ -137,7 +138,7 @@ fn main() {
             let bounds = Bounds::centered(None, size(px(1110.0), px(760.0)), cx);
             let mut options = TitleBar::window_options();
             options.window_bounds = Some(WindowBounds::Windowed(bounds));
-            options.window_min_size = Some(size(px(920.0), px(620.0)));
+            options.window_min_size = Some(size(px(1024.0), px(620.0)));
             // 浅色同样启用 Mica：DWM 按窗口深浅色标记着色，开窗后由
             // `theme::prepare_window` 把标记对齐应用主题（系统深色时也能得到浅色 Mica）。
             options.window_background = WindowBackgroundAppearance::MicaBackdrop;

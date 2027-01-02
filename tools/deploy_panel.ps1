@@ -90,9 +90,9 @@ Write-Host ("  [OK] deployed, exe sha256=" + $prodHash.Substring(0, 16))
 # ---- 5. relaunch + window check --------------------------------------------
 Step 5 'relaunch panel (detached) and verify window'
 $panelDir = "$DeployRoot\bin\ui"
+# 别用 -WindowStyle Hidden：会吞掉顶层窗口，导致下面 MainWindowHandle 校验必失败。
 $proc = Start-Process -FilePath "$panelDir\KeyFlux.Settings.exe" `
-    -WorkingDirectory $panelDir -PassThru `
-    -WindowStyle Hidden
+    -WorkingDirectory $panelDir -PassThru
 Start-Sleep -Seconds 8
 $visible = Get-Process -Id $proc.Id -ErrorAction SilentlyContinue |
     Where-Object { $_.MainWindowHandle -ne 0 }

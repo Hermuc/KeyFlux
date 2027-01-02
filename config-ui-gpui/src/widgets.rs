@@ -5,7 +5,6 @@ use std::rc::Rc;
 use gpui_kit::assets::IconName;
 use gpui_kit::component::Sizable as _;
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants};
-use gpui_kit::component::checkbox::Checkbox;
 use gpui_kit::*;
 
 use crate::theme;
@@ -298,12 +297,13 @@ pub fn toggle(id: impl Into<ElementId>, checked: bool) -> Toggle {
     Toggle::new(id, checked)
 }
 
+/// 统一复选框：18px 方框（组件库 large 档约 14px 偏小），标签 13px；见 [`crate::check::Check`]。
 pub fn checkbox(
     id: impl Into<ElementId>,
     checked: bool,
-    label: impl Into<gpui_kit::component::text::Text>,
-) -> Checkbox {
-    Checkbox::new(id).checked(checked).label(label).small()
+    label: impl Into<SharedString>,
+) -> crate::check::Check {
+    crate::check::Check::new(id, checked, label)
 }
 
 /// 表单行：左侧标签/说明，右侧控件（Argus 行解剖 + VXE 间距）。

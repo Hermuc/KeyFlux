@@ -46,6 +46,8 @@
 | [2027-01-01-tech-debt-cleanup.md](./design/2027-01-01-tech-debt-cleanup.md) | 决策 | 过时技术债清理方案（台账/文档索引/命令框协议/亮度/工具链） |
 | [2027-01-01-file-search-backend.md](./design/2027-01-01-file-search-backend.md) | 决策 | 文件搜索改用本地索引：kf-index + usn-journal-rs MFT 枚举/USN，FileTable（name+parent）与协议清理、实施与实测 |
 | [2027-01-01-retire-everything.md](./design/2027-01-01-retire-everything.md) | 决策 | 退役旧搜索标识：插件切到 file_search、清理配置/快捷方式/部署遗留 |
+| [2027-01-02-settings-two-column.md](./design/2027-01-02-settings-two-column.md) | 决策 | 设置面板选项页两列独立列流并排显示、控件宽度适配 |
+| [2027-01-02-remove-bilibili-protocol-association.md](./design/2027-01-02-remove-bilibili-protocol-association.md) | 决策 | 移除选项页「B 站链接关联（bilibili://）」功能链路；保留用 PiliPlus 打开 BV/AV 号 |
 
 ## 5. 各模块就地面文档
 

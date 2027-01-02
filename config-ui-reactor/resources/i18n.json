@@ -1522,29 +1522,5 @@
   "2645": {
     "zh": "AV 号也优先使用 PiliPlus",
     "en": "Also prefer PiliPlus for AV numbers"
-  },
-  "2646": {
-    "zh": "B 站链接关联（bilibili://）",
-    "en": "Bilibili link association (bilibili://)"
-  },
-  "2647": {
-    "zh": "关联 PiliPlus",
-    "en": "Associate PiliPlus"
-  },
-  "2648": {
-    "zh": "取消关联",
-    "en": "Disassociate"
-  },
-  "2649": {
-    "zh": "未关联",
-    "en": "Not associated"
-  },
-  "2650": {
-    "zh": "已关联 PiliPlus",
-    "en": "Associated with PiliPlus"
-  },
-  "2651": {
-    "zh": "已关联其它程序",
-    "en": "Associated with another app"
   }
 }

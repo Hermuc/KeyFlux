@@ -1,5 +1,6 @@
 //! 选项页：8 个分区卡片（其他设置 / 程序分组 / 自定义热键 / 鼠标 / 滚轮 /
-//! 键盘布局 / 触发延时 / 命令框皮肤），分区标题位于卡片上方，全部展开。
+//! 键盘布局 / 触发延时 / 命令框皮肤），分区标题位于卡片上方，全部展开；
+//! 两列独立列流并排显示（左列前 4 区，右列后 4 区）。
 //!
 //! 复用共享控制器的消息与字段绑定：`StartupToggle` / `ThemePreferenceChanged` /
 //! `OpenEngineLog` / `Opt(OptEdit::*)`。
@@ -10,9 +11,9 @@ use config_ui_reactor::services::settings as settings_service;
 use config_ui_reactor::services::settings::SkinFieldKind;
 use config_ui_reactor::services::ui_prefs::ThemePreference;
 use gpui_kit::assets::IconName;
+use gpui_kit::component::Sizable as _;
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::select::Select;
-use gpui_kit::component::{Disableable as _, Sizable as _};
 use gpui_kit::prelude::*;
 use gpui_kit::*;
 
@@ -43,45 +44,51 @@ impl SettingsWindow {
 
         // 分区顺序对齐旧 SettingsPageView / 旧 SettingsPageView.axaml：
         // 其他设置 / 程序分组 / 自定义热键 / 鼠标参数 / 滚轮 / 键盘布局 / 触发延时 / 命令框皮肤。
+        // 两列独立列流：左列 1–4，右列 5–8（按原顺序连续切分，按高度预算均衡）。
+        let other = self.settings_section("505", window, cx, |this, window, cx| {
+            this.settings_section_other(window, cx)
+        });
+        let groups = self.settings_section("601", window, cx, |this, window, cx| {
+            this.settings_section_groups(window, cx)
+        });
+        let custom_hotkeys = self.settings_section("1116", window, cx, |this, window, cx| {
+            this.settings_section_custom_hotkeys(window, cx)
+        });
+        let mouse = self.settings_section("701", window, cx, |this, window, cx| {
+            this.settings_section_mouse(window, cx)
+        });
+        let scroll = self.settings_section("712", window, cx, |this, window, cx| {
+            this.settings_section_scroll(window, cx)
+        });
+        let layout = self.settings_section("721", window, cx, |this, window, cx| {
+            this.settings_section_layout(window, cx)
+        });
+        let delay = self.settings_section("761", window, cx, |this, window, cx| {
+            this.settings_section_delay(window, cx)
+        });
+        let skin = self.settings_section("741", window, cx, |this, window, cx| {
+            this.settings_section_skin(window, cx)
+        });
+
+        // 两列各占页宽一半（border-box），靠内边距形成视觉间隙 24：
+        // 左列右内边距 8 → 左卡宽 = 页宽/2 - 8，与旧 (页宽-16)/2 相同，位置不动；
+        // 右列左内边距 16 → 右卡左缘右移 8、宽窄 8，右缘仍贴页右缘。
         body = body.child(
-            self.settings_section("505", window, cx, |this, window, cx| {
-                this.settings_section_other(window, cx)
-            }),
-        );
-        body = body.child(
-            self.settings_section("601", window, cx, |this, window, cx| {
-                this.settings_section_groups(window, cx)
-            }),
-        );
-        body = body.child(
-            self.settings_section("1116", window, cx, |this, window, cx| {
-                this.settings_section_custom_hotkeys(window, cx)
-            }),
-        );
-        body = body.child(
-            self.settings_section("701", window, cx, |this, window, cx| {
-                this.settings_section_mouse(window, cx)
-            }),
-        );
-        body = body.child(
-            self.settings_section("712", window, cx, |this, window, cx| {
-                this.settings_section_scroll(window, cx)
-            }),
-        );
-        body = body.child(
-            self.settings_section("721", window, cx, |this, window, cx| {
-                this.settings_section_layout(window, cx)
-            }),
-        );
-        body = body.child(
-            self.settings_section("761", window, cx, |this, window, cx| {
-                this.settings_section_delay(window, cx)
-            }),
-        );
-        body = body.child(
-            self.settings_section("741", window, cx, |this, window, cx| {
-                this.settings_section_skin(window, cx)
-            }),
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_start()
+                .child(
+                    settings_column([other, groups, custom_hotkeys, mouse])
+                        .w(relative(0.5))
+                        .pr(px(8.0)),
+                )
+                .child(
+                    settings_column([scroll, layout, delay, skin])
+                        .w(relative(0.5))
+                        .pl(px(16.0)),
+                ),
         );
 
         div()
@@ -186,7 +193,6 @@ impl SettingsWindow {
         let hide_matrix_row = widgets::setting_row(i18n::t("902"), None, hide_matrix_control);
 
         let theme_row = self.theme_preference_row(window, cx);
-        let bilibili_row = self.bilibili_protocol_row(cx);
 
         // 引擎可观测性入口：路径是产物字面量（非文案），不占 i18n 键。
         let log_row = widgets::setting_row(
@@ -199,48 +205,7 @@ impl SettingsWindow {
                 })),
         );
 
-        settings_rows(vec![
-            startup_row,
-            hide_matrix_row,
-            theme_row,
-            bilibili_row,
-            log_row,
-        ])
-    }
-
-    /// B 站链接（`bilibili://`）协议关联行：显示当前关联状态并允许关联 / 取消关联。
-    fn bilibili_protocol_row(&mut self, cx: &mut Context<Self>) -> Div {
-        let status = self.shell.bilibili_protocol.as_ref();
-        let loading = self.shell.bilibili_protocol_loading;
-        let hint = match status {
-            None if loading => "正在检测…".to_string(),
-            None => "尚未检测".to_string(),
-            Some(status) if status.registered && status.is_pili_plus => {
-                format!("{}：{}", i18n::t("2650"), status.exe)
-            }
-            Some(status) if status.registered => {
-                format!("{}：{}", i18n::t("2651"), status.command)
-            }
-            Some(_) => format!(
-                "{}（未关联时 KeyFlux 仍会直接启动本机 PiliPlus，未安装则回退默认浏览器）",
-                i18n::t("2649")
-            ),
-        };
-        let associated = status.is_some_and(|status| status.registered && status.is_pili_plus);
-        let button = if associated {
-            widgets::secondary_button("settings-protocol-toggle", i18n::t("2648"))
-                .disabled(loading)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.dispatch(Message::BilibiliProtocolUnregister, cx);
-                }))
-        } else {
-            widgets::secondary_button("settings-protocol-toggle", i18n::t("2647"))
-                .disabled(loading)
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.dispatch(Message::BilibiliProtocolRegister, cx);
-                }))
-        };
-        widgets::setting_row(i18n::t("2646"), Some(hint), button)
+        settings_rows(vec![startup_row, hide_matrix_row, theme_row, log_row])
     }
 
     /// 选项页「界面主题」行：浅色 / 深色 / 跟随系统（选中即预览，保存配置后落盘）。
@@ -306,7 +271,7 @@ impl SettingsWindow {
             .map(|key| i18n::t(key))
             .collect();
 
-        let mut rows = div().flex().flex_col().gap(px(6.0)).w_full();
+        let mut rows = div().flex().flex_col().gap(px(10.0)).w_full();
         for (row, (name, value, condition)) in groups.iter().enumerate() {
             let name_state = self.ui.input(
                 &format!("settings-group-name-{row}"),
@@ -338,43 +303,48 @@ impl SettingsWindow {
                 cx,
             );
 
+            let first_line = div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.0))
+                        .child(Input::new(&name_state).large().w_full()),
+                )
+                .child(
+                    div().w(px(110.0)).child(
+                        Select::new(&condition_state)
+                            .large()
+                            .w_full()
+                            .placeholder("选择条件"),
+                    ),
+                )
+                .child(
+                    widgets::icon_button(
+                        SharedString::from(format!("settings-group-remove-{row}")),
+                        IconName::Trash,
+                        "删除分组",
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.dispatch(Message::Opt(OptEdit::GroupRemove(row)), cx);
+                    })),
+                );
             rows = rows.child(
                 div()
                     .id(SharedString::from(format!("settings-group-row-{row}")))
                     .w_full()
                     .flex()
-                    .flex_row()
-                    .items_center()
-                    .gap(px(8.0))
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(first_line)
                     .child(
                         div()
-                            .flex_1()
-                            .min_w(px(0.0))
-                            .child(Input::new(&name_state).large().w_full()),
-                    )
-                    .child(
-                        div().w(px(120.0)).child(
-                            Select::new(&condition_state)
-                                .large()
-                                .w_full()
-                                .placeholder("选择条件"),
-                        ),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.0))
+                            .w_full()
                             .child(Input::new(&value_state).large().w_full()),
-                    )
-                    .child(
-                        widgets::icon_button(
-                            SharedString::from(format!("settings-group-remove-{row}")),
-                            IconName::Trash,
-                            "删除分组",
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.dispatch(Message::Opt(OptEdit::GroupRemove(row)), cx);
-                        })),
                     ),
             );
         }
@@ -430,8 +400,13 @@ impl SettingsWindow {
             .items_center()
             .gap(px(8.0))
             .w_full()
-            .child(div().w(px(170.0)).child(widgets::caption(i18n::t("404"))))
-            .child(div().w(px(220.0)).child(widgets::caption(i18n::t("1117"))))
+            .child(div().w(px(120.0)).child(widgets::caption(i18n::t("404"))))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.0))
+                    .child(widgets::caption(i18n::t("1117"))),
+            )
             .child(div().w(px(28.0)));
 
         let mut list = div().flex().flex_col().gap(px(6.0)).w_full().child(header);
@@ -456,7 +431,7 @@ impl SettingsWindow {
                 SharedString::from(format!("settings-hotkey-function-{row}")),
                 function_label,
             )
-            .w(px(220.0))
+            .w_full()
             .on_click(cx.listener(move |this, _, _, cx| {
                 this.dispatch(Message::CustomHotkeyEdit(row), cx);
             }));
@@ -478,11 +453,10 @@ impl SettingsWindow {
                     .items_center()
                     .gap(px(8.0))
                     .child(
-                        div()
-                            .w(px(170.0))
-                            .child(Input::new(&state).large().w_full()),
+                        // Input 默认 Medium 档高 32，与 secondary_button / icon_button 的 large(32) 等高。
+                        div().w(px(120.0)).child(Input::new(&state).w_full()),
                     )
-                    .child(function_button)
+                    .child(div().flex_1().min_w(px(0.0)).child(function_button))
                     .child(delete_button),
             );
         }
@@ -526,7 +500,7 @@ impl SettingsWindow {
                 "settings-mouse-delay1",
                 mouse.delay1.clone(),
                 "",
-                200.0,
+                120.0,
                 window,
                 cx,
                 |value| Message::Opt(OptEdit::MouseDelay1(value)),
@@ -539,7 +513,7 @@ impl SettingsWindow {
                 "settings-mouse-delay2",
                 mouse.delay2.clone(),
                 "",
-                200.0,
+                120.0,
                 window,
                 cx,
                 |value| Message::Opt(OptEdit::MouseDelay2(value)),
@@ -552,7 +526,7 @@ impl SettingsWindow {
                 "settings-mouse-fast-single",
                 mouse.fast_single.clone(),
                 "",
-                200.0,
+                120.0,
                 window,
                 cx,
                 |value| Message::Opt(OptEdit::MouseFastSingle(value)),
@@ -565,7 +539,7 @@ impl SettingsWindow {
                 "settings-mouse-fast-repeat",
                 mouse.fast_repeat.clone(),
                 "",
-                200.0,
+                120.0,
                 window,
                 cx,
                 |value| Message::Opt(OptEdit::MouseFastRepeat(value)),
@@ -578,7 +552,7 @@ impl SettingsWindow {
                 "settings-mouse-slow-single",
                 mouse.slow_single.clone(),
                 "",
-                200.0,
+                120.0,
                 window,
                 cx,
                 |value| Message::Opt(OptEdit::MouseSlowSingle(value)),
@@ -591,7 +565,7 @@ impl SettingsWindow {
                 "settings-mouse-slow-repeat",
                 mouse.slow_repeat.clone(),
                 "",
-                200.0,
+                120.0,
                 window,
                 cx,
                 |value| Message::Opt(OptEdit::MouseSlowRepeat(value)),
@@ -604,7 +578,7 @@ impl SettingsWindow {
                 "settings-mouse-tip-symbol",
                 mouse.tip_symbol.clone(),
                 "",
-                200.0,
+                120.0,
                 window,
                 cx,
                 |value| Message::Opt(OptEdit::MouseTipSymbol(value)),
@@ -658,7 +632,7 @@ impl SettingsWindow {
                     "settings-scroll-delay1",
                     scroll.delay1.clone(),
                     "",
-                    150.0,
+                    120.0,
                     window,
                     cx,
                     |value| Message::Opt(OptEdit::ScrollDelay1(value)),
@@ -671,7 +645,7 @@ impl SettingsWindow {
                     "settings-scroll-delay2",
                     scroll.delay2.clone(),
                     "",
-                    150.0,
+                    120.0,
                     window,
                     cx,
                     |value| Message::Opt(OptEdit::ScrollDelay2(value)),
@@ -684,7 +658,7 @@ impl SettingsWindow {
                     "settings-scroll-once-line",
                     scroll.once_line_count.clone(),
                     "",
-                    150.0,
+                    120.0,
                     window,
                     cx,
                     |value| Message::Opt(OptEdit::ScrollOnceLine(value)),
@@ -813,7 +787,7 @@ impl SettingsWindow {
             format!("settings-delay-value-{selected_index}"),
             delay,
             "",
-            150.0,
+            120.0,
             window,
             cx,
             move |value| Message::Opt(OptEdit::SchemeDelay(selected_index, value)),
@@ -825,7 +799,7 @@ impl SettingsWindow {
                 None,
                 Select::new(&scheme_state)
                     .large()
-                    .w(px(220.0))
+                    .w(px(180.0))
                     .placeholder("选择方案"),
             ),
             widgets::setting_row(i18n::t("762"), None, delay_input),
@@ -861,7 +835,7 @@ impl SettingsWindow {
                 format!("settings-skin-{}", field.key),
                 value.clone(),
                 placeholder,
-                180.0,
+                120.0,
                 window,
                 cx,
                 move |value| Message::Opt(OptEdit::Skin(index, value)),
@@ -904,6 +878,15 @@ impl SettingsWindow {
         }
         settings_rows(rows)
     }
+}
+
+/// 两列之一：固定占页宽一半（宽度由调用方给），列内分区自上而下、间距 16。
+fn settings_column(sections: impl IntoIterator<Item = AnyElement>) -> Div {
+    let mut column = div().min_w(px(0.0)).flex().flex_col().gap(px(16.0));
+    for section in sections {
+        column = column.child(section);
+    }
+    column
 }
 
 /// 行列表：只在相邻两行之间插 hairline，最后一行不画底线（卡片底部保持干净）。

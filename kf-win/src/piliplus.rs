@@ -1,30 +1,20 @@
-//! 发现、探测并启动本机 PiliPlus，用于把选中的 BV 号交给它打开；同时提供
-//! `bilibili://` 协议关联状态的读取 / 一键注册 / 取消关联（设置面板共用）。
+//! 发现、探测并启动本机 PiliPlus，用于把选中的 BV 号交给它打开。
 //!
 //! # 打开路由
 //!
-//! 1. 系统已注册 `bilibili://` 协议且指向 `piliplus.exe`，且视频 ID 满足
-//!    `bv1` + 9 位字母数字 → `ShellExecute bilibili://video/<id>`（由 PiliPlus
-//!    的 `app_links` 插件经 `WM_COPYDATA` 单实例接收/转发）
-//! 2. 否则按探测顺序找本机 `piliplus.exe`，直接 `ShellExecute <exe> <url>`
-//!    （url 为 `actionValue` 模板展开后的 https 链接）
-//! 3. 都没有 → 返回 `None`，由调用方回退默认浏览器
-//!
-//! PiliPlus Windows 2.2.1 的协议注册默认是注释掉的
-//! （`// registerProtocolHandler('bilibili');`），因此协议关联不是默认存在；
-//! 设置面板提供一键关联，未关联时走第 2 步直启兜底。
+//! 按探测顺序找本机 `piliplus.exe`，找到则 `ShellExecute <exe> <url>`
+//! （url 为 `actionValue` 模板展开后的 https 链接）；找不到由调用方回退默认浏览器。
 //!
 //! # 探测顺序
 //!
 //! 1. 正在运行的 PiliPlus 进程的完整 exe 路径 —— PiliPlus 的单实例转发
 //!    （`SendAppLinkToInstance`）按 exe 路径**逐字比较**，用它启动新进程能把链接
 //!    通过 `WM_COPYDATA` 转给已有窗口，而不是多开一个实例
-//! 2. 已注册且指向 PiliPlus 的 `bilibili://` 协议 command（若用户自己注册过）
-//! 3. 快捷方式：KeyFlux `shortcuts\PiliPlus.lnk`（cwd 与部署树根）、开始菜单、桌面
-//! 4. 常见安装位置与 PATH：`%SCOOP%`、`%USERPROFILE%\scoop`、`%LOCALAPPDATA%\Programs`、
+//! 2. 快捷方式：KeyFlux `shortcuts\PiliPlus.lnk`（cwd 与部署树根）、开始菜单、桌面
+//! 3. 常见安装位置与 PATH：`%SCOOP%`、`%USERPROFILE%\scoop`、`%LOCALAPPDATA%\Programs`、
 //!    `%PROGRAMFILES%`、PATH（含 Scoop `shims` 的同根 `apps`）
 //!
-//! 探测结果带 30s TTL 缓存（正/负结果都缓存）；协议注册/注销后 `invalidate_cache`。
+//! 探测结果带 30s TTL 缓存（正/负结果都缓存）。
 //!
 //! 找不到一律返回 `None`（不 panic、不猜）。
 
@@ -36,13 +26,6 @@ use winsafe::{self as w, co, prelude::*};
 
 const EXE_NAME: &str = "piliplus.exe";
 const LNK_NAME: &str = "PiliPlus.lnk";
-const PROTOCOL_ROOT: &str = r"HKCU\Software\Classes\bilibili";
-const PROTOCOL_COMMAND_KEYS: [&str; 2] = [
-    r"HKCU\Software\Classes\bilibili\shell\open\command",
-    r"HKCR\bilibili\shell\open\command",
-];
-/// 机器级（HKLM）command 键；HKCU 存在时 `HKCR` 会被用户级覆盖，预检系统级关联须直读它。
-const PROTOCOL_SYSTEM_COMMAND_KEY: &str = r"HKLM\Software\Classes\bilibili\shell\open\command";
 
 /// 探测结果缓存 TTL：短窗口内重复动作不重复扫盘/读注册表。
 const FIND_EXE_TTL: Duration = Duration::from_secs(30);
@@ -58,34 +41,10 @@ fn cache_fresh(cached_at: Instant, now: Instant) -> bool {
     now.saturating_duration_since(cached_at) < FIND_EXE_TTL
 }
 
-/// `bilibili://` 协议注册状态快照。
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ProtocolStatus {
-    /// 是否读到了非空的协议 command。
-    pub registered: bool,
-    /// 注册表里 command 的原文。
-    pub command: String,
-    /// 从 command 解析出的可执行文件路径（解析不出为空串）。
-    pub exe: String,
-    /// command 指向的可执行文件名是否为 `piliplus.exe`（不要求文件存在）。
-    pub is_piliplus: bool,
-    /// 本机探测到的 PiliPlus 路径（找不到为空串）。
-    pub piliplus_exe: String,
-}
-
-/// 打开视频的路径选择结果。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum OpenRoute {
-    /// 通过已注册的 `bilibili://` 协议交给 PiliPlus。
-    Protocol,
-    /// 直接启动 PiliPlus exe 并传入视频 URL。
-    DirectExe,
-}
-
 /// 找到本机 PiliPlus 的可执行文件路径。
 ///
 /// 返回的路径保证 `Path::is_file()`（探测时已校验）。
-/// 探测结果带短 TTL 缓存（正/负结果都缓存）；协议注册/注销后主动失效。
+/// 探测结果带短 TTL 缓存（正/负结果都缓存）。
 pub fn find_exe() -> Option<String> {
     let now = Instant::now();
     let cached = FIND_EXE_CACHE.lock().ok().and_then(|guard| {
@@ -107,18 +66,8 @@ pub fn find_exe() -> Option<String> {
     found
 }
 
-/// 清空探测缓存（注册/注销 `bilibili://` 协议后调用）。
-pub fn invalidate_cache() {
-    if let Ok(mut guard) = FIND_EXE_CACHE.lock() {
-        *guard = None;
-    }
-}
-
 fn find_exe_uncached() -> Option<String> {
     if let Some(exe) = running_exe() {
-        return Some(exe);
-    }
-    if let Some(exe) = protocol_exe() {
         return Some(exe);
     }
 
@@ -139,145 +88,22 @@ fn find_exe_uncached() -> Option<String> {
         .map(|p| p.to_string_lossy().into_owned())
 }
 
-/// 读取指定 command 键的非空 command 原文。
-fn read_command(key: &str) -> Option<String> {
-    match crate::regkey::read_string(key, None) {
-        Ok(Some(command)) if !command.trim().is_empty() => Some(command),
-        _ => None,
-    }
-}
-
-/// 读取当前生效的 `bilibili://` command：返回（命中的注册表键, command 原文）。
+/// 用 PiliPlus 打开一个视频：直接 `ShellExecute <exe> <url>`。
 ///
-/// 先查用户级 `HKCU`，再回退 `HKCR`（合并视图，HKCU 缺省时暴露 HKLM 机器级关联）。
-/// 键名用于取消关联时判断当前关联是否来自 KeyFlux 可写的用户级位置。
-fn first_protocol_entry() -> Option<(&'static str, String)> {
-    for key in PROTOCOL_COMMAND_KEYS {
-        if let Some(command) = read_command(key) {
-            return Some((key, command));
-        }
-    }
-    None
-}
-
-/// 判断能否取消当前关联：返回阻断原因（`None` 表示可删除用户级 `HKCU` 关联）。
-fn unregister_block_reason(key: &str, command: &str) -> Option<String> {
-    if !status_from_command(command).is_piliplus {
-        Some("当前 bilibili:// 关联指向其它程序，未修改".to_string())
-    } else if key != PROTOCOL_COMMAND_KEYS[0] {
-        Some("当前 bilibili:// 关联来自系统级注册（HKCR/HKLM），无法取消".to_string())
-    } else {
-        None
-    }
-}
-
-/// 读取当前 `bilibili://` 协议关联状态。
-pub fn protocol_status() -> ProtocolStatus {
-    let mut status = match first_protocol_entry() {
-        Some((_, command)) => status_from_command(&command),
-        None => ProtocolStatus::default(),
+/// - `url` 是 `actionValue` 模板生成的 https URL
+/// - 返回 `Ok(true)` 表示已发起启动；`Ok(false)` 表示本机未找到 PiliPlus，
+///   调用方回退默认浏览器；`Err` 表示找到但启动失败。
+pub fn open_video(url: &str) -> Result<bool, String> {
+    let Some(exe) = find_exe() else {
+        return Ok(false);
     };
-    status.piliplus_exe = find_exe().unwrap_or_default();
-    status
-}
-
-/// 把本机 PiliPlus 注册为 `bilibili://` 协议处理器。
-pub fn register_protocol() -> Result<ProtocolStatus, String> {
-    // 显式用户动作：绕过 30s 探测缓存，刚安装的 PiliPlus 也能立即找到。
-    invalidate_cache();
-    let exe = find_exe().ok_or_else(|| "未找到本机 PiliPlus，请先安装后重试".to_string())?;
-    crate::regkey::write_string(PROTOCOL_ROOT, "", "URL:bilibili Protocol")?;
-    crate::regkey::write_string(PROTOCOL_ROOT, "URL Protocol", "")?;
-    let command = format!("\"{exe}\" \"%1\"");
-    crate::regkey::write_string(PROTOCOL_COMMAND_KEYS[0], "", &command)?;
-    invalidate_cache();
-    Ok(protocol_status())
-}
-
-/// 取消当前 `bilibili://` 协议关联（仅当关联指向 PiliPlus 时才修改）。
-///
-/// 只删除用户级 `HKCU\Software\Classes\bilibili`；若当前生效的关联来自系统级
-/// `HKCR`/`HKLM`，或删除用户级后会暴露指向 PiliPlus 的系统级关联，删除前即返回
-/// 明确错误，不修改注册表、不伪装成功。
-pub fn unregister_protocol() -> Result<ProtocolStatus, String> {
-    let Some((key, command)) = first_protocol_entry() else {
-        return Ok(protocol_status());
-    };
-    if let Some(reason) = unregister_block_reason(key, &command) {
-        return Err(reason);
+    if w::HWND::NULL
+        .ShellExecute("open", &exe, Some(url), None, co::SW::SHOWNORMAL)
+        .is_ok()
+    {
+        return Ok(true);
     }
-    // 删除 HKCU 后 HKCR 会回退暴露机器级关联：若系统级仍指向 PiliPlus，先拒绝，
-    // 避免“先改用户级再报错”。HKCU 存在时 HKCR 被覆盖，因此直读 HKLM 键。
-    if let Some(system_command) = read_command(PROTOCOL_SYSTEM_COMMAND_KEY) {
-        if status_from_command(&system_command).is_piliplus {
-            return Err("当前 bilibili:// 关联来自系统级注册（HKCR/HKLM），无法取消".to_string());
-        }
-    }
-    crate::regkey::delete_key(PROTOCOL_ROOT)?;
-    invalidate_cache();
-    let after = protocol_status();
-    if after.registered && after.is_piliplus {
-        return Err("已移除用户级关联，但系统级仍指向 PiliPlus，无法取消".to_string());
-    }
-    Ok(after)
-}
-
-/// 用 PiliPlus 打开一个视频。
-///
-/// - `id` 是 BV 号（用于 `bilibili://video/{id}` 协议路径）
-/// - `url` 是 `actionValue` 模板生成的 https URL（用于直接启动 exe 或回退）
-///
-/// 返回 `Ok(Some(OpenRoute))` 表示已发起启动；`Ok(None)` 表示本机未找到 PiliPlus，
-/// 调用方回退默认浏览器。
-///
-/// # `bilibili://video` 的 bvid 限制
-///
-/// PiliPlus 的 `bilibili://video/{id}` 路由只接受符合 `bv1` + 9 位字母数字的 bvid
-/// （不区分大小写，总长 12）。AV 号、非 `bv1` 开头或其它形态的 ID 不能走协议，
-/// 这里会跳过协议分支、直接用 https URL 启动 exe，避免 PiliPlus 收到无法解析的链接。
-pub fn open_video(id: &str, url: &str) -> Result<Option<OpenRoute>, String> {
-    let status = protocol_status();
-    if status.registered && status.is_piliplus && is_protocol_video_id(id) {
-        let target = format!("bilibili://video/{id}");
-        if w::HWND::NULL
-            .ShellExecute("open", &target, None, None, co::SW::SHOWNORMAL)
-            .is_ok()
-        {
-            return Ok(Some(OpenRoute::Protocol));
-        }
-    }
-    if let Some(exe) = find_exe() {
-        if w::HWND::NULL
-            .ShellExecute("open", &exe, Some(url), None, co::SW::SHOWNORMAL)
-            .is_ok()
-        {
-            return Ok(Some(OpenRoute::DirectExe));
-        }
-        return Err(format!("ShellExecute 启动 PiliPlus 失败: {exe}"));
-    }
-    Ok(None)
-}
-
-/// 从已读到的 command 构造协议状态（不访问注册表与文件系统）。
-fn status_from_command(command: &str) -> ProtocolStatus {
-    let exe = command_exe_path(command).unwrap_or_default();
-    let is_piliplus = is_piliplus_exe_path(&exe);
-    ProtocolStatus {
-        registered: true,
-        command: command.to_string(),
-        exe,
-        is_piliplus,
-        piliplus_exe: String::new(),
-    }
-}
-
-/// 判断视频 ID 是否满足 PiliPlus `bilibili://video` 的 bvid 规则：
-/// `bv1` + 9 位 ASCII 字母数字，不区分大小写，总长 12。
-fn is_protocol_video_id(id: &str) -> bool {
-    let bytes = id.as_bytes();
-    bytes.len() == 12
-        && bytes[..3].eq_ignore_ascii_case(b"bv1")
-        && bytes[3..].iter().all(|b| b.is_ascii_alphanumeric())
+    Err(format!("ShellExecute 启动 PiliPlus 失败: {exe}"))
 }
 
 /// 正在运行的 PiliPlus 进程的完整 exe 路径。
@@ -309,47 +135,6 @@ fn running_exe() -> Option<String> {
         }
     }
     None
-}
-
-/// 从 `bilibili://` 协议的注册表 command 取 PiliPlus 路径（只认 PiliPlus）。
-fn protocol_exe() -> Option<String> {
-    for key in PROTOCOL_COMMAND_KEYS {
-        let Ok(Some(command)) = crate::regkey::read_string(key, None) else {
-            continue;
-        };
-        let Some(exe) = command_exe_path(&command) else {
-            continue;
-        };
-        if is_piliplus_exe_path(&exe) && Path::new(&exe).is_file() {
-            return Some(exe);
-        }
-    }
-    None
-}
-
-/// 从 Windows 命令行串里取出可执行文件路径。
-///
-/// 处理三种常见形态：`"C:\a b\piliplus.exe" "%1"`、`C:\a b\piliplus.exe %1`、`piliplus.exe`。
-fn command_exe_path(command: &str) -> Option<String> {
-    let trimmed = command.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-    if let Some(rest) = trimmed.strip_prefix('"') {
-        let end = rest.find('"')?;
-        let path = rest[..end].trim();
-        return (!path.is_empty()).then(|| path.to_string());
-    }
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(pos) = lower.find(".exe") {
-        let path = trimmed[..pos + 4].trim();
-        return (!path.is_empty()).then(|| path.to_string());
-    }
-    let first = trimmed.split_whitespace().next()?;
-    first
-        .to_ascii_lowercase()
-        .ends_with(".exe")
-        .then(|| first.to_string())
 }
 
 fn is_piliplus_exe_path(path: &str) -> bool {
@@ -477,24 +262,6 @@ mod tests {
     }
 
     #[test]
-    fn command_exe_path_handles_quoted_and_bare_forms() {
-        assert_eq!(
-            command_exe_path(r#""D:\Some Dir\piliplus.exe" "%1""#),
-            Some(r"D:\Some Dir\piliplus.exe".to_string())
-        );
-        assert_eq!(
-            command_exe_path(r"D:\Some Dir\piliplus.exe %1"),
-            Some(r"D:\Some Dir\piliplus.exe".to_string())
-        );
-        assert_eq!(
-            command_exe_path("piliplus.exe %1"),
-            Some("piliplus.exe".to_string())
-        );
-        assert_eq!(command_exe_path(""), None);
-        assert_eq!(command_exe_path(r#""unterminated"#), None);
-    }
-
-    #[test]
     fn only_piliplus_executable_is_recognised() {
         assert!(is_piliplus_exe_path(r"D:\x\PiliPlus.exe"));
         assert!(is_piliplus_exe_path("piliplus.exe"));
@@ -534,55 +301,5 @@ mod tests {
             .unwrap_or_else(|| panic!("应能解析 {path}"));
         assert!(is_piliplus_exe_path(&target), "目标应为 PiliPlus：{target}");
         assert!(Path::new(&target).is_file(), "目标文件应存在：{target}");
-    }
-
-    #[test]
-    fn protocol_video_id_accepts_only_bv1_with_nine_alnum() {
-        assert!(is_protocol_video_id("BV1xx411c7mD"));
-        assert!(is_protocol_video_id("bv1xx411c7md"));
-        assert!(is_protocol_video_id("Bv1AbCdEfGhJ"));
-        // 长度不对
-        assert!(!is_protocol_video_id("BV1xx411c7m"));
-        assert!(!is_protocol_video_id("BV1xx411c7mDD"));
-        // 前缀不对
-        assert!(!is_protocol_video_id("BV2xx411c7mD"));
-        assert!(!is_protocol_video_id("av12345678"));
-        // 非 ASCII 字母数字
-        assert!(!is_protocol_video_id("BV1xx411c7m-"));
-        assert!(!is_protocol_video_id("BV1xx411c7m中"));
-        assert!(!is_protocol_video_id(""));
-    }
-
-    #[test]
-    fn status_from_command_marks_piliplus_commands() {
-        let s = status_from_command(r#""D:\Apps\PiliPlus\piliplus.exe" "%1""#);
-        assert!(s.registered);
-        assert!(s.is_piliplus);
-        assert_eq!(s.exe, r"D:\Apps\PiliPlus\piliplus.exe");
-        assert_eq!(s.command, r#""D:\Apps\PiliPlus\piliplus.exe" "%1""#);
-
-        let other = status_from_command(r#""C:\Windows\System32\cmd.exe" "%1""#);
-        assert!(other.registered);
-        assert!(!other.is_piliplus);
-        assert_eq!(other.exe, r"C:\Windows\System32\cmd.exe");
-
-        let unparsable = status_from_command(r#""unterminated"#);
-        assert!(unparsable.registered);
-        assert!(!unparsable.is_piliplus);
-        assert!(unparsable.exe.is_empty());
-    }
-
-    #[test]
-    fn unregister_blocks_other_apps_and_machine_level_associations() {
-        let pili = r#""D:\Apps\PiliPlus\piliplus.exe" "%1""#;
-        let other = r#""C:\Windows\System32\cmd.exe" "%1""#;
-
-        assert!(unregister_block_reason(PROTOCOL_COMMAND_KEYS[0], pili).is_none());
-        assert!(unregister_block_reason(PROTOCOL_COMMAND_KEYS[0], other)
-            .is_some_and(|reason| reason.contains("其它程序")));
-        assert!(unregister_block_reason(PROTOCOL_COMMAND_KEYS[1], pili)
-            .is_some_and(|reason| reason.contains("系统级") && reason.contains("HKCR/HKLM")));
-        assert!(unregister_block_reason(PROTOCOL_COMMAND_KEYS[1], other)
-            .is_some_and(|reason| reason.contains("其它程序")));
     }
 }

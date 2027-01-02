@@ -430,14 +430,13 @@ pub trait ActionHost: crate::sahandlers::HandlerHost {
         OpenBilibiliPolicy::default()
     }
 
-    /// 用优先应用打开一个已经展开好的视频 URL（由 `actionValue` 模板生成）。
+    /// 用优先应用（本机 PiliPlus）打开一个已经展开好的视频 URL（由 `actionValue` 模板生成）。
     ///
-    /// - `id`：选中的原始 BV/AV 号
     /// - `url`：`actionValue` 模板展开后的 URL
     ///
     /// 返回 `Ok(true)` 表示已交给优先应用；`Ok(false)` 或错误表示未安装/不可用，
     /// 调用方回退到同一个 URL 交给默认浏览器。默认实现恒 `Ok(false)`（测试假宿主）。
-    fn open_preferred_app(&mut self, _id: &str, _url: &str) -> Result<bool, String> {
+    fn open_preferred_app(&mut self, _url: &str) -> Result<bool, String> {
         Ok(false)
     }
 
@@ -621,10 +620,7 @@ pub fn execute<H: ActionHost>(rule: &Rule, content: &str, host: &mut H) -> Execu
             let policy = host.open_bilibili_policy();
             let qualifies = crate::textmatch::is_bv_number(trimmed)
                 || (policy.include_av && crate::textmatch::is_av_number(trimmed));
-            if policy.prefer_app
-                && qualifies
-                && matches!(host.open_preferred_app(trimmed, &url), Ok(true))
-            {
+            if policy.prefer_app && qualifies && matches!(host.open_preferred_app(&url), Ok(true)) {
                 return Executed::Done;
             }
             match host.open_url(&url) {
@@ -738,7 +734,7 @@ mod tests {
         runs: Vec<(String, Option<String>)>,
         reg_writes: Vec<(String, String, String)>,
         policy: OpenBilibiliPolicy,
-        preferred_calls: Vec<(String, String)>,
+        preferred_calls: Vec<String>,
         preferred_available: bool,
         preferred_error: bool,
         fail_on_run: bool,
@@ -778,8 +774,8 @@ mod tests {
         fn open_bilibili_policy(&self) -> OpenBilibiliPolicy {
             self.policy
         }
-        fn open_preferred_app(&mut self, id: &str, url: &str) -> Result<bool, String> {
-            self.preferred_calls.push((id.to_string(), url.to_string()));
+        fn open_preferred_app(&mut self, url: &str) -> Result<bool, String> {
+            self.preferred_calls.push(url.to_string());
             if self.preferred_error {
                 return Err("模拟 PiliPlus 启动失败".to_string());
             }
@@ -932,11 +928,8 @@ mod tests {
         assert_eq!(r, Executed::Done);
         assert_eq!(
             h.preferred_calls,
-            vec![(
-                "BV1xx411c7mD".to_string(),
-                "https://www.bilibili.com/video/BV1xx411c7mD".to_string()
-            )],
-            "优先应用应收到原始 BV 号与模板展开后的 URL"
+            vec!["https://www.bilibili.com/video/BV1xx411c7mD".to_string()],
+            "优先应用应收到模板展开后的 URL"
         );
         assert!(h.urls.is_empty(), "交给优先应用后不应再开浏览器");
     }
@@ -958,10 +951,7 @@ mod tests {
         assert_eq!(r, Executed::Done);
         assert_eq!(
             h.preferred_calls,
-            vec![(
-                "BV1xx411c7mD".to_string(),
-                "https://mirror.example/play?bvid=BV1xx411c7mD&from=keyflux".to_string()
-            )],
+            vec!["https://mirror.example/play?bvid=BV1xx411c7mD&from=keyflux".to_string()],
             "优先应用路径必须复用 actionValue 模板，不另拼 URL"
         );
         assert!(h.urls.is_empty());
@@ -982,10 +972,7 @@ mod tests {
         assert_eq!(r, Executed::Done);
         assert_eq!(
             h.preferred_calls,
-            vec![(
-                "BV1xx411c7mD".to_string(),
-                "https://www.bilibili.com/video/BV1xx411c7mD".to_string()
-            )]
+            vec!["https://www.bilibili.com/video/BV1xx411c7mD".to_string()]
         );
         assert_eq!(h.urls, vec!["https://www.bilibili.com/video/BV1xx411c7mD"]);
     }
@@ -1001,10 +988,7 @@ mod tests {
         assert_eq!(r, Executed::Done);
         assert_eq!(
             h.preferred_calls,
-            vec![(
-                "BV1xx411c7mD".to_string(),
-                "https://www.bilibili.com/video/BV1xx411c7mD".to_string()
-            )]
+            vec!["https://www.bilibili.com/video/BV1xx411c7mD".to_string()]
         );
         assert_eq!(h.urls, vec!["https://www.bilibili.com/video/BV1xx411c7mD"]);
     }
@@ -1066,10 +1050,7 @@ mod tests {
         assert_eq!(r, Executed::Done);
         assert_eq!(
             h.preferred_calls,
-            vec![(
-                "av170001".to_string(),
-                "https://www.bilibili.com/video/av170001".to_string()
-            )]
+            vec!["https://www.bilibili.com/video/av170001".to_string()]
         );
         assert!(h.urls.is_empty(), "交给优先应用后不应再开浏览器");
     }

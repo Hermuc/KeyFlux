@@ -120,21 +120,15 @@ impl ActionHost for WinActionHost {
         self.bilibili_policy
     }
 
-    /// 用本机 PiliPlus 打开 `kf-core` 展开好的 URL：优先走系统 `bilibili://`
-    /// 协议关联（仅当关联指向 PiliPlus 且 BV 号合法），否则直接启动本机
-    /// PiliPlus；均不可用返回 `Ok(false)`，由 `kf-core` 用同一个 URL 回退默认浏览器。
-    fn open_preferred_app(&mut self, id: &str, url: &str) -> Result<bool, String> {
-        match kf_win::piliplus::open_video(id, url) {
-            Ok(Some(route)) => {
-                kf_log::try_log_lazy!(
-                    kf_log::Level::Info,
-                    module_path!(),
-                    "PiliPlus 打开：{url}（路由 {:?}）",
-                    route
-                );
+    /// 用本机 PiliPlus 打开 `kf-core` 展开好的 URL：直接启动本机 PiliPlus；
+    /// 未安装/启动失败返回 `Ok(false)`，由 `kf-core` 用同一个 URL 回退默认浏览器。
+    fn open_preferred_app(&mut self, url: &str) -> Result<bool, String> {
+        match kf_win::piliplus::open_video(url) {
+            Ok(true) => {
+                kf_log::try_log_lazy!(kf_log::Level::Info, module_path!(), "PiliPlus 打开：{url}");
                 Ok(true)
             }
-            Ok(None) => {
+            Ok(false) => {
                 kf_log::try_log_lazy!(
                     kf_log::Level::Info,
                     module_path!(),
